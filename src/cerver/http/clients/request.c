@@ -575,7 +575,14 @@ static u8 http_client_request_body_replace (
 		free (request->content_type);
 		free (request->body);
 
+		// what was asked with the body that is replaced goes with it
+		(void) pthread_mutex_lock (&request->mutex);
+
 		http_client_parts_end (&request->parts);
+
+		request->asked &= ~((unsigned int) HTTP_CLIENT_ASK_WRITE | (unsigned int) HTTP_CLIENT_ASK_BROKEN);
+
+		(void) pthread_mutex_unlock (&request->mutex);
 
 		request->content_type = type_copy;
 		request->body = body_copy;

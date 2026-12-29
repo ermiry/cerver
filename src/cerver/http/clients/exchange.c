@@ -679,11 +679,17 @@ static HttpClientConnection *http_client_connection_new (CerverHttpClientRequest
 #pragma region request
 
 // tells who sent the request, once: its handler takes the response. The caller that waits is woken up when the
-// loop leaves the request
+// loop leaves the request. Nothing more of its body is taken, also in its handler
 static void http_client_request_complete (CerverHttpClientRequest *request) {
 
 	if (!request->completed) {
 		request->completed = true;
+
+		(void) pthread_mutex_lock (&request->mutex);
+
+		request->parts.ended = true;
+
+		(void) pthread_mutex_unlock (&request->mutex);
 
 		if (!request->blocking) request->handler (&request->response, request->data);
 	}
@@ -3426,6 +3432,10 @@ static void http_client_request_asked (CerverHttpClientRequest *request, const u
 
 	if ((asks & HTTP_CLIENT_ASK_WRITE) && !request->completed) http_client_request_written (request);
 
+	// one whose time had ended was not served, and it has time again
+	const bool goes_on = asks & (HTTP_CLIENT_ASK_RESUME | HTTP_CLIENT_ASK_WRITE);
+	if (goes_on && request->queue) http_client_destination_wake (request->queue);
+
 }
 
 static void http_client_request_given (EventSource *source) {
@@ -3489,6 +3499,11 @@ static void http_client_request_expired (EventSource *source) {
 		if (request->queue) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
 
 		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+	}
+
+	// its destination could have a free connection since its time ended, that was not given to it
+	else if (request->queue) {
+		http_client_destination_wake (request->queue);
 	}
 
 }
@@ -3661,6 +3676,15 @@ static void http_client_multiplex_request_timeout (EventSource *source) {
 		}
 
 		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+	}
+
+	// its time ended while it waited to be sent again, and it has time again or it is paused
+	else if (request->state == HTTP_CLIENT_STATE_PAUSE) {
+		http_client_multiplex_resume (request);
+	}
+
+	else if (request->queue) {
+		http_client_destination_wake (request->queue);
 	}
 
 }

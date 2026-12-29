@@ -75,9 +75,22 @@
 #define PARTS_WRITE_SIZE					10000
 #define PARTS_LIMIT							((size_t) 64 * 1024)
 
+// the bytes of a head that come alone, and the most that it has
+#define PARTS_SPLIT_START					12
+#define PARTS_SPLIT_HEAD_SIZE				128
+
 // the milliseconds of a request without activity, and how long it is looked at
 #define PARTS_INACTIVITY					250
 #define PARTS_DRIPS							20
+
+// the milliseconds after the time of a request where another one leaves its connection, over a tick of the wheel of
+// the loop, and the secs that it has to go out
+#define PARTS_SWEEP							280
+#define PARTS_SWEEP_STEP					20
+#define PARTS_WAKE							3
+
+// the milliseconds of a request that is refused: fewer than the ones that it waits to be sent again
+#define PARTS_REFUSED_TIME					50
 
 #define PARTS_RACES							1500
 #define PARTS_RACE_THREADS					2
@@ -101,7 +114,9 @@ typedef enum PartsKind {
 	// it answers before the body, that it does not read
 	PARTS_KIND_EARLY		= 6,
 	// it reads the head and nothing more
-	PARTS_KIND_SILENT		= 7
+	PARTS_KIND_SILENT		= 7,
+	// its first stream is refused, and the next one is answered
+	PARTS_KIND_REFUSED		= 8
 
 } PartsKind;
 
@@ -111,6 +126,8 @@ typedef struct PartsServer {
 	bool http2;
 	// it accepts and says nothing, also in the handshake
 	bool mute;
+	// the second request of a connection of HTTP/1.1 ends it, and the next connections are of HTTP/2
+	bool switches;
 
 	SSL_CTX *ctx;
 
@@ -122,6 +139,7 @@ typedef struct PartsServer {
 	unsigned int opened;
 
 	unsigned int accepted;
+	unsigned int refused;
 	unsigned int running;
 	unsigned int requests;
 	// the connections that their client ended, and the streams that it cancelled
@@ -465,6 +483,20 @@ static void parts_one_silent (const PartsConnection *connection) {
 
 }
 
+// what arrives after the response is not read
+static void parts_one_switch (const PartsConnection *connection) {
+
+	bool arrived = false;
+	while (!arrived && !parts_is_stopping (connection->server)) {
+		struct pollfd pfd = { .fd = connection->fd, .events = POLLIN, .revents = 0 };
+
+		arrived = (poll (&pfd, 1, PARTS_POLL) > 0);
+	}
+
+	__atomic_store_n (&connection->server->http2, true, __ATOMIC_SEQ_CST);
+
+}
+
 static void parts_one_serve (const PartsConnection *connection) {
 
 	char *head = (char *) malloc (PARTS_HEAD_SIZE);
@@ -501,6 +533,11 @@ static void parts_one_serve (const PartsConnection *connection) {
 			}
 
 			if (going) going = parts_one_answer (connection, &exchange);
+
+			if (going && __atomic_load_n (&connection->server->switches, __ATOMIC_SEQ_CST)) {
+				parts_one_switch (connection);
+				going = false;
+			}
 
 			// what is left of its body is never read
 			if (going && (exchange.kind == PARTS_KIND_EARLY)) {
@@ -620,7 +657,18 @@ static void parts_two_headers (PartsConnection *connection, const Http2Frame *fr
 	const bool ends = (frame->flags & HTTP2_FRAME_FLAG_END_STREAM);
 	if (ends && (exchange->kind == PARTS_KIND_UPLOAD)) test_counter_add (&connection->server->bodies);
 
-	const bool waits = (exchange->kind == PARTS_KIND_SILENT) || ((exchange->kind == PARTS_KIND_UPLOAD) && !ends);
+	if ((exchange->kind == PARTS_KIND_REFUSED) && !parts_value (&connection->server->refused)) {
+		u8 error[HTTP2_FRAME_WORD_SIZE] = { 0 };
+		http2_frame_word_write (error, HTTP2_ERROR_REFUSED_STREAM);
+		(void) parts_two_frame (
+			connection, HTTP2_FRAME_TYPE_RST_STREAM, 0, exchange->id, error, HTTP2_FRAME_WORD_SIZE
+		);
+
+		exchange->active = false;
+		test_counter_add (&connection->server->refused);
+	}
+
+	const bool waits = !exchange->active || (exchange->kind == PARTS_KIND_SILENT) || ((exchange->kind == PARTS_KIND_UPLOAD) && !ends);
 
 	if (!waits) parts_two_head (connection, exchange);
 
@@ -793,7 +841,7 @@ static int parts_alpn (
 
 	const PartsServer *server = (const PartsServer *) server_ptr;
 
-	const char *protocol = server->http2 ? "h2" : "http/1.1";
+	const char *protocol = __atomic_load_n (&server->http2, __ATOMIC_SEQ_CST) ? "h2" : "http/1.1";
 	const size_t length = strlen (protocol);
 
 	int result = SSL_TLSEXT_ERR_ALERT_FATAL;
@@ -860,7 +908,7 @@ static void *parts_connection_thread (void *connection_ptr) {
 	if (server->mute) parts_one_silent (connection);
 
 	else if (!server->secure || parts_handshake (connection)) {
-		if (server->http2) parts_two_serve (connection);
+		if (__atomic_load_n (&server->http2, __ATOMIC_SEQ_CST)) parts_two_serve (connection);
 		else parts_one_serve (connection);
 	}
 
@@ -1083,6 +1131,30 @@ static void parts_on_drained (void *run_ptr) {
 
 }
 
+// what waited was sent: the body ends here, before the length that its head said
+static void parts_on_drained_short (void *run_ptr) {
+
+	PartsRun *run = (PartsRun *) run_ptr;
+
+	if (cerver_http_client_request_write_end (run->request)) test_counter_add (&run->drained);
+
+}
+
+// a request that ended takes no more of its body, also in its own handler
+static void parts_on_done_write (const CerverHttpClientResponse *response, void *run_ptr) {
+
+	PartsRun *run = (PartsRun *) run_ptr;
+
+	run->error = cerver_http_client_response_error (response);
+
+	const bool took = (cerver_http_client_request_write (run->request, "a", 1) != CERVER_HTTP_CLIENT_WRITE_FAILED)
+		|| !cerver_http_client_request_write_end (run->request);
+	if (took) test_counter_add (&run->late);
+
+	test_counter_add (&run->done);
+
+}
+
 static void parts_on_done (const CerverHttpClientResponse *response, void *run_ptr) {
 
 	PartsRun *run = (PartsRun *) run_ptr;
@@ -1258,6 +1330,48 @@ static void test_parts_arguments (void) {
 
 }
 
+// the end of a head comes with as many bytes of the body as the biggest head: all of them are given
+static void test_parts_receive_split (void) {
+
+	CerverHttpClient *client = parts_client ();
+
+	PartsRun run = { 0 };
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/");
+	test_check_ptr (request);
+	cerver_http_client_request_set_head_handler (request, parts_on_head);
+	cerver_http_client_request_set_body_handler (request, parts_on_body);
+	request->data = &run;
+	run.request = request;
+
+	char *response = (char *) malloc (HTTP_CLIENT_HEAD_SIZE + PARTS_SPLIT_HEAD_SIZE);
+	test_check_ptr (response);
+	const int head = snprintf (
+		response, PARTS_SPLIT_HEAD_SIZE, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n", (unsigned int) HTTP_CLIENT_HEAD_SIZE
+	);
+	for (size_t idx = 0; idx < HTTP_CLIENT_HEAD_SIZE; idx++) response[(size_t) head + idx] = (char) parts_pattern (idx);
+
+	http_client_response_start (request);
+	test_check_unsigned_eq (
+		http_client_response_read (request, response, PARTS_SPLIT_START), HTTP_CLIENT_READ_MORE, NULL
+	);
+	test_check_unsigned_eq (
+		http_client_response_read (
+			request, response + PARTS_SPLIT_START, (size_t) head + HTTP_CLIENT_HEAD_SIZE - PARTS_SPLIT_START
+		), HTTP_CLIENT_READ_COMPLETE, NULL
+	);
+
+	test_check_unsigned_eq (run.heads, 1, NULL);
+	test_check (run.received == HTTP_CLIENT_HEAD_SIZE, NULL);
+	test_check_unsigned_eq (run.wrong, 0, NULL);
+	test_check_unsigned_eq (run.late, 0, NULL);
+
+	free (response);
+
+	cerver_http_client_request_delete (request);
+	cerver_http_client_delete (client);
+
+}
+
 // a response in pieces: its head first, every byte in its order, and nothing in memory
 static void test_parts_receive (void) {
 
@@ -1374,9 +1488,12 @@ static void parts_upload (CerverHttpClient *client, PartsServer *server, const u
 
 	parts_send (&run);
 
+	// the server has the whole request with the last byte of a length that it knows: it can answer before the end is told
 	if (!early) {
 		parts_write_body (&run, total);
-		test_check_unsigned_eq (cerver_http_client_request_write_end (run.request), 0, NULL);
+		const u8 ended = cerver_http_client_request_write_end (run.request);
+		test_check (!ended || known, "the end of a body was refused");
+		if (ended) parts_wait (&run.done, 1);
 	}
 
 	test_check_unsigned_eq (cerver_http_client_request_write_end (run.request), 1, NULL);
@@ -1478,6 +1595,309 @@ static void test_parts_send_broken (void) {
 
 	cerver_http_client_delete (client);
 	parts_server_stop (server);
+
+}
+
+// a body that ends before its length, with what waited of it already on its way: it never goes out as a whole one
+static void test_parts_send_short (void) {
+
+	PartsServer *server = parts_server_start (false);
+	CerverHttpClient *client = parts_client ();
+
+	u8 *bytes = (u8 *) calloc (1, PARTS_LIMIT);
+	test_check_ptr (bytes);
+
+	PartsRun run = { 0 };
+	CerverHttpClientRequest *request = parts_request (client, server, &run, REQUEST_METHOD_POST, PARTS_KIND_UPLOAD, 0);
+	test_check_unsigned_eq (
+		cerver_http_client_request_set_body_stream (request, NULL, PARTS_LIMIT * 2, parts_on_drained_short), 0, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, bytes, PARTS_LIMIT / 2), CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, bytes, PARTS_LIMIT), CERVER_HTTP_CLIENT_WRITE_FULL, NULL
+	);
+	parts_send (&run);
+	parts_wait (&run.done, 1);
+	(void) poll (NULL, 0, (int) test_milliseconds (PARTS_DRIP));
+
+	test_check_unsigned_eq (run.error, CERVER_HTTP_CLIENT_ERROR_SEND, NULL);
+	test_check_unsigned_eq (parts_value (&run.drained), 1, NULL);
+	test_check_unsigned_eq (parts_value (&server->bodies), 0, "a short body went out as a whole one");
+	cerver_http_client_request_release (run.request);
+
+	// what the connection asks before it is kept
+	request = cerver_http_client_request_create (client, REQUEST_METHOD_POST, "http://localhost/");
+	test_check_ptr (request);
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 8, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, "1234", 4), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write_end (request), 1, NULL);
+	test_check_true (http_client_parts_next (request));
+	http_client_parts_sent (request);
+	test_check_false (http_client_parts_next (request));
+	test_check_false (http_client_parts_are_done (&request->parts));
+	cerver_http_client_request_delete (request);
+
+	// it is told once that what waited was sent, when all of it was
+	PartsRun waits = { 0 };
+	request = cerver_http_client_request_create (client, REQUEST_METHOD_POST, "http://localhost/");
+	test_check_ptr (request);
+	request->data = &waits;
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, SIZE_MAX, parts_on_drained), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, bytes, PARTS_LIMIT / 2), CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
+	test_check_true (http_client_parts_next (request));
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, bytes, PARTS_LIMIT / 2), CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, bytes, 1), CERVER_HTTP_CLIENT_WRITE_FULL, NULL);
+	http_client_parts_sent (request);
+	test_check_unsigned_eq (waits.drained, 0, NULL);
+	test_check_true (http_client_parts_next (request));
+	http_client_parts_sent (request);
+	test_check_unsigned_eq (waits.drained, 1, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, bytes, 1), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+	test_check_true (http_client_parts_next (request));
+	http_client_parts_sent (request);
+	test_check_unsigned_eq (waits.drained, 1, NULL);
+
+	// one that was cancelled takes nothing more, also before its loop knows
+	cerver_http_client_request_cancel (request);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, bytes, 1), CERVER_HTTP_CLIENT_WRITE_FAILED, NULL);
+	cerver_http_client_request_delete (request);
+
+	free (bytes);
+
+	cerver_http_client_delete (client);
+	parts_server_stop (server);
+
+}
+
+// a body that failed before the request was sent and that another one replaced
+static void test_parts_send_replaced (void) {
+
+	PartsServer *server = parts_server_start (false);
+	CerverHttpClient *client = parts_client ();
+
+	const u8 first = parts_pattern (0);
+
+	PartsRun run = { 0 };
+	CerverHttpClientRequest *request = parts_request (client, server, &run, REQUEST_METHOD_POST, PARTS_KIND_UPLOAD, 0);
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 3, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, "12345", 5), CERVER_HTTP_CLIENT_WRITE_FAILED, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 1, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, &first, 1), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write_end (request), 0, NULL);
+	parts_send (&run);
+	parts_ended (&run, CERVER_HTTP_CLIENT_ERROR_NONE);
+	test_check_unsigned_eq (parts_value (&server->bodies), 1, NULL);
+
+	cerver_http_client_delete (client);
+	parts_server_stop (server);
+
+}
+
+// a body without bytes, that ended before its connection was seen closed: it is sent again with HTTP/2, and its end too
+static void test_parts_send_empty_again (void) {
+
+	PartsServer *server = parts_server_start (false);
+	__atomic_store_n (&server->switches, true, __ATOMIC_SEQ_CST);
+
+	CerverHttpClient *client = parts_client ();
+
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		PartsRun run = { 0 };
+		CerverHttpClientRequest *request = parts_request (client, server, &run, REQUEST_METHOD_PUT, PARTS_KIND_UPLOAD, 0);
+		test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 0, NULL), 0, NULL);
+		test_check_unsigned_eq (cerver_http_client_request_write_end (request), 0, NULL);
+
+		parts_send (&run);
+		parts_ended (&run, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		test_check_unsigned_eq (
+			run.protocol, idx ? CERVER_HTTP_CLIENT_PROTOCOL_HTTP2 : CERVER_HTTP_CLIENT_PROTOCOL_HTTP1, NULL
+		);
+	}
+
+	test_check_unsigned_eq (parts_value (&server->accepted), 2, NULL);
+
+	cerver_http_client_delete (client);
+	parts_server_stop (server);
+
+}
+
+// what was written of a body is gone: its request is not sent again, also when its method and its server allow it
+static void test_parts_send_once (void) {
+
+	PartsServer *server = parts_server_start (false);
+	CerverHttpClient *client = parts_client ();
+
+	// HTTP/2: the server says that it did not process it. HTTP/1.1: a connection that was kept ends with the request
+	if (!parts_http2) {
+		__atomic_store_n (&server->switches, true, __ATOMIC_SEQ_CST);
+
+		PartsRun first = { 0 };
+		(void) parts_request (client, server, &first, REQUEST_METHOD_GET, PARTS_KIND_BYTES, 1);
+		parts_send (&first);
+		parts_ended (&first, CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	PartsRun run = { 0 };
+	CerverHttpClientRequest *request = parts_request (client, server, &run, REQUEST_METHOD_PUT, PARTS_KIND_REFUSED, 0);
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 8, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_write (request, "1234", 4), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+	parts_send (&run);
+
+	parts_wait (&run.done, 1);
+	test_check (run.error != CERVER_HTTP_CLIENT_ERROR_NONE, NULL);
+	if (parts_http2) test_check_unsigned_eq (run.error, CERVER_HTTP_CLIENT_ERROR_REFUSED, NULL);
+	cerver_http_client_request_release (run.request);
+
+	(void) poll (NULL, 0, (int) test_milliseconds (PARTS_DRIP));
+	test_check_unsigned_eq (parts_value (&server->accepted), 1, "a body that is gone was sent again");
+	test_check_unsigned_eq (parts_value (&server->requests), 1, NULL);
+
+	cerver_http_client_delete (client);
+	parts_server_stop (server);
+
+}
+
+// a request that ended takes no more of its body, from the moment that its handler is called
+static void test_parts_send_ended (void) {
+
+	PartsServer *server = parts_server_start (false);
+	CerverHttpClient *client = parts_client ();
+
+	PartsRun run = { 0 };
+	CerverHttpClientRequest *request = parts_request (client, server, &run, REQUEST_METHOD_POST, PARTS_KIND_EARLY, 0);
+	test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, SIZE_MAX, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_client_request_send (request, parts_on_done_write, &run), 0, NULL);
+	parts_ended (&run, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	cerver_http_client_delete (client);
+	parts_server_stop (server);
+
+}
+
+// a paused request waits for the only connection of its destination, that another one leaves around the moment when
+// its time ends: it goes out, also without a resume
+static void test_parts_pause_waiting (void) {
+
+	const u32 inactivity = test_milliseconds (PARTS_INACTIVITY);
+
+	for (u32 delay = 0; !parts_http2 && (delay <= PARTS_SWEEP); delay += PARTS_SWEEP_STEP) {
+		PartsServer *server = parts_server_start (false);
+		CerverHttpClient *client = parts_client ();
+		cerver_http_client_set_max_connections (client, 1);
+
+		PartsRun first = { 0 };
+		(void) parts_request (client, server, &first, REQUEST_METHOD_GET, PARTS_KIND_GATE, 1);
+		parts_send (&first);
+		parts_wait (&first.heads, 1);
+
+		PartsRun waits = { 0 };
+		cerver_http_client_request_set_timeout (
+			parts_request (client, server, &waits, REQUEST_METHOD_GET, PARTS_KIND_BYTES, 1), inactivity
+		);
+		cerver_http_client_request_pause (waits.request);
+		parts_send (&waits);
+
+		(void) poll (NULL, 0, (int) (inactivity + delay));
+		__atomic_store_n (&server->opened, 1, __ATOMIC_SEQ_CST);
+		parts_ended (&first, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		test_check (
+			test_wait_counter (&server->requests, 2, PARTS_WAKE * test_time_scale ()) == 2,
+			"a paused request was left in the queue of its destination"
+		);
+
+		cerver_http_client_request_resume (waits.request);
+		parts_ended (&waits, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		cerver_http_client_delete (client);
+		parts_server_stop (server);
+	}
+
+}
+
+// what is written to a paused request whose time ended does not start its time: it still goes out when it is its turn
+static void test_parts_pause_written (void) {
+
+	if (!parts_http2) {
+		const u32 inactivity = test_milliseconds (PARTS_INACTIVITY);
+
+		PartsServer *server = parts_server_start (false);
+		CerverHttpClient *client = parts_client ();
+		cerver_http_client_set_max_connections (client, 1);
+
+		PartsRun first = { 0 };
+		(void) parts_request (client, server, &first, REQUEST_METHOD_GET, PARTS_KIND_GATE, 1);
+		parts_send (&first);
+		parts_wait (&first.heads, 1);
+
+		PartsRun waits = { 0 };
+		CerverHttpClientRequest *request = parts_request (client, server, &waits, REQUEST_METHOD_POST, PARTS_KIND_UPLOAD, 0);
+		cerver_http_client_request_set_timeout (request, inactivity);
+		test_check_unsigned_eq (cerver_http_client_request_set_body_stream (request, NULL, 8, NULL), 0, NULL);
+		cerver_http_client_request_pause (request);
+		parts_send (&waits);
+
+		(void) poll (NULL, 0, (int) (inactivity * 2));
+		test_check_unsigned_eq (cerver_http_client_request_write (waits.request, "1234", 4), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+		(void) poll (NULL, 0, (int) (inactivity * 2));
+
+		__atomic_store_n (&server->opened, 1, __ATOMIC_SEQ_CST);
+		parts_ended (&first, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		test_check (
+			test_wait_counter (&server->requests, 2, PARTS_WAKE * test_time_scale ()) == 2,
+			"a paused request that was written was left in the queue of its destination"
+		);
+
+		cerver_http_client_request_resume (waits.request);
+		test_check_unsigned_eq (cerver_http_client_request_write (waits.request, "5678", 4), CERVER_HTTP_CLIENT_WRITE_DONE, NULL);
+		parts_ended (&waits, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		cerver_http_client_delete (client);
+		parts_server_stop (server);
+	}
+
+}
+
+// a paused request that its server refused is sent again, also when its time ends before that
+static void test_parts_pause_refused (void) {
+
+	if (parts_http2) {
+		PartsServer *server = parts_server_start (false);
+		CerverHttpClient *client = parts_client ();
+
+		// its connection is open: the time of the request is only the one of its stream
+		PartsRun first = { 0 };
+		(void) parts_request (client, server, &first, REQUEST_METHOD_GET, PARTS_KIND_BYTES, 1);
+		parts_send (&first);
+		parts_ended (&first, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		PartsRun run = { 0 };
+		cerver_http_client_request_set_timeout (
+			parts_request (client, server, &run, REQUEST_METHOD_GET, PARTS_KIND_REFUSED, 0), PARTS_REFUSED_TIME
+		);
+		cerver_http_client_request_pause (run.request);
+		parts_send (&run);
+
+		parts_wait (&server->refused, 1);
+		test_check (
+			test_wait_counter (&server->requests, 3, PARTS_WAKE * test_time_scale ()) == 3,
+			"a paused request that was refused was not sent again"
+		);
+
+		cerver_http_client_request_resume (run.request);
+		parts_ended (&run, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+		cerver_http_client_delete (client);
+		parts_server_stop (server);
+	}
 
 }
 
@@ -1925,10 +2345,19 @@ static void parts_tests_run (void) {
 		test_run (test_parts_arguments);
 		test_run (test_parts_race);
 		test_run (test_parts_receive);
+		test_run (test_parts_receive_split);
 		test_run (test_parts_refuse);
 		test_run (test_parts_send);
 		test_run (test_parts_send_broken);
+		test_run (test_parts_send_short);
+		test_run (test_parts_send_replaced);
+		test_run (test_parts_send_once);
+		test_run (test_parts_send_ended);
+		if (parts_secure && !parts_http2) test_run (test_parts_send_empty_again);
 		test_run (test_parts_pause);
+		test_run (test_parts_pause_waiting);
+		test_run (test_parts_pause_written);
+		test_run (test_parts_pause_refused);
 		test_run (test_parts_timeout);
 		test_run (test_parts_cancel);
 		test_run (test_parts_cancel_opening);

@@ -1268,10 +1268,10 @@ CERVER_HIDDEN void http_client_parts_end (HttpClientParts *parts);
  * @return false without any: struct _CerverHttpClientRequest::sending does not change
  * @since 3.0b-41
  */
-CERVER_HIDDEN bool http_client_parts_next (struct _CerverHttpClientRequest *request);
+CERVER_PRIVATE bool http_client_parts_next (struct _CerverHttpClientRequest *request);
 
 /** @internal @brief The bytes that http_client_parts_next () took were sent. @since 3.0b-41 */
-CERVER_HIDDEN void http_client_parts_sent (struct _CerverHttpClientRequest *request);
+CERVER_PRIVATE void http_client_parts_sent (struct _CerverHttpClientRequest *request);
 
 /**
  * @internal
@@ -1292,7 +1292,7 @@ CERVER_HIDDEN void http_client_parts_framed (
 );
 
 /** @internal @brief The body in pieces of a request was taken whole: also true for one without it. @since 3.0b-41 */
-CERVER_HIDDEN bool http_client_parts_are_done (const HttpClientParts *parts);
+CERVER_PRIVATE bool http_client_parts_are_done (const HttpClientParts *parts);
 
 /**
  * @internal

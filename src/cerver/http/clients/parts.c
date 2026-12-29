@@ -138,6 +138,13 @@ void http_client_request_active (CerverHttpClientRequest *request, const u64 now
 
 #pragma region write
 
+// the length that the head of a request promised was written, or it promised none
+static bool http_client_parts_are_whole (const HttpClientParts *parts) {
+
+	return (parts->promised == SIZE_MAX) || (parts->written == parts->promised);
+
+}
+
 void http_client_parts_end (HttpClientParts *parts) {
 
 	free (parts->waiting.bytes);
@@ -240,7 +247,7 @@ u8 cerver_http_client_request_write_end (
 		if (parts->used && !parts->ended && !request->gone) {
 			parts->ended = true;
 
-			const bool whole = (parts->promised == SIZE_MAX) || (parts->written == parts->promised);
+			const bool whole = http_client_parts_are_whole (parts);
 
 			http_client_request_ask_locked (request, whole ? HTTP_CLIENT_ASK_WRITE : HTTP_CLIENT_ASK_BROKEN);
 
@@ -265,7 +272,7 @@ bool http_client_parts_are_done (const HttpClientParts *parts) {
 }
 
 // the bytes that wait are the ones that are sent now, when nothing else is
-// returns whether nothing is written after them
+// returns whether nothing is written after them: a body that ended before its length is not over, it fails
 static bool http_client_parts_swap (CerverHttpClientRequest *request) {
 
 	HttpClientParts *parts = &request->parts;
@@ -282,7 +289,7 @@ static bool http_client_parts_swap (CerverHttpClientRequest *request) {
 		parts->waiting.length = 0;
 	}
 
-	const bool last = parts->ended && !parts->waiting.length;
+	const bool last = parts->ended && !parts->waiting.length && http_client_parts_are_whole (parts);
 
 	(void) pthread_mutex_unlock (&request->mutex);
 
@@ -368,9 +375,10 @@ bool http_client_parts_next (CerverHttpClientRequest *request) {
 
 			parts->taken = true;
 			parts->flowed += part->length;
-		}
 
-		parts->finished = last;
+			// an end that is not sent here is of the head, that can go again by a connection of HTTP/2
+			parts->finished = last;
+		}
 	}
 
 	return next;
