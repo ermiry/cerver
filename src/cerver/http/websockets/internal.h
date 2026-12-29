@@ -1251,6 +1251,17 @@ CERVER_HIDDEN void http_web_socket_park_rescued (HttpWebSocketPark *park);
  */
 CERVER_HIDDEN void http_web_socket_parks_delete (EventLoop *loop);
 
+#ifdef CERVER_TEST_HOOKS
+
+/**
+ * @internal
+ * @brief The tests set it to stop a thread that parked a connection, before it looks if its loop asked for it. It is
+ * only in the builds of the tests.
+ */
+CERVER_PRIVATE void (*http_web_socket_park_hook)(const HttpWebSocketPark *park);
+
+#endif
+
 /**
  * @internal
  * @brief Releases the requests that a loop did not handle, when it is deleted.
