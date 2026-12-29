@@ -406,14 +406,15 @@ CERVER_HIDDEN HttpRejected *http_rejected_create (void);
  * @param[in,out] rejected the rejected connections, it can be NULL
  * @param[in,out] socket the socket of the connection, it has no fd after a success
  * @retval 0 the thread closes it
- * @retval 1 the thread could not start or the cerver ends, the socket did not change
+ * @retval 1 the thread could not start or has no place, or the cerver ends: the socket did not change
  */
 CERVER_HIDDEN u8 http_rejected_add (HttpRejected *rejected, struct _Socket *socket);
 
 /**
  * @internal
  * @brief Ends the thread, after waiting for its clients at most HTTP_RECEIVE_DRAIN_TIMEOUT, or
- * HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS when the drain of the cerver already took more than its timeout.
+ * HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS when the drain of the cerver already took more than its timeout. A drain that
+ * ended just before its timeout can still be followed by the whole wait.
  *
  * @param[in,out] rejected the rejected connections, it can be NULL
  * @param[in] late if the drain of the cerver took more than its timeout
