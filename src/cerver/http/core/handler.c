@@ -1341,14 +1341,15 @@ static void http_receive_tls_request (const HttpReceive *http_receive, HttpReque
 
 }
 
-// a GET, a HEAD or an OPTIONS without a body
+// a GET, a HEAD or an OPTIONS without a body, that does not ask for another protocol: what follows an upgrade in
+// the early data would be handled from it too
 static bool http_receive_early_data_allowed (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	const bool idempotent = (request->method == REQUEST_METHOD_GET)
 		|| (request->method == REQUEST_METHOD_HEAD)
 		|| (request->method == REQUEST_METHOD_OPTIONS);
 
-	return idempotent && !http_receive_has_body (http_receive);
+	return idempotent && !http_receive_has_body (http_receive) && !http_receive->message.upgrade;
 
 }
 
