@@ -10,6 +10,9 @@
 #include <cerver/http/core/context.h>
 #include <cerver/http/requests/method.h>
 
+#include "cerver/tls/internal.h"
+#include <cerver/tls/tls.h>
+
 #include "../test.h"
 #include "clients.h"
 #include "faults.h"
@@ -59,6 +62,8 @@ static const char faults_clients_long_character = 'v';
 // the requests that are sent: one to an address, so no thread looks for it, of a client with a limit of
 // connections; the secs that their handler is waited for, and the looks at the requests of their client
 #define FAULTS_CLIENTS_ADDRESS_URL			"http://127.0.0.1:1/"
+// the same over TLS: its connection has its TLS before it connects
+#define FAULTS_CLIENTS_SECURE_URL			"https://127.0.0.1:1/"
 #define FAULTS_CLIENTS_MAX_CONNECTIONS		1
 // the requests of the destination with one place: the one that takes it, the one whose connection fails when
 // it is served and the one that the same pass serves after it
@@ -539,6 +544,56 @@ static void faults_clients_connection (void) {
 
 }
 
+// the TLS of a client: the settings that it copies, the ones that it makes for the store of the system with its
+// first request of https, and the one of a connection, that its loop makes
+static void faults_clients_secure (void) {
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (client);
+
+	// without its settings there is no request of https, and the next one makes them
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, FAULTS_CLIENTS_SECURE_URL));
+	test_check_null_ptr (client->tls);
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, FAULTS_CLIENTS_SECURE_URL
+	);
+	test_check_ptr (request);
+	test_check_ptr (client->tls);
+
+	cerver_http_client_request_delete (request);
+
+	// a client keeps the TLS that it had when the one that it is given can not be made
+	const struct CryptoTlsContext *context = client->tls;
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_ptr (settings);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, settings), 1, NULL);
+	test_check_ptr_eq (client->tls, context);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, NULL), 1, NULL);
+	test_check_ptr_eq (client->tls, context);
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, settings), 0, NULL);
+
+	tls_settings_delete (settings);
+
+	// the TLS of the connection of a request: the request ends and its loop leaves it
+	faults_clients_send_failed (
+		client, FAULTS_CLIENTS_SECURE_URL, sizeof (struct _TlsConnection), CERVER_HTTP_CLIENT_ERROR_STOPPED
+	);
+
+	cerver_http_client_delete (client);
+
+}
+
 #pragma endregion
 
 void faults_tests_clients (void) {
@@ -562,6 +617,7 @@ void faults_tests_clients (void) {
 	faults_clients_destination ();
 	faults_clients_served ();
 	faults_clients_connection ();
+	faults_clients_secure ();
 
 	(void) printf ("Done!\n");
 
