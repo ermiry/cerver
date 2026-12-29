@@ -23,6 +23,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include <cerver/tls/tls.h>
+
 #include <cerver/utils/log.h>
 #include <cerver/utils/utils.h>
 
@@ -42,6 +44,12 @@
 
 #define ASYNC_STATUS_OK					200
 
+// the service that has the data: this same cerver, or the url of ASYNC_DATA_URL, that can be one of https. The
+// certificate of an https service is always verified: with the authorities of the system, or with the ones of the
+// file of ASYNC_CA_FILE for a service with an authority of its own
+#define ASYNC_DATA_URL_VARIABLE			"ASYNC_DATA_URL"
+#define ASYNC_CA_FILE_VARIABLE			"ASYNC_CA_FILE"
+
 static const char *async_data_url = { "http://127.0.0.1:8080/async/data" };
 static const char *async_check_url = { "http://127.0.0.1:8080/async/check" };
 
@@ -55,6 +63,31 @@ Cerver *web_cerver = NULL;
 
 // the HTTP client of the cerver: its requests are sent by the event loops, nobody waits for them
 static CerverHttpClient *async_client = NULL;
+
+#pragma region tls
+
+// the client trusts the authorities of the system by itself: its TLS is only set for the authority of a service
+// that has its own. The settings are copied by the client, and nothing turns off the verification of a certificate
+static bool async_client_set_tls (void) {
+
+	bool retval = true;
+
+	const char *ca_file = getenv (ASYNC_CA_FILE_VARIABLE);
+	if (ca_file) {
+		TlsSettings *settings = tls_settings_create ();
+
+		retval = settings
+			&& !tls_settings_set_ca (settings, ca_file, NULL)
+			&& !cerver_http_client_set_tls (async_client, settings);
+
+		tls_settings_delete (settings);
+	}
+
+	return retval;
+
+}
+
+#pragma endregion
 
 #pragma region end
 
@@ -408,7 +441,9 @@ int main (int argc, char **argv) {
 
 		async_client = cerver_http_client_create (http_cerver);
 
-		if (async_client && !cerver_start (web_cerver)) {
+		if (getenv (ASYNC_DATA_URL_VARIABLE)) async_data_url = getenv (ASYNC_DATA_URL_VARIABLE);
+
+		if (async_client && async_client_set_tls () && !cerver_start (web_cerver)) {
 			finish ();
 		}
 
