@@ -492,6 +492,10 @@ CERVER_EXPORT void http_web_socket_settings_set_origin_check (
  * The messages that arrived together run their methods for about a millisecond, then the loop goes on with its other
  * connections and its timers before the rest of them, in order: a client that sends without a stop does not keep it.
  *
+ * A close that arrives with them waits for their methods up to the close timeout, as it does with a job of the pool:
+ * what the methods that are left send after it is not accepted (see
+ * http_web_socket_settings_set_close_timeout_milliseconds ()).
+ *
  * @param[in,out] settings the settings of a group or an endpoint
  * @param[in] loop_callbacks true to run them in the loop
  * @warning A method that waits (I/O, a lock held long, a sleep) stops every connection of its loop: only methods
