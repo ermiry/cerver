@@ -323,15 +323,16 @@ static bool tls_connection_would_block (const int error) {
 
 }
 
-// waits until the socket can be written, its deadline ends or another thread sets the flag, that can be NULL
+// waits until the socket can be written, its deadline ends or another thread sets the flag, that can be NULL;
+// with idle the peer must take some bytes every that many milliseconds
 static bool tls_connection_wait_writable (
-	TlsConnection *connection, const struct timespec *deadline, const bool *cancelled
+	TlsConnection *connection, const u32 idle, const struct timespec *deadline, const bool *cancelled
 ) {
 
 	const int fd = tls_connection_fd (connection);
 
-	return (deadline && cancelled) ?
-		socket_wait_writable_or_cancelled (fd, deadline, cancelled) :
+	return deadline ?
+		socket_wait_writable_idle (fd, idle, deadline, cancelled) :
 		tls_connection_wait (fd, POLLOUT, deadline);
 
 }
@@ -339,9 +340,9 @@ static bool tls_connection_wait_writable (
 // sends the output until the bytes before target were sent, waiting for the socket until the deadline
 // or until another thread sets the flag, that can be NULL
 // returns 0 on success, 1 with the errno in error
-static u8 tls_connection_flush_until (
+static u8 tls_connection_flush_idle (
 	TlsConnection *connection, const u64 target,
-	const struct timespec *deadline, const bool *cancelled, int *error
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, int *error
 ) {
 
 	u8 retval = 1;
@@ -363,16 +364,25 @@ static u8 tls_connection_flush_until (
 		}
 
 		else if (sent < 0) {
-			if (!tls_connection_would_block (failure) || !tls_connection_wait_writable (connection, deadline, cancelled)) {
-				if (tls_connection_would_block (failure)) failure = EAGAIN;
-				sending = false;
-			}
+			const bool blocked = tls_connection_would_block (failure);
+			if (blocked) failure = EAGAIN;
+
+			sending = blocked && tls_connection_wait_writable (connection, idle, deadline, cancelled);
 		}
 	}
 
 	if (error) *error = failure;
 
 	return retval;
+
+}
+
+static u8 tls_connection_flush_until (
+	TlsConnection *connection, const u64 target,
+	const struct timespec *deadline, const bool *cancelled, int *error
+) {
+
+	return tls_connection_flush_idle (connection, target, 0, deadline, cancelled, error);
 
 }
 
@@ -1107,7 +1117,8 @@ static bool tls_connection_encrypt (TlsConnection *connection, const void *data,
 
 // the encrypted bytes that wait over the mark are sent before more are encrypted
 static u8 tls_connection_flush_over_mark (
-	TlsConnection *connection, const struct timespec *deadline, const bool *cancelled, int *error
+	TlsConnection *connection,
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, int *error
 ) {
 
 	u8 retval = 0;
@@ -1117,7 +1128,9 @@ static u8 tls_connection_flush_over_mark (
 	const u64 target = connection->output_sent + ((waiting > TLS_OUTPUT_FLUSH_MARK) ? (waiting - TLS_OUTPUT_FLUSH_MARK) : 0);
 	(void) pthread_mutex_unlock (&connection->mutex);
 
-	if (waiting > TLS_OUTPUT_FLUSH_MARK) retval = tls_connection_flush_until (connection, target, deadline, cancelled, error);
+	if (waiting > TLS_OUTPUT_FLUSH_MARK) {
+		retval = tls_connection_flush_idle (connection, target, idle, deadline, cancelled, error);
+	}
 
 	return retval;
 
@@ -1127,6 +1140,7 @@ static u8 tls_connection_flush_over_mark (
 typedef struct TlsSend {
 
 	TlsConnection *connection;
+	u32 idle;
 	const struct timespec *deadline;
 	const bool *cancelled;
 	size_t joined;
@@ -1137,6 +1151,14 @@ typedef struct TlsSend {
 
 } TlsSend;
 
+static u8 tls_send_flush_over_mark (TlsSend *send) {
+
+	return tls_connection_flush_over_mark (
+		send->connection, send->idle, send->deadline, send->cancelled, &send->error
+	);
+
+}
+
 static void tls_send_join_flush (TlsSend *send) {
 
 	if (send->joined && !send->failed) {
@@ -1144,7 +1166,7 @@ static void tls_send_join_flush (TlsSend *send) {
 		send->joined = 0;
 
 		if (send->failed) send->error = EPIPE;
-		else if (send->blocking && tls_connection_flush_over_mark (send->connection, send->deadline, send->cancelled, &send->error)) {
+		else if (send->blocking && tls_send_flush_over_mark (send)) {
 			send->failed = true;
 		}
 	}
@@ -1158,7 +1180,7 @@ static void tls_send_part (TlsSend *send, const u8 *data, size_t size) {
 		if (!send->joined && (size >= TLS_RECORD_PLAINTEXT_SIZE)) {
 			send->failed = !tls_connection_encrypt (send->connection, data, TLS_RECORD_PLAINTEXT_SIZE);
 			if (send->failed) send->error = EPIPE;
-			else if (send->blocking && tls_connection_flush_over_mark (send->connection, send->deadline, send->cancelled, &send->error)) {
+			else if (send->blocking && tls_send_flush_over_mark (send)) {
 				send->failed = true;
 			}
 
@@ -1201,9 +1223,9 @@ static bool tls_connection_can_send (const TlsConnection *connection) {
 
 }
 
-u8 tls_connection_send_vector_until (
+static u8 tls_connection_send_vector_idle (
 	TlsConnection *connection, const struct iovec *parts, const int n_parts,
-	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 ) {
 
 	if (!tls_connection_can_send (connection)) {
@@ -1213,7 +1235,7 @@ u8 tls_connection_send_vector_until (
 		return 1;
 	}
 
-	TlsSend send = { connection, deadline, cancelled, 0, 0, true, 0, false };
+	TlsSend send = { connection, idle, deadline, cancelled, 0, 0, true, 0, false };
 	tls_send_parts (&send, parts, n_parts);
 
 	if (!send.failed) {
@@ -1221,7 +1243,7 @@ u8 tls_connection_send_vector_until (
 		const u64 target = connection->output_appended;
 		(void) pthread_mutex_unlock (&connection->mutex);
 
-		send.failed = (tls_connection_flush_until (connection, target, deadline, cancelled, &send.error) != 0);
+		send.failed = (tls_connection_flush_idle (connection, target, idle, deadline, cancelled, &send.error) != 0);
 	}
 
 	if (sent) *sent = send.failed ? 0 : send.taken;
@@ -1231,11 +1253,20 @@ u8 tls_connection_send_vector_until (
 
 }
 
+u8 tls_connection_send_vector_until (
+	TlsConnection *connection, const struct iovec *parts, const int n_parts,
+	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
+) {
+
+	return tls_connection_send_vector_idle (connection, parts, n_parts, 0, deadline, cancelled, sent, error);
+
+}
+
 ssize_t tls_connection_write (
 	TlsConnection *connection, const struct iovec *parts, const int n_parts
 ) {
 
-	TlsSend send = { connection, NULL, NULL, 0, 0, false, 0, false };
+	TlsSend send = { connection, 0, NULL, NULL, 0, 0, false, 0, false };
 	tls_send_parts (&send, parts, n_parts);
 
 	ssize_t retval = (ssize_t) send.taken;
@@ -1252,21 +1283,21 @@ ssize_t tls_connection_write (
 // and the mutex is not held while the socket of a client that does not read is full
 static u8 tls_connection_send_file_ktls (
 	TlsConnection *connection, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 ) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 	const u64 target = connection->output_appended;
 	(void) pthread_mutex_unlock (&connection->mutex);
 
-	u8 retval = tls_connection_flush_until (connection, target, deadline, cancelled, error);
+	u8 retval = tls_connection_flush_idle (connection, target, idle, deadline, cancelled, error);
 	if (!retval) {
 		SocketFileSend file;
-		socket_file_send_start (&file, tls_connection_fd (connection));
+		socket_file_send_start (&file, tls_connection_fd (connection), idle);
 
 		size_t total = 0;
 		while (!retval && (total < size)) {
-			const size_t count = tls_connection_wait_writable (connection, deadline, cancelled) ?
+			const size_t count = tls_connection_wait_writable (connection, idle, deadline, cancelled) ?
 				socket_file_send_ready (&file, deadline, cancelled, size - total) : 0;
 
 			if (!count) {
@@ -1316,7 +1347,7 @@ static ssize_t tls_connection_file_read (const int file_fd, off_t *offset, const
 
 u8 tls_connection_send_file_until (
 	TlsConnection *connection, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 ) {
 
 	u8 retval = 0;
@@ -1328,7 +1359,9 @@ u8 tls_connection_send_file_until (
 	}
 
 	else if (connection->ktls_send) {
-		retval = tls_connection_send_file_ktls (connection, file_fd, offset, size, deadline, cancelled, sent, error);
+		retval = tls_connection_send_file_ktls (
+			connection, file_fd, offset, size, idle, deadline, cancelled, sent, error
+		);
 	}
 
 	else {
@@ -1347,7 +1380,9 @@ u8 tls_connection_send_file_until (
 			else {
 				struct iovec part = { tls_connection_file_scratch, (size_t) read };
 				size_t taken = 0;
-				retval = tls_connection_send_vector_until (connection, &part, 1, deadline, cancelled, &taken, &failure);
+				retval = tls_connection_send_vector_idle (
+					connection, &part, 1, idle, deadline, cancelled, &taken, &failure
+				);
 				total += taken;
 			}
 		}

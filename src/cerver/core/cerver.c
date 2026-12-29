@@ -222,6 +222,8 @@ Cerver *cerver_new (void) {
 		cerver->listener_tls.disabled = false;
 
 		cerver->start_failed = false;
+
+		cerver->poll_send_timeout = CERVER_DEFAULT_POLL_SEND_TIMEOUT;
 	}
 
 	return cerver;
@@ -652,6 +654,14 @@ void cerver_set_poll_time_out (
 ) {
 
 	if (cerver) cerver->poll_timeout = poll_timeout;
+
+}
+
+void cerver_set_poll_send_timeout_milliseconds (
+	Cerver *cerver, const u32 timeout
+) {
+
+	if (cerver) cerver->poll_send_timeout = timeout;
 
 }
 
