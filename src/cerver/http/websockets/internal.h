@@ -548,6 +548,13 @@ struct _HttpWebSocket {
 	/** @internal @brief The writes of the stream were ended (SHUT_WR). */
 	bool writes_ended;
 
+	/** @internal @brief The pong of the last ping, that answers all of them, waits for a place in the queue. */
+	bool pong_waits;
+	/** @internal @brief The bytes of #pong. */
+	size_t pong_size;
+	/** @internal @brief The payload of the pong that waits. */
+	u8 pong[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
+
 	/** @internal @brief The loop that owns the connection, NULL with a thread (CERVER_HANDLER_TYPE_THREADS and the clients). */
 	EventLoop *loop;
 	/** @internal @brief Its source in the poller of its loop. */
@@ -1028,6 +1035,18 @@ CERVER_HIDDEN HttpWebSocketSendResult http_web_socket_queue_frame (
 	const bool fin, const bool rsv1, const u8 opcode,
 	const u8 *payload, const size_t size, const bool exempt
 );
+
+/**
+ * @internal
+ * @brief Sends the pong of a ping of the peer. One that does not fit in the queue waits for its place, instead of the
+ * one that already waited (RFC 6455 section 5.5.3): a peer that does not read can not make the queue bigger with
+ * its pings. The send mutex must be held.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] payload the payload of the ping
+ * @param[in] size the bytes of the payload, up to #HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+ */
+CERVER_HIDDEN void http_web_socket_queue_pong (HttpWebSocket *web_socket, const u8 *payload, const size_t size);
 
 /**
  * @internal
