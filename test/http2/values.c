@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <dirent.h>
 #include <pthread.h>
 
 #include <cerver/types/string.h>
@@ -17,6 +18,8 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/settings.h>
+#include <cerver/http/core/uploads.h>
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
@@ -42,6 +45,8 @@
 // the params that the header of a part can have
 #define VALUES_PARAMS_MAX					(1 << 4)
 #define VALUES_QUERY_MAX					(1 << 6)
+// the time that the files of a stream that ended take to be removed
+#define VALUES_UPLOADS_PAUSE				(1 << 18)
 
 typedef struct ValuesServer {
 
@@ -54,6 +59,46 @@ typedef struct ValuesServer {
 static u16 values_port = VALUES_PORT_BASE;
 
 static unsigned int values_runs = 0;
+
+// the folder of the files of the uploads, and how many files it has
+static char values_uploads[VALUES_BODY_SIZE] = { 0 };
+
+static unsigned int values_uploads_count (void) {
+
+	unsigned int count = 0;
+
+	DIR *folder = opendir (values_uploads);
+	if (folder) {
+		for (struct dirent *entry = readdir (folder); entry; entry = readdir (folder)) {
+			if (strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..")) count += 1;
+		}
+
+		(void) closedir (folder);
+	}
+
+	return count;
+
+}
+
+// removes the folder and its files, when the tests end
+static void values_uploads_remove (void) {
+
+	DIR *folder = opendir (values_uploads);
+	if (folder) {
+		for (struct dirent *entry = readdir (folder); entry; entry = readdir (folder)) {
+			if (strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..")) {
+				char inner[VALUES_BODY_SIZE * 4];
+				(void) snprintf (inner, sizeof (inner), "%s/%s", values_uploads, entry->d_name);
+
+				(void) unlink (inner);
+			}
+		}
+
+		(void) closedir (folder);
+		(void) rmdir (values_uploads);
+	}
+
+}
 
 // answers with the first and the last value of its form
 static void values_handler (const HttpReceive *receive, const HttpRequest *request) {
@@ -77,6 +122,28 @@ static void values_handler (const HttpReceive *receive, const HttpRequest *reque
 	(void) http_response_set_data_ref (response, body, (size_t) length);
 	(void) http_response_send (response, receive);
 	http_response_return (response);
+
+}
+
+// answers the request, so its handler never runs
+static HttpMiddlewareResult values_refuse_before (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send (bad_auth_error, receive);
+
+	return HTTP_MIDDLEWARE_RESULT_STOP;
+
+}
+
+// answers the request too, and its files are the ones that it wanted
+static HttpMiddlewareResult values_take_before (const HttpReceive *receive, const HttpRequest *request) {
+
+	http_request_multi_part_keep_files ((HttpRequest *) request);
+
+	(void) http_response_send (oki_doki, receive);
+
+	return HTTP_MIDDLEWARE_RESULT_STOP;
 
 }
 
@@ -111,6 +178,25 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	HttpEndpoint *multipart = http_group_post (root, "upload", values_handler);
 	test_check_ptr (multipart);
 	http_endpoint_set_modifier (multipart, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	// its files are saved in a folder of the test
+	if (!values_uploads[0]) {
+		(void) snprintf (values_uploads, sizeof (values_uploads), "/tmp/cerver-http2-values-XXXXXX");
+		test_check_ptr (mkdtemp (values_uploads));
+	}
+
+	http_cerver_set_uploads_path (http_cerver, values_uploads);
+
+	// the ones whose requests end in a middleware before their handler: it refuses them or it takes them
+	HttpEndpoint *refused = http_group_post (root, "refused", values_handler);
+	test_check_ptr (refused);
+	http_endpoint_set_modifier (refused, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_unsigned_eq (http_endpoint_add_before (refused, values_refuse_before), 0, NULL);
+
+	HttpEndpoint *taken = http_group_post (root, "taken", values_handler);
+	test_check_ptr (taken);
+	http_endpoint_set_modifier (taken, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_unsigned_eq (http_endpoint_add_before (taken, values_take_before), 0, NULL);
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, values_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
@@ -236,6 +322,61 @@ static void values_test_parts_events (void) { values_test_parts (CERVER_HANDLER_
 
 static void values_test_parts_threads (void) { values_test_parts (CERVER_HANDLER_TYPE_THREADS); }
 
+// sends the file of an upload in a stream and returns how many files more its folder has when the stream ended
+static unsigned int values_file_left (
+	Http2TestClient *client, const u32 stream_id, const char *path, const unsigned int expected, const unsigned int runs
+) {
+
+	static const char *multipart = "multipart/form-data; boundary=parts";
+	static const char *file = "--parts\r\nContent-Disposition: form-data; name=\"file\"; filename=\"one.txt\"\r\n\r\n"
+		"the file\r\n--parts--\r\n";
+
+	char body[VALUES_BODY_SIZE];
+
+	const unsigned int files = values_uploads_count ();
+
+	test_check_unsigned_eq (values_stream_of (client, stream_id, path, multipart, file, strlen (file), body), expected, path);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), runs, path);
+
+	// its stream ended, and its request with it
+	(void) usleep (VALUES_UPLOADS_PAUSE);
+
+	return values_uploads_count () - files;
+
+}
+
+// the files of the stream that a before middleware stops are removed with it, unless the middleware asked for them;
+// the ones of the other streams of its connection stay
+static void values_test_stopped (const CerverHandlerType type) {
+
+	ValuesServer server;
+	Http2TestClient client;
+
+	values_server_start (&server, type);
+
+	http2_client_connect (&client, server.port);
+
+	test_check_unsigned_eq (values_file_left (&client, 1, "/upload", HTTP_STATUS_OK, 1), 1, "the files of a handler stay");
+
+	test_check_unsigned_eq (
+		values_file_left (&client, 3, "/refused", HTTP_STATUS_UNAUTHORIZED, 1), 0, "no file of the stopped stream is left"
+	);
+
+	test_check_unsigned_eq (values_file_left (&client, 5, "/taken", HTTP_STATUS_OK, 1), 1, "the files of a middleware stay");
+
+	// and the stream after them is handled like any other
+	test_check_unsigned_eq (values_file_left (&client, 7, "/upload", HTTP_STATUS_OK, 2), 1, NULL);
+
+	http2_client_close (&client);
+
+	values_server_stop (&server);
+
+}
+
+static void values_test_stopped_events (void) { values_test_stopped (CERVER_HANDLER_TYPE_EVENTS); }
+
+static void values_test_stopped_threads (void) { values_test_stopped (CERVER_HANDLER_TYPE_THREADS); }
+
 static void values_test_streams (const CerverHandlerType type) {
 
 	ValuesServer server;
@@ -328,6 +469,12 @@ void http2_tests_values (void) {
 	test_run (values_test_streams_threads);
 	test_run (values_test_parts_events);
 	test_run (values_test_parts_threads);
+	test_run (values_test_stopped_events);
+	test_run (values_test_stopped_threads);
+
+	// the folder of the uploads of the test
+	if (values_uploads[0]) values_uploads_remove ();
+	values_uploads[0] = '\0';
 
 	(void) printf ("Done!\n");
 
