@@ -102,8 +102,11 @@ static HttpClientPool *http_client_pool_of (CerverHttpClient *client, EventLoop 
 
 	const unsigned int position = client->loop ? 0 : loop->id;
 
+	// another thread can still be trying to set the ones that it created
+	HttpClientPool *pools = __atomic_load_n (&client->pools, __ATOMIC_SEQ_CST);
+
 	HttpClientPool *pool = (position < __atomic_load_n (&client->n_pools, __ATOMIC_SEQ_CST)) ?
-		&client->pools[position] : NULL;
+		&pools[position] : NULL;
 
 	if (pool) __atomic_store_n (&pool->loop, loop, __ATOMIC_SEQ_CST);
 
