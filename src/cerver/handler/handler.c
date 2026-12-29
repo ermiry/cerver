@@ -1027,12 +1027,37 @@ static void cerver_request_files_unable (const Packet *packet) {
 
 }
 
+// the bytes of a file go in the socket behind its packet, and the connection of a load balancer is of all its clients:
+// the request is refused before any of them, and the error goes back to its client
+static bool cerver_request_files_routed (const Packet *packet, const CerverErrorType type) {
+
+	const bool routed = (packet->header.route_id != 0);
+
+	if (routed) {
+		Packet *error_packet = error_packet_generate (type, "Files are not available behind a load balancer");
+		if (error_packet) {
+			packet_set_route_id (error_packet, packet->header.route_id);
+			packet_set_network_values (error_packet, packet->cerver, packet->client, packet->connection, NULL);
+			(void) packet_send (error_packet, 0, NULL, false);
+			packet_delete (error_packet);
+		}
+	}
+
+	return routed;
+
+}
+
 static inline void cerver_request_get_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
 
 	// the threads of every connection update the stats of the files cerver
 	CERVER_STATS_ADD (file_cerver->stats->n_files_requests, 1);
+
+	if (cerver_request_files_routed (packet, CERVER_ERROR_GET_FILE)) {
+		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_requests, 1);
+		return;
+	}
 
 	// get the necessary information to fulfil the request
 	FileHeader requested = { { 0 }, 0 };
@@ -1126,8 +1151,7 @@ void cerver_request_get_file (Packet *packet) {
 // its connection is ended, and what it already received is discarded
 static void cerver_request_send_file_end (const Packet *packet) {
 
-	// the connection of a load balancer is of all its clients, and it only routes complete packets
-	if (packet->connection && !packet->header.route_id) {
+	if (packet->connection) {
 		packet->connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
 
 		(void) connection_drop_request (packet->connection);
@@ -1140,6 +1164,11 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
 
 	CERVER_STATS_ADD (file_cerver->stats->n_files_upload_requests, 1);
+
+	if (cerver_request_files_routed (packet, CERVER_ERROR_SEND_FILE)) {
+		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_upload_requests, 1);
+		return;
+	}
 
 	// get the necessary information to fulfil the request
 	FileHeader received = { { 0 }, 0 };
