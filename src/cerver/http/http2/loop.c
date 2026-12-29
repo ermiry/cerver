@@ -21,6 +21,7 @@
 #include "cerver/core/data.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/access.h"
@@ -1938,21 +1939,21 @@ static void http2_loop_end (Http2Connection *connection, const bool present) {
 
 }
 
-// the last frames were written: the writes end, and what the client still sends is read for a moment, because
-// a close () with unread data answers with a RST that can destroy them
+// the last frames were written: the writes end, and what the client still sends is read for a moment, or while a slow
+// one receives its last response, because a close () with unread data, or before that data, answers with a RST that
+// can destroy them
 static void http2_loop_linger (Http2Connection *connection) {
 
 	if (http2_connection_is_broken (connection)) http2_loop_shutdown (connection);
 
 	else if (!connection->writes_ended && !http2_loop_output_is_pending (connection) && !connection->writes_more) {
 		connection->writes_ended = true;
+		connection->linger_deadline = http2_connection_linger_start (connection);
 
 		TlsConnection *tls = http2_loop_tls (connection);
 		if (tls) tls_connection_close_now (tls);
 
 		(void) shutdown (connection->socket->sock_fd, SHUT_WR);
-
-		connection->linger_deadline = http2_time () + http2_loop_seconds (HTTP2_CONNECTION_LINGER_MILLISECONDS);
 
 		(void) pthread_mutex_lock (&connection->mutex);
 		http2_loop_deadline_add (connection, connection->linger_deadline);
@@ -2067,7 +2068,8 @@ static void http2_loop_read (Http2Connection *connection) {
 
 }
 
-// what a client sends after the last frames is thrown away as it came, also the records of its TLS
+// what a client sends after the last frames is thrown away as it came, also the records of its TLS; one that sends too
+// much is not waited for
 static void http2_loop_discard (Http2Connection *connection) {
 
 	const EventLoop *loop = connection->loop;
@@ -2076,7 +2078,11 @@ static void http2_loop_discard (Http2Connection *connection) {
 		connection->socket->sock_fd, loop->buffer, loop->buffer_size, MSG_DONTWAIT
 	);
 
-	if (!received || ((received < 0) && !http2_loop_would_block (errno))) http2_loop_shutdown (connection);
+	const bool ended = !received || ((received < 0) && !http2_loop_would_block (errno));
+
+	if (ended || ((received > 0) && !http2_connection_linger_takes (connection, (size_t) received))) {
+		http2_loop_shutdown (connection);
+	}
 
 }
 
@@ -2418,12 +2424,21 @@ static void http2_loop_expire_responses (Http2Connection *connection, const doub
 
 }
 
+// returns true when the wait for the client of a connection that ends is over
+static bool http2_loop_linger_expired (Http2Connection *connection, const double now) {
+
+	const bool expired = (connection->linger_deadline > 0) && (now >= connection->linger_deadline);
+	if (expired) connection->linger_deadline = http2_connection_linger_next (connection);
+
+	return expired && (connection->linger_deadline <= 0);
+
+}
+
 static void http2_loop_expire_connection (Http2Connection *connection, const double now) {
 
 	const bool output = (connection->output_deadline > 0) && (now >= connection->output_deadline);
-	const bool linger = (connection->linger_deadline > 0) && (now >= connection->linger_deadline);
 
-	if (output || linger) {
+	if (output || http2_loop_linger_expired (connection, now)) {
 		if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) http2_loop_end (connection, false);
 		else http2_loop_shutdown (connection);
 	}
@@ -2545,14 +2560,16 @@ static void http2_loop_reject (Http2Connection *connection) {
 
 }
 
-// only a client keeps the connection: its handlers ended, and what is left waits for it
+// only a client keeps the connection: its handlers ended, and what is left waits for it, also the end of a response
+// that it still receives
 static bool http2_loop_waits_client (Http2Connection *connection) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 	const bool waits = !connection->n_jobs;
 	(void) pthread_mutex_unlock (&connection->mutex);
 
-	return waits && (connection->loop_state != HTTP2_LOOP_STATE_ENDED) && !connection->writes_ended;
+	return waits && (connection->loop_state != HTTP2_LOOP_STATE_ENDED)
+		&& (!connection->writes_ended || connection->tail);
 
 }
 
