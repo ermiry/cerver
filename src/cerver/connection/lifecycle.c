@@ -563,7 +563,7 @@ unsigned int connection_start (Connection *connection) {
 		retval = 0;
 
 		if (
-			connection->use_send_queue
+			__atomic_load_n (&connection->send_queue, __ATOMIC_SEQ_CST)
 			&& !__atomic_load_n (&connection->send_thread_running, __ATOMIC_SEQ_CST)
 		) {
 			retval = connection_start_send (connection);
