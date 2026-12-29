@@ -104,6 +104,13 @@
 // the most messages that a flood sends before its send fails
 #define SERVER_TEST_FLOOD_MESSAGES			(1 << 12)
 
+// the messages that a client sends together to methods that run in the loop, the bytes of each one, and what its
+// method takes (2^20 ns): all of them together are much longer than a turn of the loop
+#define SERVER_TEST_TURN_MESSAGES			(1 << 9)
+#define SERVER_TEST_TURN_SIZE				2
+#define SERVER_TEST_TURN_FRAME_SIZE			(1 << 4)
+#define SERVER_TEST_TURN_NANOSECONDS		(1L << 20)
+
 // the pieces of a streamed message
 #define SERVER_TEST_STREAM_PIECES			5
 
@@ -559,6 +566,38 @@ static const HttpWebSocketHandlers server_test_queue_handlers = {
 	NULL, NULL, server_test_on_close, server_test_on_error, server_test_on_drain
 };
 
+// the slow messages that ran in the loop, and the ones that did not come in their order
+static unsigned int server_test_turn_messages = 0;
+static unsigned int server_test_turn_disordered = 0;
+
+// a binary message has its number and takes a while, a text comes back at once
+static void server_test_turn_on_message (
+	HttpWebSocket *web_socket,
+	HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	if (type == HTTP_WEB_SOCKET_OPCODE_BINARY) {
+		const u8 *bytes = (const u8 *) data;
+		const unsigned int number = ((unsigned int) bytes[0] << 8) | bytes[1];
+
+		const unsigned int expected = __atomic_load_n (&server_test_turn_messages, __ATOMIC_SEQ_CST);
+		if ((size != SERVER_TEST_TURN_SIZE) || (number != expected)) test_counter_add (&server_test_turn_disordered);
+
+		const struct timespec work = { 0, SERVER_TEST_TURN_NANOSECONDS };
+		(void) nanosleep (&work, NULL);
+
+		test_counter_add (&server_test_turn_messages);
+	}
+
+	else (void) http_web_socket_send (web_socket, type, data, size);
+
+}
+
+static const HttpWebSocketHandlers server_test_turn_handlers = {
+	NULL, server_test_on_open, server_test_turn_on_message, NULL,
+	NULL, NULL, server_test_on_close, server_test_on_error, NULL
+};
+
 // the fragments are counted, and the size of the message is the answer at its end
 static size_t server_test_fragment_size = 0;
 static unsigned int server_test_fragment_pieces = 0;
@@ -905,6 +944,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_web_socket_settings_set_close_timeout_milliseconds (
 		http_endpoint_get_web_socket_settings (loop), SERVER_TEST_PATIENT_CLOSE_TIMEOUT
 	);
+
+	HttpEndpoint *turns = http_group_web_socket_add (ws, "turns", &server_test_turn_handlers);
+	HttpWebSocketSettings *turns_settings = http_endpoint_get_web_socket_settings (turns);
+	http_web_socket_settings_set_loop_callbacks (turns_settings, true);
+	http_web_socket_settings_set_close_timeout_milliseconds (turns_settings, SERVER_TEST_PATIENT_CLOSE_TIMEOUT);
 
 	HttpEndpoint *plain = http_group_get (ws, "plain", server_test_plain_handler);
 	http_endpoint_set_web_socket_handlers (plain, &server_test_echo_handlers);
@@ -2643,6 +2687,127 @@ static void server_test_send_last (
 
 }
 
+// a client whose slow messages arrive in one read, the first one already ran
+static int server_test_turns_open (const ServerTest *server, const bool closes) {
+
+	static u8 frames[(SERVER_TEST_TURN_MESSAGES + 1) * SERVER_TEST_TURN_FRAME_SIZE];
+
+	__atomic_store_n (&server_test_turn_messages, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_turn_disordered, 0, __ATOMIC_SEQ_CST);
+
+	size_t size = 0;
+	for (unsigned int i = 0; i < SERVER_TEST_TURN_MESSAGES; i++) {
+		const u8 number[SERVER_TEST_TURN_SIZE] = { (u8) (i >> 8), (u8) i };
+		size += raw_frame (frames + size, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, number, sizeof (number), true);
+	}
+
+	static const u8 code[] = { 0x03, 0xe8 };
+	if (closes) size += raw_frame (frames + size, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true);
+
+	const int fd = raw_open (server->port, "/ws/turns", NULL);
+	raw_send (fd, frames, size);
+
+	test_check (test_wait_counter (&server_test_turn_messages, 1, TEST_WAIT_SECONDS) > 0, "no message ran");
+
+	return fd;
+
+}
+
+static void server_test_turns_ended (const unsigned int closed) {
+
+	server_test_wait_closed (closed);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_test_turn_disordered, __ATOMIC_SEQ_CST), 0, NULL);
+
+}
+
+// the methods of many small messages that came together run in the loop by turns: another connection has its answer
+// before the last one, and all of them run, in order, before the close that came after them
+static void test_server_loop_turns (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	const int healthy = raw_open (server->port, "/ws/turns", NULL);
+	raw_reader_init (&reader, healthy);
+
+	const int fd = server_test_turns_open (server, true);
+
+	raw_send_frame (healthy, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "healthy", 7);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "healthy", 7);
+
+	test_check (
+		__atomic_load_n (&server_test_turn_messages, __ATOMIC_SEQ_CST) < SERVER_TEST_TURN_MESSAGES,
+		"a connection waited for all the messages of another one"
+	);
+
+	RawReader slow;
+	raw_reader_init (&slow, fd);
+	server_test_expect_close (&slow, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_test_turn_messages, __ATOMIC_SEQ_CST), SERVER_TEST_TURN_MESSAGES, NULL
+	);
+
+	server_test_turns_ended (1);
+
+	raw_reader_end (&slow);
+	raw_reader_end (&reader);
+	(void) close (fd);
+	(void) close (healthy);
+
+	server_test_stop (server);
+
+}
+
+// a client that leaves between two turns: its connection ends once
+static void test_server_loop_turns_left (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const struct linger reset = { 1, 0 };
+	const int fd = server_test_turns_open (server, false);
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_LINGER, &reset, sizeof (reset)), 0, NULL);
+	(void) close (fd);
+
+	server_test_turns_ended (1);
+
+	server_test_stop (server);
+
+}
+
+// a cerver that stops between two turns: its loop goes on with them, and the connection ends once
+static void test_server_loop_turns_shutdown (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = server_test_turns_open (server, false);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	ServerTestStop stop = { server };
+	pthread_t stopper;
+	test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper, &stop), 0, NULL);
+
+	RawFrame frame;
+	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the going away did not arrive");
+	test_check_unsigned_eq (raw_close_code (&frame), HTTP_WEB_SOCKET_CLOSE_CODE_GOING_AWAY, NULL);
+	raw_frame_delete (&frame);
+
+	raw_send_close (fd, HTTP_WEB_SOCKET_CLOSE_CODE_GOING_AWAY, NULL);
+	test_check (raw_wait_end (&reader, RAW_TIMEOUT), "the connection did not end");
+
+	test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
+	server_test_turns_ended (1);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	test_check_unsigned_eq (raw_open_fds (), server->fds, NULL);
+	free (server);
+
+}
+
 static void server_test_send_last_close (const int fd, const char *text, const unsigned int count) {
 
 	static const u8 code[] = { 0x03, 0xe8 };
@@ -3983,6 +4148,9 @@ void web_socket_tests_server (void) {
 	test_run (test_server_rooms);
 	test_run (test_server_slow_reader);
 	test_run (test_server_limit);
+	test_run (test_server_loop_turns);
+	test_run (test_server_loop_turns_left);
+	test_run (test_server_loop_turns_shutdown);
 	test_run (test_server_last_messages);
 	test_run (test_server_last_upgrade);
 	test_run (test_server_last_broken);
