@@ -9,6 +9,7 @@
 #include "http.h"
 #include "http2.h"
 #include "requests.h"
+#include "stop.h"
 #include "sweep.h"
 #include "tls.h"
 #include "websockets.h"
@@ -34,6 +35,8 @@ int main (void) {
 	faults_tests_sweep ();
 
 	faults_tests_requests ();
+
+	faults_tests_stop ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
 

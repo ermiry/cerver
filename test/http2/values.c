@@ -39,6 +39,8 @@
 #define VALUES_PAIR_SIZE					(1 << 4)
 #define VALUES_BODY_SIZE					(1 << 7)
 #define VALUES_PATH_SIZE					(1 << 11)
+// the params that the header of a part can have
+#define VALUES_PARAMS_MAX					(1 << 4)
 #define VALUES_QUERY_MAX					(1 << 6)
 
 typedef struct ValuesServer {
@@ -105,6 +107,11 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	test_check_ptr (http_group_get (root, "values", values_handler));
 	test_check_ptr (http_group_post (root, "values", values_handler));
 
+	// the one that takes the parts of a form
+	HttpEndpoint *multipart = http_group_post (root, "upload", values_handler);
+	test_check_ptr (multipart);
+	http_endpoint_set_modifier (multipart, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
 	test_check_int_eq (pthread_create (&server->thread, NULL, values_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
 
@@ -136,12 +143,12 @@ static char *values_text (const size_t count, size_t *length) {
 }
 
 // a stream with a form, or only with its query; its status and its body
-static unsigned int values_stream (
-	Http2TestClient *client, const u32 stream_id, const char *path, const char *form, const size_t form_length,
-	char *body
+static unsigned int values_stream_of (
+	Http2TestClient *client, const u32 stream_id, const char *path, const char *type,
+	const char *form, const size_t form_length, char *body
 ) {
 
-	static const Http2TestField fields[] = { { "content-type", "application/x-www-form-urlencoded" } };
+	const Http2TestField fields[] = { { "content-type", type } };
 
 	Http2TestResponse response;
 	http2_client_response_init (&response, stream_id);
@@ -167,6 +174,67 @@ static unsigned int values_stream (
 	return status;
 
 }
+
+static unsigned int values_stream (
+	Http2TestClient *client, const u32 stream_id, const char *path, const char *form, const size_t form_length,
+	char *body
+) {
+
+	return values_stream_of (client, stream_id, path, "application/x-www-form-urlencoded", form, form_length, body);
+
+}
+
+// the body of a request with one part, whose header has that many params
+static size_t values_parts_body (char *parts, const unsigned int params) {
+
+	size_t used = (size_t) snprintf (parts, VALUES_PATH_SIZE, "--parts\r\nContent-Disposition: form-data; name=\"first\"");
+	for (unsigned int idx = 1; idx < params; idx++) {
+		used += (size_t) snprintf (parts + used, VALUES_PATH_SIZE - used, "; p%u=%u", idx, idx);
+	}
+
+	used += (size_t) snprintf (parts + used, VALUES_PATH_SIZE - used, "\r\n\r\nvalue\r\n--parts--\r\n");
+
+	return used;
+
+}
+
+// the header of a part of a stream can have as many params as one of HTTP/1.1, and not one more: its stream is
+// answered with 400 before its handler, and the next one of its connection is handled
+static void values_test_parts (const CerverHandlerType type) {
+
+	static const char *multipart = "multipart/form-data; boundary=parts";
+
+	ValuesServer server;
+	Http2TestClient client;
+
+	char body[VALUES_BODY_SIZE];
+	char parts[VALUES_PATH_SIZE];
+
+	values_server_start (&server, type);
+
+	http2_client_connect (&client, server.port);
+
+	size_t length = values_parts_body (parts, VALUES_PARAMS_MAX);
+	test_check_unsigned_eq (values_stream_of (&client, 1, "/upload", multipart, parts, length, body), HTTP_STATUS_OK, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	length = values_parts_body (parts, VALUES_PARAMS_MAX + 1);
+	test_check_unsigned_eq (values_stream_of (&client, 3, "/upload", multipart, parts, length, body), HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, "its handler did not run");
+
+	length = values_parts_body (parts, 1);
+	test_check_unsigned_eq (values_stream_of (&client, 5, "/upload", multipart, parts, length, body), HTTP_STATUS_OK, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 2, NULL);
+
+	http2_client_close (&client);
+
+	values_server_stop (&server);
+
+}
+
+static void values_test_parts_events (void) { values_test_parts (CERVER_HANDLER_TYPE_EVENTS); }
+
+static void values_test_parts_threads (void) { values_test_parts (CERVER_HANDLER_TYPE_THREADS); }
 
 static void values_test_streams (const CerverHandlerType type) {
 
@@ -258,6 +326,8 @@ void http2_tests_values (void) {
 
 	test_run (values_test_streams_events);
 	test_run (values_test_streams_threads);
+	test_run (values_test_parts_events);
+	test_run (values_test_parts_threads);
 
 	(void) printf ("Done!\n");
 

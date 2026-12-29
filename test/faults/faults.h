@@ -44,6 +44,9 @@ extern void faults_arm_after (
 // what runs before a pthread_create () that fails returns, once: what another thread does meanwhile. NULL for nothing
 extern void faults_set_thread_failed (void (*work) (void *), void *arguments);
 
+// what runs in this thread after each of its shutdown () of a socket, before it returns. NULL for nothing
+extern void faults_set_shutdown_done (void (*work) (void *), void *arguments);
+
 // the function does not fail, even if it was armed and not called
 extern void faults_disarm (const FaultsFunction function);
 

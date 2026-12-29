@@ -187,6 +187,83 @@ void cerver_stop_request (Cerver *cerver) {
 
 }
 
+#pragma region calls
+
+// the calls to cerver_shutdown () that can be told apart by their cerver at once,
+// more of them are waited by every teardown
+#define CERVER_SHUTDOWN_CALLS				64
+// the nanoseconds between two looks at them
+#define CERVER_SHUTDOWN_CALLS_POLL			1000000
+
+// the cervers of the calls to cerver_shutdown () that did not return: they use their cerver after cerver_start () was
+// told to return, so another thread can tear it down meanwhile. They are not in the cerver, that can be released as
+// soon as its last call leaves. Only atomics, for the calls of the signal handlers
+static const Cerver *cerver_shutdown_calls[CERVER_SHUTDOWN_CALLS] = { NULL };
+static unsigned int cerver_shutdown_more = 0;
+
+// a call is here before it uses anything of its cerver: a teardown that follows what the call did always finds it
+// returns its place, CERVER_SHUTDOWN_CALLS when there is none
+static unsigned int cerver_shutdown_enter (const Cerver *cerver) {
+
+	unsigned int place = CERVER_SHUTDOWN_CALLS;
+
+	for (unsigned int idx = 0; (idx < CERVER_SHUTDOWN_CALLS) && (place == CERVER_SHUTDOWN_CALLS); idx++) {
+		const Cerver *expected = NULL;
+		if (__atomic_compare_exchange_n (
+			&cerver_shutdown_calls[idx], &expected, cerver, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+		)) place = idx;
+	}
+
+	if (place == CERVER_SHUTDOWN_CALLS) (void) __atomic_add_fetch (&cerver_shutdown_more, 1, __ATOMIC_SEQ_CST);
+
+	return place;
+
+}
+
+// the last thing of a call: its cerver can be released from then on
+static void cerver_shutdown_leave (const unsigned int place) {
+
+	if (place < CERVER_SHUTDOWN_CALLS) __atomic_store_n (&cerver_shutdown_calls[place], NULL, __ATOMIC_SEQ_CST);
+	else (void) __atomic_sub_fetch (&cerver_shutdown_more, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static bool cerver_shutdown_is_called (const Cerver *cerver) {
+
+	bool called = __atomic_load_n (&cerver_shutdown_more, __ATOMIC_SEQ_CST) > 0;
+
+	for (unsigned int idx = 0; (idx < CERVER_SHUTDOWN_CALLS) && !called; idx++) {
+		called = __atomic_load_n (&cerver_shutdown_calls[idx], __ATOMIC_SEQ_CST) == cerver;
+	}
+
+	return called;
+
+}
+
+// a call only takes a few instructions, but its thread can be stopped in the middle of them
+// returns false when one did not return in the time, like the one that a signal handler interrupted to tear the cerver
+// down in its same thread, or when the calls never stop: then the cerver can not be released
+static bool cerver_shutdown_calls_wait (const Cerver *cerver) {
+
+	const struct timespec interval = { 0, CERVER_SHUTDOWN_CALLS_POLL };
+
+	struct timespec deadline = CERVER_ZERO_INITIALIZER;
+	cerver_stop_wait_deadline (&deadline, (i64) CERVER_DRAIN_GRACE_TIMEOUT * CERVER_STOP_MICROSECONDS_PER_SECOND);
+
+	struct timespec remaining = CERVER_ZERO_INITIALIZER;
+	bool called = cerver_shutdown_is_called (cerver);
+	while (called && cerver_stop_wait_remaining (&deadline, &remaining)) {
+		(void) nanosleep (&interval, NULL);
+
+		called = cerver_shutdown_is_called (cerver);
+	}
+
+	return !called;
+
+}
+
+#pragma endregion
+
 // stops accepting new connections and wakes up cerver_start ()
 // it can be called after the cerver was stopped by a signal, and from a signal handler:
 // it does not log, cerver_start () logs the stop in its own thread
@@ -196,7 +273,12 @@ u8 cerver_shutdown (Cerver *cerver) {
 	u8 retval = 1;
 
 	if (cerver) {
+		const unsigned int place = cerver_shutdown_enter (cerver);
+
 		cerver_stop_request (cerver);
+
+		// a teardown in another thread can release the cerver from now on
+		cerver_shutdown_leave (place);
 
 		retval = 0;
 	}
@@ -716,7 +798,11 @@ static bool cerver_clean (Cerver *cerver) {
 
 		// a handler that tears its cerver down uses it when its method returns
 		const bool called_by_handler = cerver_handlers_detach_current (cerver);
-		if (!admins_ended || called_by_handler) {
+
+		// the last ones that asked for its stop, also while it was drained
+		const bool calls_ended = cerver_shutdown_calls_wait (cerver);
+
+		if (!admins_ended || called_by_handler || !calls_ended) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services
@@ -743,7 +829,8 @@ static bool cerver_clean (Cerver *cerver) {
 			cerver_clean_data (cerver);
 		}
 
-		cerver_close_socket (cerver);
+		// a call that did not return can still shut their fds down, that another socket would have after a close
+		if (calls_ended) cerver_close_socket (cerver);
 	}
 
 	return admins_ended;
