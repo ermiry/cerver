@@ -7257,6 +7257,8 @@ static void test_server_tunnel_pings (void) {
 	(void) memset (&stats, 0, sizeof (stats));
 	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
 	while (!stats.n_dropped && (test_wait_now () < deadline)) {
+		// valgrind runs one thread at a time: the ones of the cerver need their turn
+		server_test_pause ();
 		test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
 	}
 
