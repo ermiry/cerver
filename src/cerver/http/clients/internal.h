@@ -32,6 +32,8 @@
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 
+#include "cerver/tls/tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -50,8 +52,25 @@ extern "C" {
 /** @internal @brief The bytes of the host of a request, with its end. */
 #define HTTP_CLIENT_HOST_SIZE					256
 
-/** @internal @brief The bytes of the destination of a request, its host and its port (`host:65535`), with its end. */
-#define HTTP_CLIENT_DESTINATION_SIZE			(HTTP_CLIENT_HOST_SIZE + 8)
+/**
+ * @internal
+ * @brief The bytes of the destination of a request with its end: its host and its port (`host:65535`), after its
+ * scheme for the ones of TLS (`https://host:65535`).
+ */
+#define HTTP_CLIENT_DESTINATION_SIZE			(HTTP_CLIENT_HOST_SIZE + 16)
+
+/** @internal @brief The application protocols of TLS that a connection of a client speaks (ALPN, RFC 7301). */
+#define HTTP_CLIENT_ALPN_HTTP1					"http/1.1"
+#define HTTP_CLIENT_ALPN_HTTP2					"h2"
+#define HTTP_CLIENT_ALPN_BOTH					"h2,http/1.1"
+
+/**
+ * @internal
+ * @brief The destinations whose server chose HTTP/1.1 that a loop of a client remembers.
+ *
+ * @since 3.0b-41
+ */
+#define HTTP_CLIENT_PROTOCOLS_SIZE				(1 << 3)
 
 /** @internal @brief The fields that the head of a response has at most. */
 #define HTTP_CLIENT_FIELDS						CERVER_HTTP_PARSER_DEFAULT_FIELDS
@@ -409,6 +428,15 @@ typedef struct HttpClientDestination {
 	 * @since 3.0b-26
 	 */
 	u32 processed;
+	/**
+	 * @internal
+	 * @brief The protocol of its requests and of the connections that it opens. The one of a destination whose
+	 * server chooses (HttpClientPool#protocols) is HTTP/2 until a connection of it says otherwise: one connection is
+	 * opened and the requests wait for it, like for one of HTTP/2 whose SETTINGS did not arrive.
+	 *
+	 * @since 3.0b-41
+	 */
+	CerverHttpClientProtocol protocol;
 
 	/** @internal @brief The next destination of its pool. */
 	struct HttpClientDestination *next;
@@ -477,6 +505,21 @@ typedef struct HttpClientPool {
 	 * @since 3.0b-26
 	 */
 	u64 n_arrivals;
+	/**
+	 * @internal
+	 * @brief The destinations of TLS whose server chose HTTP/1.1 the last time, empty for an entry that is not used:
+	 * their next requests do not wait for one connection. A destination that is not here is taken as one of HTTP/2.
+	 *
+	 * @since 3.0b-41
+	 */
+	char protocols[HTTP_CLIENT_PROTOCOLS_SIZE][HTTP_CLIENT_DESTINATION_SIZE];
+	/**
+	 * @internal
+	 * @brief The entry of #protocols that the next destination takes.
+	 *
+	 * @since 3.0b-41
+	 */
+	unsigned int protocols_next;
 	/**
 	 * @internal
 	 * @brief Whether the pool was given to its loop to be closed, a value of HttpClientPoolState; atomic: the
@@ -595,7 +638,20 @@ struct _CerverHttpClientRequest {
 	bool ipv6;
 	/** @internal @brief The port of its url. */
 	u16 port;
-	/** @internal @brief Its host and its port: the requests of the same destination share the connections that are kept. */
+	/** @internal @brief Its url is one of `https://`: its connection speaks TLS. @since 3.0b-41 */
+	bool secure;
+	/**
+	 * @internal
+	 * @brief The server of its destination chooses its protocol, in the handshake of TLS of each connection.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool negotiated;
+	/**
+	 * @internal
+	 * @brief Its scheme when it is the one of TLS, its host and its port: the requests of the same destination share
+	 * the connections that are kept.
+	 */
 	char destination[HTTP_CLIENT_DESTINATION_SIZE];
 	/** @internal @brief The addresses of its host, in the order that they are tried. */
 	HttpClientAddress addresses[HTTP_CLIENT_ADDRESSES];
@@ -629,6 +685,8 @@ struct _CerverHttpClientRequest {
 	size_t output_length;
 	/** @internal @brief The bytes of #output that were sent. */
 	size_t sent;
+	/** @internal @brief The bytes of #output that the TLS of its connection took, sent or not. @since 3.0b-41 */
+	size_t encrypted;
 
 	/** @internal @brief The milliseconds that the request has, 0 for the ones of its client. */
 	u64 timeout;
@@ -821,6 +879,31 @@ struct HttpClientConnection {
 	/** @internal @brief The milliseconds of the loop of each time, 0 without it. @since 3.0b-26 */
 	u64 deadlines[HTTP_CLIENT_DEADLINES];
 
+	/** @internal @brief Its TLS, NULL for a connection in clear text. @since 3.0b-41 */
+	struct _TlsConnection *tls;
+	/** @internal @brief The handshake of its TLS ended: it carries the bytes of its requests. @since 3.0b-41 */
+	bool secured;
+	/** @internal @brief Its socket ended: nothing more is read from it. @since 3.0b-41 */
+	bool ended;
+	/**
+	 * @internal
+	 * @brief The bytes that its session gave to send that its TLS took and that were not sent whole yet.
+	 *
+	 * @since 3.0b-41
+	 */
+	size_t encrypted;
+	/** @internal @brief The milliseconds of the loop when it must be connected, with its handshake. @since 3.0b-41 */
+	u64 connect_deadline;
+	/**
+	 * @internal
+	 * @brief What its TLS decrypted is being read: when it is closed meanwhile, it is released at the end of the read.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool reading;
+	/** @internal @brief It was closed while #reading, and its socket has no operations. @since 3.0b-41 */
+	bool released;
+
 };
 
 /**
@@ -919,7 +1002,37 @@ struct _CerverHttpClient {
 	 */
 	u64 n_waited;
 
+	/** @internal @brief Protects #tls_settings and #tls until the first request. @since 3.0b-41 */
+	pthread_mutex_t tls_mutex;
+	/** @internal @brief The settings of its TLS, a copy; NULL for the store of the system. @since 3.0b-41 */
+	TlsSettings *tls_settings;
+	/**
+	 * @internal
+	 * @brief The context of its TLS, with the sessions of its destinations; NULL until it is made. It does not change
+	 * after the first request: the loops read it without the mutex.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct CryptoTlsContext *tls;
+	/**
+	 * @internal
+	 * @brief A body that ends with its connection is complete without the close_notify of its server.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool unclean_close;
+
 };
+
+/**
+ * @internal
+ * @brief Returns the context of the TLS of a client, that is made the first time with the settings that it has.
+ *
+ * @param[in,out] client the client
+ * @return the context, of the client; NULL when it could not be made, with the reason in the log
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN struct CryptoTlsContext *http_client_tls_context (struct _CerverHttpClient *client);
 
 /**
  * @internal

@@ -19,6 +19,8 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/requests/method.h"
 
+#include "cerver/tls/tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,10 +38,11 @@ extern "C" {
  * (cerver_http_client_request_send ()), or by a thread that waits for it (cerver_http_client_request_perform ()).
  * The connections are kept for the next requests of the same destination, in each loop.
  *
- * It speaks HTTP/1.1, or HTTP/2 when it was told that its servers take it (cerver_http_client_set_http2 ()): many
- * requests at once in each connection.
+ * It speaks HTTP/1.1 and HTTP/2, many requests at once in each connection: the one that each server chooses in
+ * `https://`, and in `http://` HTTP/2 only when it was told that its servers take it (cerver_http_client_set_http2 ()).
  *
- * It speaks `http://` only: TLS is not part of it yet.
+ * The requests of `https://` go over TLS (cerver_http_client_set_tls ()): the certificate of each server is always
+ * verified, its chain and the name or the address of the host of the url, and nothing turns that off.
  * @{
  */
 
@@ -61,8 +64,14 @@ extern "C" {
 /** @brief The port of a url without one. */
 #define CERVER_HTTP_CLIENT_DEFAULT_PORT						80
 
-/** @brief The scheme of the urls that the client takes. */
+/** @brief The scheme of the urls that the client takes in clear text. */
 #define CERVER_HTTP_CLIENT_SCHEME							"http://"
+
+/** @brief The port of a url of #CERVER_HTTP_CLIENT_SECURE_SCHEME without one. */
+#define CERVER_HTTP_CLIENT_DEFAULT_SECURE_PORT				443
+
+/** @brief The scheme of the urls that the client takes over TLS. */
+#define CERVER_HTTP_CLIENT_SECURE_SCHEME					"https://"
 
 /**
  * @brief The X-macro table of the errors of a request of a client: the number, the name, the string and the
@@ -80,7 +89,9 @@ extern "C" {
 	XX(8,	STOPPED,		Stopped,		The event loop of the request ended before its response)				\
 	XX(9,	MEMORY,			Memory,			The memory for the response could not be allocated)						\
 	XX(10,	LIMIT,			Limit,			The destination has no connection nor place to wait for one)			\
-	XX(11,	REFUSED,		Refused,		The server did not process the request)
+	XX(11,	REFUSED,		Refused,		The server did not process the request)									\
+	XX(12,	TLS,			TLS,			The handshake or the session of TLS failed)								\
+	XX(13,	CERTIFICATE,	Certificate,	The certificate of the server did not verify)
 
 /**
  * @brief The error of a request of a client, one `CERVER_HTTP_CLIENT_ERROR_<name>` for each row of
@@ -131,7 +142,8 @@ CERVER_EXPORT const char *cerver_http_client_error_description (
  */
 #define CERVER_HTTP_CLIENT_HTTP2_MAP(XX)																			\
 	XX(0,	NEVER,				Never,				HTTP/1.1 only)													\
-	XX(1,	PRIOR_KNOWLEDGE,	Prior Knowledge,	HTTP/2 without asking because its servers take it)
+	XX(1,	PRIOR_KNOWLEDGE,	Prior Knowledge,	HTTP/2 without asking because its servers take it)				\
+	XX(2,	NEGOTIATE,			Negotiate,			HTTP/2 when a server of https chooses it and HTTP/1.1 otherwise)
 
 /**
  * @brief How a client uses HTTP/2, one `CERVER_HTTP_CLIENT_HTTP2_<name>` for each row of
@@ -329,7 +341,7 @@ CERVER_EXPORT void cerver_http_client_set_max_response_size (
  *
  * @param[in,out] client the client, before its first request
  * @param[in] max_connections the connections, 0 for no limit; the default is no limit
- * @note A destination is the host as its url writes it, and its port: two spellings of a host have each their
+ * @note A destination is the scheme, the host as its url writes it, and its port: two spellings of a host have each their
  * own connections.
  * @note A request that is sent again in another connection (the one that it took had been closed by its server,
  * or an address of its host did not connect) keeps its place: its new socket can be opened before the system
@@ -362,10 +374,20 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
 );
 
 /**
- * @brief Sets how a client uses HTTP/2; by default it never does.
+ * @brief Sets how a client uses HTTP/2; by default it is CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE.
+ *
+ * With CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE the connections of `https://` offer HTTP/2 and HTTP/1.1 in their handshake
+ * (ALPN) and their server chooses; the ones of `http://` speak HTTP/1.1. The first request to a destination opens one
+ * connection, and the ones that are sent meanwhile wait for what its server chooses: with HTTP/2 they go in that
+ * connection, with HTTP/1.1 each one opens its own, up to the limit of cerver_http_client_set_max_connections ().
+ * When that connection can not be opened, the requests that waited for it fail with its error.
+ *
+ * With CERVER_HTTP_CLIENT_HTTP2_NEVER the connections of `https://` offer HTTP/1.1 only.
  *
  * With CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE its connections speak HTTP/2 from their first byte (RFC 9113
- * section 3.3), and each one carries many requests at once: up to what its server takes, and never more than 128.
+ * section 3.3) in `http://`, and offer HTTP/2 only in `https://`: a server that does not choose it fails the request
+ * with CERVER_HTTP_CLIENT_ERROR_TLS. Each one carries many requests at once: up to what its server takes, and never
+ * more than 128.
  * A request goes in a connection that has room for it. When none has, it opens another one, up to the limit of
  * cerver_http_client_set_max_connections (), and after it the request waits.
  *
@@ -380,7 +402,8 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
  * @param[in,out] client the client, before its first request: after it nothing changes, also when that request could
  * not be sent
  * @param[in] http2 one of #CERVER_HTTP_CLIENT_HTTP2_MAP; any other value changes nothing
- * @warning A server that does not speak HTTP/2 fails every request: the client does not go back to HTTP/1.1.
+ * @warning With CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE, a server that does not speak HTTP/2 fails every request:
+ * the client does not go back to HTTP/1.1.
  * @warning A request whose connection ends without a GOAWAY frame, after it was sent, fails with
  * CERVER_HTTP_CLIENT_ERROR_RECEIVE and is never sent again, whatever its method: the server could have processed
  * it. HTTP/1.1 sends once more a request that found closed a connection that was kept, when its method is idempotent
@@ -396,6 +419,51 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
  */
 CERVER_EXPORT void cerver_http_client_set_http2 (
 	CerverHttpClient *client, const CerverHttpClientHttp2 http2
+);
+
+/**
+ * @brief Sets the TLS of the requests of `https://` of a client: the authorities that it trusts and the certificate
+ * that it presents. Without it, or with NULL settings, the client trusts the store of the system.
+ *
+ * The certificate of each server is always verified: its chain, with the authorities of the settings
+ * (tls_settings_set_ca ()) or the ones of the system, and the name of the host of the url, or its address when the
+ * url has one. A server with a certificate of an authority of its own is reached with that authority in the settings;
+ * nothing turns the verification off.
+ *
+ * The settings are copied: they are still of the caller, that deletes them. The client uses their authorities,
+ * their certificate of a client (tls_settings_set_client_certificate ()), their minimum version, their ciphers and
+ * their groups. It does not use their application protocols, that cerver_http_client_set_http2 () chooses, nor their
+ * server name (tls_settings_set_server_name ()): the name that is asked for and verified is always the host of each
+ * url. It sends no early data.
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] settings the settings, NULL for the store of the system
+ * @retval 0 the TLS of the client is ready
+ * @retval 1 a NULL client, a client that already had a request, no memory, or settings that are not valid (a file
+ * that can not be read, a certificate without its key): the reason is logged, and the client keeps the TLS that it
+ * had
+ * @note A client that never calls it makes its TLS, with the store of the system, when its first request of
+ * `https://` is created: in the thread that creates it.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT u8 cerver_http_client_set_tls (
+	CerverHttpClient *client, const TlsSettings *settings
+);
+
+/**
+ * @brief Sets whether a client takes as complete the body of a response of `https://` that ends with its connection
+ * (one without a `Content-Length` and without a transfer coding) when its server closed without the close_notify of
+ * TLS; by default it does not, and the request fails with CERVER_HTTP_CLIENT_ERROR_RECEIVE: without it, the end of
+ * the body can not be told apart from a connection that somebody cut (RFC 8446 section 6.1).
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] tolerated true to take those bodies as complete, for the servers that close without it
+ * @note A connection that is reset and a record that can not be decrypted always fail the request. A body with its
+ * length or in chunks is complete by itself, and so is every response of HTTP/2.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_set_unclean_close (
+	CerverHttpClient *client, const bool tolerated
 );
 
 /**
@@ -449,16 +517,18 @@ CERVER_EXPORT u64 cerver_http_client_get_waited (
 /**
  * @brief Creates a request.
  *
- * The url is `http://host[:port][/path][?query]`: the host is a name, an IPv4 or an IPv6 in brackets, the port is
- * #CERVER_HTTP_CLIENT_DEFAULT_PORT without one, and the path is `/` without one. The request has its `Host`
+ * The url is `http://host[:port][/path][?query]` or `https://host[:port][/path][?query]`: the host is a name, an
+ * IPv4 or an IPv6 in brackets, the port is #CERVER_HTTP_CLIENT_DEFAULT_PORT or
+ * #CERVER_HTTP_CLIENT_DEFAULT_SECURE_PORT without one, and the path is `/` without one. The request has its `Host`
  * header; a `Content-Length` is added with its body.
  *
  * @param[in] client the client
  * @param[in] method the method
  * @param[in] url the url, it is copied
  * @return the request, NULL for a NULL client, a method that is not valid, or a url that is not valid: without
- * the scheme #CERVER_HTTP_CLIENT_SCHEME, with a space or a control character, with a fragment, or with a host or a
- * port that is not valid
+ * the scheme #CERVER_HTTP_CLIENT_SCHEME or #CERVER_HTTP_CLIENT_SECURE_SCHEME, with a space or a control character,
+ * with a fragment, or with a host or a port that is not valid; and for a url of `https://` of a client whose TLS
+ * could not be made, with the reason in the log
  * @since 3.0b-13
  */
 CERVER_EXPORT CerverHttpClientRequest *cerver_http_client_request_create (

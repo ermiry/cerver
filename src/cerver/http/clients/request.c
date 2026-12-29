@@ -25,11 +25,14 @@
 #include "cerver/http/requests/method.h"
 
 #define HTTP_CLIENT_SCHEME_LENGTH				(sizeof (CERVER_HTTP_CLIENT_SCHEME) - 1)
+#define HTTP_CLIENT_SECURE_SCHEME_LENGTH		(sizeof (CERVER_HTTP_CLIENT_SECURE_SCHEME) - 1)
 
 #define HTTP_CLIENT_MAX_PORT					65535
 #define HTTP_CLIENT_DECIMAL_BASE				10
 
+// the destinations of TLS have their scheme: a connection in clear text is never the one of a request of https
 #define HTTP_CLIENT_DESTINATION_FORMAT			"%s:%u"
+#define HTTP_CLIENT_SECURE_DESTINATION_FORMAT	CERVER_HTTP_CLIENT_SECURE_SCHEME "%s:%u"
 
 // the Host header: the port is written only when it is not the one of the scheme, an IPv6 goes in brackets
 #define HTTP_CLIENT_HOST_FORMAT					"%s"
@@ -49,6 +52,7 @@
 #define HTTP_CLIENT_METHOD_NAME					":method"
 #define HTTP_CLIENT_SCHEME_NAME					":scheme"
 #define HTTP_CLIENT_SCHEME_VALUE				"http"
+#define HTTP_CLIENT_SECURE_SCHEME_VALUE			"https"
 #define HTTP_CLIENT_AUTHORITY_NAME				":authority"
 #define HTTP_CLIENT_PATH_NAME					":path"
 #define HTTP_CLIENT_CONTENT_TYPE_NAME			"content-type"
@@ -229,14 +233,21 @@ static size_t http_client_url_host (
 
 }
 
-// the port after the ':', 1 to 65535
+// the port of the scheme of a request
+static u16 http_client_request_default_port (const CerverHttpClientRequest *request) {
+
+	return request->secure ? CERVER_HTTP_CLIENT_DEFAULT_SECURE_PORT : CERVER_HTTP_CLIENT_DEFAULT_PORT;
+
+}
+
+// the port after the ':', 1 to 65535; the one of its scheme without one
 // returns the position after it, 0 on error
 static size_t http_client_url_port (
 	CerverHttpClientRequest *request, const char *url, const size_t position, const size_t length
 ) {
 
 	size_t next = position;
-	request->port = CERVER_HTTP_CLIENT_DEFAULT_PORT;
+	request->port = http_client_request_default_port (request);
 
 	if ((position < length) && (url[position] == http_client_port_separator)) {
 		unsigned long port = 0;
@@ -313,17 +324,36 @@ static void http_client_request_address (CerverHttpClientRequest *request) {
 
 }
 
+// the scheme of a url, in any case: the one of TLS makes the request a secure one
+// returns its length, 0 for a url without one of the two
+static size_t http_client_url_scheme (CerverHttpClientRequest *request, const char *url) {
+
+	size_t length = 0;
+
+	if (!strncasecmp (url, CERVER_HTTP_CLIENT_SCHEME, HTTP_CLIENT_SCHEME_LENGTH)) {
+		length = HTTP_CLIENT_SCHEME_LENGTH;
+	}
+
+	else if (!strncasecmp (url, CERVER_HTTP_CLIENT_SECURE_SCHEME, HTTP_CLIENT_SECURE_SCHEME_LENGTH)) {
+		request->secure = true;
+
+		length = HTTP_CLIENT_SECURE_SCHEME_LENGTH;
+	}
+
+	return length;
+
+}
+
 static u8 http_client_request_url (CerverHttpClientRequest *request, const char *url) {
 
 	u8 retval = 1;
 
-	if (
-		http_client_url_is_visible (url)
-		&& !strncasecmp (url, CERVER_HTTP_CLIENT_SCHEME, HTTP_CLIENT_SCHEME_LENGTH)
-	) {
+	const size_t scheme_length = http_client_url_is_visible (url) ? http_client_url_scheme (request, url) : 0;
+
+	if (scheme_length) {
 		const size_t length = strlen (url);
 
-		size_t position = http_client_url_host (request, url, HTTP_CLIENT_SCHEME_LENGTH, length);
+		size_t position = http_client_url_host (request, url, scheme_length, length);
 		if (position) position = http_client_url_port (request, url, position, length);
 		if (position) retval = http_client_url_target (request, url, position, length);
 	}
@@ -331,7 +361,8 @@ static u8 http_client_request_url (CerverHttpClientRequest *request, const char 
 	if (!retval) {
 		(void) snprintf (
 			request->destination, HTTP_CLIENT_DESTINATION_SIZE,
-			HTTP_CLIENT_DESTINATION_FORMAT, request->host, (unsigned int) request->port
+			request->secure ? HTTP_CLIENT_SECURE_DESTINATION_FORMAT : HTTP_CLIENT_DESTINATION_FORMAT,
+			request->host, (unsigned int) request->port
 		);
 
 		http_client_request_address (request);
@@ -399,7 +430,8 @@ CerverHttpClientRequest *cerver_http_client_request_create (
 	if (client && url && cerver_http_method_is_valid (method)) {
 		request = http_client_request_new (client, method);
 
-		if (request && http_client_request_url (request, url)) {
+		// the TLS of a client is made here the first time, by the thread of its caller: never by a loop
+		if (request && (http_client_request_url (request, url) || (request->secure && !http_client_tls_context (client)))) {
 			http_client_request_free (request);
 			request = NULL;
 		}
@@ -567,7 +599,7 @@ void cerver_http_client_request_set_timeout (
 
 static void http_client_request_host_header (const CerverHttpClientRequest *request, char *host) {
 
-	const bool with_port = request->port != CERVER_HTTP_CLIENT_DEFAULT_PORT;
+	const bool with_port = request->port != http_client_request_default_port (request);
 
 	if (request->ipv6 && with_port) {
 		(void) snprintf (
@@ -716,6 +748,13 @@ static size_t http_client_request_field_size (const char *name, const char *valu
 
 }
 
+// the value of the :scheme of a request
+static const char *http_client_request_scheme (const CerverHttpClientRequest *request) {
+
+	return request->secure ? HTTP_CLIENT_SECURE_SCHEME_VALUE : HTTP_CLIENT_SCHEME_VALUE;
+
+}
+
 // the size in the list of the fields that are not headers
 static size_t http_client_request_list_start (const CerverHttpClientRequest *request) {
 
@@ -726,7 +765,7 @@ static size_t http_client_request_list_start (const CerverHttpClientRequest *req
 		HTTP_CLIENT_METHOD_NAME, cerver_http_method_to_string (request->method)
 	);
 
-	size += http_client_request_field_size (HTTP_CLIENT_SCHEME_NAME, HTTP_CLIENT_SCHEME_VALUE);
+	size += http_client_request_field_size (HTTP_CLIENT_SCHEME_NAME, http_client_request_scheme (request));
 	size += http_client_request_field_size (HTTP_CLIENT_AUTHORITY_NAME, host);
 	size += http_client_request_field_size (HTTP_CLIENT_PATH_NAME, request->target);
 
@@ -799,7 +838,7 @@ u8 http_client_request_encode (const CerverHttpClientRequest *request, Http2Hpac
 	errors |= http_client_request_encode_text (
 		encoder, HTTP_CLIENT_METHOD_NAME, cerver_http_method_to_string (request->method)
 	);
-	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_SCHEME_NAME, HTTP_CLIENT_SCHEME_VALUE);
+	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_SCHEME_NAME, http_client_request_scheme (request));
 	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_AUTHORITY_NAME, host);
 	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_PATH_NAME, request->target);
 
@@ -832,8 +871,8 @@ void http_client_response_start (CerverHttpClientRequest *request) {
 
 }
 
-// the protocol of a client does not change since its first request
-static bool http_client_request_takes_http2 (CerverHttpClient *client) {
+// how a client uses HTTP/2, that does not change since its first request
+static CerverHttpClientHttp2 http_client_request_fix_http2 (CerverHttpClient *client) {
 
 	unsigned int http2 = __atomic_load_n (&client->http2, __ATOMIC_SEQ_CST);
 
@@ -841,7 +880,7 @@ static bool http_client_request_takes_http2 (CerverHttpClient *client) {
 		http2 = __atomic_fetch_or (&client->http2, HTTP_CLIENT_HTTP2_FIXED, __ATOMIC_SEQ_CST);
 	}
 
-	return (http2 & ~HTTP_CLIENT_HTTP2_FIXED) == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE;
+	return (CerverHttpClientHttp2) (http2 & ~HTTP_CLIENT_HTTP2_FIXED);
 
 }
 
@@ -849,13 +888,19 @@ static u8 http_client_request_start (CerverHttpClientRequest *request) {
 
 	u8 retval = 1;
 
-	// the header block of HTTP/2 depends on the ones before it in its connection: it is written by its loop
-	const bool http2 = http_client_request_takes_http2 (request->client);
+	const CerverHttpClientHttp2 http2 = http_client_request_fix_http2 (request->client);
 
-	if (http2 || !http_client_request_write (request)) {
+	// the server of a request of https chooses: it is taken as one of HTTP/2 until its destination says otherwise
+	request->negotiated = request->secure && (http2 == CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE);
+
+	const bool multiplexed = request->negotiated || (http2 == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
+
+	// the header block of HTTP/2 depends on the ones before it in its connection: it is written by its loop. The
+	// bytes of HTTP/1.1 are also written for a request that can end up in a connection of it
+	if ((multiplexed && !request->negotiated) || !http_client_request_write (request)) {
 		http_client_response_start (request);
 
-		if (http2) {
+		if (multiplexed) {
 			request->response.protocol = CERVER_HTTP_CLIENT_PROTOCOL_HTTP2;
 			request->source.methods = &http_client_multiplex_request_methods;
 		}
