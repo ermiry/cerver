@@ -3167,17 +3167,19 @@ static void server_pings_full (
 
 }
 
-// reads until the pong of the last ping, that is the end of what arrives
+// reads until the pong of the last ping: the echoes that found a place after it can come in the same read
 static void server_pings_last (const RawTls *raw, const unsigned char *expected) {
 
 	const size_t size = HTTP_WEB_SOCKET_CONTROL_MAX_SIZE;
 	unsigned char buffer[SERVER_PINGS_MESSAGE_SIZE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
 
-	while (memcmp (buffer, expected, size)) {
-		size_t length = 0;
+	size_t length = 0;
+	while (!memmem (buffer, size + length, expected, size)) {
+		// a pong can come in two reads
+		(void) memmove (buffer, buffer + length, size);
+
 		const int result = SSL_read_ex (raw->ssl, buffer + size, SERVER_PINGS_MESSAGE_SIZE, &length);
 		test_check_int_eq (result, 1, "the last ping has no pong");
-		(void) memmove (buffer, buffer + length, size);
 	}
 
 }
