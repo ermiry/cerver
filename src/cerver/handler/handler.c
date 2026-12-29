@@ -4781,6 +4781,7 @@ u8 cerver_poll (Cerver *cerver) {
 
 			// a client that does not read delays all of them
 			socket_send_set_limit (cerver->poll_send_timeout);
+			socket_send_set_stop (&cerver->stop_requested, cerver->drain_timeout);
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
@@ -4809,6 +4810,7 @@ u8 cerver_poll (Cerver *cerver) {
 			}
 
 			socket_send_set_limit (0);
+			socket_send_set_stop (NULL, 0);
 
 			#ifdef CERVER_DEBUG
 			cerver_log (

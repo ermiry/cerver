@@ -41,6 +41,12 @@
 // the milliseconds that a send of this thread waits for a client of a cerver, 0 for no limit
 static __thread u32 socket_send_limit = 0;
 
+// the stop that ends the sends of this thread, its seconds, and the deadline that it has since the thread saw it
+static __thread const bool *socket_send_stop = NULL;
+static __thread u32 socket_send_stop_timeout = 0;
+static __thread bool socket_send_stop_seen = false;
+static __thread struct timespec socket_send_stop_deadline = { 0, 0 };
+
 #pragma region recycle
 
 static FreeList socket_recycled = FREELIST_INITIALIZER (
@@ -384,6 +390,34 @@ static bool socket_is_blocking (const int sock_fd) {
 
 }
 
+void socket_send_set_stop (const bool *stopped, const u32 timeout) {
+
+	socket_send_stop = timeout ? stopped : NULL;
+	socket_send_stop_timeout = timeout;
+	socket_send_stop_seen = false;
+
+}
+
+bool socket_send_stop_expired (void) {
+
+	if (!socket_send_stop || !__atomic_load_n (socket_send_stop, __ATOMIC_SEQ_CST)) return false;
+
+	if (!socket_send_stop_seen) {
+		socket_deadline_create (&socket_send_stop_deadline, (time_t) socket_send_stop_timeout);
+		socket_send_stop_seen = true;
+	}
+
+	return !socket_deadline_remaining (&socket_send_stop_deadline);
+
+}
+
+// the milliseconds of the next poll () of a send: a piece of what is left when a stop can end it
+static int socket_wait_milliseconds (const int remaining) {
+
+	return (socket_send_stop && (remaining > SOCKET_STOP_MILLISECONDS)) ? SOCKET_STOP_MILLISECONDS : remaining;
+
+}
+
 // the milliseconds of a wait that can be cancelled before its flag is read again
 #define SOCKET_WAIT_CANCEL_INTERVAL				250
 
@@ -411,12 +445,13 @@ bool socket_wait_writable_or_cancelled (
 
 	bool is_cancelled = false;
 	int remaining = socket_deadline_remaining (deadline);
-	while ((remaining > 0) && !is_cancelled) {
+	while ((remaining > 0) && !is_cancelled && !socket_send_stop_expired ()) {
 		is_cancelled = socket_wait_is_cancelled (cancelled);
 
 		struct pollfd poll_fd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };
 
-		const int ready = poll (&poll_fd, 1, is_cancelled ? 0 : socket_wait_part (remaining, cancelled));
+		const int part = socket_wait_part (socket_wait_milliseconds (remaining), cancelled);
+		const int ready = poll (&poll_fd, 1, is_cancelled ? 0 : part);
 		if (ready > 0) {
 			writable = true;
 			break;
@@ -494,7 +529,8 @@ bool socket_wait_writable_idle (
 
 		writable = socket_wait_writable_or_cancelled (sock_fd, &piece, cancelled);
 		waiting = !writable && !socket_wait_is_cancelled (cancelled)
-			&& (socket_deadline_remaining (deadline) > 0) && (socket_get_queued (sock_fd) < before);
+			&& (socket_deadline_remaining (deadline) > 0) && !socket_send_stop_expired ()
+			&& (socket_get_queued (sock_fd) < before);
 	}
 
 	return writable;
@@ -546,6 +582,23 @@ static bool socket_send_lock_until (pthread_mutex_t *mutex, const struct timespe
 
 }
 
+// waits for the mutex until the deadline (NULL for none), or until the stop of the cerver ends the send
+static bool socket_send_lock_wait (pthread_mutex_t *mutex, const struct timespec *deadline) {
+
+	bool locked = false;
+
+	while (!locked && (!deadline || (socket_deadline_remaining (deadline) > 0)) && !socket_send_stop_expired ()) {
+		struct timespec piece = { 0, 0 };
+		if (deadline) socket_deadline_piece (&piece, SOCKET_STOP_MILLISECONDS, deadline);
+		else socket_deadline_create_milliseconds (&piece, SOCKET_STOP_MILLISECONDS);
+
+		locked = socket_send_lock_until (mutex, &piece);
+	}
+
+	return locked;
+
+}
+
 // a thread that sends to the client can have the mutex for as long as the send timeout
 static bool socket_send_lock_limited (Socket *socket, const time_t timeout) {
 
@@ -556,7 +609,7 @@ static bool socket_send_lock_limited (Socket *socket, const time_t timeout) {
 		socket_send_deadline (socket, &deadline, timeout);
 
 		(void) __atomic_add_fetch (&socket->send_waiting, 1, __ATOMIC_SEQ_CST);
-		locked = socket_send_lock_until (socket->write_mutex, &deadline);
+		locked = socket_send_lock_wait (socket->write_mutex, &deadline);
 		(void) __atomic_sub_fetch (&socket->send_waiting, 1, __ATOMIC_SEQ_CST);
 	}
 
@@ -572,7 +625,10 @@ static void socket_send_wait_turn (const Socket *socket) {
 	socket_deadline_create_milliseconds (&deadline, SOCKET_SEND_TURN_MILLISECONDS);
 
 	struct timespec interval = { 0, SOCKET_SEND_LOCK_NANOSECONDS };
-	while (__atomic_load_n (&socket->send_waiting, __ATOMIC_ACQUIRE) && (socket_deadline_remaining (&deadline) > 0)) {
+	while (
+		__atomic_load_n (&socket->send_waiting, __ATOMIC_ACQUIRE)
+		&& (socket_deadline_remaining (&deadline) > 0) && !socket_send_stop_expired ()
+	) {
 		(void) nanosleep (&interval, NULL);
 
 		if (interval.tv_nsec < SOCKET_SEND_LOCK_MAX_NANOSECONDS) interval.tv_nsec *= 2;
@@ -591,6 +647,11 @@ bool socket_send_lock (Socket *socket, const time_t timeout) {
 	if (socket_send_get_limit (socket)) return socket_send_lock_limited (socket, timeout);
 
 	socket_send_give_turn (socket);
+
+	// only a stop ends the wait
+	if (socket->accepted && socket_send_stop) {
+		return !pthread_mutex_trylock (socket->write_mutex) || socket_send_lock_wait (socket->write_mutex, NULL);
+	}
 
 	(void) pthread_mutex_lock (socket->write_mutex);
 
