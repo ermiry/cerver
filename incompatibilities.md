@@ -3,6 +3,31 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2b-2 (from 2.2b-1)
+
+An application does not need to be built again: the API only has two new functions.
+
+- **A request with more than 4096 pairs in its query, or in its form (a body with the type
+  `application/x-www-form-urlencoded`), is answered with 400 and its handler does not run.** Its connection is closed
+  after the response; in HTTP/2 only its stream ends. `http_pairs_set_max ()` sets another number for the whole
+  process, and with 0 there is no limit, like before.
+- **`http_parse_query_into_pairs ()` returns NULL for a query with more pairs than that limit.** A query without pairs
+  still gets an empty list.
+- **`arena_reset ()` keeps up to a mebibyte of the chunks of an arena,** and releases the rest; it kept all of them.
+- **The response that the `on_response ()` of `http_auth_request ()` sends also ends its connection of HTTP/1.1,**
+  like the one of an authentication handler, and it says it with `Connection: close`. With event loops it was closed
+  without saying it.
+- **A connection whose authentication answered and accepted a request with a body is closed after that body.** The
+  response already said `Connection: close`, but the connection was kept and the request behind it was handled.
+- **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,**
+  instead of 128 milliseconds: up to the send timeout with threads, and up to 256 seconds with
+  `CERVER_HANDLER_TYPE_EVENTS`. It does not wait for a client that has not sent anything for 4 seconds and whose
+  system already received almost everything.
+- **At the limit of connections, with `CERVER_HANDLER_TYPE_EVENTS`, an idle connection of HTTP/2 whose client received
+  everything gives its place first.**
+- **An idle connection of HTTP/2 is kept for another idle timeout while its client still receives its last
+  responses.**
+
 ## 2.2b-1 (from 2.1)
 
 An application does not need to be built again: no function of the API changes, and no struct changes its size.

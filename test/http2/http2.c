@@ -41,6 +41,8 @@ int main (int argc, char **argv) {
 
 	http2_tests_auth ();
 
+	http2_tests_values ();
+
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 
 	return 0;

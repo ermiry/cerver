@@ -260,11 +260,14 @@ struct KeyValuePair;
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
  * @param[out] n_pairs the pairs
- * @return the pairs, also when there are none; NULL when one of them could not be allocated
+ * @param[out] refused the query has more pairs than http_pairs_get_max (): nothing was reserved for them; it can be
+ * NULL
+ * @return the pairs, also when there are none; NULL when one of them could not be allocated, and for a query that
+ * was refused
  * @since 2.1b-19
  */
 CERVER_HIDDEN struct KeyValuePair *http_query_pairs_arena (
-	struct Arena *arena, const char *first, const char *last, size_t *n_pairs
+	struct Arena *arena, const char *first, const char *last, size_t *n_pairs, bool *refused
 );
 
 /**

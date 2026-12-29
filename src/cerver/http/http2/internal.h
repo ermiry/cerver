@@ -64,6 +64,12 @@ typedef struct Http2Server {
 	 */
 	bool rejecting;
 
+	/**
+	 * @internal @brief The milliseconds that a connection of an event loop waits at most for a client that still
+	 * receives the end of its last response.
+	 */
+	u32 tail_limit;
+
 } Http2Server;
 
 /**

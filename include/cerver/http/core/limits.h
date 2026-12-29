@@ -182,6 +182,14 @@ CERVER_EXPORT void http_cerver_set_request_timeout_milliseconds (
  * A wait that started before the stop of the cerver is not cut by it: with a timeout longer than the drain timeout and
  * its grace (#CERVER_DRAIN_GRACE_TIMEOUT), a client that sends nothing can keep the cerver from being drained.
  *
+ * An idle connection of HTTP/2 is kept for another timeout while its client still receives the end of its last
+ * responses: something of them is pending when the first timeout ends, and at least 16 KB of it are acknowledged in
+ * each one after that. A shorter timeout asks for a faster client, about 3 KB/s with 5 seconds. A client that is
+ * slower, or that stops reading for a complete timeout, like a player that is paused, can still lose the end of a
+ * response.
+ * The stop of the cerver does not wait for this timeout, only for the one of a connection that ends, as
+ * http_cerver_set_send_timeout_milliseconds () tells.
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] idle_timeout the milliseconds, 0 sets the default, #HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS
  */
@@ -195,6 +203,12 @@ CERVER_EXPORT void http_cerver_set_idle_timeout_milliseconds (
  *
  * It applies also in a blocking socket with a longer SO_SNDTIMEO, so a client that stops reading costs that time in
  * total and not in each send; each piece of a stream has its own deadline.
+ *
+ * A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read, also after
+ * its GOAWAY and in the stop of the cerver: while the client acknowledges at least 16 KB in each 4 seconds, and then up
+ * to 4 seconds more for the end of its side. With a thread for each connection all of it takes this timeout at most, so
+ * a client that is slower can still lose the end of a response; #CERVER_HANDLER_TYPE_EVENTS waits up to 256 seconds.
+ * In the stop it is also as long as the drain (cerver_set_drain_timeout ()), or as this timeout when it has none.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] send_timeout the milliseconds; the default is 0, that uses the send timeout of the cerver
@@ -229,6 +243,9 @@ CERVER_EXPORT void http_cerver_set_keep_alive (
  * Behind a proxy that keeps its connections it has to be more than the time that the proxy keeps an idle one,
  * so the proxy is the one that closes them: a proxy that sends a request through a connection that the cerver
  * is closing answers 502.
+ *
+ * With CERVER_HANDLER_TYPE_EVENTS it is also the timeout of an idle connection of HTTP/2, that is kept for another one
+ * while its client still receives the end of its last responses, as http_cerver_set_idle_timeout_milliseconds () tells.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] keep_alive_timeout the seconds, 0 sets the default, #HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT

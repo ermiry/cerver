@@ -1291,7 +1291,7 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 // of the loop that waits idle for its next request: the idle ones never keep new clients out
 static bool event_loop_accept_has_place (const EventLoop *loop, const bool at_limit) {
 
-	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first;
+	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first || loop->http2_linger_first;
 
 }
 
