@@ -141,6 +141,7 @@ static const size_t disconnect_n_response_cuts = sizeof (disconnect_response_cut
 #define DISCONNECT_ENTRY_PATH_SIZE			1024
 
 #define DISCONNECT_FD_DIRECTORY				"/proc/self/fd"
+#define DISCONNECT_SOCKET_LINK				"socket:"
 
 #define DISCONNECT_BOUNDARY					"disconnectboundary"
 #define DISCONNECT_DELIMITER				"\r\n--" DISCONNECT_BOUNDARY
@@ -1170,6 +1171,27 @@ static size_t disconnect_open_fds (void) {
 
 }
 
+// the fds that are sockets, without the ones that a thread of the cerver keeps for itself (a pipe)
+static size_t disconnect_open_sockets (void) {
+
+	size_t count = 0;
+
+	DIR *directory = opendir (DISCONNECT_FD_DIRECTORY);
+	test_check_ptr (directory);
+
+	struct dirent *entry = NULL;
+	while ((entry = readdir (directory)) != NULL) {
+		char target[DISCONNECT_ENTRY_PATH_SIZE] = { 0 };
+		const ssize_t length = readlinkat (dirfd (directory), entry->d_name, target, DISCONNECT_ENTRY_PATH_SIZE - 1);
+		if ((length > 0) && !strncmp (target, DISCONNECT_SOCKET_LINK, strlen (DISCONNECT_SOCKET_LINK))) count += 1;
+	}
+
+	(void) closedir (directory);
+
+	return count;
+
+}
+
 #pragma endregion
 
 #pragma region server
@@ -1469,8 +1491,11 @@ static void disconnect_server_ready (DisconnectServer *server) {
 // the tests run with a thread for each connection and with event loops
 static CerverHandlerType disconnect_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
-// the thread that waits for the clients of rejected requests starts with the first one, and its cerver keeps its fds
+// the thread that waits for the clients of rejected requests starts with the first one, and its cerver keeps its fds,
+// but it can close the connection after its job: the next case counts the fds without it
 static void disconnect_server_reject (const DisconnectServer *server) {
+
+	const size_t sockets = disconnect_open_sockets ();
 
 	const int fd = disconnect_connect (server->port, false);
 	disconnect_send (fd, rejected_request, strlen (rejected_request));
@@ -1480,6 +1505,11 @@ static void disconnect_server_reject (const DisconnectServer *server) {
 	(void) close (fd);
 
 	disconnect_wait_idle (server);
+
+	const double deadline = test_wait_now () + (double) disconnect_wait_seconds ();
+	while ((disconnect_open_sockets () > sockets) && (test_wait_now () < deadline)) disconnect_sleep ();
+
+	test_check (disconnect_open_sockets () <= sockets, "the cerver did not close the connection of a rejected request");
 
 }
 
