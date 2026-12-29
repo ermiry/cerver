@@ -693,6 +693,69 @@ CERVER_HIDDEN u8 http_cerver_limiters_init (HttpCerver *http_cerver);
 
 /**
  * @internal
+ * @brief The most connections of rejected requests that wait for their clients at once. The cerver does not count them
+ * with the ones that it handles, so they take up to HTTP_REJECTED_CONNECTIONS + HTTP_REJECTED_ADDED fds more. The oldest
+ * one is closed when there is no place for a new one.
+ */
+#define HTTP_REJECTED_CONNECTIONS				256
+
+/**
+ * @internal
+ * @brief The most connections that wait for the thread to take them. The thread that handled the request waits for its
+ * client by itself when there is no place.
+ */
+#define HTTP_REJECTED_ADDED						32
+
+struct _Socket;
+
+/**
+ * @internal
+ * @brief The thread that waits for the clients whose requests were rejected before they were sent: it reads what they
+ * still send and throws it away, because a close with data that was not read can destroy their response. The threads
+ * that handle the requests never wait for them. It starts with the first one.
+ */
+typedef struct _HttpRejected HttpRejected;
+
+/**
+ * @internal
+ * @brief Creates what the rejected connections of an HttpCerver need, without its thread.
+ *
+ * @return the new HttpRejected, NULL on error
+ */
+CERVER_HIDDEN HttpRejected *http_rejected_create (void);
+
+/**
+ * @internal
+ * @brief Gives the fd of a connection, whose writes were already shut down, to the thread of the rejected ones.
+ *
+ * @param[in,out] rejected the rejected connections, it can be NULL
+ * @param[in,out] socket the socket of the connection, it has no fd after a success
+ * @retval 0 the thread closes it
+ * @retval 1 the thread could not start or has no place, or the cerver ends: the socket did not change
+ */
+CERVER_HIDDEN u8 http_rejected_add (HttpRejected *rejected, struct _Socket *socket);
+
+/**
+ * @internal
+ * @brief Ends the thread, after waiting for its clients at most HTTP_RECEIVE_DRAIN_TIMEOUT, or
+ * HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS when the drain of the cerver already took more than its timeout. A drain that
+ * ended just before its timeout can still be followed by the whole wait.
+ *
+ * @param[in,out] rejected the rejected connections, it can be NULL
+ * @param[in] late if the drain of the cerver took more than its timeout
+ */
+CERVER_HIDDEN void http_rejected_stop (HttpRejected *rejected, const bool late);
+
+/**
+ * @internal
+ * @brief Stops the thread and releases the rejected connections.
+ *
+ * @param[in] rejected_ptr the rejected connections, it can be NULL
+ */
+CERVER_HIDDEN void http_rejected_delete (void *rejected_ptr);
+
+/**
+ * @internal
  * @brief Stops the health listener of an HttpCerver, if it is running, and joins its thread.
  *
  * @param[in,out] http_cerver the HttpCerver, it can be NULL
@@ -1614,6 +1677,17 @@ CERVER_HIDDEN void http_receive_request_arrived (HttpReceive *http_receive);
  * @return true for a connection that was kept and waits for its next request
  */
 CERVER_HIDDEN bool http_receive_is_between_requests (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The most milliseconds, in total, that an event loop, or the thread of the rejected connections, reads what the
+ * client of a rejected request still sends: no thread that handles requests waits for it, so it can be longer than
+ * HTTP_RECEIVE_DRAIN_TIMEOUT.
+ */
+#define HTTP_CONNECTION_DRAIN_TIMEOUT				30000
+
+/** @internal @brief The most milliseconds that they wait for more data of the client of a rejected request. */
+#define HTTP_CONNECTION_DRAIN_IDLE_TIMEOUT			5000
 
 /**
  * @internal

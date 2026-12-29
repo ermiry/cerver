@@ -3214,7 +3214,8 @@ u32 http_receive_drain_timeout (const Cerver *cerver) {
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
-// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
+// the rest of the body of a rejected request is read by another thread (HttpRejected), this one only waits for it when
+// that thread can not take the connection: up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
 void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
@@ -3235,12 +3236,13 @@ void http_receive_close (
 	else if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
 		socket_end_writes (connection->socket);
 
-		struct timespec deadline;
-		socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
+		const bool waits = rejected && !http_receive->close_without_wait;
+		if (!waits || http_rejected_add (http_receive->http_cerver->rejected, connection->socket)) {
+			struct timespec deadline;
+			socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
 
-		http_receive_drain (
-			http_receive->cr->cerver, sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL
-		);
+			http_receive_drain (http_receive->cr->cerver, sock_fd, waits ? &deadline : NULL);
+		}
 
 		connection_close (connection);
 	}

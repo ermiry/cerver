@@ -871,6 +871,13 @@ struct _HttpCerver {
 	 */
 	DoubleList *metrics;
 
+	/**
+	 * @brief The connections whose requests were rejected and that wait for their clients.
+	 *
+	 * @since 2.1.2
+	 */
+	struct _HttpRejected *rejected;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

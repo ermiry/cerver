@@ -527,7 +527,10 @@ static inline bool cerver_drain_needed (const Cerver *cerver, const bool connect
 
 }
 
-static void cerver_drain (Cerver *cerver) {
+// returns false when the cerver took more than its drain timeout
+static bool cerver_drain (Cerver *cerver) {
+
+	bool in_time = true;
 
 	cerver->drained = true;
 
@@ -554,6 +557,7 @@ static void cerver_drain (Cerver *cerver) {
 		}
 
 		cerver->drained = cerver_drain_wait (cerver, (time_t) cerver->drain_timeout);
+		in_time = cerver->drained;
 
 		if (!cerver->drained) {
 			cerver_log_warning (
@@ -582,6 +586,8 @@ static void cerver_drain (Cerver *cerver) {
 			cerver_drain_report (cerver);
 		}
 	}
+
+	return in_time;
 
 }
 
@@ -694,10 +700,16 @@ static bool cerver_clean (Cerver *cerver) {
 		// the handshakes end before the drain: a connection that waited for its own drops itself
 		cerver_tls_end (cerver);
 
-		cerver_drain (cerver);
+		const bool in_time = cerver_drain (cerver);
 
-		// it reads the thpool, and its port is also closed when the cerver was not drained
-		if (cerver->type == CERVER_TYPE_WEB) http_cerver_health_stop ((HttpCerver *) cerver->cerver_data);
+		if (cerver->type == CERVER_TYPE_WEB) {
+			HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+			// it reads the thpool, and its port is also closed when the cerver was not drained
+			http_cerver_health_stop (http_cerver);
+
+			http_rejected_stop (http_cerver->rejected, !in_time);
+		}
 
 		// the handlers of the admins use the clients, the lobbies and the data of the cerver
 		admins_ended = admin_cerver_threads_wait (cerver->admin);
