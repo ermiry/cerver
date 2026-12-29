@@ -518,6 +518,9 @@ struct Http2Connection {
 	double output_deadline;
 	double linger_deadline;
 
+	// it is in the list of its loop of the ones that wait for their client to receive the end, with the links of idle
+	bool lingers;
+
 	bool writes_ended;
 	bool writes_more;
 
