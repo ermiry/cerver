@@ -102,4 +102,6 @@ extern void http_tests_client_multiplex (void);
 
 extern void http_tests_client_secure (void);
 
+extern void http_tests_client_parts (void);
+
 #endif
