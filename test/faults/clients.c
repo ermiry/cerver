@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,10 @@ static const char faults_clients_long_character = 'v';
 #define FAULTS_CLIENTS_BODY					"hello"
 #define FAULTS_CLIENTS_NEW_TYPE				"application/json"
 #define FAULTS_CLIENTS_NEW_BODY				"{\"value\": 7}"
+
+// a body in pieces: its first buffer, and the one that a piece over it makes it grow to
+#define FAULTS_CLIENTS_PIECE				"piece"
+#define FAULTS_CLIENTS_LONG_PIECE_SIZE		HTTP_CLIENT_BUFFER_SIZE
 
 // a response whose head and body arrive apart: the buffers of both take HTTP_CLIENT_BUFFER_SIZE first
 #define FAULTS_CLIENTS_RESPONSE_HEAD		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
@@ -267,6 +272,66 @@ static void faults_clients_set_body (CerverHttpClient *client) {
 		0, NULL
 	);
 	test_check_str_eq (request->content_type, FAULTS_CLIENTS_NEW_TYPE, NULL);
+
+	cerver_http_client_request_delete (request);
+
+}
+
+// writes a piece with its buffer armed to fail: nothing of it was taken, and the request takes the next one
+static void faults_clients_write_failed (
+	CerverHttpClientRequest *request, const char *piece, const size_t length, const size_t size
+) {
+
+	const HttpClientParts parts = request->parts;
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, size);
+	const CerverHttpClientWrite result = cerver_http_client_request_write (request, piece, length);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, "the piece took no memory");
+	test_check_unsigned_eq (result, CERVER_HTTP_CLIENT_WRITE_FAILED, "a piece without memory was taken");
+	test_check (!memcmp (&parts, &request->parts, sizeof (HttpClientParts)), "the parts changed without memory");
+
+}
+
+// the content type of a body in pieces, its first buffer and the one that it grows to
+static void faults_clients_body_stream (CerverHttpClient *client) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_POST, FAULTS_CLIENTS_URL
+	);
+	test_check_ptr (request);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (FAULTS_CLIENTS_NEW_TYPE));
+	const u8 result = cerver_http_client_request_set_body_stream (request, FAULTS_CLIENTS_NEW_TYPE, SIZE_MAX, NULL);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the type was not copied");
+	test_check_unsigned_eq (result, 1, "a body without memory was set");
+	test_check_false (request->parts.used);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_set_body_stream (request, FAULTS_CLIENTS_NEW_TYPE, SIZE_MAX, NULL), 0, NULL
+	);
+
+	faults_clients_write_failed (request, FAULTS_CLIENTS_PIECE, strlen (FAULTS_CLIENTS_PIECE), HTTP_CLIENT_BUFFER_SIZE);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, FAULTS_CLIENTS_PIECE, strlen (FAULTS_CLIENTS_PIECE)),
+		CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
+
+	char piece[FAULTS_CLIENTS_LONG_PIECE_SIZE] = { 0 };
+	faults_clients_write_failed (request, piece, FAULTS_CLIENTS_LONG_PIECE_SIZE, FAULTS_CLIENTS_GROWN_SIZE);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, piece, FAULTS_CLIENTS_LONG_PIECE_SIZE),
+		CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
 
 	cerver_http_client_request_delete (request);
 
@@ -608,6 +673,7 @@ void faults_tests_clients (void) {
 	faults_clients_request_create (client);
 	faults_clients_add_header (client);
 	faults_clients_set_body (client);
+	faults_clients_body_stream (client);
 
 	faults_clients_response_head (client);
 	faults_clients_response_body (client);
