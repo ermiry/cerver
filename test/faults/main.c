@@ -8,6 +8,7 @@
 #include "core.h"
 #include "http.h"
 #include "requests.h"
+#include "stop.h"
 #include "sweep.h"
 
 int main (void) {
@@ -30,6 +31,8 @@ int main (void) {
 	faults_tests_http ();
 
 	faults_tests_requests ();
+
+	faults_tests_stop ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
 

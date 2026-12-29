@@ -134,6 +134,9 @@ bool is_multipart (const char *content) {
 
 }
 
+// the params that the header of a part, or the content type of its request, can have
+#define HTTP_MULTI_PART_PARAMS_MAX				(1 << 4)
+
 // a pair that is not complete, or that the list does not take, is deleted
 // returns 0 on success, 1 if the attribute could not be allocated
 static u8 http_mpart_attribute_add (DoubleList *attributes, const char *name, const char *value) {
@@ -186,14 +189,21 @@ static char *http_mpart_attribute_token (char *start, char **value) {
 }
 
 // parses the param that starts at the cursor
-// returns where the next one starts, NULL if the param could not be allocated
-static char *http_mpart_attribute_parse (DoubleList *attributes, char *cursor) {
+// returns where the next one starts, NULL if the param could not be allocated or the header has too many of them
+static char *http_mpart_attribute_parse (DoubleList *attributes, char *cursor, bool *refused) {
 
 	char *name = cursor;
 	cursor += strcspn (cursor, "=;");
 
 	// an attribute without a value ("form-data; name") is ignored
 	if (*cursor != '=') return (*cursor == ';') ? (cursor + 1) : cursor;
+
+	// nothing is created for the param that the header can not have
+	if (dlist_size (attributes) >= HTTP_MULTI_PART_PARAMS_MAX) {
+		*refused = true;
+
+		return NULL;
+	}
 
 	*cursor = '\0';
 	cursor += 1;
@@ -209,13 +219,13 @@ static char *http_mpart_attribute_parse (DoubleList *attributes, char *cursor) {
 }
 
 // the attributes of a copy of the header, that is changed
-// returns 0 on success, 1 if one of the attributes could not be allocated
-static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
+// returns 0 on success, 1 if one of the attributes could not be allocated or they are too many
+static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str, bool *refused) {
 
 	char *cursor = header_str + strspn (header_str, " \t;");
 
 	while (*cursor) {
-		cursor = http_mpart_attribute_parse (attributes, cursor);
+		cursor = http_mpart_attribute_parse (attributes, cursor, refused);
 		if (!cursor) return 1;
 
 		cursor += strspn (cursor, " \t;");
@@ -225,13 +235,16 @@ static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header
 
 }
 
-// returns all the attributes, NULL if one of them could not be allocated
-static DoubleList *http_mpart_attributes_parse (const char *str) {
+// returns all the attributes, NULL if one of them could not be allocated, and when the header has more than
+// HTTP_MULTI_PART_PARAMS_MAX of them, that refused says
+static DoubleList *http_mpart_attributes_parse (const char *str, bool *refused) {
+
+	*refused = false;
 
 	DoubleList *attributes = dlist_init (key_value_pair_delete, NULL);
 
 	char *header_str = strdup (str);
-	if (!attributes || !header_str || http_mpart_attributes_parse_copy (attributes, header_str)) {
+	if (!attributes || !header_str || http_mpart_attributes_parse_copy (attributes, header_str, refused)) {
 		dlist_delete (attributes);
 		attributes = NULL;
 	}
@@ -252,7 +265,8 @@ unsigned int http_mpart_get_boundary (
 	// the params start after the first separator
 	const size_t type_len = strcspn (content_type, ";");
 	if (content_type_len > type_len) {
-		DoubleList *attributes = http_mpart_attributes_parse (content_type + type_len);
+		bool refused = false;
+		DoubleList *attributes = http_mpart_attributes_parse (content_type + type_len, &refused);
 		if (attributes) {
 			// key_value_pairs_print (attributes);
 
@@ -770,8 +784,14 @@ int http_receive_handle_mpart_headers_completed (multipart_parser *parser) {
 
 			// the part already has an empty list from http_multi_part_new ()
 			dlist_delete (multi_part->params);
-			multi_part->params = http_mpart_attributes_parse (end);
-			if (!multi_part->params) return http_receive_mpart_text_failed (http_receive);
+			bool refused = false;
+			multi_part->params = http_mpart_attributes_parse (end, &refused);
+			if (!multi_part->params) {
+				// a header with more params than one can have is of a bad request
+				return refused ?
+					http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_REJECTED) :
+					http_receive_mpart_text_failed (http_receive);
+			}
 
 			multi_part->name = key_value_pairs_get_value (multi_part->params, "name");
 			const String *original_filename = key_value_pairs_get_value (

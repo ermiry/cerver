@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include "faults.h"
 
@@ -366,6 +367,50 @@ FAULTS_LINKAGE int pthread_create (
 void faults_shift_realtime (const time_t seconds) {
 
 	__atomic_store_n (&faults_realtime_shift, seconds, __ATOMIC_RELEASE);
+
+}
+
+typedef int (*FaultsShutdown) (int fd, int how);
+
+// what shutdown () returns when it fails
+#define FAULTS_SHUTDOWN_FAILED			(-1)
+
+static __thread void (*faults_shutdown_work) (void *) = NULL;
+static __thread void *faults_shutdown_arguments = NULL;
+
+void faults_set_shutdown_done (void (*work) (void *), void *arguments) {
+
+	faults_shutdown_work = work;
+	faults_shutdown_arguments = arguments;
+
+}
+
+// the shutdown () of the system, the one after this program
+static FaultsShutdown faults_shutdown_next (void) {
+
+	static FaultsShutdown next = NULL;
+
+	FaultsShutdown found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "shutdown");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsShutdown));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int shutdown (int fd, int how) FAULTS_NO_THROW {
+
+	FaultsShutdown next = faults_shutdown_next ();
+
+	const int result = next ? next (fd, how) : FAULTS_SHUTDOWN_FAILED;
+
+	if (faults_shutdown_work) faults_shutdown_work (faults_shutdown_arguments);
+
+	return result;
 
 }
 
