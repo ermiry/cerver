@@ -17,6 +17,18 @@ last one.
   leave room for them in the limit of open files (`RLIMIT_NOFILE`). When 256 wait, the oldest one is closed for a new one,
   also for an idle one, and the client of a rejected request can lose its response.
 - **`cerver_teardown ()` can take one second more than the drain timeout,** that it gives to the clients that still wait.
+- **The pongs take a place in the queue of a WebSocket,** like the messages: when the queue has no place for one, only the
+  pong of the last ping is sent, once there is a place.
+- **Every request that has a byte of the early data of its connection (TLS 1.3, 0-RTT) is one of it.** Each one that is
+  not an idempotent request without a body is answered with 425.
+- **A request that asks for another protocol in the early data is answered with 425:** an Upgrade in HTTP/1.1, the
+  extended CONNECT in HTTP/2. After the handshake it is handled like before.
+- **In HTTP/2 only the streams of the early data are of it.** A stream that its client opens after the handshake is
+  handled like in a connection without early data; all the streams of such a connection were taken as early data. One
+  that arrives together with the end of a frame that started in the early data can still be answered with 425, and its
+  client can send it again.
+- **`TlsStats::early_data_accepted` counts every request that was answered from the early data,** as its text says: more
+  than one for a connection whose client sent several.
 
 ## 2.1.1 (from 2.1)
 
