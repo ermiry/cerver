@@ -3,6 +3,32 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-41 (from 3.0b-40)
+
+The HTTP client speaks TLS, and its bodies go in pieces in both ways. A request to `http://` that uses none of it works
+as before. No public structure changes.
+
+- **The urls of `https://` are taken.** Before, `cerver_http_client_request_create ()` returned NULL for them. The
+  certificate of the server is always verified, and nothing turns that off.
+- **The default of `cerver_http_client_set_http2 ()` is `CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE`,** a new value: the server
+  chooses in `https://`, and `http://` still goes with HTTP/1.1.
+- **`CerverHttpClientError` has `TLS` (12), `CERTIFICATE` (13) and `CANCELLED` (14)** at the end of its table:
+  `CERVER_HTTP_CLIENT_ERROR_MAX` is 15.
+- **The timeout of a request with a body in pieces is a time without activity:** it starts again with each piece, and
+  stops while the request is paused. The one of any other request still counts until its response is complete.
+- **The maximum size of a response does not apply to one that is given in pieces,** that is never kept in memory.
+- **The address of a host is looked for once in each event loop:** the requests that ask for it in the meantime wait,
+  each one within its own time. When it is not found, all the ones that waited fail with
+  `CERVER_HTTP_CLIENT_ERROR_RESOLVE`.
+- **A url whose host in brackets has a `/`, or whose host is followed by a `#`, is refused.**
+- **New:** `cerver_http_client_set_tls ()`, `cerver_http_client_set_unclean_close ()`,
+  `cerver_http_client_request_set_head_handler ()`, `cerver_http_client_request_set_body_handler ()`,
+  `cerver_http_client_request_set_body_stream ()`, `cerver_http_client_request_write ()`,
+  `cerver_http_client_request_write_end ()`, `cerver_http_client_request_pause ()`,
+  `cerver_http_client_request_resume ()`, `cerver_http_client_request_cancel ()`,
+  `cerver_http_client_request_reference ()`, `cerver_http_client_request_release ()`, `CerverHttpClientWrite` and
+  `cerver_http_client_write_to_string ()`.
+
 ## 3.0b-40 (from 3.0b-39)
 
 What a files cerver does behind a load balancer. No function of the API changes.

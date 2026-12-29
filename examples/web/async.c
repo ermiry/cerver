@@ -1,4 +1,6 @@
 #include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include <cerver/tls/tls.h>
+
 #include <cerver/utils/log.h>
 #include <cerver/utils/utils.h>
 
@@ -42,6 +46,12 @@
 
 #define ASYNC_STATUS_OK					200
 
+// the service that has the data: this same cerver, or the url of ASYNC_DATA_URL, that can be one of https. The
+// certificate of an https service is always verified: with the authorities of the system, or with the ones of the
+// file of ASYNC_CA_FILE for a service with an authority of its own
+#define ASYNC_DATA_URL_VARIABLE			"ASYNC_DATA_URL"
+#define ASYNC_CA_FILE_VARIABLE			"ASYNC_CA_FILE"
+
 static const char *async_data_url = { "http://127.0.0.1:8080/async/data" };
 static const char *async_check_url = { "http://127.0.0.1:8080/async/check" };
 
@@ -55,6 +65,31 @@ Cerver *web_cerver = NULL;
 
 // the HTTP client of the cerver: its requests are sent by the event loops, nobody waits for them
 static CerverHttpClient *async_client = NULL;
+
+#pragma region tls
+
+// the client trusts the authorities of the system by itself: its TLS is only set for the authority of a service
+// that has its own. The settings are copied by the client, and nothing turns off the verification of a certificate
+static bool async_client_set_tls (void) {
+
+	bool retval = true;
+
+	const char *ca_file = getenv (ASYNC_CA_FILE_VARIABLE);
+	if (ca_file) {
+		TlsSettings *settings = tls_settings_create ();
+
+		retval = settings
+			&& !tls_settings_set_ca (settings, ca_file, NULL)
+			&& !cerver_http_client_set_tls (async_client, settings);
+
+		tls_settings_delete (settings);
+	}
+
+	return retval;
+
+}
+
+#pragma endregion
 
 #pragma region end
 
@@ -174,6 +209,202 @@ void async_proxy_handler (CerverHttpContext *context) {
 		cerver_http_client_request_delete (request);
 
 		(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_SERVER_ERROR);
+	}
+
+}
+
+#pragma endregion
+
+#pragma region download
+
+// a response of any size that goes to the client of this cerver as it arrives: the event loop takes its pieces, and
+// a thread writes them, that waits when its client is slow. The other service waits too: its request is paused
+// while the thread has bytes to write, so they never fill the memory
+typedef struct AsyncDownload {
+
+	CerverHttpClientRequest *request;
+
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+
+	char *bytes;
+	size_t length;
+
+	bool ended;
+	CerverHttpClientError error;
+
+} AsyncDownload;
+
+static AsyncDownload *async_download_create (void) {
+
+	AsyncDownload *download = (AsyncDownload *) calloc (1, sizeof (AsyncDownload));
+	if (download) {
+		(void) pthread_mutex_init (&download->mutex, NULL);
+		(void) pthread_cond_init (&download->cond, NULL);
+
+		CerverHttpClientRequest *request = cerver_http_client_request_create (
+			async_client, REQUEST_METHOD_GET, async_data_url
+		);
+
+		// the reference keeps the request after its end: the thread can resume it or cancel it at any time
+		download->request = cerver_http_client_request_reference (request);
+	}
+
+	return download;
+
+}
+
+static void async_download_delete (AsyncDownload *download) {
+
+	cerver_http_client_request_release (download->request);
+
+	(void) pthread_cond_destroy (&download->cond);
+	(void) pthread_mutex_destroy (&download->mutex);
+
+	free (download->bytes);
+	free (download);
+
+}
+
+// only a 200 is passed on: any other response is cancelled before its body
+static bool async_download_head (const CerverHttpClientResponse *response, void *download_ptr) {
+
+	(void) download_ptr;
+
+	return cerver_http_client_response_status (response) == ASYNC_STATUS_OK;
+
+}
+
+// a piece arrived: it is kept for the thread, and no more are read until it was written. The ones that were already
+// on their way still arrive in the pause
+static bool async_download_piece (
+	const CerverHttpClientResponse *response, const void *piece, const size_t length, void *download_ptr
+) {
+
+	AsyncDownload *download = (AsyncDownload *) download_ptr;
+
+	(void) response;
+
+	(void) pthread_mutex_lock (&download->mutex);
+
+	char *bytes = (char *) realloc (download->bytes, download->length + length);
+	if (bytes) {
+		(void) memcpy (bytes + download->length, piece, length);
+
+		download->bytes = bytes;
+		download->length += length;
+
+		cerver_http_client_request_pause (download->request);
+
+		(void) pthread_cond_signal (&download->cond);
+	}
+
+	(void) pthread_mutex_unlock (&download->mutex);
+
+	// without memory the request is cancelled
+	return bytes != NULL;
+
+}
+
+static void async_download_done (const CerverHttpClientResponse *response, void *download_ptr) {
+
+	AsyncDownload *download = (AsyncDownload *) download_ptr;
+
+	(void) pthread_mutex_lock (&download->mutex);
+
+	download->error = cerver_http_client_response_error (response);
+	download->ended = true;
+
+	(void) pthread_cond_signal (&download->cond);
+
+	(void) pthread_mutex_unlock (&download->mutex);
+
+}
+
+// takes the bytes that arrived, NULL when there are no more
+static char *async_download_take (AsyncDownload *download, size_t *length) {
+
+	(void) pthread_mutex_lock (&download->mutex);
+
+	while (!download->length && !download->ended) (void) pthread_cond_wait (&download->cond, &download->mutex);
+
+	char *bytes = download->length ? download->bytes : NULL;
+	*length = download->length;
+
+	if (bytes) {
+		download->bytes = NULL;
+		download->length = 0;
+	}
+
+	(void) pthread_mutex_unlock (&download->mutex);
+
+	return bytes;
+
+}
+
+// writes each piece and goes on with the request; a client that left cancels it
+static void async_download_write (CerverHttpContext *context, AsyncDownload *download) {
+
+	size_t length = 0;
+
+	char *bytes = async_download_take (download, &length);
+
+	bool writes = bytes && !cerver_http_response_stream_begin (context);
+
+	while (bytes) {
+		if (writes) writes = !cerver_http_response_stream_write (context, bytes, length);
+
+		free (bytes);
+
+		if (writes) cerver_http_client_request_resume (download->request);
+		else cerver_http_client_request_cancel (download->request);
+
+		bytes = async_download_take (download, &length);
+	}
+
+}
+
+static void *async_download_worker (void *context_ptr) {
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	AsyncDownload *download = async_download_create ();
+
+	if (download && download->request) {
+		cerver_http_client_request_set_head_handler (download->request, async_download_head);
+		cerver_http_client_request_set_body_handler (download->request, async_download_piece);
+
+		if (!cerver_http_client_request_send (download->request, async_download_done, download)) {
+			async_download_write (context, download);
+
+			if (download->error) {
+				cerver_log_error ("The download failed: %s", cerver_http_client_error_description (download->error));
+			}
+		}
+	}
+
+	if (download) async_download_delete (download);
+
+	// a response that never started is answered with a 500
+	(void) cerver_http_context_complete (context);
+
+	return NULL;
+
+}
+
+// GET /async/download
+void async_download_handler (CerverHttpContext *context) {
+
+	pthread_t worker = 0;
+
+	if (!cerver_http_context_defer (context)) {
+		if (!pthread_create (&worker, NULL, async_download_worker, context)) {
+			(void) pthread_detach (worker);
+		}
+
+		else {
+			(void) cerver_http_context_complete (context);
+		}
 	}
 
 }
@@ -345,6 +576,9 @@ static void async_routes (CerverHttp *http_cerver) {
 	// GET /async/proxy
 	(void) cerver_http_group_get (group, "proxy", async_proxy_handler);
 
+	// GET /async/download
+	(void) cerver_http_group_get (group, "download", async_download_handler);
+
 	// GET /async/check
 	(void) cerver_http_group_get (group, "check", async_check_handler);
 
@@ -408,7 +642,9 @@ int main (int argc, char **argv) {
 
 		async_client = cerver_http_client_create (http_cerver);
 
-		if (async_client && !cerver_start (web_cerver)) {
+		if (getenv (ASYNC_DATA_URL_VARIABLE)) async_data_url = getenv (ASYNC_DATA_URL_VARIABLE);
+
+		if (async_client && async_client_set_tls () && !cerver_start (web_cerver)) {
 			finish ();
 		}
 

@@ -89,6 +89,9 @@
 // a host that is not an address, that a thread of the cerver looks for
 #define MULTIPLEX_NAME_URL					"http://localhost:7391/"
 
+// more than the ones that have a place in the thpool of the cerver
+#define MULTIPLEX_NAMES						32
+
 // the header block of a response of status 200, of the static table
 #define MULTIPLEX_STATUS_OK					0x88
 
@@ -1615,7 +1618,7 @@ static void *multiplex_cerver_teardown (void *cerver_ptr) {
 
 }
 
-// the cerver ends and rejects the look for an address that waits in its thpool: the request fails and its client ends
+// the cerver ends and rejects the look for an address that waits in its thpool: its requests fail and its client ends
 static void test_multiplex_resolve_dropped (void) {
 
 	Cerver *cerver = cerver_create_web ("resolve", MULTIPLEX_CERVER_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
@@ -1623,6 +1626,7 @@ static void test_multiplex_resolve_dropped (void) {
 
 	cerver_set_events_backend (cerver, multiplex_backend);
 	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_io_threads (cerver, 1);
 	cerver_set_thpool_n_threads (cerver, 1);
 	cerver_set_drain_policy (cerver, CERVER_DRAIN_POLICY_REJECT);
 
@@ -1651,10 +1655,12 @@ static void test_multiplex_resolve_dropped (void) {
 	multiplex_wait (&busy.started, 1);
 
 	MultiplexResults results = { 0 };
-	CerverHttpClientRequest *request = cerver_http_client_request_create (
-		client, REQUEST_METHOD_GET, MULTIPLEX_NAME_URL
-	);
-	test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &results), 0, NULL);
+	for (unsigned int idx = 0; idx < MULTIPLEX_AT_ONCE; idx++) {
+		CerverHttpClientRequest *request = cerver_http_client_request_create (
+			client, REQUEST_METHOD_GET, MULTIPLEX_NAME_URL
+		);
+		test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &results), 0, NULL);
+	}
 
 	const double deadline = test_wait_now () + (double) (MULTIPLEX_WAIT * test_time_scale ());
 	while (!thpool_get_queued (cerver->thpool) && (test_wait_now () < deadline)) (void) poll (NULL, 0, MULTIPLEX_POLL);
@@ -1666,14 +1672,84 @@ static void test_multiplex_resolve_dropped (void) {
 	// the job that has the thread goes on: only what is queued is rejected
 	test_check (!pthread_create (&thread, NULL, multiplex_cerver_teardown, cerver), "the cerver did not end");
 
-	multiplex_wait (&results.done, 1);
-	test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_RESOLVE]), 1, NULL);
+	multiplex_wait (&results.done, MULTIPLEX_AT_ONCE);
+	test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_RESOLVE]), MULTIPLEX_AT_ONCE, NULL);
 
 	// a client is deleted before the memory of its cerver, that waits for the job
 	multiplex_delete_timed (client, MULTIPLEX_DELETE_WAIT);
 
 	multiplex_count (&busy.released);
 	(void) pthread_join (thread, NULL);
+
+}
+
+// many requests to a name that is not known yet look for it once, with one place in the thpool of the cerver: the
+// time of the one that looks for it can end, and the rest still take its addresses
+static void test_multiplex_resolve_once (void) {
+
+	Cerver *cerver = cerver_create_web ("names", MULTIPLEX_CERVER_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	cerver_set_events_backend (cerver, multiplex_backend);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_io_threads (cerver, 1);
+	cerver_set_thpool_n_threads (cerver, 1);
+	cerver_set_thpool_queue_size (cerver, 1);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_not_found_handler (http_cerver);
+
+	CerverHttpClient *client = cerver_http_client_create (http_cerver);
+	test_check_ptr (client);
+
+	pthread_t thread;
+	test_check (!pthread_create (&thread, NULL, multiplex_cerver_run, cerver), "the cerver did not start");
+
+	MultiplexResults probed = { 0 };
+	for (unsigned int idx = 0; !probed.done && (idx < MULTIPLEX_LOOKS); idx++) {
+		CerverHttpClientRequest *probe = cerver_http_client_request_create (
+			client, REQUEST_METHOD_GET, MULTIPLEX_CERVER_URL
+		);
+
+		if (cerver_http_client_request_send (probe, multiplex_handler, &probed)) (void) poll (NULL, 0, MULTIPLEX_POLL);
+		else multiplex_wait (&probed.done, 1);
+	}
+
+	MultiplexBusy busy = { 0 };
+	test_check_int_eq (thpool_add_work (cerver->thpool, multiplex_busy_work, &busy), 0, NULL);
+	multiplex_wait (&busy.started, 1);
+
+	MultiplexResults first = { 0 };
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, MULTIPLEX_NAME_URL
+	);
+	cerver_http_client_request_set_timeout (request, MULTIPLEX_LONG_TIMEOUT);
+	test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &first), 0, NULL);
+
+	MultiplexResults results = { 0 };
+	for (unsigned int idx = 0; idx < MULTIPLEX_NAMES; idx++) {
+		request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, MULTIPLEX_NAME_URL);
+		test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &results), 0, NULL);
+	}
+
+	// all of them are in the loop when the time of the first one ends
+	multiplex_wait (&first.done, 1);
+	test_check_unsigned_eq (multiplex_value (&first.errors[CERVER_HTTP_CLIENT_ERROR_TIMEOUT]), 1, NULL);
+	test_check_unsigned_eq (multiplex_value (&results.done), 0, "a request did not wait for the address");
+	test_check_unsigned_eq (thpool_get_queued (cerver->thpool), 1, NULL);
+
+	multiplex_count (&busy.released);
+
+	multiplex_wait (&results.done, MULTIPLEX_NAMES);
+	test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_NONE]), MULTIPLEX_NAMES, NULL);
+	test_check_null_ptr (client->pools[0].resolving);
+
+	multiplex_delete_timed (client, MULTIPLEX_DELETE_WAIT);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	(void) pthread_join (thread, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
 }
 
@@ -1718,6 +1794,7 @@ static void multiplex_tests_run (void) {
 	test_run (test_multiplex_handed);
 	test_run (test_multiplex_cerver);
 	test_run (test_multiplex_resolve_dropped);
+	test_run (test_multiplex_resolve_once);
 
 }
 

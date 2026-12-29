@@ -150,7 +150,7 @@ static void http_client_stream_fail (
 
 static bool http_client_stream_has_body_left (const CerverHttpClientRequest *request) {
 
-	return request->stream.framed < request->body_length;
+	return request->parts.used ? !request->parts.finished : (request->stream.framed < request->body_length);
 
 }
 
@@ -254,12 +254,12 @@ static void http_client_session_window_return (
 
 }
 
-// the bytes of the next DATA frame of a request, 0 when its body ended or a window does not let it go
-static u32 http_client_session_data_size (const HttpClientSession *session, const CerverHttpClientRequest *request) {
+// the bytes of the next DATA frame of a request with bytes left, 0 when a window does not let it go
+static u32 http_client_session_data_size (
+	const HttpClientSession *session, const HttpClientStream *stream, const size_t left
+) {
 
-	const HttpClientStream *stream = &request->stream;
-
-	i64 size = (i64) (request->body_length - stream->framed);
+	i64 size = (i64) left;
 
 	if (size > stream->send_window) size = stream->send_window;
 	if (size > session->send_window) size = session->send_window;
@@ -269,31 +269,71 @@ static u32 http_client_session_data_size (const HttpClientSession *session, cons
 
 }
 
-static bool http_client_session_data_write (HttpClientSession *session, CerverHttpClientRequest *request) {
-
-	HttpClientStream *stream = &request->stream;
-
-	const u32 size = http_client_session_data_size (session, request);
-
-	// a request without a body has no bytes to point at
-	if (!size) return false;
-
-	const bool last = (stream->framed + size) == request->body_length;
-
-	const u8 flags = last ? HTTP2_FRAME_FLAG_END_STREAM : 0;
-	const u8 *piece = (const u8 *) request->body + stream->framed;
+static bool http_client_session_data_frame (
+	HttpClientSession *session, HttpClientStream *stream, const u8 *piece, const u32 size, const bool last
+) {
 
 	const bool written = http_client_session_frame (
-		session, HTTP2_FRAME_TYPE_DATA, flags, stream->id, piece, size
-	);
+		session, HTTP2_FRAME_TYPE_DATA, last ? HTTP2_FRAME_FLAG_END_STREAM : 0, stream->id, piece, size
+	) != NULL;
 
-	if (written) {
+	if (written && size) {
 		stream->framed += size;
 		stream->send_window -= (i64) size;
 		session->send_window -= (i64) size;
 
 		http2_abuse_data_sent (&session->abuse, size);
 	}
+
+	return written;
+
+}
+
+// the next frame of a body that is written in pieces: its end goes with its last bytes, or alone when it was told
+// after they went out
+static bool http_client_session_part_write (HttpClientSession *session, CerverHttpClientRequest *request) {
+
+	bool written = false;
+
+	if (!request->parts.finished) {
+		size_t left = 0;
+		bool ends = false;
+		const u8 *piece = http_client_parts_peek (request, &left, &ends);
+
+		const u32 size = http_client_session_data_size (session, &request->stream, left);
+		const bool last = ends && (size == left);
+
+		written = (size || last) && http_client_session_data_frame (session, &request->stream, piece, size, last);
+
+		if (written) {
+			http_client_request_active (request, session->now);
+
+			http_client_parts_framed (request, size, last);
+		}
+	}
+
+	return written;
+
+}
+
+static bool http_client_session_data_write (HttpClientSession *session, CerverHttpClientRequest *request) {
+
+	if (request->parts.used) return http_client_session_part_write (session, request);
+
+	HttpClientStream *stream = &request->stream;
+
+	const u32 size = http_client_session_data_size (session, stream, request->body_length - stream->framed);
+
+	// a request without a body has no bytes to point at
+	if (!size) return false;
+
+	const bool last = (stream->framed + size) == request->body_length;
+
+	const bool written = http_client_session_data_frame (
+		session, stream, (const u8 *) request->body + stream->framed, size, last
+	);
+
+	if (written) http_client_request_active (request, session->now);
 
 	return written;
 
@@ -667,7 +707,10 @@ static void http_client_stream_head_final (CerverHttpClientRequest *request, con
 
 	response->head_complete = true;
 
-	if (ends) http_client_stream_complete (request);
+	http_client_request_active (request, request->stream.session->now);
+
+	if (!http_client_response_headed (request)) http_client_stream_reject (request, HTTP2_ERROR_CANCEL, response->error);
+	else if (ends) http_client_stream_complete (request);
 
 }
 
@@ -911,6 +954,23 @@ static bool http_client_stream_data_fits (const CerverHttpClientRequest *request
 
 }
 
+static void http_client_stream_window_return (CerverHttpClientRequest *request) {
+
+	HttpClientStream *stream = &request->stream;
+
+	http_client_session_window_return (
+		stream->session, stream->id,
+		&stream->receive_window, &stream->unacknowledged, HTTP_CLIENT_SESSION_STREAM_WINDOW
+	);
+
+}
+
+void http_client_session_resume (HttpClientSession *session, CerverHttpClientRequest *request) {
+
+	if ((request->stream.end == HTTP_CLIENT_STREAM_END_NONE) && !session->failed) http_client_stream_window_return (request);
+
+}
+
 static void http_client_stream_data (
 	CerverHttpClientRequest *request, const Http2Frame *frame, const u8 *data, const size_t length
 ) {
@@ -925,7 +985,7 @@ static void http_client_stream_data (
 		http_client_stream_malformed (request);
 	}
 
-	else if (length && !http_client_response_body_add (request, (const char *) data, length)) {
+	else if (length && !http_client_response_piece (request, (const char *) data, length)) {
 		http_client_stream_reject (request, HTTP2_ERROR_CANCEL, request->response.error);
 	}
 
@@ -933,15 +993,15 @@ static void http_client_stream_data (
 		stream->received += length;
 		stream->unacknowledged += frame->length;
 
+		if (length) http_client_request_active (request, stream->session->now);
+
 		if (frame->flags & HTTP2_FRAME_FLAG_END_STREAM) {
 			http_client_stream_complete (request);
 		}
 
-		else {
-			http_client_session_window_return (
-				stream->session, stream->id,
-				&stream->receive_window, &stream->unacknowledged, HTTP_CLIENT_SESSION_STREAM_WINDOW
-			);
+		// its server stops at the end of its window; the one of the connection is given back for the others
+		else if (!__atomic_load_n (&request->paused, __ATOMIC_SEQ_CST)) {
+			http_client_stream_window_return (request);
 		}
 	}
 
@@ -1477,7 +1537,7 @@ static void http_client_session_open (HttpClientSession *session, CerverHttpClie
 
 		if (output) {
 			(void) http2_output_block_write (
-				output, stream->id, request->body_length ? 0 : HTTP2_FRAME_FLAG_END_STREAM,
+				output, stream->id, (request->body_length || request->parts.used) ? 0 : HTTP2_FRAME_FLAG_END_STREAM,
 				block, size, session->peer_max_frame_size
 			);
 		}

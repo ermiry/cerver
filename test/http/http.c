@@ -738,6 +738,12 @@ static void http_tests_main (void) {
 // the bodies that are taken by pieces run alone to be repeated, for each backend of the loops
 #define BODY_ONLY_VARIABLE					"BODY_ONLY"
 
+// the HTTP client with TLS runs alone to be repeated, for each backend of its event loop
+#define CLIENT_SECURE_ONLY_VARIABLE			"CLIENT_SECURE_ONLY"
+
+// the requests of the HTTP client that go in pieces run alone, for each backend of its event loop
+#define CLIENT_PARTS_ONLY_VARIABLE			"CLIENT_PARTS_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -746,6 +752,19 @@ int main (void) {
 		http_tests_files ();
 		http_tests_metric ();
 		http_tests_log ();
+
+		return 0;
+	}
+
+	if (getenv (CLIENT_SECURE_ONLY_VARIABLE)) {
+		http_tests_client_secure ();
+
+		return 0;
+	}
+
+	if (getenv (CLIENT_PARTS_ONLY_VARIABLE)) {
+		http_tests_client_parts ();
+
 		return 0;
 	}
 
@@ -755,6 +774,10 @@ int main (void) {
 		http_tests_client_stream ();
 
 		http_tests_client_multiplex ();
+
+		http_tests_client_secure ();
+
+		http_tests_client_parts ();
 
 		return 0;
 	}
@@ -914,6 +937,10 @@ int main (void) {
 	http_tests_client_stream ();
 
 	http_tests_client_multiplex ();
+
+	http_tests_client_secure ();
+
+	http_tests_client_parts ();
 
 	(void) printf ("\nDone with HTTP tests!\n\n");
 

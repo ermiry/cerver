@@ -10,6 +10,7 @@
 #include "cerver/config.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/crypto/provider.h"
 #include "cerver/events/events.h"
 #include "cerver/events/internal.h"
 
@@ -17,6 +18,9 @@
 #include "cerver/http/clients/internal.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/types.h"
+
+#include "cerver/tls/internal.h"
+#include "cerver/tls/tls.h"
 
 #include "cerver/utils/log.h"
 
@@ -227,7 +231,7 @@ static u8 http_client_request_give_loop (CerverHttpClientRequest *request) {
 	if (loop && !event_loop_source_add (loop, &request->source)) {
 		request->state = HTTP_CLIENT_STATE_GIVEN;
 
-		event_loop_source_give (&request->source);
+		http_client_request_ask (request, HTTP_CLIENT_ASK_START);
 
 		retval = 0;
 	}
@@ -296,21 +300,178 @@ static CerverHttpClient *http_client_new (void) {
 		client->idle_timeout = CERVER_HTTP_CLIENT_DEFAULT_IDLE_TIMEOUT;
 		client->max_idle = CERVER_HTTP_CLIENT_DEFAULT_MAX_IDLE_CONNECTIONS;
 		client->max_response_size = CERVER_HTTP_CLIENT_DEFAULT_MAX_RESPONSE_SIZE;
+
+		client->http2 = CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE;
+
+		(void) pthread_mutex_init (&client->tls_mutex, NULL);
 	}
 
 	return client;
 
 }
 
+// its connections, that had a reference to the context of its TLS, were released
 static void http_client_free (CerverHttpClient *client) {
 
 	event_loop_delete (client->loop);
 
 	free (client->pools);
 
+	cerver_crypto_provider_tls_context_release (client->tls);
+	tls_settings_delete (client->tls_settings);
+
+	(void) pthread_mutex_destroy (&client->tls_mutex);
+
 	free (client);
 
 }
+
+#pragma endregion
+
+#pragma region tls
+
+// the application protocols that the connections of TLS of a client offer
+static const char *http_client_tls_alpn (const CerverHttpClient *client) {
+
+	const unsigned int http2 = __atomic_load_n (&client->http2, __ATOMIC_SEQ_CST) & ~HTTP_CLIENT_HTTP2_FIXED;
+
+	const char *alpn = HTTP_CLIENT_ALPN_BOTH;
+
+	if (http2 == CERVER_HTTP_CLIENT_HTTP2_NEVER) alpn = HTTP_CLIENT_ALPN_HTTP1;
+	else if (http2 == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE) alpn = HTTP_CLIENT_ALPN_HTTP2;
+
+	return alpn;
+
+}
+
+// the settings of the TLS of a client: a copy of the ones that it was given, or new ones for the store of the
+// system. The protocols are the ones of the client, the name is the host of each request, and no early data is sent
+static TlsSettings *http_client_tls_settings_copy (const CerverHttpClient *client, const TlsSettings *settings) {
+
+	TlsSettings *copy = settings ? tls_settings_clone (settings) : tls_settings_create ();
+
+	if (copy) {
+		free (copy->server_name);
+		copy->server_name = NULL;
+
+		copy->early_data = 0;
+
+		if (tls_settings_set_alpn (copy, http_client_tls_alpn (client))) {
+			tls_settings_delete (copy);
+			copy = NULL;
+		}
+	}
+
+	return copy;
+
+}
+
+// makes a context with the settings of a client and the protocols that it offers now; with the mutex of its TLS
+static CryptoTlsContext *http_client_tls_context_create (const CerverHttpClient *client, const TlsSettings *settings) {
+
+	CryptoTlsContext *context = NULL;
+
+	TlsSettings *copy = http_client_tls_settings_copy (client, settings);
+	if (copy) {
+		char error[TLS_ERROR_SIZE] = { 0 };
+
+		context = cerver_crypto_provider_tls_context_create (copy, false, false, error, sizeof (error));
+
+		if (!context) cerver_log_error ("HTTP client TLS - %s", error);
+
+		tls_settings_delete (copy);
+	}
+
+	return context;
+
+}
+
+CryptoTlsContext *http_client_tls_context (CerverHttpClient *client) {
+
+	(void) pthread_mutex_lock (&client->tls_mutex);
+
+	if (!client->tls) {
+		__atomic_store_n (
+			&client->tls, http_client_tls_context_create (client, client->tls_settings), __ATOMIC_SEQ_CST
+		);
+	}
+
+	CryptoTlsContext *context = client->tls;
+
+	(void) pthread_mutex_unlock (&client->tls_mutex);
+
+	return context;
+
+}
+
+static bool http_client_is_fixed (const CerverHttpClient *client) {
+
+	return (__atomic_load_n (&client->http2, __ATOMIC_SEQ_CST) & HTTP_CLIENT_HTTP2_FIXED) != 0;
+
+}
+
+// the context of a client that offers other protocols is made again the next time that it is asked for
+static void http_client_tls_context_forget (CerverHttpClient *client) {
+
+	(void) pthread_mutex_lock (&client->tls_mutex);
+
+	if (!http_client_is_fixed (client)) {
+		cerver_crypto_provider_tls_context_release (client->tls);
+
+		__atomic_store_n (&client->tls, NULL, __ATOMIC_SEQ_CST);
+	}
+
+	(void) pthread_mutex_unlock (&client->tls_mutex);
+
+}
+
+u8 cerver_http_client_set_tls (
+	CerverHttpClient *client, const TlsSettings *settings
+) {
+
+	u8 retval = 1;
+
+	if (client) {
+		(void) pthread_mutex_lock (&client->tls_mutex);
+
+		TlsSettings *copy = settings ? tls_settings_clone (settings) : NULL;
+
+		// the context is made now: what is wrong with the settings is told here, and not to the first request
+		CryptoTlsContext *context = (!http_client_is_fixed (client) && (copy || !settings)) ?
+			http_client_tls_context_create (client, copy) : NULL;
+
+		if (context) {
+			cerver_crypto_provider_tls_context_release (client->tls);
+			tls_settings_delete (client->tls_settings);
+
+			client->tls_settings = copy;
+			__atomic_store_n (&client->tls, context, __ATOMIC_SEQ_CST);
+
+			retval = 0;
+		}
+
+		else {
+			tls_settings_delete (copy);
+		}
+
+		(void) pthread_mutex_unlock (&client->tls_mutex);
+	}
+
+	return retval;
+
+}
+
+void cerver_http_client_set_unclean_close (
+	CerverHttpClient *client, const bool tolerated
+) {
+
+	if (client) client->unclean_close = tolerated;
+
+}
+
+#pragma endregion
+
+#pragma region client
 
 // a client alone has its own loop, the pool of that loop and the thread that runs it
 static bool http_client_alone_start (CerverHttpClient *client, const CerverEventsBackend backend) {
@@ -579,6 +740,9 @@ void cerver_http_client_set_http2 (
 				&client->http2, &current, (unsigned int) http2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
 			);
 		}
+
+		// its TLS offers the protocols of before
+		http_client_tls_context_forget (client);
 	}
 
 }

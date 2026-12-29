@@ -694,7 +694,7 @@ static void test_client_request (void) {
 
 	test_check_null_ptr (cerver_http_client_request_create (NULL, REQUEST_METHOD_GET, "http://localhost/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, NULL));
-	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "https://localhost/"));
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "ftp://localhost/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "localhost/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost:0/"));
@@ -702,6 +702,8 @@ static void test_client_request (void) {
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost:port/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/a b"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/a#b"));
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost#b"));
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://[::1]#b"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://[::1/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/\r\nX: y"));
 
@@ -751,8 +753,8 @@ static void test_client_request (void) {
 
 	test_check_str_eq (cerver_http_client_error_to_string (CERVER_HTTP_CLIENT_ERROR_REFUSED), "Refused", NULL);
 
-	// a client speaks HTTP/1.1 until it is told, and a value out of the table changes nothing
-	test_check_unsigned_eq (client->http2, CERVER_HTTP_CLIENT_HTTP2_NEVER, NULL);
+	// the servers of https of a client choose until it is told, and a value out of the table changes nothing
+	test_check_unsigned_eq (client->http2, CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE, NULL);
 	cerver_http_client_set_http2 (client, CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
 	cerver_http_client_set_http2 (client, CERVER_HTTP_CLIENT_HTTP2_MAX);
 	cerver_http_client_set_http2 (NULL, CERVER_HTTP_CLIENT_HTTP2_NEVER);

@@ -32,6 +32,8 @@
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 
+#include "cerver/tls/tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -50,8 +52,25 @@ extern "C" {
 /** @internal @brief The bytes of the host of a request, with its end. */
 #define HTTP_CLIENT_HOST_SIZE					256
 
-/** @internal @brief The bytes of the destination of a request, its host and its port (`host:65535`), with its end. */
-#define HTTP_CLIENT_DESTINATION_SIZE			(HTTP_CLIENT_HOST_SIZE + 8)
+/**
+ * @internal
+ * @brief The bytes of the destination of a request with its end: its host and its port (`host:65535`), after its
+ * scheme for the ones of TLS (`https://host:65535`).
+ */
+#define HTTP_CLIENT_DESTINATION_SIZE			(HTTP_CLIENT_HOST_SIZE + 16)
+
+/** @internal @brief The application protocols of TLS that a connection of a client speaks (ALPN, RFC 7301). */
+#define HTTP_CLIENT_ALPN_HTTP1					"http/1.1"
+#define HTTP_CLIENT_ALPN_HTTP2					"h2"
+#define HTTP_CLIENT_ALPN_BOTH					"h2,http/1.1"
+
+/**
+ * @internal
+ * @brief The destinations whose server chose HTTP/1.1 that a loop of a client remembers.
+ *
+ * @since 3.0b-41
+ */
+#define HTTP_CLIENT_PROTOCOLS_SIZE				(1 << 3)
 
 /** @internal @brief The fields that the head of a response has at most. */
 #define HTTP_CLIENT_FIELDS						CERVER_HTTP_PARSER_DEFAULT_FIELDS
@@ -409,11 +428,116 @@ typedef struct HttpClientDestination {
 	 * @since 3.0b-26
 	 */
 	u32 processed;
+	/**
+	 * @internal
+	 * @brief The protocol of its requests and of the connections that it opens. The one of a destination whose
+	 * server chooses (HttpClientPool#protocols) is HTTP/2 until a connection of it says otherwise: one connection is
+	 * opened and the requests wait for it, like for one of HTTP/2 whose SETTINGS did not arrive.
+	 *
+	 * @since 3.0b-41
+	 */
+	CerverHttpClientProtocol protocol;
 
 	/** @internal @brief The next destination of its pool. */
 	struct HttpClientDestination *next;
 
 } HttpClientDestination;
+
+/**
+ * @internal
+ * @brief The bytes of the body of a request that is written in pieces that wait at most to be sent; a piece that is
+ * bigger waits alone.
+ *
+ * @since 3.0b-41
+ */
+#define HTTP_CLIENT_PARTS_LIMIT					(1 << 16)
+
+/** @internal @brief The bytes before the ones of a piece, for the size of its chunk and its line break. @since 3.0b-41 */
+#define HTTP_CLIENT_PARTS_START					((sizeof (size_t) * 2) + 2)
+
+/** @internal @brief The bytes after the ones of a piece, for the end of its chunk and the last chunk. @since 3.0b-41 */
+#define HTTP_CLIENT_PARTS_END					(sizeof ("\r\n0\r\n\r\n") - 1)
+
+/**
+ * @internal
+ * @brief Bytes of the body of a request, with room for a chunk around them (#HTTP_CLIENT_PARTS_START,
+ * #HTTP_CLIENT_PARTS_END).
+ *
+ * @since 3.0b-41
+ */
+typedef struct HttpClientPart {
+
+	/** @internal @brief The memory: the bytes of the body start after #HTTP_CLIENT_PARTS_START. */
+	char *bytes;
+	/** @internal @brief The bytes of the body. */
+	size_t length;
+	/** @internal @brief The bytes that #bytes takes. */
+	size_t capacity;
+
+} HttpClientPart;
+
+/**
+ * @internal
+ * @brief The body of a request that is written in pieces (cerver_http_client_request_set_body_stream ()). Any thread
+ * adds to #waiting and its loop sends #flowing: they change places when all of it was sent.
+ *
+ * @since 3.0b-41
+ */
+typedef struct HttpClientParts {
+
+	/** @internal @brief The request has a body in pieces; it does not change after it is sent. */
+	bool used;
+	/** @internal @brief The bytes that its head says, SIZE_MAX when they are not known. */
+	size_t promised;
+	/** @internal @brief Called by its loop when nothing waits, after a write that did not fit; it can be NULL. */
+	void (*on_drained) (void *data);
+
+	/** @internal @brief The bytes that were written and that its loop did not take; with the mutex of the request. */
+	HttpClientPart waiting;
+	/** @internal @brief Every byte that was written; with the mutex. */
+	size_t written;
+	/** @internal @brief The bytes that were written and not sent; with the mutex. */
+	size_t unsent;
+	/** @internal @brief Nothing more is written; with the mutex. */
+	bool ended;
+	/** @internal @brief A write did not fit: #on_drained is called when nothing waits; with the mutex. */
+	bool full;
+
+	/** @internal @brief The bytes that are being sent; only its loop uses it, as the ones that follow. */
+	HttpClientPart flowing;
+	/** @internal @brief The bytes of #flowing that HTTP/2 put in frames. */
+	size_t offset;
+	/** @internal @brief Every byte that its loop took. */
+	size_t flowed;
+	/** @internal @brief Its loop took a part of the body, or its end: the request is not sent again. */
+	bool taken;
+	/** @internal @brief The end of the body was taken. */
+	bool finished;
+
+} HttpClientParts;
+
+/**
+ * @internal
+ * @brief What other threads ask the loop of a request to do, as bits (http_client_request_ask ()).
+ *
+ * @since 3.0b-41
+ */
+typedef enum HttpClientAsk {
+
+	/** @internal @brief It was sent. */
+	HTTP_CLIENT_ASK_START		= 1 << 0,
+	/** @internal @brief The thread that looked for the address of its host ended. */
+	HTTP_CLIENT_ASK_RESOLVED	= 1 << 1,
+	/** @internal @brief It goes on after a pause. */
+	HTTP_CLIENT_ASK_RESUME		= 1 << 2,
+	/** @internal @brief Its body has more bytes, or its end. */
+	HTTP_CLIENT_ASK_WRITE		= 1 << 3,
+	/** @internal @brief Its body is not the one that its head said. */
+	HTTP_CLIENT_ASK_BROKEN		= 1 << 4,
+	/** @internal @brief It is cancelled. */
+	HTTP_CLIENT_ASK_CANCEL		= 1 << 5
+
+} HttpClientAsk;
 
 /**
  * @internal
@@ -449,6 +573,14 @@ typedef struct HttpClientPool {
 	HttpClientDnsEntry dns[HTTP_CLIENT_DNS_CACHE_SIZE];
 	/**
 	 * @internal
+	 * @brief The requests that have a thread that looks for their host, one for each host and port; only the loop
+	 * uses them.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolving;
+	/**
+	 * @internal
 	 * @brief The entry of #dns that the next host takes when it has none.
 	 *
 	 * @since 3.0b-14
@@ -477,6 +609,21 @@ typedef struct HttpClientPool {
 	 * @since 3.0b-26
 	 */
 	u64 n_arrivals;
+	/**
+	 * @internal
+	 * @brief The destinations of TLS whose server chose HTTP/1.1 the last time, empty for an entry that is not used:
+	 * their next requests do not wait for one connection. A destination that is not here is taken as one of HTTP/2.
+	 *
+	 * @since 3.0b-41
+	 */
+	char protocols[HTTP_CLIENT_PROTOCOLS_SIZE][HTTP_CLIENT_DESTINATION_SIZE];
+	/**
+	 * @internal
+	 * @brief The entry of #protocols that the next destination takes.
+	 *
+	 * @since 3.0b-41
+	 */
+	unsigned int protocols_next;
 	/**
 	 * @internal
 	 * @brief Whether the pool was given to its loop to be closed, a value of HttpClientPoolState; atomic: the
@@ -595,7 +742,20 @@ struct _CerverHttpClientRequest {
 	bool ipv6;
 	/** @internal @brief The port of its url. */
 	u16 port;
-	/** @internal @brief Its host and its port: the requests of the same destination share the connections that are kept. */
+	/** @internal @brief Its url is one of `https://`: its connection speaks TLS. @since 3.0b-41 */
+	bool secure;
+	/**
+	 * @internal
+	 * @brief The server of its destination chooses its protocol, in the handshake of TLS of each connection.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool negotiated;
+	/**
+	 * @internal
+	 * @brief Its scheme when it is the one of TLS, its host and its port: the requests of the same destination share
+	 * the connections that are kept.
+	 */
 	char destination[HTTP_CLIENT_DESTINATION_SIZE];
 	/** @internal @brief The addresses of its host, in the order that they are tried. */
 	HttpClientAddress addresses[HTTP_CLIENT_ADDRESSES];
@@ -605,6 +765,21 @@ struct _CerverHttpClientRequest {
 	unsigned int next_address;
 	/** @internal @brief What getaddrinfo () returned for its host, 0 when it found its addresses. */
 	int resolve_code;
+	/**
+	 * @internal
+	 * @brief The requests that wait for the addresses that this one looks for, the last one that came first.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolve_waiters;
+	/**
+	 * @internal
+	 * @brief The next one of the list that it is in: the ones of #resolve_waiters, or the ones of its pool that look
+	 * for a host.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolve_next;
 
 	/** @internal @brief The target of its request line: the path and the query of its url. */
 	char *target;
@@ -625,22 +800,67 @@ struct _CerverHttpClientRequest {
 
 	/** @internal @brief The bytes that are sent: the head and, after it, the body; written when the request is sent. */
 	char *output;
-	/** @internal @brief The bytes in #output. */
+	/**
+	 * @internal
+	 * @brief What is being sent in HTTP/1.1: #output, and then each part of a body in pieces (#parts).
+	 *
+	 * @since 3.0b-41
+	 */
+	const char *sending;
+	/** @internal @brief The bytes in #sending. */
 	size_t output_length;
-	/** @internal @brief The bytes of #output that were sent. */
+	/** @internal @brief The bytes of #sending that were sent. */
 	size_t sent;
+	/** @internal @brief The bytes of #sending that the TLS of its connection took, sent or not. @since 3.0b-41 */
+	size_t encrypted;
 
 	/** @internal @brief The milliseconds that the request has, 0 for the ones of its client. */
 	u64 timeout;
 
 	/** @internal @brief Called with the response; NULL for a request that its caller waits for. */
 	CerverHttpClientHandler handler;
-	/** @internal @brief Passed to #handler. */
+	/** @internal @brief Passed to #handler, #on_head, #on_body and HttpClientParts#on_drained. */
 	void *data;
+	/** @internal @brief Called with the head of the response, NULL without one. @since 3.0b-41 */
+	CerverHttpClientHead on_head;
+	/** @internal @brief Called with each piece of the body of the response; NULL to keep it in memory. @since 3.0b-41 */
+	CerverHttpClientBody on_body;
+	/** @internal @brief The body of the request when it is written in pieces. @since 3.0b-41 */
+	HttpClientParts parts;
+
+	/**
+	 * @internal
+	 * @brief The ones that can use the request: who created it, that gives its reference to its client when it is
+	 * sent, and each cerver_http_client_request_reference (); atomic.
+	 *
+	 * @since 3.0b-41
+	 */
+	unsigned int references;
+	/** @internal @brief What its loop was asked for and did not see, #HttpClientAsk; with #mutex. @since 3.0b-41 */
+	unsigned int asked;
+	/** @internal @brief It has a loop: what is asked before waits for its start; with #mutex. @since 3.0b-41 */
+	bool started;
+	/** @internal @brief It is in the queue of its loop, that a source is in once; with #mutex. @since 3.0b-41 */
+	bool given;
+	/** @internal @brief Its loop left it: nothing that is asked is done; with #mutex. @since 3.0b-41 */
+	bool gone;
+	/** @internal @brief It was cancelled; atomic: its loop looks at it after each call to a handler. @since 3.0b-41 */
+	bool cancelled;
+	/** @internal @brief Its response is not read; atomic, changed with #mutex when it goes on. @since 3.0b-41 */
+	bool paused;
+	/** @internal @brief The reads of its connection stopped because of a pause; only its loop uses it. @since 3.0b-41 */
+	bool stalled;
+	/**
+	 * @internal
+	 * @brief The milliseconds that it can be without activity when it goes in pieces, 0 for one with a time in total.
+	 *
+	 * @since 3.0b-41
+	 */
+	u64 inactivity;
 
 	/** @internal @brief Its caller waits for it (cerver_http_client_request_perform ()). */
 	bool blocking;
-	/** @internal @brief Protects #finished. */
+	/** @internal @brief Protects #finished, what is asked and what is written. */
 	pthread_mutex_t mutex;
 	/** @internal @brief Told when the request is finished. */
 	pthread_cond_t condition;
@@ -655,7 +875,11 @@ struct _CerverHttpClientRequest {
 	bool retried;
 	/** @internal @brief Its handler was called, or its error was set for its caller. */
 	bool completed;
-	/** @internal @brief The milliseconds of the clock of its loop when its time ends, 0 without a limit. */
+	/**
+	 * @internal
+	 * @brief The milliseconds of the clock of its loop when its time ends, 0 without a limit. One with #inactivity
+	 * moves it with each piece, and its timer finds it out when it expires.
+	 */
 	u64 deadline;
 
 	/**
@@ -786,6 +1010,14 @@ struct HttpClientConnection {
 	bool connected;
 	/** @internal @brief It is being closed: it waits for the end of the operations of its socket. */
 	bool closing;
+	/**
+	 * @internal
+	 * @brief A request that left it with a send that did not end: the backend can still read its bytes, so it keeps a
+	 * reference until its socket has no operations.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *sending;
 
 	/** @internal @brief The next connection that its pool keeps. */
 	HttpClientConnection *next;
@@ -820,6 +1052,31 @@ struct HttpClientConnection {
 	bool flushing;
 	/** @internal @brief The milliseconds of the loop of each time, 0 without it. @since 3.0b-26 */
 	u64 deadlines[HTTP_CLIENT_DEADLINES];
+
+	/** @internal @brief Its TLS, NULL for a connection in clear text. @since 3.0b-41 */
+	struct _TlsConnection *tls;
+	/** @internal @brief The handshake of its TLS ended: it carries the bytes of its requests. @since 3.0b-41 */
+	bool secured;
+	/** @internal @brief Its socket ended: nothing more is read from it. @since 3.0b-41 */
+	bool ended;
+	/**
+	 * @internal
+	 * @brief The bytes that its session gave to send that its TLS took and that were not sent whole yet.
+	 *
+	 * @since 3.0b-41
+	 */
+	size_t encrypted;
+	/** @internal @brief The milliseconds of the loop when it must be connected, with its handshake. @since 3.0b-41 */
+	u64 connect_deadline;
+	/**
+	 * @internal
+	 * @brief What its TLS decrypted is being read: when it is closed meanwhile, it is released at the end of the read.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool reading;
+	/** @internal @brief It was closed while #reading, and its socket has no operations. @since 3.0b-41 */
+	bool released;
 
 };
 
@@ -919,7 +1176,37 @@ struct _CerverHttpClient {
 	 */
 	u64 n_waited;
 
+	/** @internal @brief Protects #tls_settings and #tls until the first request. @since 3.0b-41 */
+	pthread_mutex_t tls_mutex;
+	/** @internal @brief The settings of its TLS, a copy; NULL for the store of the system. @since 3.0b-41 */
+	TlsSettings *tls_settings;
+	/**
+	 * @internal
+	 * @brief The context of its TLS, with the sessions of its destinations; NULL until it is made. It does not change
+	 * after the first request: the loops read it without the mutex.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct CryptoTlsContext *tls;
+	/**
+	 * @internal
+	 * @brief A body that ends with its connection is complete without the close_notify of its server.
+	 *
+	 * @since 3.0b-41
+	 */
+	bool unclean_close;
+
 };
+
+/**
+ * @internal
+ * @brief Returns the context of the TLS of a client, that is made the first time with the settings that it has.
+ *
+ * @param[in,out] client the client
+ * @return the context, of the client; NULL when it could not be made, with the reason in the log
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN struct CryptoTlsContext *http_client_tls_context (struct _CerverHttpClient *client);
 
 /**
  * @internal
@@ -973,6 +1260,82 @@ CERVER_PRIVATE unsigned int http_client_response_read (
  * @param[in] request the request, that no loop uses
  */
 CERVER_HIDDEN void http_client_request_free (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Asks the loop of a request for something, #HttpClientAsk. It does nothing when its loop left it.
+ *
+ * @threadsafety Any thread with a reference.
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN void http_client_request_ask (struct _CerverHttpClientRequest *request, const unsigned int asks);
+
+/**
+ * @internal
+ * @brief A request that was not sent is not going to be: what is written in it fails, and its reference is released.
+ *
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN void http_client_request_discard (struct _CerverHttpClientRequest *request);
+
+/** @internal @brief Something of a request in pieces was sent or arrived: its time starts again. @since 3.0b-41 */
+CERVER_HIDDEN void http_client_request_active (struct _CerverHttpClientRequest *request, const u64 now);
+
+/** @internal @brief Releases the body in pieces of a request, that has none after it. @since 3.0b-41 */
+CERVER_HIDDEN void http_client_parts_end (HttpClientParts *parts);
+
+/**
+ * @internal
+ * @brief Takes the next bytes of the body of a request of HTTP/1.1, once the ones before were sent.
+ *
+ * @return false without any: struct _CerverHttpClientRequest::sending does not change
+ * @since 3.0b-41
+ */
+CERVER_PRIVATE bool http_client_parts_next (struct _CerverHttpClientRequest *request);
+
+/** @internal @brief The bytes that http_client_parts_next () took were sent. @since 3.0b-41 */
+CERVER_PRIVATE void http_client_parts_sent (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Returns the next bytes of the body of a request of HTTP/2.
+ *
+ * @param[in,out] request the request
+ * @param[out] length the bytes, 0 without any
+ * @param[out] last nothing goes after them
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN const u8 *http_client_parts_peek (
+	struct _CerverHttpClientRequest *request, size_t *length, bool *last
+);
+
+/** @internal @brief Bytes of http_client_parts_peek () are in a frame, that can be the last one. @since 3.0b-41 */
+CERVER_HIDDEN void http_client_parts_framed (
+	struct _CerverHttpClientRequest *request, const size_t length, const bool last
+);
+
+/** @internal @brief The body in pieces of a request was taken whole: also true for one without it. @since 3.0b-41 */
+CERVER_PRIVATE bool http_client_parts_are_done (const HttpClientParts *parts);
+
+/**
+ * @internal
+ * @brief The head of the response of a request is complete: its handler is called.
+ *
+ * @return false when it cancelled the request, with the error in the response
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN bool http_client_response_headed (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief A piece of the body of the response of a request: it goes to its handler, or to the memory of the response.
+ *
+ * @return false when the request ends with it, with the error in the response
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN bool http_client_response_piece (
+	struct _CerverHttpClientRequest *request, const char *piece, const size_t length
+);
 
 /**
  * @internal
@@ -1100,6 +1463,14 @@ CERVER_PRIVATE void http_client_session_goaway (HttpClientSession *session);
  * @since 3.0b-26
  */
 CERVER_PRIVATE void http_client_session_closed (HttpClientSession *session, const int code);
+
+/**
+ * @internal
+ * @brief The stream of a request that was paused goes on: its server gets back the window of what was delivered.
+ *
+ * @since 3.0b-41
+ */
+CERVER_HIDDEN void http_client_session_resume (HttpClientSession *session, struct _CerverHttpClientRequest *request);
 
 /** @internal @brief Takes a request whose stream ended, NULL without one. @since 3.0b-26 */
 CERVER_PRIVATE struct _CerverHttpClientRequest *http_client_session_take (HttpClientSession *session);

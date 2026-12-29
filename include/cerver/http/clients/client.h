@@ -19,6 +19,8 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/requests/method.h"
 
+#include "cerver/tls/tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,10 +38,16 @@ extern "C" {
  * (cerver_http_client_request_send ()), or by a thread that waits for it (cerver_http_client_request_perform ()).
  * The connections are kept for the next requests of the same destination, in each loop.
  *
- * It speaks HTTP/1.1, or HTTP/2 when it was told that its servers take it (cerver_http_client_set_http2 ()): many
- * requests at once in each connection.
+ * It speaks HTTP/1.1 and HTTP/2, many requests at once in each connection: the one that each server chooses in
+ * `https://`, and in `http://` HTTP/2 only when it was told that its servers take it (cerver_http_client_set_http2 ()).
  *
- * It speaks `http://` only: TLS is not part of it yet.
+ * A response can be taken as it arrives (cerver_http_client_request_set_body_handler ()) and a body can be sent as it
+ * is made (cerver_http_client_request_set_body_stream ()): the memory of a request does not grow with them. A request
+ * that is being sent is paused and cancelled from any thread that has a reference to it
+ * (cerver_http_client_request_reference ()).
+ *
+ * The requests of `https://` go over TLS (cerver_http_client_set_tls ()): the certificate of each server is always
+ * verified, its chain and the name or the address of the host of the url, and nothing turns that off.
  * @{
  */
 
@@ -61,8 +69,14 @@ extern "C" {
 /** @brief The port of a url without one. */
 #define CERVER_HTTP_CLIENT_DEFAULT_PORT						80
 
-/** @brief The scheme of the urls that the client takes. */
+/** @brief The scheme of the urls that the client takes in clear text. */
 #define CERVER_HTTP_CLIENT_SCHEME							"http://"
+
+/** @brief The port of a url of #CERVER_HTTP_CLIENT_SECURE_SCHEME without one. */
+#define CERVER_HTTP_CLIENT_DEFAULT_SECURE_PORT				443
+
+/** @brief The scheme of the urls that the client takes over TLS. */
+#define CERVER_HTTP_CLIENT_SECURE_SCHEME					"https://"
 
 /**
  * @brief The X-macro table of the errors of a request of a client: the number, the name, the string and the
@@ -80,7 +94,10 @@ extern "C" {
 	XX(8,	STOPPED,		Stopped,		The event loop of the request ended before its response)				\
 	XX(9,	MEMORY,			Memory,			The memory for the response could not be allocated)						\
 	XX(10,	LIMIT,			Limit,			The destination has no connection nor place to wait for one)			\
-	XX(11,	REFUSED,		Refused,		The server did not process the request)
+	XX(11,	REFUSED,		Refused,		The server did not process the request)									\
+	XX(12,	TLS,			TLS,			The handshake or the session of TLS failed)								\
+	XX(13,	CERTIFICATE,	Certificate,	The certificate of the server did not verify)							\
+	XX(14,	CANCELLED,		Cancelled,		The request was cancelled)
 
 /**
  * @brief The error of a request of a client, one `CERVER_HTTP_CLIENT_ERROR_<name>` for each row of
@@ -131,7 +148,8 @@ CERVER_EXPORT const char *cerver_http_client_error_description (
  */
 #define CERVER_HTTP_CLIENT_HTTP2_MAP(XX)																			\
 	XX(0,	NEVER,				Never,				HTTP/1.1 only)													\
-	XX(1,	PRIOR_KNOWLEDGE,	Prior Knowledge,	HTTP/2 without asking because its servers take it)
+	XX(1,	PRIOR_KNOWLEDGE,	Prior Knowledge,	HTTP/2 without asking because its servers take it)				\
+	XX(2,	NEGOTIATE,			Negotiate,			HTTP/2 when a server of https chooses it and HTTP/1.1 otherwise)
 
 /**
  * @brief How a client uses HTTP/2, one `CERVER_HTTP_CLIENT_HTTP2_<name>` for each row of
@@ -185,6 +203,43 @@ CERVER_EXPORT const char *cerver_http_client_protocol_to_string (
 	const CerverHttpClientProtocol protocol
 );
 
+/**
+ * @brief The X-macro table of what a write in the body of a request did: the number, the name, the string and the
+ * description of each result.
+ *
+ * @since 3.0b-41
+ */
+#define CERVER_HTTP_CLIENT_WRITE_MAP(XX)																			\
+	XX(0,	DONE,	Done,	The bytes were taken)																	\
+	XX(1,	FULL,	Full,	Too many bytes wait and none was taken: write them again when they were sent)			\
+	XX(2,	FAILED,	Failed,	The request takes no more bytes)
+
+/**
+ * @brief What a write in the body of a request did, one `CERVER_HTTP_CLIENT_WRITE_<name>` for each row of
+ * #CERVER_HTTP_CLIENT_WRITE_MAP.
+ *
+ * @since 3.0b-41
+ */
+typedef enum CerverHttpClientWrite {
+
+	#define XX(num, name, string, description) CERVER_HTTP_CLIENT_WRITE_##name = num,
+	CERVER_HTTP_CLIENT_WRITE_MAP (XX)
+	#undef XX
+
+} CerverHttpClientWrite;
+
+/**
+ * @brief Returns the string of the result of a write.
+ *
+ * @param[in] result the result
+ * @return the string of its row in #CERVER_HTTP_CLIENT_WRITE_MAP, or the one of CERVER_HTTP_CLIENT_WRITE_FAILED for a
+ * value out of the table; a static string that must not be freed
+ * @since 3.0b-41
+ */
+CERVER_EXPORT const char *cerver_http_client_write_to_string (
+	const CerverHttpClientWrite result
+);
+
 /** @brief An HTTP client; its fields are internal. */
 typedef struct _CerverHttpClient CerverHttpClient;
 
@@ -206,6 +261,39 @@ typedef struct _CerverHttpClientResponse CerverHttpClientResponse;
  */
 typedef void (*CerverHttpClientHandler) (
 	const CerverHttpClientResponse *response, void *data
+);
+
+/**
+ * @brief Takes the head of the response of a request, before its body: its status and its headers can be read.
+ *
+ * It is called once, also for a response without a body, and never for an informational one (1xx); not at all when
+ * the request ends before its head arrives.
+ *
+ * @param[in] response the response, valid only during the call; it has no body yet
+ * @param[in] data what was passed with the request
+ * @return true to go on; false cancels the request, whose handler is called with CERVER_HTTP_CLIENT_ERROR_CANCELLED
+ * @warning It runs in the thread of an event loop: it must not wait.
+ * @since 3.0b-41
+ */
+typedef bool (*CerverHttpClientHead) (
+	const CerverHttpClientResponse *response, void *data
+);
+
+/**
+ * @brief Takes a piece of the body of the response of a request, without its transfer coding, as it arrives.
+ *
+ * @param[in] response the response: its status and its headers can be read, and it has no body
+ * @param[in] piece the bytes, valid only during the call; they do not end with a null byte
+ * @param[in] length how many, never 0
+ * @param[in] data what was passed with the request
+ * @return true to go on; false cancels the request, whose handler is called with CERVER_HTTP_CLIENT_ERROR_CANCELLED
+ * @note The pieces of a response that fails later were already given: only its handler says that it is complete.
+ * @warning It runs in the thread of an event loop: it must not wait. When its bytes can not be used that fast, it
+ * pauses the request (cerver_http_client_request_pause ()).
+ * @since 3.0b-41
+ */
+typedef bool (*CerverHttpClientBody) (
+	const CerverHttpClientResponse *response, const void *piece, const size_t length, void *data
 );
 
 /**
@@ -251,6 +339,8 @@ CERVER_EXPORT CerverHttpClient *cerver_http_client_create_with_backend (
  * @param[in] client the client, it can be NULL
  * @warning It waits: it must not be called from a handler of the client, nor from a thread of an event loop.
  * @warning The client of a cerver is deleted before its cerver, or after its cerver ended.
+ * @warning A request that goes in pieces has no time in total, and one that is paused does not end by itself: cancel
+ * the ones of the client of a cerver first (cerver_http_client_request_cancel ()).
  * @warning The client of a cerver whose requests do not end in the time of the client (its request timeout and
  * its connect timeout, and a few seconds more) is not released: its memory stays, with a warning in the log. A
  * request with a longer time of its own (cerver_http_client_request_set_timeout ()) is not waited for longer.
@@ -276,6 +366,8 @@ CERVER_EXPORT void cerver_http_client_set_connect_timeout (
  *
  * @param[in,out] client the client, before its first request
  * @param[in] milliseconds the time, 0 for no limit; the default is #CERVER_HTTP_CLIENT_DEFAULT_REQUEST_TIMEOUT
+ * @note For a request that takes its response or writes its body in pieces it is the time without any of them, see
+ * cerver_http_client_request_set_body_handler ().
  * @since 3.0b-13
  */
 CERVER_EXPORT void cerver_http_client_set_request_timeout (
@@ -329,7 +421,7 @@ CERVER_EXPORT void cerver_http_client_set_max_response_size (
  *
  * @param[in,out] client the client, before its first request
  * @param[in] max_connections the connections, 0 for no limit; the default is no limit
- * @note A destination is the host as its url writes it, and its port: two spellings of a host have each their
+ * @note A destination is the scheme, the host as its url writes it, and its port: two spellings of a host have each their
  * own connections.
  * @note A request that is sent again in another connection (the one that it took had been closed by its server,
  * or an address of its host did not connect) keeps its place: its new socket can be opened before the system
@@ -362,10 +454,20 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
 );
 
 /**
- * @brief Sets how a client uses HTTP/2; by default it never does.
+ * @brief Sets how a client uses HTTP/2; by default it is CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE.
+ *
+ * With CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE the connections of `https://` offer HTTP/2 and HTTP/1.1 in their handshake
+ * (ALPN) and their server chooses; the ones of `http://` speak HTTP/1.1. The first request to a destination opens one
+ * connection, and the ones that are sent meanwhile wait for what its server chooses: with HTTP/2 they go in that
+ * connection, with HTTP/1.1 each one opens its own, up to the limit of cerver_http_client_set_max_connections ().
+ * When that connection can not be opened, the requests that waited for it fail with its error.
+ *
+ * With CERVER_HTTP_CLIENT_HTTP2_NEVER the connections of `https://` offer HTTP/1.1 only.
  *
  * With CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE its connections speak HTTP/2 from their first byte (RFC 9113
- * section 3.3), and each one carries many requests at once: up to what its server takes, and never more than 128.
+ * section 3.3) in `http://`, and offer HTTP/2 only in `https://`: a server that does not choose it fails the request
+ * with CERVER_HTTP_CLIENT_ERROR_TLS. Each one carries many requests at once: up to what its server takes, and never
+ * more than 128.
  * A request goes in a connection that has room for it. When none has, it opens another one, up to the limit of
  * cerver_http_client_set_max_connections (), and after it the request waits.
  *
@@ -380,7 +482,8 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
  * @param[in,out] client the client, before its first request: after it nothing changes, also when that request could
  * not be sent
  * @param[in] http2 one of #CERVER_HTTP_CLIENT_HTTP2_MAP; any other value changes nothing
- * @warning A server that does not speak HTTP/2 fails every request: the client does not go back to HTTP/1.1.
+ * @warning With CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE, a server that does not speak HTTP/2 fails every request:
+ * the client does not go back to HTTP/1.1.
  * @warning A request whose connection ends without a GOAWAY frame, after it was sent, fails with
  * CERVER_HTTP_CLIENT_ERROR_RECEIVE and is never sent again, whatever its method: the server could have processed
  * it. HTTP/1.1 sends once more a request that found closed a connection that was kept, when its method is idempotent
@@ -396,6 +499,51 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
  */
 CERVER_EXPORT void cerver_http_client_set_http2 (
 	CerverHttpClient *client, const CerverHttpClientHttp2 http2
+);
+
+/**
+ * @brief Sets the TLS of the requests of `https://` of a client: the authorities that it trusts and the certificate
+ * that it presents. Without it, or with NULL settings, the client trusts the store of the system.
+ *
+ * The certificate of each server is always verified: its chain, with the authorities of the settings
+ * (tls_settings_set_ca ()) or the ones of the system, and the name of the host of the url, or its address when the
+ * url has one. A server with a certificate of an authority of its own is reached with that authority in the settings;
+ * nothing turns the verification off.
+ *
+ * The settings are copied: they are still of the caller, that deletes them. The client uses their authorities,
+ * their certificate of a client (tls_settings_set_client_certificate ()), their minimum version, their ciphers and
+ * their groups. It does not use their application protocols, that cerver_http_client_set_http2 () chooses, nor their
+ * server name (tls_settings_set_server_name ()): the name that is asked for and verified is always the host of each
+ * url. It sends no early data.
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] settings the settings, NULL for the store of the system
+ * @retval 0 the TLS of the client is ready
+ * @retval 1 a NULL client, a client that already had a request, no memory, or settings that are not valid (a file
+ * that can not be read, a certificate without its key): the reason is logged, and the client keeps the TLS that it
+ * had
+ * @note A client that never calls it makes its TLS, with the store of the system, when its first request of
+ * `https://` is created: in the thread that creates it.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT u8 cerver_http_client_set_tls (
+	CerverHttpClient *client, const TlsSettings *settings
+);
+
+/**
+ * @brief Sets whether a client takes as complete the body of a response of `https://` that ends with its connection
+ * (one without a `Content-Length` and without a transfer coding) when its server closed without the close_notify of
+ * TLS; by default it does not, and the request fails with CERVER_HTTP_CLIENT_ERROR_RECEIVE: without it, the end of
+ * the body can not be told apart from a connection that somebody cut (RFC 8446 section 6.1).
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] tolerated true to take those bodies as complete, for the servers that close without it
+ * @note A connection that is reset and a record that can not be decrypted always fail the request. A body with its
+ * length or in chunks is complete by itself, and so is every response of HTTP/2.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_set_unclean_close (
+	CerverHttpClient *client, const bool tolerated
 );
 
 /**
@@ -449,16 +597,18 @@ CERVER_EXPORT u64 cerver_http_client_get_waited (
 /**
  * @brief Creates a request.
  *
- * The url is `http://host[:port][/path][?query]`: the host is a name, an IPv4 or an IPv6 in brackets, the port is
- * #CERVER_HTTP_CLIENT_DEFAULT_PORT without one, and the path is `/` without one. The request has its `Host`
+ * The url is `http://host[:port][/path][?query]` or `https://host[:port][/path][?query]`: the host is a name, an
+ * IPv4 or an IPv6 in brackets, the port is #CERVER_HTTP_CLIENT_DEFAULT_PORT or
+ * #CERVER_HTTP_CLIENT_DEFAULT_SECURE_PORT without one, and the path is `/` without one. The request has its `Host`
  * header; a `Content-Length` is added with its body.
  *
  * @param[in] client the client
  * @param[in] method the method
  * @param[in] url the url, it is copied
  * @return the request, NULL for a NULL client, a method that is not valid, or a url that is not valid: without
- * the scheme #CERVER_HTTP_CLIENT_SCHEME, with a space or a control character, with a fragment, or with a host or a
- * port that is not valid
+ * the scheme #CERVER_HTTP_CLIENT_SCHEME or #CERVER_HTTP_CLIENT_SECURE_SCHEME, with a space or a control character,
+ * with a fragment, or with a host or a port that is not valid; and for a url of `https://` of a client whose TLS
+ * could not be made, with the reason in the log
  * @since 3.0b-13
  */
 CERVER_EXPORT CerverHttpClientRequest *cerver_http_client_request_create (
@@ -471,7 +621,7 @@ CERVER_EXPORT CerverHttpClientRequest *cerver_http_client_request_create (
  *
  * @param[in] request the request, it can be NULL
  * @warning A request that was sent with cerver_http_client_request_send () is of its client, that deletes it
- * after its handler.
+ * after its handler. To use it after that, take a reference (cerver_http_client_request_reference ()).
  * @since 3.0b-13
  */
 CERVER_EXPORT void cerver_http_client_request_delete (
@@ -508,6 +658,60 @@ CERVER_EXPORT u8 cerver_http_client_request_add_header (
 CERVER_EXPORT u8 cerver_http_client_request_set_body (
 	CerverHttpClientRequest *request,
 	const char *content_type, const char *body, const size_t length
+);
+
+/**
+ * @brief The body of a request is written in pieces, before or after it is sent (cerver_http_client_request_write ()),
+ * instead of the one that it had.
+ *
+ * The bytes that are written wait in memory only until they are sent. The time of the request is then the one that it
+ * can be without activity, as with cerver_http_client_request_set_body_handler ().
+ *
+ * @param[in,out] request the request, before it is sent
+ * @param[in] content_type the value of its `Content-Type`, NULL to send none
+ * @param[in] length the bytes that the body has, sent in its `Content-Length`; SIZE_MAX when they are not known: it goes
+ * in chunks in HTTP/1.1 (`Transfer-Encoding: chunked`), and without a length in HTTP/2
+ * @param[in] on_drained called in the thread of the event loop of the request when every byte that was written was
+ * sent, after a write that returned CERVER_HTTP_CLIENT_WRITE_FULL, with the data of the request (NULL for one whose
+ * caller waits for it); it can write more. It can be NULL
+ * @retval 0 the body was set
+ * @retval 1 a NULL request, a content type that is not a valid value, a request that was sent, or no memory
+ * @note A server can answer before it has the whole body: the request ends with that response, and the next writes
+ * return CERVER_HTTP_CLIENT_WRITE_FAILED.
+ * @warning A request is never sent again once a byte of its body in pieces was taken to be sent: one that its
+ * connection or its server refused then fails.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT u8 cerver_http_client_request_set_body_stream (
+	CerverHttpClientRequest *request, const char *content_type, const size_t length, void (*on_drained) (void *data)
+);
+
+/**
+ * @brief Sets the handler of the head of the response of a request.
+ *
+ * @param[in,out] request the request, before it is sent
+ * @param[in] on_head takes the head, with the data of the request (NULL for one whose caller waits for it); NULL for
+ * none
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_set_head_handler (
+	CerverHttpClientRequest *request, CerverHttpClientHead on_head
+);
+
+/**
+ * @brief Sets the handler of the body of the response of a request, that takes each piece as it arrives. The body is
+ * not kept: the response has none, and the limit of cerver_http_client_set_max_response_size () does not apply.
+ *
+ * The time of the request is then the one that it can be without activity: it starts again with the head and each
+ * piece of the response, and with each piece of a body that is written or sent. It does not count in a pause.
+ *
+ * @param[in,out] request the request, before it is sent
+ * @param[in] on_body takes each piece, with the data of the request (NULL for one whose caller waits for it); NULL to
+ * keep the body in the response
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_set_body_handler (
+	CerverHttpClientRequest *request, CerverHttpClientBody on_body
 );
 
 /**
@@ -568,6 +772,114 @@ CERVER_EXPORT u8 cerver_http_client_request_perform (
  */
 CERVER_EXPORT const CerverHttpClientResponse *cerver_http_client_request_response (
 	const CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Takes a reference to a request: it can be used until the reference is released, also after its handler.
+ *
+ * A request that is sent with cerver_http_client_request_send () is of its client: whoever writes in it, pauses it,
+ * resumes it or cancels it after that needs a reference that was taken before.
+ *
+ * @param[in,out] request the request, before it is sent, or with another reference
+ * @return the request, NULL for a NULL one
+ * @threadsafety Any thread.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT CerverHttpClientRequest *cerver_http_client_request_reference (
+	CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Releases a reference to a request, that is deleted with the last one. It does not cancel it.
+ *
+ * @param[in] request the request, it can be NULL
+ * @threadsafety Any thread, also after its client was deleted.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_release (
+	CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Writes a piece of the body of a request (cerver_http_client_request_set_body_stream ()). It never waits.
+ *
+ * Up to 64 KB wait to be sent: a piece that does not fit with the ones that wait is not taken, and one that is bigger
+ * is taken whole when nothing waits.
+ *
+ * @param[in,out] request the request, before it is sent or with a reference
+ * @param[in] data the bytes, they are copied; NULL only with a length of 0
+ * @param[in] length how many
+ * @retval CERVER_HTTP_CLIENT_WRITE_DONE the piece was taken
+ * @retval CERVER_HTTP_CLIENT_WRITE_FULL nothing was taken: write it again once the bytes that wait were sent, when the
+ * method of cerver_http_client_request_set_body_stream () is called
+ * @retval CERVER_HTTP_CLIENT_WRITE_FAILED nothing was taken: a NULL argument, a request without a body in pieces, one
+ * whose body or that already ended, or no memory; also a piece that is over the length of the body, that ends the
+ * request with CERVER_HTTP_CLIENT_ERROR_SEND
+ * @threadsafety Any thread with a reference; the pieces of many threads go in the order of their calls.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT CerverHttpClientWrite cerver_http_client_request_write (
+	CerverHttpClientRequest *request, const void *data, const size_t length
+);
+
+/**
+ * @brief Ends the body of a request that is written in pieces: the server waits for it to have the whole request.
+ *
+ * @param[in,out] request the request, before it is sent or with a reference
+ * @retval 0 the body ends after what was written
+ * @retval 1 a NULL request, one without a body in pieces, or one whose body or that already ended; also a body that is
+ * shorter than its length, that ends the request with CERVER_HTTP_CLIENT_ERROR_SEND
+ * @note A body with a length is whole with its last byte: its request can end well before this is called, that then
+ * returns 1. How a request ended is what its handler is told.
+ * @threadsafety Any thread with a reference.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT u8 cerver_http_client_request_write_end (
+	CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Stops reading the response of a request: its server stops sending when what is on its way is full, and the
+ * memory does not grow. The body of the request is still sent. It does nothing in a request that ended.
+ *
+ * What was already on its way is still given to its handlers: at most one read in HTTP/1.1 (64 KB), one record with TLS
+ * (16 KB), and the window of its stream in HTTP/2 (1 MB), whose other streams go on. The request can end meanwhile.
+ *
+ * @param[in,out] request the request, before it is sent or with a reference
+ * @note A request in pieces has no time while it is paused; one with a time in total still ends with it.
+ * @threadsafety Any thread with a reference, and the handlers of the request.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_pause (
+	CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Reads the response of a request again after cerver_http_client_request_pause (). It does nothing in one that
+ * is not paused, or that ended.
+ *
+ * @param[in,out] request the request, before it is sent or with a reference
+ * @threadsafety Any thread with a reference, and the handlers of the request.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_resume (
+	CerverHttpClientRequest *request
+);
+
+/**
+ * @brief Cancels a request, wherever it is: its handler is called with CERVER_HTTP_CLIENT_ERROR_CANCELLED, by the
+ * thread of its event loop. It does nothing in one that ended, whose handler was or is being called.
+ *
+ * The connection of a request of HTTP/1.1 is closed; the one of HTTP/2 goes on with its other requests. One that is
+ * cancelled before it is sent is not sent: its handler is called when it is given to its client.
+ *
+ * @param[in,out] request the request, before it is sent or with a reference
+ * @note It returns before the request ends: what a server already has can be processed.
+ * @threadsafety Any thread with a reference, and the handlers of the request.
+ * @since 3.0b-41
+ */
+CERVER_EXPORT void cerver_http_client_request_cancel (
+	CerverHttpClientRequest *request
 );
 
 /**

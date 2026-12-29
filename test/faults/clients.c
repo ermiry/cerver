@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,9 @@
 #include "cerver/http/clients/internal.h"
 #include <cerver/http/core/context.h>
 #include <cerver/http/requests/method.h>
+
+#include "cerver/tls/internal.h"
+#include <cerver/tls/tls.h>
 
 #include "../test.h"
 #include "clients.h"
@@ -49,6 +53,10 @@ static const char faults_clients_long_character = 'v';
 #define FAULTS_CLIENTS_NEW_TYPE				"application/json"
 #define FAULTS_CLIENTS_NEW_BODY				"{\"value\": 7}"
 
+// a body in pieces: its first buffer, and the one that a piece over it makes it grow to
+#define FAULTS_CLIENTS_PIECE				"piece"
+#define FAULTS_CLIENTS_LONG_PIECE_SIZE		HTTP_CLIENT_BUFFER_SIZE
+
 // a response whose head and body arrive apart: the buffers of both take HTTP_CLIENT_BUFFER_SIZE first
 #define FAULTS_CLIENTS_RESPONSE_HEAD		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
 #define FAULTS_CLIENTS_RESPONSE_BODY		"hello"
@@ -59,6 +67,8 @@ static const char faults_clients_long_character = 'v';
 // the requests that are sent: one to an address, so no thread looks for it, of a client with a limit of
 // connections; the secs that their handler is waited for, and the looks at the requests of their client
 #define FAULTS_CLIENTS_ADDRESS_URL			"http://127.0.0.1:1/"
+// the same over TLS: its connection has its TLS before it connects
+#define FAULTS_CLIENTS_SECURE_URL			"https://127.0.0.1:1/"
 #define FAULTS_CLIENTS_MAX_CONNECTIONS		1
 // the requests of the destination with one place: the one that takes it, the one whose connection fails when
 // it is served and the one that the same pass serves after it
@@ -262,6 +272,66 @@ static void faults_clients_set_body (CerverHttpClient *client) {
 		0, NULL
 	);
 	test_check_str_eq (request->content_type, FAULTS_CLIENTS_NEW_TYPE, NULL);
+
+	cerver_http_client_request_delete (request);
+
+}
+
+// writes a piece with its buffer armed to fail: nothing of it was taken, and the request takes the next one
+static void faults_clients_write_failed (
+	CerverHttpClientRequest *request, const char *piece, const size_t length, const size_t size
+) {
+
+	const HttpClientParts parts = request->parts;
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, size);
+	const CerverHttpClientWrite result = cerver_http_client_request_write (request, piece, length);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, "the piece took no memory");
+	test_check_unsigned_eq (result, CERVER_HTTP_CLIENT_WRITE_FAILED, "a piece without memory was taken");
+	test_check (!memcmp (&parts, &request->parts, sizeof (HttpClientParts)), "the parts changed without memory");
+
+}
+
+// the content type of a body in pieces, its first buffer and the one that it grows to
+static void faults_clients_body_stream (CerverHttpClient *client) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_POST, FAULTS_CLIENTS_URL
+	);
+	test_check_ptr (request);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (FAULTS_CLIENTS_NEW_TYPE));
+	const u8 result = cerver_http_client_request_set_body_stream (request, FAULTS_CLIENTS_NEW_TYPE, SIZE_MAX, NULL);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the type was not copied");
+	test_check_unsigned_eq (result, 1, "a body without memory was set");
+	test_check_false (request->parts.used);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_set_body_stream (request, FAULTS_CLIENTS_NEW_TYPE, SIZE_MAX, NULL), 0, NULL
+	);
+
+	faults_clients_write_failed (request, FAULTS_CLIENTS_PIECE, strlen (FAULTS_CLIENTS_PIECE), HTTP_CLIENT_BUFFER_SIZE);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, FAULTS_CLIENTS_PIECE, strlen (FAULTS_CLIENTS_PIECE)),
+		CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
+
+	char piece[FAULTS_CLIENTS_LONG_PIECE_SIZE] = { 0 };
+	faults_clients_write_failed (request, piece, FAULTS_CLIENTS_LONG_PIECE_SIZE, FAULTS_CLIENTS_GROWN_SIZE);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_write (request, piece, FAULTS_CLIENTS_LONG_PIECE_SIZE),
+		CERVER_HTTP_CLIENT_WRITE_DONE, NULL
+	);
 
 	cerver_http_client_request_delete (request);
 
@@ -539,6 +609,56 @@ static void faults_clients_connection (void) {
 
 }
 
+// the TLS of a client: the settings that it copies, the ones that it makes for the store of the system with its
+// first request of https, and the one of a connection, that its loop makes
+static void faults_clients_secure (void) {
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (client);
+
+	// without its settings there is no request of https, and the next one makes them
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, FAULTS_CLIENTS_SECURE_URL));
+	test_check_null_ptr (client->tls);
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, FAULTS_CLIENTS_SECURE_URL
+	);
+	test_check_ptr (request);
+	test_check_ptr (client->tls);
+
+	cerver_http_client_request_delete (request);
+
+	// a client keeps the TLS that it had when the one that it is given can not be made
+	const struct CryptoTlsContext *context = client->tls;
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_ptr (settings);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, settings), 1, NULL);
+	test_check_ptr_eq (client->tls, context);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (TlsSettings));
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, NULL), 1, NULL);
+	test_check_ptr_eq (client->tls, context);
+
+	test_check_unsigned_eq (cerver_http_client_set_tls (client, settings), 0, NULL);
+
+	tls_settings_delete (settings);
+
+	// the TLS of the connection of a request: the request ends and its loop leaves it
+	faults_clients_send_failed (
+		client, FAULTS_CLIENTS_SECURE_URL, sizeof (struct _TlsConnection), CERVER_HTTP_CLIENT_ERROR_STOPPED
+	);
+
+	cerver_http_client_delete (client);
+
+}
+
 #pragma endregion
 
 void faults_tests_clients (void) {
@@ -553,6 +673,7 @@ void faults_tests_clients (void) {
 	faults_clients_request_create (client);
 	faults_clients_add_header (client);
 	faults_clients_set_body (client);
+	faults_clients_body_stream (client);
 
 	faults_clients_response_head (client);
 	faults_clients_response_body (client);
@@ -562,6 +683,7 @@ void faults_tests_clients (void) {
 	faults_clients_destination ();
 	faults_clients_served ();
 	faults_clients_connection ();
+	faults_clients_secure ();
 
 	(void) printf ("Done!\n");
 
