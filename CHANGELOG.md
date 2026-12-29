@@ -1,14 +1,15 @@
 We recommend to update every server that gets requests from the internet. The code of an application does not change, and it does not need to be built again.
 
 ## Changed
-- The query of a request, and its form, can have 4096 fields at most. A request with more is answered with a 400, and its connection is closed; in HTTP/2 only its stream ends
-- `http_pairs_set_max ()` sets another limit for the whole process, and with 0 there is none
-- `http_parse_query_into_pairs ()` returns `NULL` for a query with more fields than the limit
-- `arena_reset ()` keeps up to a mebibyte of the chunks of an arena
+- The rest of a request that was rejected before its body arrived is read for up to 30 seconds, or 5 without data, before its connection is closed
+- With threads, one named `cerver-rejected` waits for those clients, and the ones that handle the requests do not
+- The pongs of a WebSocket take a place in its queue, like the messages
+- Every request that has a byte of the early data of its connection is one of it, and in HTTP/2 only the streams of the early data are
+- A request that asks for another protocol in the early data is answered with a 425
 
-## The 2.0
-- Its development is in the branch `http-work`, and its releases in `http-2.0`
+## Fixed
+- A WebSocket connection is only taken out of the park it is in
 
-## To update from the 2.1
-- Set a bigger limit if a query or a form of your application has more than 4096 fields
+## To update from the 2.1.1
+- Leave room for up to 288 more connections in the limit of open files
 - Every change is in `incompatibilities.md`
