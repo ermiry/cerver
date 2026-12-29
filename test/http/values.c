@@ -4,6 +4,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <dirent.h>
+
 #include <malloc.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -25,6 +27,7 @@
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/uploads.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -47,8 +50,10 @@
 #define VALUES_PAIR_SIZE					(1 << 4)
 #define VALUES_HEAD_SIZE					(1 << 9)
 // the params that the header of a part can have, and the size of a request with a part
-#define VALUES_PARTS_MAX						(1 << 4)
+#define VALUES_PARAMS_MAX					(1 << 4)
 #define VALUES_PARTS_SIZE					(1 << 13)
+// the time that the files of a request that ended take to be removed
+#define VALUES_UPLOADS_PAUSE				(1 << 18)
 
 // a limit that fits in the target of a request
 #define VALUES_QUERY_MAX					(1 << 6)
@@ -78,6 +83,58 @@ static u16 values_port = VALUES_PORT_BASE;
 
 // how many times the handler ran
 static unsigned int values_runs = 0;
+
+// the folder of the files of the uploads, and how many entries it has
+static char values_uploads[VALUES_HEAD_SIZE] = { 0 };
+
+static unsigned int values_uploads_walk (const char *path) {
+
+	unsigned int count = 0;
+
+	DIR *folder = opendir (path);
+	if (folder) {
+		for (struct dirent *entry = readdir (folder); entry; entry = readdir (folder)) {
+			if (strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..")) {
+				char inner[VALUES_HEAD_SIZE * 2];
+				(void) snprintf (inner, sizeof (inner), "%s/%s", path, entry->d_name);
+
+				count += 1 + values_uploads_walk (inner);
+			}
+		}
+
+		(void) closedir (folder);
+	}
+
+	return count;
+
+}
+
+static unsigned int values_uploads_count (void) { return values_uploads_walk (values_uploads); }
+
+// what the last handler found in the folder
+static unsigned int values_uploads_seen = 0;
+
+// removes the folder and what it has, when the tests end
+static void values_uploads_remove (const char *path) {
+
+	DIR *folder = opendir (path);
+	if (folder) {
+		for (struct dirent *entry = readdir (folder); entry; entry = readdir (folder)) {
+			if (strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..")) {
+				char inner[VALUES_HEAD_SIZE * 2];
+				(void) snprintf (inner, sizeof (inner), "%s/%s", path, entry->d_name);
+
+				values_uploads_remove (inner);
+			}
+		}
+
+		(void) closedir (folder);
+		(void) rmdir (path);
+	}
+
+	else (void) unlink (path);
+
+}
 
 #pragma region text
 
@@ -277,6 +334,9 @@ static void values_handler (const HttpReceive *receive, const HttpRequest *reque
 
 	test_counter_add (&values_runs);
 
+	// the files of its request are in their folder while it runs
+	if (values_uploads[0]) __atomic_store_n (&values_uploads_seen, values_uploads_count (), __ATOMIC_SEQ_CST);
+
 	const String *last = http_request_query_params_get_value (request, "last");
 	const String *query_first = http_request_query_params_get_value (request, "k0");
 	const String *query_last = last ? http_request_query_params_get_value (request, last->str) : NULL;
@@ -355,6 +415,14 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	test_check_ptr (http_group_get (root, "values", values_handler));
 	test_check_ptr (http_group_post (root, "values", values_handler));
+
+	// its files are saved in a folder of the test
+	if (!values_uploads[0]) {
+		(void) snprintf (values_uploads, sizeof (values_uploads), "/tmp/cerver-values-XXXXXX");
+		test_check_ptr (mkdtemp (values_uploads));
+	}
+
+	http_cerver_set_uploads_path (http_cerver, values_uploads);
 
 	// the one that takes the parts of a form
 	HttpEndpoint *multipart = http_group_post (root, "upload", values_handler);
@@ -629,6 +697,32 @@ static void values_test_requests_events (void) { values_test_requests (CERVER_HA
 
 static void values_test_requests_threads (void) { values_test_requests (CERVER_HANDLER_TYPE_THREADS); }
 
+// a request with the parts that it is given, and that many params more in its content type
+static char *values_parts_request_of_type (const char *parts, const unsigned int params) {
+
+	char *type = (char *) calloc (VALUES_PARTS_SIZE, sizeof (char));
+	char *request = (char *) calloc (VALUES_PARTS_SIZE * 2, sizeof (char));
+	test_check_ptr (type);
+	test_check_ptr (request);
+
+	size_t used = 0;
+	for (unsigned int idx = 0; idx < params; idx++) {
+		used += (size_t) snprintf (type + used, VALUES_PARTS_SIZE - used, "; t%u=%u", idx, idx);
+	}
+
+	(void) snprintf (
+		request, VALUES_PARTS_SIZE * 2,
+		"POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+		"Content-Type: multipart/form-data; boundary=parts%s\r\nContent-Length: %zu\r\n\r\n%s",
+		type, strlen (parts), parts
+	);
+
+	free (type);
+
+	return request;
+
+}
+
 // a request with one part, with the header that it is given
 static char *values_parts_request_with (const char *header) {
 
@@ -690,13 +784,13 @@ static void values_test_parts (const CerverHandlerType type) {
 
 	values_server_start (&server, type);
 
-	char *request = values_parts_request (VALUES_PARTS_MAX);
+	char *request = values_parts_request (VALUES_PARAMS_MAX);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_OK, "as many as a header can have");
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
 	free (request);
 
-	request = values_parts_request (VALUES_PARTS_MAX + 1);
+	request = values_parts_request (VALUES_PARAMS_MAX + 1);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, "one more");
 	test_check_true (closes);
@@ -704,26 +798,27 @@ static void values_test_parts (const CerverHandlerType type) {
 	free (request);
 
 	// many more
-	request = values_parts_request (VALUES_PARTS_MAX << 4);
+	request = values_parts_request (VALUES_PARAMS_MAX << 4);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
 	free (request);
 
 	// the ones without a name and without a value are params too
-	request = values_parts_request_of (VALUES_PARTS_MAX + 1, false);
+	request = values_parts_request_of (VALUES_PARAMS_MAX + 1, false);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
 	free (request);
 
-	request = values_parts_request_of (VALUES_PARTS_MAX, false);
+	request = values_parts_request_of (VALUES_PARAMS_MAX, false);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 2, NULL);
 	free (request);
 
 	// the file of an upload like any browser sends it: its name with quotes and separators, and the one of RFC 5987
+	const unsigned int empty = values_uploads_count ();
 	request = values_parts_request_with (
 		"Content-Disposition: form-data; name=\"file\"; filename=\"the \\\"big\\\" one; of = two.txt\"; "
 		"filename*=UTF-8''the%20big%20one.txt\r\nContent-Type: text/plain; charset=utf-8"
@@ -731,13 +826,56 @@ static void values_test_parts (const CerverHandlerType type) {
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_OK, "a normal upload");
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 3, NULL);
+	test_check_true (__atomic_load_n (&values_uploads_seen, __ATOMIC_SEQ_CST) > empty);
 	free (request);
+
+	// the content type of the request has its params too: its boundary and the others
+	static const char *one = "--parts\r\nContent-Disposition: form-data; name=\"first\"\r\n\r\nvalue\r\n--parts--\r\n";
+
+	request = values_parts_request_of_type (one, VALUES_PARAMS_MAX - 1);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, "as many as a content type can have");
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 4, NULL);
+	free (request);
+
+	request = values_parts_request_of_type (one, VALUES_PARAMS_MAX);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, "one more");
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 4, "its handler did not run");
+	free (request);
+
+	// a file in the first part and too many params in the second one: nothing of the file is left
+	char *two = (char *) calloc (VALUES_PARTS_SIZE, sizeof (char));
+	test_check_ptr (two);
+
+	size_t used = (size_t) snprintf (
+		two, VALUES_PARTS_SIZE,
+		"--parts\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kept.txt\"\r\n\r\nthe file\r\n"
+		"--parts\r\nContent-Disposition: form-data; name=\"second\""
+	);
+	for (unsigned int idx = 0; idx < VALUES_PARAMS_MAX; idx++) {
+		used += (size_t) snprintf (two + used, VALUES_PARTS_SIZE - used, "; p%u=%u", idx, idx);
+	}
+	(void) snprintf (two + used, VALUES_PARTS_SIZE - used, "\r\n\r\nvalue\r\n--parts--\r\n");
+
+	const unsigned int files = values_uploads_count ();
+
+	request = values_parts_request_of_type (two, 0);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 4, NULL);
+	free (request);
+	free (two);
+
+	// its connection ended: its request and its files ended with it
+	(void) usleep (VALUES_UPLOADS_PAUSE);
+	test_check_unsigned_eq (values_uploads_count (), files, "no file of the refused request is left");
 
 	// and the request after them is handled like any other
 	request = values_parts_request (1);
 	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
 	test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 4, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 5, NULL);
 	free (request);
 
 	values_server_stop (&server);
@@ -761,6 +899,10 @@ void http_tests_values (void) {
 	test_run (values_test_requests_threads);
 	test_run (values_test_parts_events);
 	test_run (values_test_parts_threads);
+
+	// the folder of the uploads of the test
+	if (values_uploads[0]) values_uploads_remove (values_uploads);
+	values_uploads[0] = '\0';
 
 	(void) printf ("Done!\n");
 
