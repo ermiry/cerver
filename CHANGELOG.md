@@ -1,13 +1,12 @@
-We recommend to update every server with threads and keep alive. The code of an application does not change, unless it walks the jobs of a `Thpool`. It only needs to be built again when it does, or when it has a `Thpool` or a `ThpoolJob` of its own, because they have new fields.
+We recommend to update every server that receives files behind a middleware, has an admin cerver or runs the methods of its WebSockets in the loop. The code of an application does not change, unless a middleware stops a request and uses its files after it. It does not need to be built again.
 
 ## Fixed
-- With threads and a full queue, the idle connections that are kept go back to the queue when others wait, and their threads answer the ones that wait
-- With threads, a client of a rejected request that still waits is not closed to make a place for an idle connection that the cerver closes
-- A response with its own `Connection` header also says `Connection: close` when its connection is closed after it
+- The uploaded files of a request that a middleware stops are deleted when the request ends, unless the middleware kept them
+- A broadcast to the admins does not hold the connections that authenticate while it waits for one of them
 
 ## Changed
-- `thpool_get_queued ()` also counts the idle connections that went back to the queue, so it can be more than `thpool_get_queue_size ()`
-- `thpool_set_queue_size ()` returns 1 with more than `THPOOL_MAX_QUEUE_SIZE`
+- With `http_web_socket_settings_set_loop_callbacks ()`, the methods of the messages of a WebSocket that arrived together run in turns of about a millisecond, so the other connections and the timers of the loop do not wait for all of them
+- `cerver_teardown ()` waits for the broadcasts to the admins that already started
 
-## To update from the 2.1.3
+## To update from the 2.1.4
 - Every change is in `incompatibilities.md`
