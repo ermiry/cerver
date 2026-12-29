@@ -900,6 +900,9 @@ int main (void) {
 	// the bodies that cerver compresses in them
 	http_tests_compressed ();
 
+	// the pairs that a query and a form can have
+	http_tests_values ();
+
 	// the pools of threads of the routes, and the health and ready routes
 	http_tests_pools ();
 
