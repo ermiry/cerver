@@ -28,6 +28,13 @@
 /** @brief The default size of the queue is the number of threads times this factor, rounded up to a power of 2. */
 #define THPOOL_DEFAULT_QUEUE_SIZE_FACTOR	2
 
+/**
+ * @brief The most jobs that can wait in the queue (thpool_set_queue_size ()).
+ *
+ * @since 2.1.4
+ */
+#define THPOOL_MAX_QUEUE_SIZE				(1U << 30)
+
 /** @brief A drain timeout that waits until every job has finished. */
 #define THPOOL_DRAIN_TIMEOUT_NONE			0
 
@@ -72,6 +79,13 @@ typedef struct ThpoolJob {
 
 	/** @brief When the job entered the queue (CLOCK_MONOTONIC). */
 	struct timespec queued;
+
+	/**
+	 * @brief A thread gave it back to the queue (thpool_return_work ()), it does not count for the size of the queue.
+	 *
+	 * @since 2.1.4
+	 */
+	bool returned;
 
 } ThpoolJob;
 
@@ -185,7 +199,7 @@ typedef struct Thpool {
 
 	/** @brief The bounded ring of the jobs, allocated once. */
 	ThpoolJob *jobs;
-	/** @brief The size of the ring, a power of 2. */
+	/** @brief The most jobs that wait before the queue is full, a power of 2. */
 	unsigned int queue_size;
 	/** @brief The position of the oldest job. */
 	unsigned int queue_start;
@@ -242,6 +256,20 @@ typedef struct Thpool {
 	 */
 	unsigned int waiter_wakes;
 
+	/**
+	 * @brief The places of the ring, a power of 2: the ones of the queue, and two more for each thread, one for a work
+	 * that was given back and waits (thpool_return_work ()) and one for the next that the thread gives back.
+	 *
+	 * @since 2.1.4
+	 */
+	unsigned int jobs_size;
+	/**
+	 * @brief The jobs of the queue that the threads gave back, they do not count for the size of the queue.
+	 *
+	 * @since 2.1.4
+	 */
+	unsigned int queue_returned;
+
 } Thpool;
 
 /**
@@ -259,7 +287,8 @@ CERVER_EXPORT Thpool *thpool_create (unsigned int n_threads);
  * @param[in,out] thpool the thpool
  * @param[in] queue_size the size, rounded up to a power of 2
  * @retval 0 the size was set
- * @retval 1 a NULL thpool, a size of 0, a thpool already initialized, or the queue could not be allocated
+ * @retval 1 a NULL thpool, a size of 0 or of more than #THPOOL_MAX_QUEUE_SIZE, a thpool already initialized, or the
+ * queue could not be allocated
  * @note Call it before thpool_init ().
  */
 CERVER_EXPORT unsigned int thpool_set_queue_size (
@@ -432,6 +461,36 @@ CERVER_EXPORT int thpool_add_work_with_reject (
 	void (*work) (void *), void (*reject) (void *),
 	void *args
 );
+
+/**
+ * @brief Gives back the work of a thread of the thpool to the end of the queue, also when the queue is full, without
+ * taking one of its places.
+ *
+ * Only from a job of the thpool, once and as the last thing that it does: its thread takes the first work of the queue
+ * right after it.
+ *
+ * @param[in,out] thpool the thpool
+ * @param[in] work the work
+ * @param[in] reject called with the args if the job is dropped, it can be NULL
+ * @param[in] args the argument of the work
+ * @retval 0 the job was queued
+ * @retval 1 a NULL thpool or work, or the thpool stopped accepting jobs
+ * @since 2.1.4
+ */
+CERVER_PRIVATE int thpool_return_work (
+	Thpool *thpool,
+	void (*work) (void *), void (*reject) (void *),
+	void *args
+);
+
+/**
+ * @brief Returns whether the thpool takes new jobs, also when its queue is full.
+ *
+ * @param[in] thpool the thpool
+ * @return true until the thpool is drained or destroyed
+ * @since 2.1.4
+ */
+CERVER_PRIVATE bool thpool_is_accepting (Thpool *thpool);
 
 /**
  * @brief Adds a work like thpool_add_work_with_reject (), blocking while the queue is full until there is space.

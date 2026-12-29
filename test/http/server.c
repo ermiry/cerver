@@ -162,6 +162,20 @@
 #define SERVER_TEST_SILENT_CLIENTS			8
 #define SERVER_TEST_FULL_CLIENTS			(256 + 8)
 
+// the most secs until a connection is kept or answered
+#define SERVER_TEST_KEPT_WAIT				(1 << 3)
+
+// the cerver whose idle connections end together: its threads, one for each one of them (a connection is not kept while
+// another one waits for a thread) and the ones of the rejected clients, the milliseconds that it keeps them, and the
+// ones that end between two bytes of a rejected client
+#define SERVER_TEST_IDLE_THREADS			(SERVER_TEST_FULL_CLIENTS + 4)
+#define SERVER_TEST_IDLE_TIMEOUT			2000
+#define SERVER_TEST_IDLE_PART				32
+
+// the idle connections, one for each thread & the ones that come after them
+#define SERVER_TEST_KEPT_CLIENTS			4
+#define SERVER_TEST_KEPT_ROUNDS				(1 << 4)
+
 // the threads whose requests are rejected while the cerver ends, and the connections that each one keeps
 #define SERVER_TEST_REJECTERS				4
 #define SERVER_TEST_REJECTER_CONNECTIONS	16
@@ -1182,6 +1196,9 @@ typedef struct ServerTestOptions {
 	// it also has a health listener, in a port of the kernel
 	bool health;
 
+	// the milliseconds that an idle connection is kept, 0 keeps the default
+	unsigned int keep_alive_timeout;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -1213,7 +1230,8 @@ static ServerTestOptions server_test_options_default (void) {
 		false,
 		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0,
 		false,
-		false
+		false,
+		0
 	};
 
 	return options;
@@ -1672,6 +1690,7 @@ static Cerver *server_test_cerver_create (
 	// the clients of these tests read each response until the cerver closes its connection,
 	// the connections that are kept have their own tests (keepalive.c)
 	http_cerver_set_keep_alive (http_cerver, options->keep_alive);
+	http_cerver_set_keep_alive_timeout_milliseconds (http_cerver, options->keep_alive_timeout);
 
 	if (options->health) {
 		test_check_unsigned_eq (http_cerver_set_health_listener (http_cerver, NULL, 0), 0, NULL);
@@ -2690,6 +2709,137 @@ static void server_test_check_body (
 
 }
 
+// opens a connection that the cerver keeps after its response, that stays without being read: a thread that gives back
+// its idle connection in that moment closes the new one after its response, so it can take more than one
+static int server_test_connect_kept (const ServerTest *server) {
+
+	int fd = -1;
+
+	const double deadline = test_wait_now () + (double) SERVER_TEST_KEPT_WAIT;
+	while (fd < 0) {
+		test_check (test_wait_now () < deadline, "no connection was kept");
+
+		fd = server_test_connect (server->port);
+		server_test_send (fd, ok_request);
+		while (!server_test_has_response (fd) && (test_wait_now () < deadline)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+		char response[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+		(void) recv (fd, response, SERVER_TEST_RESPONSE_SIZE - 1, MSG_PEEK | MSG_DONTWAIT);
+		if (!server_test_starts_with (response, status_ok) || strstr (response, "Connection: close")) {
+			(void) close (fd);
+			fd = -1;
+		}
+	}
+
+	return fd;
+
+}
+
+// reads one response of a connection that is kept, with one recv (): the ones of these tests are small
+static void server_test_kept_response (const int fd, char *response) {
+
+	const double deadline = test_wait_now () + (double) SERVER_TEST_KEPT_WAIT;
+	while (!server_test_has_response (fd)) {
+		test_check (test_wait_now () < deadline, "a request waited for the threads of the idle connections");
+	}
+
+	const ssize_t received = recv (fd, response, SERVER_TEST_RESPONSE_SIZE - 1, 0);
+	test_check (received > 0, "a connection that is kept was closed");
+	response[received] = '\0';
+
+	test_check (server_test_starts_with (response, status_ok), "unexpected response status");
+
+}
+
+// the threads that wait with an idle connection take the ones of a full queue: nobody waits for the idle ones, and each
+// idle one keeps its place and is answered once
+static void test_server_idle_threads (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_KEPT_CLIENTS;
+	options.queue_size = 1;
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	int fds[SERVER_TEST_KEPT_CLIENTS];
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		fds[idx] = server_test_connect_kept (server);
+		server_test_kept_response (fds[idx], response);
+	}
+
+	// one connection fills the queue
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_ROUNDS; idx++) {
+		const int fd = server_test_connect (server->port);
+		server_test_send (fd, ok_request);
+		server_test_kept_response (fd, response);
+		(void) close (fd);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		test_check (!server_test_has_response (fds[idx]), "an idle connection was closed or answered");
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		server_test_send (fds[idx], ok_request);
+		server_test_kept_response (fds[idx], response);
+	}
+
+	// the stop does not wait for the idle connections
+	const double start = test_wait_now ();
+	server_test_stop (server);
+	test_check ((test_wait_now () - start) < (double) SERVER_TEST_KEPT_WAIT, "the stop waited for the idle connections");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) (void) close (fds[idx]);
+
+}
+
+// the idle connections that wait in a queue smaller than the threads do not take its places: while a request holds a
+// thread, the next one is still answered by the other ones
+static void test_server_idle_threads_busy (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_KEPT_CLIENTS;
+	options.queue_size = 1;
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	server_test_gate_reset ();
+
+	int fds[SERVER_TEST_KEPT_CLIENTS];
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		fds[idx] = server_test_connect_kept (server);
+		server_test_kept_response (fds[idx], response);
+	}
+
+	const int blocked = server_test_connect (server->port);
+	server_test_send (blocked, block_request);
+	server_test_gate_wait_for (1);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		const int fd = server_test_connect (server->port);
+		server_test_send (fd, ok_request);
+		server_test_kept_response (fd, response);
+		(void) close (fd);
+	}
+
+	test_check (!server_test_has_response (blocked), "the request did not hold its thread");
+
+	server_test_gate_open ();
+	server_test_kept_response (blocked, response);
+	(void) close (blocked);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_KEPT_CLIENTS; idx++) {
+		server_test_send (fds[idx], ok_request);
+		server_test_kept_response (fds[idx], response);
+		(void) close (fds[idx]);
+	}
+
+	server_test_stop (server);
+
+}
+
 // a client that sends its whole body before it reads finds the response of a request that was rejected with its
 // headers: its body is over the limit, or its authentication failed
 static void test_server_rejected_body (void) {
@@ -2828,6 +2978,57 @@ static void test_server_rejected_full (void) {
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) (void) close (fds[idx]);
 	free (fds);
+
+}
+
+// more idle connections than the ones that can wait end at once: they do not take the place of a rejected client
+// that still sends, and a new rejected client takes the place of one of them
+static void test_server_rejected_idle (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_IDLE_THREADS;
+	options.queue_size = SERVER_TEST_FULL_CLIENTS;
+	options.keep_alive = true;
+	options.keep_alive_timeout = SERVER_TEST_IDLE_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	int *fds = (int *) calloc (SERVER_TEST_FULL_CLIENTS, sizeof (int));
+	test_check_ptr (fds);
+	// one after the other, so they do not end all at the same time: the thread that waits for them takes a few at once
+	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) {
+		fds[idx] = server_test_connect_kept (server);
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const int first = server_test_rejected_client (server);
+
+	// each one reads its response, that kept the connection, until the cerver ends it
+	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) {
+		char response[SERVER_TEST_RESPONSE_SIZE];
+		(void) server_test_read (fds[idx], response);
+		test_check (server_test_starts_with (response, status_ok), "unexpected response status");
+		test_check (!strstr (response, "Connection: close"), "a connection was not kept");
+
+		if (!(idx % SERVER_TEST_IDLE_PART)) {
+			test_check (!server_test_sends_no_more (first), "an idle connection took the place of a rejected client");
+		}
+	}
+
+	const int second = server_test_rejected_client (server);
+
+	// the byte after the close is answered with a reset
+	(void) server_test_sends_no_more (first);
+	(void) server_test_sends_no_more (second);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	test_check (!server_test_sends_no_more (first), "the first rejected client was closed");
+	test_check (!server_test_sends_no_more (second), "the last rejected client was closed");
+
+	(void) close (second);
+	(void) close (first);
+	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) (void) close (fds[idx]);
+	free (fds);
+
+	server_test_stop (server);
 
 }
 
@@ -5019,7 +5220,7 @@ static void test_server_events_rejected_drain (void) {
 		}
 	}
 
-	test_check (closed >= SERVER_TEST_DRAIN_IDLE, "a client that still sent was closed like a silent one");
+	test_check (closed >= (SERVER_TEST_DRAIN_TOTAL - 1), "a slow client was closed before its time");
 	test_check (closed <= (SERVER_TEST_DRAIN_TOTAL + (SERVER_TEST_DRAIN_INTERVAL * 2) + SERVER_TEST_DRAIN_MARGIN), "a slow client was never closed");
 	server_test_wait_connections (server->cerver, 0);
 
@@ -5728,8 +5929,12 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 		test_run (test_server_rejected_again);
 		test_run (test_server_rejected_stop);
 		test_run (test_server_rejected_full);
+		test_run (test_server_rejected_idle);
 		test_run (test_server_rejected_no_fds);
 	}
+
+	test_run (test_server_idle_threads);
+	test_run (test_server_idle_threads_busy);
 
 	test_run (test_server_request_timeout);
 	test_run (test_server_counters);

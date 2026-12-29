@@ -245,6 +245,7 @@ static void test_thpool_queue_size (void) {
 
 	// 0 is not a valid size
 	test_check_unsigned_eq (thpool_set_queue_size (thpool, 0), 1, NULL);
+	test_check_unsigned_eq (thpool_set_queue_size (thpool, THPOOL_MAX_QUEUE_SIZE + 1), 1, NULL);
 
 	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
 
@@ -401,6 +402,107 @@ static void *thpool_test_waiter (void *waiter_ptr) {
 	thpool_test_counter_add (&waiter->returned);
 
 	return NULL;
+
+}
+
+// a full queue takes the works that its threads give back, and it stays full for the other ones
+static void test_thpool_return_work (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	thpool_test_fill (thpool, &gate);
+
+	for (unsigned int i = 0; i < THPOOL_SMALL_THREADS; i++) {
+		test_check_int_eq (
+			thpool_return_work (thpool, thpool_test_gate_work, thpool_test_gate_reject, &gate), 0, NULL
+		);
+	}
+
+	test_check_unsigned_eq (thpool_get_queued (thpool), THPOOL_SMALL_QUEUE + THPOOL_SMALL_THREADS, NULL);
+	test_check_unsigned_eq (thpool_get_queue_size (thpool), THPOOL_SMALL_QUEUE, NULL);
+
+	test_check_true (thpool_is_full (thpool));
+	test_check_true (thpool_is_accepting (thpool));
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 1, NULL);
+
+	// one that waits for a place gets it when one of the queue leaves it
+	ThpoolTestWaiter waiter = { thpool, &gate, 1, 0 };
+	pthread_t thread_id = 0;
+	test_check_int_eq (pthread_create (&thread_id, NULL, thpool_test_waiter, &waiter), 0, NULL);
+	thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
+	test_check_unsigned_eq (thpool_test_counter_get (&waiter.returned), 0, NULL);
+
+	thpool_test_gate_open (&gate);
+	(void) pthread_join (thread_id, NULL);
+	thpool_wait (thpool);
+
+	test_check_int_eq (waiter.result, 0, NULL);
+	test_check_unsigned_eq (
+		thpool_test_counter_get (&gate.ran), (2 * THPOOL_SMALL_THREADS) + THPOOL_SMALL_QUEUE + 1, NULL
+	);
+	test_check_unsigned_eq (thpool_test_counter_get (&gate.rejected), 0, NULL);
+
+	test_check_unsigned_eq (thpool_drain (thpool, false, 1), 0, NULL);
+	test_check_false (thpool_is_accepting (thpool));
+	test_check_int_eq (thpool_return_work (thpool, thpool_test_gate_work, NULL, &gate), 1, NULL);
+	test_check_int_eq (thpool_return_work (NULL, thpool_test_gate_work, NULL, &gate), 1, NULL);
+
+	thpool_destroy (thpool);
+	thpool_test_gate_end (&gate);
+
+}
+
+// the works that were given back do not take the places of the queue, they are taken in their order
+static void test_thpool_return_work_places (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	for (unsigned int i = 0; i < THPOOL_SMALL_THREADS; i++) {
+		test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 0, NULL);
+	}
+
+	thpool_test_wait_working (thpool, THPOOL_SMALL_THREADS);
+
+	for (unsigned int i = 0; i < THPOOL_SMALL_THREADS; i++) {
+		test_check_int_eq (
+			thpool_return_work (thpool, thpool_test_gate_work, thpool_test_gate_reject, &gate), 0, NULL
+		);
+	}
+
+	for (unsigned int i = 0; i < THPOOL_SMALL_QUEUE; i++) {
+		test_check_false (thpool_is_full (thpool));
+		test_check_int_eq (
+			thpool_add_work_with_reject (thpool, thpool_test_gate_work, thpool_test_gate_reject, &gate), 0, NULL
+		);
+	}
+
+	test_check_true (thpool_is_full (thpool));
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 1, NULL);
+	test_check_unsigned_eq (thpool_get_queued (thpool), THPOOL_SMALL_THREADS + THPOOL_SMALL_QUEUE, NULL);
+
+	// each thread can still give back its next one
+	for (unsigned int i = 0; i < THPOOL_SMALL_THREADS; i++) {
+		test_check_int_eq (
+			thpool_return_work (thpool, thpool_test_gate_work, thpool_test_gate_reject, &gate), 0, NULL
+		);
+	}
+
+	thpool_test_gate_open (&gate);
+	thpool_wait (thpool);
+	test_check_unsigned_eq (
+		thpool_test_counter_get (&gate.ran), (3 * THPOOL_SMALL_THREADS) + THPOOL_SMALL_QUEUE, NULL
+	);
+	test_check_unsigned_eq (thpool->queue_returned, 0, NULL);
+	test_check_false (thpool_is_full (thpool));
+
+	thpool_destroy (thpool);
+	thpool_test_gate_end (&gate);
 
 }
 
@@ -1225,6 +1327,8 @@ void threads_tests_thpool (void) {
 	test_thpool_add_work ();
 	test_thpool_burst ();
 	test_thpool_full ();
+	test_thpool_return_work ();
+	test_thpool_return_work_places ();
 	test_thpool_wait_space ();
 	test_thpool_wait_space_drain ();
 	test_thpool_drain_run ();

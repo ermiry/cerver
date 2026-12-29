@@ -2796,10 +2796,11 @@ static bool cerver_receive_http_thread_is_needed (const CerverReceive *cr) {
 
 }
 
-// an idle connection can go back to the thpool when another one waits for a thread and the queue has a place for it
+// an idle connection can go back to the thpool when another one waits for a thread, also with a full queue:
+// if it needed a free place, the threads could all keep their idle connections while nobody else is answered
 static bool cerver_receive_http_can_yield (const CerverReceive *cr) {
 
-	return cerver_receive_http_thread_is_needed (cr) && !thpool_is_full (cr->cerver->thpool);
+	return cerver_receive_http_thread_is_needed (cr) && thpool_is_accepting (cr->cerver->thpool);
 
 }
 
@@ -3095,10 +3096,10 @@ static void cerver_receive_http_idle_reject (void *cerver_receive_ptr) {
 
 // gives an idle connection back to the thpool, where a thread takes it again to wait for its next request;
 // its thread does not use it anymore, so this is the last thing that it does with it
-// a queue that got full before that has no place for it: the connection is closed
+// a thpool that stopped before that does not take it: the connection is closed
 static void cerver_receive_http_yield (CerverReceive *cr) {
 
-	if (thpool_add_work_with_reject (
+	if (thpool_return_work (
 		cr->cerver->thpool,
 		cerver_receive_http_work, cerver_receive_http_idle_reject,
 		cr

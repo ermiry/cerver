@@ -287,6 +287,23 @@ static void keepalive_closing_handler (
 
 }
 
+// GET /keepalive/keeping, a response that says that its connection is kept with its own header
+static void keepalive_keeping_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_header (response, HTTP_HEADER_CONNECTION, HTTP_RESPONSE_CONNECTION_KEEP_ALIVE);
+	(void) http_response_add_content_length_header (response, strlen (keepalive_closing_body));
+	(void) http_response_set_data_ref (response, keepalive_closing_body, strlen (keepalive_closing_body));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
 // GET /keepalive/block, answers when the gate is opened
 static void keepalive_block_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -332,6 +349,7 @@ static void keepalive_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (group, "silent", keepalive_silent_handler));
 	test_check_ptr (http_group_get (group, "unframed", keepalive_unframed_handler));
 	test_check_ptr (http_group_get (group, "closing", keepalive_closing_handler));
+	test_check_ptr (http_group_get (group, "keeping", keepalive_keeping_handler));
 	test_check_ptr (http_group_get (group, "block", keepalive_block_handler));
 
 	HttpEndpoint *private_endpoint = http_group_post (group, "private", keepalive_state_handler);
@@ -1278,6 +1296,36 @@ static void test_keepalive_own_close (void) {
 
 }
 
+// a response with its own "Connection: keep-alive" keeps it, and the last one of its connection also says the close
+static void test_keepalive_own_keep (void) {
+
+	KeepAliveOptions options = keepalive_options_default ();
+	options.requests = KEEPALIVE_MAX_REQUESTS;
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 1; idx <= KEEPALIVE_MAX_REQUESTS; idx++) {
+		char response[KEEPALIVE_RESPONSE_SIZE];
+		keepalive_client_send (&client, "GET /keepalive/keeping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		keepalive_client_expect (&client, "HTTP/1.1 200", keepalive_closing_body, response);
+
+		test_check (keepalive_has (response, keepalive_connection_keep), "a response lost its own header");
+		test_check (
+			keepalive_has (response, keepalive_connection_close) == (idx == KEEPALIVE_MAX_REQUESTS),
+			"only the response before the close says it"
+		);
+	}
+
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a connection that was kept can become a WebSocket: its upgrade is answered with 101
 // and the connection leaves the ones of HTTP, the cerver stops with it open
 static void test_keepalive_upgrade (void) {
@@ -2020,6 +2068,7 @@ static void keepalive_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_keepalive_state);
 	test_run (test_keepalive_rejected);
 	test_run (test_keepalive_own_close);
+	test_run (test_keepalive_own_keep);
 	test_run (test_keepalive_upgrade);
 	test_run (test_keepalive_disabled);
 	test_run (test_keepalive_drain_idle);

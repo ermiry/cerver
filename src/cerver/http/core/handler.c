@@ -3237,7 +3237,9 @@ void http_receive_close (
 		socket_end_writes (connection->socket);
 
 		const bool waits = rejected && !http_receive->close_without_wait;
-		if (!waits || http_rejected_add (http_receive->http_cerver->rejected, connection->socket)) {
+		if (!waits || http_rejected_add (
+			http_receive->http_cerver->rejected, connection->socket, http_receive_is_between_requests (http_receive)
+		)) {
 			struct timespec deadline;
 			socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
 

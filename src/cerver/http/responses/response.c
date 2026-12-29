@@ -1951,7 +1951,9 @@ static void http_response_extra_connection_add (
 
 }
 
-// a response with its own Connection header keeps it, and its "close" closes the connection after it
+// a response with its own Connection header keeps it, and its "close" closes the connection after it; one without it
+// whose connection is closed anyway gets another one that says it: a proxy that did not know it reuses the connection
+// the header of a 101 is the one of its protocol
 static void http_response_extra_connection (
 	const HttpReceive *http_receive, HttpResponseMessage *message
 ) {
@@ -1965,6 +1967,10 @@ static void http_response_extra_connection (
 
 	else if (http_web_socket_header_has_token (value, value_length, HTTP_RESPONSE_CONNECTION_CLOSE)) {
 		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
+	else if ((message->status >= HTTP_STATUS_OK) && http_response_closes_connection (http_receive)) {
+		http_response_extra_connection_add (http_receive, message);
 	}
 
 }

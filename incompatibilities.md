@@ -3,6 +3,29 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1.4 (from 2.1.3)
+
+**Build again an application that has a `ThpoolJob` or a `Thpool` of its own, or that walks `Thpool::jobs`.** The others
+do not need it: no function of the API changes its parameters, and what only has the pointer of `thpool_create ()` works
+as it is.
+
+- **`ThpoolJob` and `Thpool` have new fields at their end, so they change their size:** `returned`, and `jobs_size` and
+  `queue_returned`. Build again what uses their `sizeof`, has one inside a struct of its own, or walks `Thpool::jobs`,
+  whose ring now has `jobs_size` places and not `queue_size`.
+- **With threads and a full queue, an idle connection that is kept goes back to the queue when others wait,** instead of
+  staying with its thread: its thread answers the ones that wait. It does not take a place of the queue, and it is taken
+  again in its turn. It only happens with `http_cerver_set_keep_alive ()`. Before, when every thread had an idle
+  connection and the queue was full, nobody else was answered until one of them sent a request or ended.
+- **`thpool_get_queued ()` counts those connections too, so it can be more than `thpool_get_queue_size ()`,** and so can
+  the queued jobs in the metrics. To know if a new job has a place use `thpool_is_full ()`, that does not count them.
+- **`thpool_set_queue_size ()` returns 1 with more than `THPOOL_MAX_QUEUE_SIZE` (2^30),** and a cerver with such a queue
+  (`cerver_set_thpool_queue_size ()`) does not start.
+- **With threads, a client of a rejected request that still waits is not closed to make a place for an idle connection
+  that the cerver closes.** When 256 wait, the idle ones are the first that are closed.
+- **A response with its own `Connection` header, without `close` in it, gets another one with `Connection: close` when its
+  connection is closed after it.** Before, nothing in the response said it, and a proxy could send its next request
+  through a connection that was about to end. The responses with a 1xx status do not change.
+
 ## 2.1.3 (from 2.1.2)
 
 An application does not need to be built again: nothing of the API changes.
