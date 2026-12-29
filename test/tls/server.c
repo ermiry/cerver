@@ -162,6 +162,9 @@
 #define SERVER_DRIP_TIMEOUT					(1 << 10)
 #define SERVER_PIECE_SIZE					1000
 
+// the times that a client sends the large body in a request that was rejected
+#define SERVER_REJECTED_PIECES				8
+
 #define SERVER_NAME_SIZE					(1 << 7)
 
 // the folders inside the one of the certificates, and the files of them
@@ -3418,6 +3421,14 @@ static void server_slow_check_time (const double start) {
 
 }
 
+// what the client of a rejected request sends is read for longer, no thread that handles requests waits for it;
+// a cerver that is stopped does not wait for it
+static bool server_slow_goes_on (const ServerSlowType type, const bool stops) {
+
+	return (type == SERVER_SLOW_REJECTED) && !stops;
+
+}
+
 // as many slow clients as threads: each one is closed when its deadline passes, although it never stops sending.
 // A client that waits for a thread is answered then, or a cerver that is stopped ends
 static void test_server_slow (const TestCertificates *certificates, const ServerSlowType type, const bool stops) {
@@ -3445,7 +3456,7 @@ static void test_server_slow (const TestCertificates *certificates, const Server
 
 	for (unsigned int index = 0; index < SERVER_THREADS; index++) {
 		test_check_int_eq (pthread_join (slow[index].thread, NULL), 0, NULL);
-		test_check_true (slow[index].closed);
+		test_check_true (slow[index].closed || server_slow_goes_on (type, stops));
 		server_slow_end (&slow[index]);
 	}
 
@@ -3678,6 +3689,38 @@ static void test_server_drain_unread_types (const TestCertificates *certificates
 
 }
 
+// a client that sends its whole body before it reads finds the response of a request that was rejected with its headers
+static void test_server_rejected_body (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	static const char *expects[] = { "", "Expect: 100-continue\r\n" };
+	for (unsigned int index = 0; index < (sizeof (expects) / sizeof (expects[0])); index++) {
+		const RawTlsOptions options = server_options (certificates);
+		RawTls *raw = raw_tls_connect (server->port, &options);
+		test_check_true (raw->connected);
+
+		char head[SERVER_NAME_SIZE * 2] = { 0 };
+		const int length = snprintf (
+			head, sizeof (head), "POST /echo HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: %zu\r\n\r\n",
+			expects[index], (size_t) HTTP_CERVER_DEFAULT_MAX_BODY_SIZE + 1
+		);
+		test_check_int_eq (SSL_write (raw->ssl, head, length), length, NULL);
+
+		for (unsigned int piece = 0; piece < SERVER_REJECTED_PIECES; piece++) {
+			size_t written = 0;
+			test_check_int_eq (SSL_write_ex (raw->ssl, server_large, SERVER_LARGE_SIZE, &written), 1, NULL);
+		}
+
+		test_check_unsigned_eq (raw_tls_response (raw, NULL, 0), 413, NULL);
+
+		raw_tls_close (raw);
+	}
+
+	server_stop (server);
+
+}
+
 // a certificate that expires before TLS_CERTIFICATE_EXPIRY_WARNING_DAYS is a warning of the start of its cerver,
 // that goes to stderr: the test reads it from a file while the cerver starts
 static void test_server_expiry_warning (const TestCertificates *certificates) {
@@ -3850,6 +3893,8 @@ static void server_tests (const TestCertificates *certificates) {
 
 	// an event loop stops accepting at its limit of connections, it never rejects one
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);
+
+	test_server_rejected_body (certificates);
 
 	test_server_expiry_warning (certificates);
 	test_server_key_error (certificates);

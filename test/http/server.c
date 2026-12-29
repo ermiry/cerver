@@ -143,6 +143,32 @@
 #define SERVER_TEST_POLL_REQUESTS			(1 << 4)
 #define SERVER_TEST_RESETS					(1 << 3)
 
+// more than what the buffers of the two sockets take
+#define SERVER_TEST_BODY_SIZE				((size_t) 1 << 23)
+#define SERVER_TEST_BODY_PIECE				((size_t) 1 << 16)
+#define SERVER_TEST_BODY_HEAD_SIZE			(1 << 12)
+
+// more headers than HTTP_CERVER_DEFAULT_MAX_HEADERS
+#define SERVER_TEST_BODY_HEADER				"X-Test: a\r\n"
+#define SERVER_TEST_BODY_HEADERS			200
+
+// a rejected client that sends a byte each time, and the ones that an event loop waits for one, in seconds
+#define SERVER_TEST_DRAIN_INTERVAL			4
+#define SERVER_TEST_DRAIN_IDLE				5
+#define SERVER_TEST_DRAIN_TOTAL				30
+#define SERVER_TEST_DRAIN_MARGIN			(3 * test_time_scale ())
+
+// rejected clients that do not send anything, and more than the ones that wait at once (HTTP_REJECTED_CONNECTIONS)
+#define SERVER_TEST_SILENT_CLIENTS			8
+#define SERVER_TEST_FULL_CLIENTS			(256 + 8)
+
+// the threads whose requests are rejected while the cerver ends, and the connections that each one keeps
+#define SERVER_TEST_REJECTERS				4
+#define SERVER_TEST_REJECTER_CONNECTIONS	16
+
+// the cervers that start and end, each one with a rejected client
+#define SERVER_TEST_REJECTED_CERVERS		32
+
 #define SERVER_TEST_ALARM					256
 
 #define SERVER_TEST_MILLISECONDS_PER_SECOND	1000
@@ -2506,7 +2532,7 @@ typedef struct ServerTestRejected {
 
 } ServerTestRejected;
 
-// sends until the cerver closes the connections
+// sends for a while, or until the cerver closes the connections
 static void *server_test_rejected_thread (void *rejected_ptr) {
 
 	ServerTestRejected *rejected = (ServerTestRejected *) rejected_ptr;
@@ -2532,7 +2558,7 @@ static void *server_test_rejected_thread (void *rejected_ptr) {
 
 }
 
-// the rest of a request is read for HTTP_RECEIVE_DRAIN_TIMEOUT in total, and the cerver goes on answering
+// the cerver goes on answering while it reads the rest of the rejected requests, as many as its threads
 static void server_test_check_rejected (const char *request) {
 
 	ServerTestOptions options = server_test_options_default ();
@@ -2555,7 +2581,6 @@ static void server_test_check_rejected (const char *request) {
 	test_check ((server_test_now () - start) < SERVER_TEST_REJECTED_LIMIT, "the request was not answered in time");
 
 	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
-	test_check_unsigned_eq (rejected.closed, SERVER_TEST_REJECTED_CLIENTS, NULL);
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTED_CLIENTS; idx++) (void) close (rejected.fds[idx]);
 
@@ -2611,6 +2636,336 @@ static void test_server_rejected_upload (void) {
 	);
 
 	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// sends a whole body like a proxy does, without looking for the response before its end
+// returns false when the cerver closed the connection before
+static bool server_test_send_body (const int fd, size_t size) {
+
+	char *piece = (char *) calloc (1, SERVER_TEST_BODY_PIECE);
+	test_check_ptr (piece);
+
+	bool sent = true;
+	while (sent && size) {
+		const size_t length = (size < SERVER_TEST_BODY_PIECE) ? size : SERVER_TEST_BODY_PIECE;
+		const ssize_t result = send (fd, piece, length, MSG_NOSIGNAL);
+
+		sent = (result > 0);
+		if (sent) size -= (size_t) result;
+	}
+
+	free (piece);
+
+	return sent;
+
+}
+
+static void server_test_check_body (
+	const u16 port, const char *path, const char *headers, const size_t size, const char *status
+) {
+
+	const int fd = server_test_connect (port);
+
+	char head[SERVER_TEST_BODY_HEAD_SIZE] = { 0 };
+	(void) snprintf (
+		head, sizeof (head),
+		"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n%sContent-Length: %zu\r\n\r\n",
+		path, headers, size
+	);
+	server_test_send (fd, head);
+
+	const bool sent = server_test_send_body (fd, size);
+	if (!sent) (void) fprintf (stderr, "the body of %s was cut\n", path);
+	test_check (sent, "the cerver closed the connection while its client sent the body");
+
+	char response[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+	(void) server_test_read (fd, response);
+	test_check (server_test_starts_with (response, status), "unexpected response status");
+	test_check_ptr (strstr (response, HTTP_RESPONSE_CONNECTION_CLOSE_HEADER));
+
+	(void) close (fd);
+
+}
+
+// a client that sends its whole body before it reads finds the response of a request that was rejected with its
+// headers: its body is over the limit, or its authentication failed
+static void test_server_rejected_body (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.max_body_size = SERVER_TEST_BODY_SIZE;
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	static const char *expects[] = { "", "Expect: 100-continue\r\n" };
+	for (unsigned int idx = 0; idx < (sizeof (expects) / sizeof (expects[0])); idx++) {
+		server_test_check_body (server->port, "/echo", expects[idx], SERVER_TEST_BODY_SIZE + 1, status_payload_too_large);
+		server_test_check_body (server->port, "/secure/echo", expects[idx], SERVER_TEST_BODY_SIZE, "HTTP/1.1 401");
+	}
+
+	char headers[SERVER_TEST_BODY_HEADERS * sizeof (SERVER_TEST_BODY_HEADER)] = { 0 };
+	for (unsigned int idx = 0; idx < SERVER_TEST_BODY_HEADERS; idx++) (void) strcat (headers, SERVER_TEST_BODY_HEADER);
+	server_test_check_body (server->port, "/echo", headers, SERVER_TEST_BODY_SIZE, "HTTP/1.1 431");
+
+	server_test_stop (server);
+
+}
+
+// rejects a request whose client goes on without closing its connection
+static int server_test_rejected_client (const ServerTest *server) {
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, rejected_request);
+
+	while (!server_test_has_response (fd)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	return fd;
+
+}
+
+static bool server_test_sends_no_more (const int fd) {
+
+	return send (fd, slow_body, 1, MSG_NOSIGNAL) < 0;
+
+}
+
+// the clients of the requests that were rejected do not take the threads of the other ones, although they are more than
+// the threads, they do not send anything and they do not close their connections
+static void test_server_rejected_silent (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = 1;
+	ServerTest *server = server_test_start (&options);
+
+	int fds[SERVER_TEST_SILENT_CLIENTS];
+	const double start = server_test_now ();
+	for (unsigned int idx = 0; idx < SERVER_TEST_SILENT_CLIENTS; idx++) {
+		fds[idx] = server_test_connect (server->port);
+		server_test_send (fds[idx], rejected_request);
+	}
+
+	server_test_request (server->port, ok_request, status_ok);
+	test_check (
+		(server_test_now () - start) < (HTTP_RECEIVE_DRAIN_TIMEOUT * test_time_scale ()), "the rejected clients kept the thread"
+	);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_SILENT_CLIENTS; idx++) (void) close (fds[idx]);
+
+	server_test_stop (server);
+
+}
+
+// a rejected client that does not send anything is closed first, one that sends a byte now and then is closed at the end
+static void test_server_rejected_timeouts (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const int silent = server_test_rejected_client (server);
+	const int slow = server_test_rejected_client (server);
+
+	const double start = server_test_now ();
+
+	// the silent one finds the end of its connection as a reset, one that sends would keep it open
+	while ((server_test_now () - start) < (SERVER_TEST_DRAIN_IDLE + SERVER_TEST_DRAIN_MARGIN)) {
+		(void) sleep (1);
+		test_check (!server_test_sends_no_more (slow), "a client that still sent was closed like a silent one");
+	}
+
+	// the first byte after the close is answered with a reset
+	(void) server_test_sends_no_more (silent);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	test_check (server_test_sends_no_more (silent), "a silent client was not closed");
+
+	bool closed = false;
+	double seconds = 0;
+	while (!closed && (seconds < (SERVER_TEST_DRAIN_TOTAL * 2))) {
+		(void) sleep (SERVER_TEST_DRAIN_INTERVAL);
+		closed = server_test_sends_no_more (slow);
+		seconds = server_test_now () - start;
+	}
+
+	test_check (closed, "a slow client was never closed");
+	test_check (seconds >= (SERVER_TEST_DRAIN_TOTAL - 1), "a slow client was closed before its time");
+	test_check (
+		seconds <= (SERVER_TEST_DRAIN_TOTAL + (SERVER_TEST_DRAIN_INTERVAL * 2) + SERVER_TEST_DRAIN_MARGIN),
+		"a slow client was closed after its time"
+	);
+
+	(void) close (slow);
+	(void) close (silent);
+
+	server_test_stop (server);
+
+}
+
+// more rejected clients than the ones that can wait: the oldest ones are closed, the other ones are still answered, and a
+// cerver that ends does not wait all their time for them
+static void test_server_rejected_full (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	int *fds = (int *) calloc (SERVER_TEST_FULL_CLIENTS, sizeof (int));
+	test_check_ptr (fds);
+	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) fds[idx] = server_test_rejected_client (server);
+
+	server_test_request (server->port, ok_request, status_ok);
+
+	(void) server_test_sends_no_more (fds[0]);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	test_check (server_test_sends_no_more (fds[0]), "the oldest client was not closed");
+
+	(void) server_test_sends_no_more (fds[SERVER_TEST_FULL_CLIENTS - 1]);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	test_check (!server_test_sends_no_more (fds[SERVER_TEST_FULL_CLIENTS - 1]), "the last client was closed");
+
+	const double start = server_test_now ();
+	server_test_stop (server);
+	test_check ((server_test_now () - start) < SERVER_TEST_DRAIN_MARGIN, "the cerver waited for the rejected clients");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FULL_CLIENTS; idx++) (void) close (fds[idx]);
+	free (fds);
+
+}
+
+typedef struct ServerTestRejecter {
+
+	u16 port;
+	pthread_t thread_id;
+
+	// written by the test with __atomic
+	bool stop;
+
+} ServerTestRejecter;
+
+// its requests are rejected until the test ends, the last ones can find that the cerver does not listen
+static void *server_test_rejecter_thread (void *rejecter_ptr) {
+
+	ServerTestRejecter *rejecter = (ServerTestRejecter *) rejecter_ptr;
+
+	int fds[SERVER_TEST_REJECTER_CONNECTIONS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTER_CONNECTIONS; idx++) fds[idx] = -1;
+
+	for (unsigned int idx = 0; !__atomic_load_n (&rejecter->stop, __ATOMIC_ACQUIRE); idx = (idx + 1) % SERVER_TEST_REJECTER_CONNECTIONS) {
+		if (fds[idx] > -1) (void) close (fds[idx]);
+
+		fds[idx] = server_test_connect_once (rejecter->port);
+		if (fds[idx] > -1) (void) send (fds[idx], rejected_request, strlen (rejected_request), MSG_NOSIGNAL);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTER_CONNECTIONS; idx++) {
+		if (fds[idx] > -1) (void) close (fds[idx]);
+	}
+
+	return NULL;
+
+}
+
+// the cerver ends while its threads still give the connections of rejected requests to the one that waits for them
+static void test_server_rejected_stop (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	ServerTestRejecter rejecters[SERVER_TEST_REJECTERS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTERS; idx++) {
+		rejecters[idx].port = server->port;
+		rejecters[idx].stop = false;
+		test_check_int_eq (
+			pthread_create (&rejecters[idx].thread_id, NULL, server_test_rejecter_thread, &rejecters[idx]), 0, NULL
+		);
+	}
+
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+
+	const double start = server_test_now ();
+	server_test_stop (server);
+	test_check ((server_test_now () - start) < SERVER_TEST_REJECTED_SECONDS, "the cerver did not end in time");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTERS; idx++) {
+		__atomic_store_n (&rejecters[idx].stop, true, __ATOMIC_RELEASE);
+		test_check_int_eq (pthread_join (rejecters[idx].thread_id, NULL), 0, NULL);
+	}
+
+}
+
+// the threads of the process
+static unsigned int server_test_count_threads (void) {
+
+	unsigned int count = 0;
+
+	DIR *tasks = opendir ("/proc/self/task");
+	test_check_ptr (tasks);
+	for (const struct dirent *entry = readdir (tasks); entry; entry = readdir (tasks)) count += (entry->d_name[0] != '.');
+	(void) closedir (tasks);
+
+	return count;
+
+}
+
+// the thread that waits for the rejected clients ends with its cerver
+static void test_server_rejected_again (void) {
+
+	const unsigned int before = server_test_count_threads ();
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTED_CERVERS; idx++) {
+		ServerTestOptions options = server_test_options_default ();
+		ServerTest *server = server_test_start (&options);
+
+		const int fd = server_test_rejected_client (server);
+		(void) close (fd);
+
+		server_test_stop (server);
+	}
+
+	// a thread that was joined can be there for a moment
+	const double start = server_test_now ();
+	while ((server_test_count_threads () > before) && ((server_test_now () - start) < SERVER_TEST_DRAIN_MARGIN)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	test_check (server_test_count_threads () <= before, "a cerver left a thread");
+
+}
+
+// without more fds the thread of the rejected clients can not start: the thread of the request waits for its client
+static void test_server_rejected_no_fds (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, "GET ");
+	while (!thpool_get_num_threads_working (server->cerver->thpool)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	// the lowest free one, so the fds that are open still work
+	const int next = dup (fd);
+	test_check (next > -1, "dup () failed");
+	(void) close (next);
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+	const struct rlimit none = { (rlim_t) next, limit.rlim_max };
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &none), 0, NULL);
+
+	server_test_send (fd, "/ REQUEST\r\n\r\n");
+	server_test_expect (fd, status_bad_request);
+
+	// it is closed in the time of a thread
+	const double start = server_test_now ();
+	while (!server_test_sends_no_more (fd) && ((server_test_now () - start) < SERVER_TEST_REJECTED_SECONDS)) {
+		server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	}
+	test_check ((server_test_now () - start) < SERVER_TEST_REJECTED_LIMIT, "the client was not closed in time");
+
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	(void) close (fd);
+
+	server_test_request (server->port, ok_request, status_ok);
 
 	server_test_stop (server);
 
@@ -4615,6 +4970,84 @@ static void test_server_events_requirements (void) {
 
 }
 
+// the seconds until the cerver closed the connection of a rejected client, or a negative value when it is open
+static double server_test_closed_after (const int fd, const double start) {
+
+	const bool closed = send (fd, slow_body, 1, MSG_NOSIGNAL) < 0;
+
+	return closed ? (server_test_now () - start) : -1;
+
+}
+
+// an event loop reads what its rejected clients still send for a limited time: a silent one is closed first, one that
+// sends a byte now and then is closed at the end; both count as connections until then, and take no thread
+static void test_server_events_rejected_drain (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = 1;
+	ServerTest *server = server_test_start (&options);
+
+	const int silent = server_test_connect (server->port);
+	server_test_send (silent, oversized_request);
+	const int slow = server_test_connect (server->port);
+	server_test_send (slow, oversized_request);
+
+	const double start = server_test_now ();
+
+	double closed = -1;
+	bool looked = false;
+	while ((closed < 0) && ((server_test_now () - start) < (SERVER_TEST_DRAIN_TOTAL * 2))) {
+		(void) sleep (SERVER_TEST_DRAIN_INTERVAL);
+
+		const double before = server_test_now ();
+		if (!looked) {
+			server_test_wait_connections (server->cerver, 2);
+			server_test_request (server->port, ok_request, status_ok);
+			test_check ((server_test_now () - before) < SERVER_TEST_DRAIN_MARGIN, "the rejected clients held another one");
+			looked = true;
+		}
+
+		closed = server_test_closed_after (slow, start);
+
+		// the silent one was closed at its own time, and the slow one is still there until its total one
+		const double seconds = server_test_now () - start;
+		if (
+			(seconds > (SERVER_TEST_DRAIN_IDLE + SERVER_TEST_DRAIN_MARGIN))
+			&& (seconds < (SERVER_TEST_DRAIN_TOTAL - SERVER_TEST_DRAIN_INTERVAL))
+		) {
+			server_test_wait_connections (server->cerver, 1);
+		}
+	}
+
+	test_check (closed >= SERVER_TEST_DRAIN_IDLE, "a client that still sent was closed like a silent one");
+	test_check (closed <= (SERVER_TEST_DRAIN_TOTAL + (SERVER_TEST_DRAIN_INTERVAL * 2) + SERVER_TEST_DRAIN_MARGIN), "a slow client was never closed");
+	server_test_wait_connections (server->cerver, 0);
+
+	(void) close (slow);
+	(void) close (silent);
+
+	server_test_stop (server);
+
+}
+
+// a cerver that stops does not wait all that time for its rejected clients
+static void test_server_events_rejected_stop (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, oversized_request);
+	while (!server_test_has_response (fd)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	const double start = server_test_now ();
+	server_test_stop (server);
+	test_check ((server_test_now () - start) < SERVER_TEST_DRAIN_MARGIN, "the cerver waited for a rejected client");
+
+	(void) close (fd);
+
+}
+
 // the methods of the application run in the threads of the thpool, never in an event loop:
 // the custom authentication and the handler of a request without a body take a single job
 static void test_server_events_threads (void) {
@@ -5241,6 +5674,8 @@ static void server_tests_events (void) {
 	test_run (test_server_events_requirements);
 	test_run (test_server_events_end_other_thread);
 	test_run (test_server_events_threads);
+	test_run (test_server_events_rejected_drain);
+	test_run (test_server_events_rejected_stop);
 	test_run (test_server_events_authentication_body);
 	test_run (test_server_events_inline);
 	test_run (test_server_events_parked);
@@ -5284,6 +5719,18 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_rejected_slow);
 	test_run (test_server_rejected_large);
 	test_run (test_server_rejected_upload);
+	test_run (test_server_rejected_body);
+	test_run (test_server_rejected_silent);
+	test_run (test_server_rejected_timeouts);
+
+	// an event loop keeps them with its other connections
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
+		test_run (test_server_rejected_again);
+		test_run (test_server_rejected_stop);
+		test_run (test_server_rejected_full);
+		test_run (test_server_rejected_no_fds);
+	}
+
 	test_run (test_server_request_timeout);
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
