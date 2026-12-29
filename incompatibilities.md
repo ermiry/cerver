@@ -3,6 +3,16 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.12 (from 2.0.11)
+
+An application does not need to be built again: the API only has two new functions.
+
+- **A request with more than 4096 pairs in its query, or in its form (a body with the type
+  `application/x-www-form-urlencoded`), is answered with 400 and its handler does not run.** `http_pairs_set_max ()`
+  sets another number for the whole process, and with 0 there is no limit, like before.
+- **`http_parse_query_into_pairs ()` returns NULL for a query with more pairs than that limit.** A query without pairs
+  still gets an empty list.
+
 ## 2.0.11 (from 2.0.10)
 
 An application does not need to be built again: no function of the API changes, and the new fields of `Connection` are in
