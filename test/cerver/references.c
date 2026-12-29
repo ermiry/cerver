@@ -1426,6 +1426,39 @@ static void test_references_broadcast_client (void) { queue_admin_broadcast_clie
 
 static void test_references_broadcast_token (void) { queue_admin_broadcast_client (true); }
 
+// an admin that did not get its packet yet ends while the broadcast waits for the one before it
+static void test_references_broadcast_left (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	admin_cerver_set_max_admins (queue.cerver->admin, 0);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT * test_time_scale ());
+	queue_cerver_run (&queue);
+
+	const int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	const int other = queue_connect (&queue);
+	queue_send_credentials (other, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 2, "the admin did not authenticate");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	(void) close (other);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_DROPPED], 1, "the admin was not dropped");
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "the broadcast did not wait for the admin");
+
+	(void) close (fd);
+	queue_thread_join (thread, "the broadcast did not return");
+
+	queue_cerver_stop (&queue);
+
+}
+
 typedef struct QueueBroadcaster {
 
 	AdminCerver *admin_cerver;
@@ -1958,6 +1991,7 @@ int main (void) {
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_broadcast_client);
 	test_run (test_references_broadcast_token);
+	test_run (test_references_broadcast_left);
 	test_run (test_references_broadcast_threads);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);
