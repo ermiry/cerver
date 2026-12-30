@@ -612,6 +612,34 @@ static void faults_http_after_start (void) {
 
 }
 
+// a cerver that has no memory for the pool of its works, that is one of the allocations of its creation, does not start
+static void faults_http_after_pool (void) {
+
+	Cerver *cerver = NULL;
+	bool failed = true;
+	bool found = false;
+
+	for (unsigned int passed = 0; failed && !found; passed++) {
+		const unsigned int before = faults_triggered (FAULTS_FUNCTION_CALLOC);
+		faults_arm_after (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE, passed);
+		cerver = cerver_create_web (
+			FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+		);
+		faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+		failed = (faults_triggered (FAULTS_FUNCTION_CALLOC) != before);
+		found = failed && cerver && cerver->cerver_data && !((HttpCerver *) cerver->cerver_data)->after;
+
+		if (!found && cerver) (void) cerver_teardown (cerver);
+	}
+
+	test_check_true (found);
+	test_check_unsigned_ne (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 // every allocation of a request of HTTP/1.1 fails once: a request that lost its url, its query or one of its headers
 // is never handled, it would be another one
 static void faults_http_request (void) {
@@ -690,6 +718,8 @@ void faults_tests_http (void) {
 	faults_http_tree ();
 
 	faults_http_after_start ();
+
+	faults_http_after_pool ();
 
 	faults_http_request ();
 
