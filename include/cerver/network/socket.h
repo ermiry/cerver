@@ -96,6 +96,21 @@ struct _Socket {
 	 */
 	struct _TlsConnection *tls;
 
+	/** @brief A cerver accepted the connection of the socket, so the limit of the sends of its poll applies to it. */
+	bool accepted;
+
+	/**
+	 * @brief The last send with a limit did not get #write_mutex in time: the next ones do not wait for it until one
+	 * gets it. Read and written with `__atomic`.
+	 */
+	bool send_skipped;
+
+	/**
+	 * @brief The sends with a limit that wait for #write_mutex: the ones without a limit let them go first, as the
+	 * mutex gives no turns. Read and written with `__atomic`.
+	 */
+	unsigned int send_waiting;
+
 };
 
 /** @brief The socket of a connection, see struct _Socket. */
@@ -397,6 +412,8 @@ CERVER_PUBLIC u8 socket_send_file_until (
  * @brief Works as socket_send_file_until () from the current offset of the file, with a deadline of some seconds
  * from now.
  *
+ * In a thread whose sends have a limit it also fails when the peer takes no byte in that time.
+ *
  * @param[in] socket the socket, it must not be NULL
  * @param[in] file_fd the file
  * @param[in] size the bytes to send
@@ -430,6 +447,79 @@ CERVER_PUBLIC u8 socket_send_file (
  * @since 1.9
  */
 CERVER_PRIVATE bool socket_end_on_send_timeout (Socket *socket, const int error);
+
+/**
+ * @brief Limits how long the sends of the current thread wait for a client: the poll of a cerver handles every
+ * client in one thread.
+ *
+ * Only for the sockets that a cerver accepted; see cerver_set_poll_send_timeout_milliseconds ().
+ *
+ * @param[in] limit the milliseconds, 0 for no limit
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void socket_send_set_limit (const u32 limit);
+
+/**
+ * @brief Returns the limit that the sends of the current thread have in the socket.
+ *
+ * @param[in] socket the socket, it must not be NULL
+ * @return the milliseconds, 0 without a limit
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u32 socket_send_get_limit (const Socket *socket);
+
+/**
+ * @brief Sets the deadline of a send: some seconds from now, or the limit of the current thread when it is less.
+ *
+ * @param[in] socket the socket, it must not be NULL
+ * @param[out] deadline the deadline
+ * @param[in] timeout the seconds, 0 uses #CERVER_DEFAULT_SEND_TIMEOUT
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void socket_send_deadline (
+	const Socket *socket, struct timespec *deadline, const time_t timeout
+);
+
+/**
+ * @brief Takes the write mutex of the socket for a send.
+ *
+ * Without a limit it waits until it has it. With one it waits at most that time, also for a client that reads, and once
+ * it was not enough the next sends with a limit only try, until one of them gets it: the client keeps its connection,
+ * as another thread is sending to it.
+ *
+ * A send without a limit lets the ones that have it and wait go first, at most one second.
+ *
+ * @param[in,out] socket the socket, it must not be NULL
+ * @param[in] timeout the seconds of the send, 0 uses #CERVER_DEFAULT_SEND_TIMEOUT
+ * @return true with the write mutex locked
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE bool socket_send_lock (Socket *socket, const time_t timeout);
+
+/**
+ * @brief Lets the sends with a limit that wait for the write mutex go first.
+ *
+ * A thread that sends one packet after another takes the mutex again before the thread that it woke up runs. It is
+ * called without the mutex, before a lock that does not use socket_send_lock ().
+ *
+ * It waits at most one second.
+ *
+ * @param[in] socket the socket, it must not be NULL
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void socket_send_give_turn (const Socket *socket);
+
+/**
+ * @brief Sets the deadline of a piece of a wait: idle milliseconds from now, never after the one of the whole wait.
+ *
+ * @param[out] piece the deadline of the piece
+ * @param[in] idle the milliseconds
+ * @param[in] deadline the deadline of the whole wait
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void socket_deadline_piece (
+	struct timespec *piece, const u32 idle, const struct timespec *deadline
+);
 
 /** @} */
 
