@@ -46,6 +46,9 @@ extern void faults_arm_after (
 // what runs before a pthread_create () that fails returns, once: what another thread does meanwhile. NULL for nothing
 extern void faults_set_thread_failed (void (*work) (void *), void *arguments);
 
+// what runs after each pthread_create () that works, before it returns: what the new thread does first. NULL for nothing
+extern void faults_set_thread_created (void (*work) (void *), void *arguments);
+
 // what runs in this thread after each of its shutdown () of a socket, before it returns. NULL for nothing
 extern void faults_set_shutdown_done (void (*work) (void *), void *arguments);
 

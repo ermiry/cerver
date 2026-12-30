@@ -435,6 +435,16 @@ void faults_set_thread_failed (void (*work) (void *), void *arguments) {
 
 }
 
+static void (*faults_thread_created_work) (void *) = NULL;
+static void *faults_thread_created_arguments = NULL;
+
+void faults_set_thread_created (void (*work) (void *), void *arguments) {
+
+	faults_thread_created_work = work;
+	faults_thread_created_arguments = arguments;
+
+}
+
 FAULTS_LINKAGE int pthread_create (
 	pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*work) (void *), void *arguments
@@ -445,6 +455,8 @@ FAULTS_LINKAGE int pthread_create (
 	if (!faults_fails (FAULTS_FUNCTION_THREAD, FAULTS_ANY_SIZE)) {
 		FaultsThreadCreate next = faults_thread_create_next ();
 		result = next ? next (thread, attributes, work, arguments) : EAGAIN;
+
+		if (!result && faults_thread_created_work) faults_thread_created_work (faults_thread_created_arguments);
 	}
 
 	else if (faults_thread_failed_work) {
