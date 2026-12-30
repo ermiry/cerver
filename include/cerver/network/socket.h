@@ -116,6 +116,9 @@ struct _Socket {
 /** @brief The socket of a connection, see struct _Socket. */
 typedef struct _Socket Socket;
 
+/** @brief The milliseconds between two looks at the stop of the cerver, in a send that waits. */
+#define SOCKET_STOP_MILLISECONDS			128
+
 /**
  * @brief Allocates (or reuses) a socket with one reference, without an fd and without its mutex pointers.
  *
@@ -460,6 +463,26 @@ CERVER_PRIVATE bool socket_end_on_send_timeout (Socket *socket, const int error)
 CERVER_PRIVATE void socket_send_set_limit (const u32 limit);
 
 /**
+ * @brief Makes the sends of the current thread end some time after a cerver stops.
+ *
+ * The time counts from when the thread sees the stop, that is at most #SOCKET_STOP_MILLISECONDS after it.
+ *
+ * @param[in] stopped set with `__atomic` when the cerver stops, it must live until this method is called again; NULL
+ * for no stop
+ * @param[in] timeout the seconds, 0 for only the deadlines of the sends
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void socket_send_set_stop (const bool *stopped, const u32 timeout);
+
+/**
+ * @brief Tells if the time of the sends of the current thread ended, see socket_send_set_stop ().
+ *
+ * @return true if no send must wait more
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE bool socket_send_stop_expired (void);
+
+/**
  * @brief Returns the limit that the sends of the current thread have in the socket.
  *
  * @param[in] socket the socket, it must not be NULL
@@ -502,7 +525,7 @@ CERVER_PRIVATE bool socket_send_lock (Socket *socket, const time_t timeout);
  * A thread that sends one packet after another takes the mutex again before the thread that it woke up runs. It is
  * called without the mutex, before a lock that does not use socket_send_lock ().
  *
- * It waits at most one second.
+ * It waits at most one second, or until the stop of the cerver ends the sends of this thread.
  *
  * @param[in] socket the socket, it must not be NULL
  * @note For the internal methods of cerver.

@@ -908,6 +908,10 @@ CERVER_EXPORT void cerver_set_drain_policy (
  * #CERVER_DRAIN_GRACE_TIMEOUT more seconds; in the last one of them, a web cerver cancels the responses that are waiting
  * for a client that does not read (since 2.0.8).
  *
+ * It also ends what the main poll and the poll of the connections that wait to authenticate are sending when the cerver
+ * stops, that they do in the thread that has to end: each send that waits ends at most this time after the stop, also
+ * one that a handler does as the client of another cerver. With 0 they only have their own limits.
+ *
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is
  * #CERVER_DEFAULT_DRAIN_TIMEOUT
