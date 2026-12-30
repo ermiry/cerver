@@ -464,6 +464,20 @@ static void events_test_basic (void) {
 
 }
 
+// the frames that the client sent before were read by the server: the windows of what the client took are open again
+static void events_windows_open (Http2TestClient *client) {
+
+	static const u8 data[HTTP2_FRAME_PING_SIZE] = { 0 };
+	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PING, 0, 0, data, HTTP2_FRAME_PING_SIZE);
+
+	Http2TestFrame frame;
+	test_check_true (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_PING, NULL);
+	test_check_true (frame.header.flags & HTTP2_FRAME_FLAG_ACK);
+	http2_client_frame_delete (&frame);
+
+}
+
 // a burst that is faster than the loop does not close a client that reads, only the one that does not
 static void events_test_burst (void) {
 
@@ -497,6 +511,8 @@ static void events_test_burst (void) {
 
 			test_check_unsigned_eq (found, number, NULL);
 		}
+
+		events_windows_open (&client);
 	}
 
 	events_wait_closed (&server, HTTP_EVENTS_CLOSE_SLOW, 1);
