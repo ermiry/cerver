@@ -10566,6 +10566,42 @@ static void test_server_tail_unread (void) {
 
 }
 
+// the ones of the connections that end with an error are not waited for
+static void test_server_tail_error (void) {
+
+	static const u8 ping[HTTP2_FRAME_WORD_SIZE] = { 0 };
+
+	ServerTail tail;
+	server_tail_create (&tail, SERVER_TAIL_TLS_NONE);
+	server_test_run (tail.server);
+
+	Http2TestClient clients[SERVER_TAIL_CLIENTS];
+	for (unsigned int index = 0; index < SERVER_TAIL_CLIENTS; index++) {
+		server_tail_request (&tail, &clients[index], SERVER_DRAIN_RECEIVE_BUFFER);
+	}
+
+	const double start = test_wait_now ();
+
+	// a PING has 8 bytes
+	for (unsigned int index = 0; index < SERVER_TAIL_CLIENTS; index++) {
+		http2_client_send_frame (&clients[index], HTTP2_FRAME_TYPE_PING, 0, 0, ping, sizeof (ping));
+	}
+
+	test_check_unsigned_eq (server_test_wait_active (tail.server, 0), 0, NULL);
+
+	const double elapsed = (test_wait_now () - start) * SERVER_TEST_MILLISECONDS_PER_SECOND;
+	if (elapsed > (double) test_milliseconds (SERVER_TAIL_STOP)) {
+		(void) fprintf (stderr, "the connections ended after %.0f milliseconds\n", elapsed);
+	}
+
+	test_check_unsigned_eq (server_test_stats (tail.server).n_connection_errors, SERVER_TAIL_CLIENTS, NULL);
+	test_check_true (elapsed <= (double) test_milliseconds (SERVER_TAIL_STOP));
+
+	for (unsigned int index = 0; index < SERVER_TAIL_CLIENTS; index++) http2_client_close (&clients[index]);
+	server_test_stop (tail.server);
+
+}
+
 // a cerver that stops waits for a client that reads nothing until its drain ends, or, when that has no end, for the
 // time of a send
 static void server_test_tail_unread_stop (const time_t drain) {
@@ -11208,6 +11244,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_tail_slow);
 	test_run (test_server_tail_read);
 	test_run (test_server_tail_unread);
+	test_run (test_server_tail_error);
 	test_run (test_server_tail_unread_stop);
 	test_run (test_server_tail_limit);
 	test_run (test_server_drain_tunnel);
