@@ -276,7 +276,7 @@ static bool http_web_socket_queue_rest (
 
 	return http_web_socket_queue_append (web_socket, header + header_written, header_size - header_written, NULL, 0)
 		&& http_web_socket_queue_append (
-			web_socket, payload + payload_written, size - payload_written, mask, (u64) payload_written
+			web_socket, payload ? (payload + payload_written) : NULL, size - payload_written, mask, (u64) payload_written
 		);
 
 }
