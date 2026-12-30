@@ -61,6 +61,8 @@ static const char faults_clients_long_character = 'v';
 #define FAULTS_CLIENTS_RESPONSE_HEAD		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
 #define FAULTS_CLIENTS_RESPONSE_BODY		"hello"
 #define FAULTS_CLIENTS_RESPONSE				FAULTS_CLIENTS_RESPONSE_HEAD FAULTS_CLIENTS_RESPONSE_BODY
+#define FAULTS_CLIENTS_PACKED_HEAD			"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\n"
+#define FAULTS_CLIENTS_MOVED_HEAD			"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 5\r\n\r\n"
 
 #define FAULTS_CLIENTS_STATUS_OK			200
 
@@ -414,6 +416,59 @@ static void faults_clients_response_body (CerverHttpClient *client) {
 
 }
 
+// the head of a response with one of its allocations armed to fail
+static void faults_clients_head_failed (
+	CerverHttpClientRequest *request, const char *head, const FaultsFunction function
+) {
+
+	const unsigned int triggered = faults_triggered (function);
+
+	faults_arm (function, true, FAULTS_ANY_SIZE);
+	const unsigned int result = faults_clients_read (request, head);
+	faults_disarm (function);
+
+	test_check_unsigned_eq (faults_triggered (function), triggered + 1, "nothing failed");
+	test_check_unsigned_eq (result, HTTP_CLIENT_READ_FAILED, NULL);
+	test_check_unsigned_eq (request->response.error, CERVER_HTTP_CLIENT_ERROR_MEMORY, NULL);
+	test_check_null_ptr (request->next);
+
+}
+
+// the decompressor of a body, the url of a redirection, and the bytes of the request that goes there
+static void faults_clients_follow (CerverHttpClient *client) {
+
+	CerverHttpClientRequest *request = faults_clients_response_request (client);
+	request->gzip = true;
+	faults_clients_head_failed (request, FAULTS_CLIENTS_PACKED_HEAD, FAULTS_FUNCTION_CALLOC);
+	cerver_http_client_request_delete (request);
+
+	const unsigned int max_redirects = client->max_redirects;
+	client->max_redirects = 1;
+
+	request = faults_clients_response_request (client);
+	faults_clients_head_failed (request, FAULTS_CLIENTS_MOVED_HEAD, FAULTS_FUNCTION_MALLOC);
+	cerver_http_client_request_delete (request);
+
+	request = faults_clients_response_request (client);
+	test_check_unsigned_eq (faults_clients_read (request, FAULTS_CLIENTS_MOVED_HEAD), HTTP_CLIENT_READ_MORE, NULL);
+	test_check_ptr (request->next);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_ANY_SIZE);
+	const u8 result = http_client_redirect_follow (request);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "nothing failed");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_null_ptr (request->output);
+
+	cerver_http_client_request_delete (request);
+
+	client->max_redirects = max_redirects;
+
+}
+
 #pragma endregion
 
 #pragma region sent
@@ -677,6 +732,7 @@ void faults_tests_clients (void) {
 
 	faults_clients_response_head (client);
 	faults_clients_response_body (client);
+	faults_clients_follow (client);
 
 	cerver_http_client_delete (client);
 
