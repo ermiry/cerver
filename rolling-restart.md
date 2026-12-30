@@ -15,7 +15,7 @@ cerver_set_drain_policy (cerver, CERVER_DRAIN_POLICY_RUN);
 cerver_set_drain_timeout (cerver, 16);
 ```
 
-The signal handler of the service calls `cerver_shutdown ()`, as before. With a stop delay, the first call does not stop the cerver. A signal whose handler does not call it, but interrupts `cerver_start ()`, also starts the delay, and a second one ends it. In the time of the delay the cerver:
+The signal handler of the service calls `cerver_shutdown ()`, as before. With a stop delay, the first call does not stop the cerver. A signal whose handler does not call it, but interrupts `cerver_start ()`, also starts the delay, and a second one ends it. The number of the signal does not matter: a service that handles `SIGUSR1` or `SIGCHLD` for something else has to block them in the thread of `cerver_start ()` and take them in another thread, or the cerver leaves. The handler of the signal that stops the service has to call `cerver_shutdown ()`: with a thread for each connection, a signal that does not call it and comes at the same time as a connection can be missed, as before. In the time of the delay the cerver:
 
 - still accepts connections and handles their requests;
 - answers 503 in its ready route (`http_cerver_set_ready_route ()`);

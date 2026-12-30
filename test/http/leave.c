@@ -617,6 +617,54 @@ static void leave_test_signal_twice (
 
 }
 
+static void leave_check_ready (const LeaveServer *server) {
+
+	const int fd = leave_connect (server->port);
+	leave_check_request (fd, LEAVE_READY_ROUTE, HTTP_STATUS_OK, false);
+	(void) close (fd);
+
+}
+
+// only a signal with a handler that runs in the thread of cerver_start () asks for a stop, whatever its number is
+static void leave_test_signal_other (const CerverHandlerType type, const u32 delay) {
+
+	LeaveServer server;
+	leave_server_start (&server, type, delay);
+
+	struct sigaction action;
+	struct sigaction previous;
+	(void) memset (&action, 0, sizeof (action));
+	action.sa_handler = SIG_IGN;
+	test_check_int_eq (sigaction (SIGUSR1, &action, &previous), 0, NULL);
+
+	// without a handler they do not interrupt it: the default action of SIGCHLD is to ignore it
+	leave_signal_send (&server, SIGCHLD);
+	leave_signal_send (&server, SIGUSR1);
+	leave_settle ();
+	leave_check_ready (&server);
+
+	// a handler that runs in another thread does not interrupt it either
+	action.sa_handler = leave_signal_ignorer;
+	test_check_int_eq (sigaction (SIGUSR1, &action, NULL), 0, NULL);
+	test_check_int_eq (pthread_kill (pthread_self (), SIGUSR1), 0, NULL);
+	leave_settle ();
+	leave_check_ready (&server);
+
+	leave_signal_send (&server, SIGUSR1);
+
+	if (delay) {
+		leave_wait_leaving (&server);
+		leave_signal_send (&server, SIGUSR1);
+	}
+
+	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	test_check_int_eq (sigaction (SIGUSR1, &previous, NULL), 0, NULL);
+
+	leave_server_delete (&server);
+
+}
+
 // a second request to stop ends the wait
 static void leave_test_twice (const CerverHandlerType type) {
 
@@ -709,6 +757,8 @@ static void leave_tests_model (const CerverHandlerType type) {
 	leave_test_signal (type, leave_signal_ignorer, 0);
 	leave_test_signal_twice (type, leave_signal_handler);
 	leave_test_signal_twice (type, leave_signal_ignorer);
+	leave_test_signal_other (type, 0);
+	leave_test_signal_other (type, LEAVE_DELAY_LONG_MILLISECONDS);
 	leave_test_none (type);
 	leave_test_before (type);
 	leave_test_starting (type);

@@ -18,6 +18,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **A signal that interrupts `cerver_start ()` also waits the stop delay,** when its handler does not call
   `cerver_shutdown ()`: it is the first request to stop. A second signal that interrupts it ends the wait, whatever
   its handler does.
+- **The number of the signal does not matter:** as before, any signal with a handler that interrupts
+  `cerver_start ()`, like a `SIGUSR1` or a `SIGCHLD` of the application, stops the cerver, and with a stop delay it
+  starts the wait. An ignored signal, a `SIGCHLD` without a handler and a handler that runs in another thread do not.
 - **A stop requested before `cerver_start ()` does not wait the delay,** and neither does a cerver that stops by
   itself after an error.
 - **`HttpReceive`, `HttpCerver` and `HttpRouteSettings` have new fields:** everything that reads them has to be built
