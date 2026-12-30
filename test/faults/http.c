@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -33,6 +35,8 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+
+#include <cerver/utils/log.h>
 
 #include "cerver/http/core/internal.h"
 
@@ -765,6 +769,24 @@ static Cerver *faults_http_delay_cerver (const u32 delay) {
 
 }
 
+// a client that got no response: what it received, and the ports of its connection
+static void faults_http_delay_print (const int fd, const int error, const char *response) {
+
+	struct sockaddr_in local, remote;
+	(void) memset (&local, 0, sizeof (struct sockaddr_in));
+	(void) memset (&remote, 0, sizeof (struct sockaddr_in));
+	socklen_t length = sizeof (struct sockaddr_in);
+	(void) getsockname (fd, (struct sockaddr *) &local, &length);
+	length = sizeof (struct sockaddr_in);
+	(void) getpeername (fd, (struct sockaddr *) &remote, &length);
+
+	(void) printf (
+		"\tno response from port %d to port %d: errno %d and %zu bytes: %.32s\n",
+		ntohs (remote.sin_port), ntohs (local.sin_port), error, strlen (response), response
+	);
+
+}
+
 // starts the cerver, that is released, with a call that fails; one that listens gets the request, if there is one
 // returns the status of its response, 0 without one
 static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
@@ -772,7 +794,7 @@ static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, faults_http_delay_start, start), 0, NULL);
 
-	// it is stopped when it listens: every step of its start ended
+	// it is stopped when it listens: its last steps are after it, so one of them can still fail
 	int status = 0;
 	bool listens = false;
 	while (!listens && !__atomic_load_n (&start->ended, __ATOMIC_ACQUIRE)) {
@@ -780,7 +802,11 @@ static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
 		listens = (fd >= 0);
 		if (listens) {
 			char response[RAW_RESPONSE_SIZE];
-			if (request) status = raw_request (fd, request, strlen (request), response);
+			if (request) {
+				errno = 0;
+				status = raw_request (fd, request, strlen (request), response);
+				if (!status) faults_http_delay_print (fd, errno, response);
+			}
 			(void) close (fd);
 		}
 		else (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
@@ -792,7 +818,6 @@ static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
 	}
 
 	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
-	test_check (!listens || !start->result, "a cerver that listened failed to start");
 	test_check (start->failed || !start->result, "a cerver failed to start without a fault");
 	test_check_unsigned_eq (cerver_teardown (start->cerver), 0, NULL);
 
@@ -1001,6 +1026,9 @@ static void faults_http_stop_many (void) {
 // a cerver without memory for the pool of its admin routes starts, and its default pool answers them
 static void faults_http_admin_pool (void) {
 
+	// what the cerver logs tells why it gave no response
+	cerver_log_init ();
+
 	for (unsigned int fails = 0; fails < 2; fails++) {
 		Cerver *cerver = faults_http_delay_cerver (0);
 		HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
@@ -1016,9 +1044,13 @@ static void faults_http_admin_pool (void) {
 			&start, "GET /cerver/metrics HTTP/1.1\r\nHost: faults\r\nConnection: close\r\n\r\n"
 		);
 
-		test_check_int_eq (status, HTTP_STATUS_OK, NULL);
+		const char *start_name = fails ? "without its pool" : "with its pool";
+		test_check_int_eq (status, HTTP_STATUS_OK, start_name);
 		test_check_bool_eq (start.failed, fails != 0, NULL);
+		test_check_unsigned_eq (start.result, 0, start_name);
 	}
+
+	cerver_log_end ();
 
 }
 
