@@ -40,6 +40,7 @@
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/headers/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
@@ -552,7 +553,7 @@ HttpReceiveVerdict http_receive_header_save (
 
 	if (http_receive_count_header (http_receive)) return HTTP_RECEIVE_VERDICT_FIELDS_TOO_LARGE;
 
-	const http_header type = http_header_type_with_string (name);
+	const http_header type = http_header_type_with_name (name, name_length);
 	if (type != HTTP_HEADER_UNDEFINED) {
 		return http_receive_close_known_header (http_receive, type, value, value_length);
 	}

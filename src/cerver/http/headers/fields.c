@@ -284,19 +284,6 @@ static bool http_headers_type_is_known (const http_header type) {
 
 }
 
-// the type of a name that does not end with '\0'
-static http_header http_headers_name_type (
-	const char *name, const size_t name_length
-) {
-
-	char name_string[HTTP_HEADER_NAME_MAX + 1];
-	(void) memcpy (name_string, name, name_length);
-	name_string[name_length] = '\0';
-
-	return http_header_type_with_string (name_string);
-
-}
-
 u8 http_headers_add (
 	HttpHeaders *headers, const http_header type,
 	const char *value, const size_t value_length
@@ -331,7 +318,7 @@ u8 http_headers_add_with_name (
 		headers && http_header_name_is_valid (name, name_length)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		const http_header type = http_headers_name_type (name, name_length);
+		const http_header type = http_header_type_with_name (name, name_length);
 
 		retval = http_headers_type_is_known (type) ?
 			http_headers_add (headers, type, value, value_length) :
@@ -498,7 +485,7 @@ u8 http_headers_set_with_name (
 		headers && http_header_name_is_valid (name, name_length)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		const http_header type = http_headers_name_type (name, name_length);
+		const http_header type = http_header_type_with_name (name, name_length);
 
 		retval = http_headers_type_is_known (type) ?
 			http_headers_set (headers, type, value, value_length) :
@@ -550,7 +537,7 @@ unsigned int http_headers_remove_with_name (
 
 	return (headers && http_header_name_is_valid (name, name_length)) ?
 		http_headers_remove_matches (
-			headers, http_headers_name_type (name, name_length), name, name_length
+			headers, http_header_type_with_name (name, name_length), name, name_length
 		) : 0;
 
 }
@@ -603,7 +590,7 @@ unsigned int http_headers_count_with_name (
 
 	if (headers && http_header_name_is_valid (name, name_length)) {
 		(void) http_headers_find_matches (
-			headers, http_headers_name_type (name, name_length),
+			headers, http_header_type_with_name (name, name_length),
 			name, name_length, 0, &count
 		);
 	}
@@ -628,7 +615,7 @@ const HttpHeaderField *http_headers_find_with_name (
 
 	return (headers && http_header_name_is_valid (name, name_length)) ?
 		http_headers_find_matches (
-			headers, http_headers_name_type (name, name_length),
+			headers, http_header_type_with_name (name, name_length),
 			name, name_length, position, NULL
 		) : NULL;
 
