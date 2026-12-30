@@ -145,13 +145,13 @@ HTTP layer (`http/`), used when the cerver type is `CERVER_TYPE_WEB`:
 - Source files have a one-word name (`tree.c`, `compatibility.c`), never `route_compat.c`.
 - WebSocket names (A25, 2.1b-21): the identifiers say `web_socket` (`HttpWebSocket`, `http_web_socket_send ()`, `HTTP_WEB_SOCKET_*`), the folders `websockets` (`include/cerver/http/websockets/`, `test/websockets/`, the `websockets` object of the admin stats), and the files, the metrics and the URLs `websocket` (`test/web/websocket.c`, `cerver_websocket_opened_total`).
 - `CHANGELOG.md` holds only the current version's changes, grouped under headings (`## HTTP`, `## Tests`, …), one line per commit message.
-- Version bumps are a dedicated commit ("Updated version to Release 2.1.N") that updates `version.txt`, `include/cerver/version.h` (version, name, date, time), `ARG CERVER_VERSION` in `Dockerfile`, `cerver-install.sh`, and replaces `CHANGELOG.md` with that version's commit messages. `version.txt` and `CERVER_VERSION` must match or the version CI check fails.
+- Version bumps are a dedicated commit ("Updated version to Release 2.2.N") that updates `version.txt`, `include/cerver/version.h` (version, name, date, time), `ARG CERVER_VERSION` in `Dockerfile`, `cerver-install.sh`, and replaces `CHANGELOG.md` with that version's commit messages. `version.txt` and `CERVER_VERSION` must match or the version CI check fails.
 - `docs/` is a git submodule (`ermiry/cerver-docs`).
 
 ## Branches
 
-- `http` / `http-beta` is the 2.1 line, released to `master`: its fixes are 2.1.N releases. The 2.0 is kept only for serious fixes and security fixes, as 2.0.N releases: `http-work` is its development, and a merge to `http-2.0` creates the tag and the GitHub release, that is never the latest one.
-- `nightly` / `nightly-beta` starts again from the 2.1, for the next minor versions of the 2.x, and `labs` / `labs-beta` is the 3.0 line. A fix of `http` is applied by hand in the lines whose code is different, file by file, with its test.
+- `http` / `http-beta` is the 2.2 line, released to `master`: its fixes are 2.2.N releases, and the 2.1 has no more releases. The 2.0 is kept only for serious fixes and security fixes, as 2.0.N releases: `http-work` is its development, and a merge to `http-2.0` creates the tag and the GitHub release, that is never the latest one.
+- `nightly` / `nightly-beta` has the next minor versions of the 2.x, and `labs` / `labs-beta` is the 3.0 line. A fix of `http` is applied by hand in the lines whose code is different, file by file, with its test.
 - `core` is an archive: the 1.9.10 is the last release of the 1.x, and its history is in `master`.
 - The cron of `scheduled.yml` only runs from `master`, and dispatches the tests of `http`, `http-work` and `nightly`: every branch of its list has to exist and to have the workflow.
-- The gate of a 2.1 release is the one of `build.yml` and `test.yml` plus the long runs of `scheduled.yml` (`roadmap.md` §8.5), with the HTTP and WebSocket suites in the two models (THREADS and EVENTS).
+- The gate of a 2.x release is the one of `build.yml` and `test.yml` plus the long runs of `scheduled.yml` (`roadmap.md` §8.5), with the HTTP and WebSocket suites in the two models (THREADS and EVENTS).

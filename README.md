@@ -6,7 +6,7 @@
 
 **Cerver** is a framework, created by Ermiry, to build fast and reliable servers in C, also usable from C++. It is a single shared library, `libcerver.so`, with everything that a server needs out of the box: sockets and connections, the packets of its own protocol, handlers and threads, authentication and sessions, a load balancer, file transfers, game lobbies, an HTTP server and the collections and utilities that all of them are built with.
 
-This is the 2.1 line: the HTTP server of the 2.0 with HTTP/2, WebSocket, TLS, named pools and an optional event loop with real keep alive. The changes from the 2.0 are in [incompatibilities.md](./incompatibilities.md), and the steps to update in the [migration](https://github.com/ermiry/cerver/wiki/Migration) of the wiki. It depends on pthreads and OpenSSL 3, and optionally on zlib for the compression of the HTTP responses and of the WebSocket messages, and on libcurl for the remote authentication.
+This is the 2.2 line: the HTTP server of the 2.0 with HTTP/2, WebSocket, TLS, named pools, an optional event loop with real keep alive and, since the 2.2, deferred responses, live events and works after a response. The changes from the 2.0 are in [incompatibilities.md](./incompatibilities.md), and the steps to update in the [migration](https://github.com/ermiry/cerver/wiki/Migration) of the wiki. It depends on pthreads and OpenSSL 3, and optionally on zlib for the compression of the HTTP responses and of the WebSocket messages, and on libcurl for the remote authentication.
 
 ## Goal
 
@@ -62,7 +62,7 @@ Zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IP
 
 | Line | Branch | What it is |
 |---|---|---|
-| **2.1** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server, with HTTP/2, WebSocket, TLS and an optional event loop. Its fixes are 2.1.N releases |
+| **2.2** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server, with HTTP/2, WebSocket, TLS, an optional event loop, deferred responses and live events. Its fixes are 2.2.N releases, and the 2.1 has no more of its own: update from it to the 2.2 |
 | **2.0** | `http-2.0` (releases), `http-work` (development) | The HTTP server before the 2.1. It only gets serious fixes and security fixes, as 2.0.N releases |
 | **2.x** | `nightly` (development), `nightly-beta` | The next minor versions of the 2.x |
 | **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only, and an I/O over io_uring as its goal |
