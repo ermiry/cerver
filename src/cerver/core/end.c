@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <linux/filter.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/poll.h>
@@ -79,6 +80,9 @@
 // the filter of a listener that takes no more connections: the byte of the flags of TCP, and a whole packet
 #define CERVER_STOP_TCP_FLAGS_OFFSET				13
 #define CERVER_STOP_FILTER_ACCEPT					UINT32_MAX
+
+// the hops that a packet can have left at most, only one that did not pass by a router has them
+#define CERVER_STOP_MAX_HOPS						255
 
 // the milliseconds that a handshake that had started has to end
 #define CERVER_STOP_SETTLE_MILLISECONDS				1
@@ -199,12 +203,29 @@ bool cerver_stop_listener_is_empty (const i32 sock) {
 
 }
 
+// the least hops that a packet of the socket must have left, an IPv6 socket has them of the two families
+static void cerver_stop_set_hops (const i32 sock, const int from, const int to) {
+
+	int hops = 0;
+	socklen_t length = sizeof (hops);
+	if (!getsockopt (sock, IPPROTO_IP, IP_MINTTL, &hops, &length) && (hops == from)) {
+		(void) setsockopt (sock, IPPROTO_IP, IP_MINTTL, &to, sizeof (to));
+	}
+
+	length = sizeof (hops);
+	if (!getsockopt (sock, IPPROTO_IPV6, IPV6_MINHOPCOUNT, &hops, &length) && (hops == from)) {
+		(void) setsockopt (sock, IPPROTO_IPV6, IPV6_MINHOPCOUNT, &to, sizeof (to));
+	}
+
+}
+
 // the kernel drops the first packet (SYN) of the new connections, that send it again later, so they do not arrive
 // between the last look at the listener and its shutdown (), that would reset them
 // only a handshake that had started and takes longer than the wait can still end there
 // a backlog of 0 is not the same: the kernel can answer them with SYN cookies
-// a listener that was shut down reports POLLHUP alone
-bool cerver_stop_listener_settle (const i32 sock) {
+// where the system does not allow the filter, it drops the packets that did not start with the most hops: that is
+// every client but the ones that use 255 and are in the same network
+static void cerver_stop_listener_ignore (const i32 sock) {
 
 	struct sock_filter code[] = {
 		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, CERVER_STOP_TCP_FLAGS_OFFSET),
@@ -215,13 +236,29 @@ bool cerver_stop_listener_settle (const i32 sock) {
 	};
 
 	const struct sock_fprog filter = { sizeof (code) / sizeof (struct sock_filter), code };
-	(void) setsockopt (sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog));
+	if (setsockopt (sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog))) {
+		cerver_stop_set_hops (sock, 0, CERVER_STOP_MAX_HOPS);
+	}
+
+}
+
+// a listener that was shut down reports POLLHUP alone
+bool cerver_stop_listener_settle (const i32 sock) {
+
+	cerver_stop_listener_ignore (sock);
 
 	struct pollfd listener = CERVER_ZERO_INITIALIZER;
 	listener.fd = sock;
 	listener.events = POLLIN;
 
 	return (poll (&listener, 1, CERVER_STOP_SETTLE_MILLISECONDS) > 0) && (listener.revents & POLLIN);
+
+}
+
+// a connection whose handshake ended after it has the hops of its listener, that would drop what its client sends
+void cerver_stop_accepted (const Cerver *cerver, const i32 sock) {
+
+	if (!cerver_is_running (cerver)) cerver_stop_set_hops (sock, CERVER_STOP_MAX_HOPS, 0);
 
 }
 

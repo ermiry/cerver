@@ -190,6 +190,17 @@ CERVER_HIDDEN bool cerver_stop_listener_is_empty (const i32 sock);
 CERVER_HIDDEN bool cerver_stop_listener_settle (const i32 sock);
 
 /**
+ * @internal
+ * @brief A connection that was accepted after its cerver stopped can receive: it takes from its listener what
+ * cerver_stop_listener_settle () did to it. It does nothing while the cerver runs.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock the socket of the connection
+ * @since 2.3
+ */
+CERVER_HIDDEN void cerver_stop_accepted (const Cerver *cerver, const i32 sock);
+
+/**
  * @brief Ends a wait of thpool_wait_space () like its timeout, or the next one when there is none. A signal handler can
  * call it.
  *

@@ -4135,6 +4135,8 @@ static int cerver_accept_next (
 		cerver_log_debug ("Accepted fd: %d", new_fd);
 		#endif
 
+		cerver_stop_accepted (cerver, new_fd);
+
 		cerver_listener_accepted_add (cerver, listener_id);
 
 		cerver_accept_configure_fd (cerver, new_fd);

@@ -1331,6 +1331,8 @@ static bool event_loop_accept_next (
 	);
 
 	if (fd > -1) {
+		cerver_stop_accepted (loop->cerver, fd);
+
 		if (at_limit) event_loop_idle_evict (loop);
 
 		cerver_listener_accepted_add (loop->cerver, listener->id);
