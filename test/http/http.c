@@ -777,6 +777,7 @@ int main (void) {
 
 	if (getenv (KEEPALIVE_ONLY_VARIABLE)) {
 		http_tests_keepalive ();
+		http_tests_compressed ();
 		return 0;
 	}
 
@@ -863,6 +864,9 @@ int main (void) {
 
 	// the pairs that a query and a form can have
 	http_tests_values ();
+
+	// the bodies that cerver compresses in them
+	http_tests_compressed ();
 
 	// the pools of threads of the routes, and the health and ready routes
 	http_tests_pools ();
