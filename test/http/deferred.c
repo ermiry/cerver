@@ -360,7 +360,7 @@ static void deferred_race (const HttpReceive *receive, const HttpRequest *reques
 	deferred_push (receive, id, DEFERRED_WORK_ANSWER);
 
 	if (id % DEFERRED_PIPELINED) {
-		for (volatile unsigned int spin = 0; spin < ((id * DEFERRED_PIECE_SIZE) % DEFERRED_RESPONSE_SIZE); spin++);
+		for (volatile unsigned int spin = 0; spin < ((id * DEFERRED_PIECE_SIZE) % DEFERRED_RESPONSE_SIZE); spin = spin + 1);
 	}
 
 }
