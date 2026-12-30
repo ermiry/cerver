@@ -871,7 +871,7 @@ static void http_metrics_deferred (String *metrics, const HttpCerver *http_cerve
 	http_metrics_value (metrics, "cerver_http_deferred", (size_t) http_cerver_deferred_waiting (http_cerver));
 
 	http_metrics_header (
-		metrics, "cerver_http_deferred_total", "The requests whose handlers deferred their responses.",
+		metrics, "cerver_http_deferred_total", "The requests whose handlers deferred their responses, with the streams of live events.",
 		http_metrics_type_counter
 	);
 

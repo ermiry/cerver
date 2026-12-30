@@ -5,8 +5,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.2 (from 2.1.5)
 
-- **`HttpReceive` and `HttpCerver` have new fields:** everything that reads them has to be built again. No function
-  changed.
+- **Everything that reads `HttpReceive` or `HttpCerver` has to be built again.** `HttpReceive` has `deferred`,
+  `after` and `after_allowed`; `HttpCerver` has `deferred_timeout`, `n_deferred`, `n_deferred_requests`,
+  `n_deferred_abandoned`, `events` and `after`. No function changed its signature.
 - **A handler can defer its response** with `http_receive_defer ()` or `http_receive_defer_with ()`, and any thread
   completes it with `http_receive_complete ()`. A handler that does not call them works as before.
 - **A deferred request has `HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT` (60 seconds) to be completed,** changed with
@@ -14,7 +15,8 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   and `http_receive_is_client_gone ()` returns true. The memory of the request still waits for
   `http_receive_complete ()`. The 503 has the time of any other response to leave
   (`http_cerver_set_send_timeout_milliseconds ()`), or 1 second when the cerver stops, so without event loops the
-  thread of a client that does not read waits that long.
+  thread of a client that does not read waits that long. A 503 whose request was completed before the stop keeps the
+  time of any other response.
 - **A cerver that stops waits for its deferred requests** with the time of the drain. With a timeout of 0
   (`cerver_set_drain_timeout ()`), one that is never completed is waited for forever: its deadline answers
   its client, and its memory is still of the application.
@@ -22,8 +24,6 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   handler waits until the request is completed.
 - **The metrics have new series:** `cerver_http_deferred`, `cerver_http_deferred_total` and
   `cerver_http_deferred_abandoned_total`.
-- **`HttpCerver` has a new field, `events`:** everything that reads the ones after it has to be built again. No
-  function changed.
 - **A handler can answer with live events** (`cerver/http/events.h`), only with `CERVER_HANDLER_TYPE_EVENTS`. The
   request ends when its stream closes, and `http_receive_complete ()` returns 1 for it.
 - **A stream counts as a connection of the cerver** (`cerver_set_max_connections ()`) and has a file descriptor. There
@@ -40,15 +40,14 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   clients that take nothing in the send timeout. A larger `max_queue` or pauses avoid it. Behind a proxy that uses
   HTTP/1.1 with the cerver it does not apply. The burst takes up to 113 KB more for each client (1.4 GB with 10,000), so
   with thousands of them pause between the events, or set a lower `max_queue`.
-- **In HTTP/1.1 who publishes also writes when a queue is full:** one event of a burst to 10,000 clients took 293 ms.
-  Do not publish bursts from the thread of a loop.
+- **In HTTP/1.1 who publishes also writes when a queue is full:** the slowest event of a burst to 10,000 clients took
+  between 290 and 360 ms. Do not publish bursts from the thread of a loop.
 - **A cerver that stops closes its streams first,** and tells their clients again when to connect.
 - **A request can leave works for after its response** with `http_receive_after ()`. They run in threads of their own,
   that start with the first work, or with the cerver when `http_cerver_set_after_pool ()` configures them. It is not a
-  durable queue: what is waiting is lost when the process ends without a teardown. `HttpCerver` and `HttpReceive` have
-  new fields for them: everything that reads them has to be built again.
+  durable queue: what is waiting is lost when the process ends without a teardown.
 - **A request that opens a stream of live events starts its works then,** not when the stream closes, and it can not ask
-  for more. A stream also counts in `cerver_http_deferred` until it closes.
+  for more. A stream also counts in `cerver_http_deferred` until it closes, and in `cerver_http_deferred_total`.
 - **A cerver that stops waits for those works last,** with what is left of the time of its drain and with any
   `CerverDrainPolicy`. The ones that did not start by the last seconds of its grace are discarded and only release their
   data, and the ones that run have up to 2 seconds more. With a timeout of 0 it waits for all of them.

@@ -921,7 +921,8 @@ CERVER_EXPORT u8 http_receive_defer_with (
  *
  * @param[in] http_receive the receive, that is not valid after this call
  * @retval 0 the request was completed
- * @retval 1 a NULL receive, a request that is not deferred, or one that cerver already gave up on, that ends now
+ * @retval 1 a NULL receive, a request that is not deferred, one that cerver already gave up on, that ends now, or one with
+ * live events, that goes on until its stream closes (http_event_stream_close ())
  * @warning It is called once for each deferred request: after the first call, the memory of the receive can be the
  * one of another request.
  * @threadsafety Any thread, also the handler of the request before it returns.
