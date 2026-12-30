@@ -6843,12 +6843,17 @@ static rlim_t test_receive_accept_limit_set (const int listen_fd) {
 
 	const rlim_t previous = limit.rlim_cur;
 
-	// the next fd that the process gets, the limit counts the numbers of the fds
-	const int next_fd = dup (listen_fd);
-	test_check (next_fd > -1, "dup () failed");
-	(void) close (next_fd);
+	// the next fds that the process gets, that are not always together: the limit counts the numbers of the fds
+	int next_fds[TEST_RECEIVE_ACCEPT_PLACES];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_PLACES; idx++) {
+		next_fds[idx] = dup (listen_fd);
+		test_check (next_fds[idx] > -1, "dup () failed");
+	}
 
-	limit.rlim_cur = (rlim_t) next_fd + TEST_RECEIVE_ACCEPT_PLACES;
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_PLACES; idx++) (void) close (next_fds[idx]);
+
+	// each one is the lowest that was free, so the last one is the highest
+	limit.rlim_cur = (rlim_t) next_fds[TEST_RECEIVE_ACCEPT_PLACES - 1] + 1;
 	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
 
 	return previous;

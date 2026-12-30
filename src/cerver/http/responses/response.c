@@ -23,6 +23,7 @@
 #include "cerver/version.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/core/internal.h"
 #include "cerver/core/start.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
@@ -2037,6 +2038,12 @@ static void http_response_extra_common (
 		((HttpReceive *) http_receive)->keep_alive = false;
 	}
 
+	// a cerver that was asked to stop after the request arrived does not keep its connection, and its response says it
+	// (a stop that is asked after the header was written can not be told); a 1xx is not the response of the request
+	else if ((message->status >= HTTP_STATUS_OK) && cerver_is_stopping (http_receive->cr->cerver)) {
+		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
 	http_response_extra_connection (http_receive, message);
 
 	http_response_extra_date (http_receive, message);
@@ -2940,7 +2947,13 @@ static bool http_response_message_ends_with_close (
 	const unsigned int options
 ) {
 
-	return !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM))
+	// a stream without chunks (HTTP/1.0 does not have them) ends with the close too, the ones of HTTP/2 have their own end
+	if (options & HTTP_RESPONSE_SEND_OPTION_STREAM) {
+		return !http_receive->http2 && !http_receive->stream.chunked
+			&& !http_response_message_is_framed (http_receive, message, false);
+	}
+
+	return !(options & HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY)
 		&& !message->compressed
 		&& !http_response_message_is_framed (http_receive, message, true);
 

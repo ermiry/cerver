@@ -3,6 +3,15 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2.1 (from 2.2)
+
+- **A stream for an HTTP/1.0 client says `Connection: close`,** also when the client asked for `keep-alive`: HTTP/1.0 has
+  no chunks, so the end of the connection is the end of the body. Before, the header said `keep-alive` and the
+  connection was closed anyway. A stream without a body (a HEAD, a 204, a 304) keeps its connection as before.
+- **When a cerver is asked to stop while a handler works, the response of that request says `Connection: close`.** Its
+  connection was already closed after it, but without saying it, and a proxy could send another request in it. A stop
+  that is asked after the header was sent can not be told: that connection is closed without a notice.
+
 ## 2.2 (from 2.1.5)
 
 - **Everything that reads `HttpReceive` or `HttpCerver` has to be built again.** `HttpReceive` has `deferred`,

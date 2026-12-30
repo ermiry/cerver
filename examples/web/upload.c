@@ -293,7 +293,7 @@ void discard_handler (
 	http_request_multi_parts_print (request);
 
 	const char *key = http_request_multi_parts_get_value (request, "key");
-	if (!strcmp (key, "value")) {
+	if (key && !strcmp (key, "value")) {
 		cerver_log_success ("Success request, keeping multi part files...");
 
 		HttpResponse *res = http_response_json_msg (
