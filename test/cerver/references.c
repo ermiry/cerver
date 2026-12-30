@@ -76,6 +76,7 @@
 #define QUEUE_ADMIN_SECONDS			4
 #define QUEUE_SETTLE_SECONDS		1
 #define QUEUE_STOP_SECONDS			1
+#define QUEUE_LATE_SECONDS			3
 #define QUEUE_STOP_LIMIT_SECONDS	9
 #define QUEUE_STOP_BOTH_SECONDS		14
 // the microseconds that a teardown that has to wait gets to end by mistake
@@ -327,6 +328,45 @@ unsigned int thread_create_joinable (pthread_t *thread, void *(*work) (void *), 
 	return next (thread, work, args);
 
 }
+
+#if defined (__SANITIZE_THREAD__) || defined (__SANITIZE_ADDRESS__)
+	#define QUEUE_LATE_SANITIZED
+#elif defined (__has_feature)
+	#if __has_feature (thread_sanitizer) || __has_feature (address_sanitizer)
+		#define QUEUE_LATE_SANITIZED
+	#endif
+#endif
+
+// this thread wakes up late from its conditions: the others that waited in the same one go on before it
+static __thread bool queue_wakes_late = false;
+
+// the runtime of a sanitizer has the wait, so its builds do not delay it
+#ifndef QUEUE_LATE_SANITIZED
+
+typedef int (*QueueCondWait) (pthread_cond_t *condition, pthread_mutex_t *mutex);
+
+// the one of the library too
+int pthread_cond_wait (pthread_cond_t *condition, pthread_mutex_t *mutex) {
+
+	// the first version of some machines has another condition, and it is the one of dlsym ()
+	QueueCondWait next = NULL;
+	void *symbol = dlvsym (RTLD_NEXT, "pthread_cond_wait", "GLIBC_2.3.2");
+	if (!symbol) symbol = dlsym (RTLD_NEXT, "pthread_cond_wait");
+	(void) memcpy (&next, &symbol, sizeof (QueueCondWait));
+
+	const int result = next (condition, mutex);
+
+	if (queue_wakes_late) {
+		(void) pthread_mutex_unlock (mutex);
+		(void) sleep (QUEUE_LATE_SECONDS);
+		(void) pthread_mutex_lock (mutex);
+	}
+
+	return result;
+
+}
+
+#endif
 
 // the thread of the send queue does not stay after the end of its connection
 static void queue_start_late (Packet *packet) {
@@ -1803,6 +1843,15 @@ static void *queue_late_close_thread (void *fd_ptr) {
 
 }
 
+// the teardown can go on before this one when the broadcast that they wait for ends
+static void *queue_broadcast_late_thread (void *cerver_ptr) {
+
+	queue_wakes_late = true;
+
+	return queue_broadcast_thread (cerver_ptr);
+
+}
+
 // the teardown waits for a broadcast that has the last reference to an admin that left, for the delete of its data
 // and for the next broadcast, that waits for its turn
 static void test_references_broadcast_stop (void) {
@@ -1833,7 +1882,7 @@ static void test_references_broadcast_stop (void) {
 
 	// this one waits for its turn
 	pthread_t next;
-	test_check_int_eq (pthread_create (&next, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	test_check_int_eq (pthread_create (&next, NULL, queue_broadcast_late_thread, queue.cerver), 0, NULL);
 	(void) sleep (QUEUE_STOP_SECONDS);
 
 	queue_cerver_shutdown (&queue);
