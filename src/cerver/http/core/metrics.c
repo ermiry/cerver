@@ -19,6 +19,7 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/events/internal.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/requests/request.h"
@@ -864,7 +865,7 @@ static void http_metrics_connections (String *metrics, const HttpCerver *http_ce
 static void http_metrics_deferred (String *metrics, const HttpCerver *http_cerver) {
 
 	http_metrics_header (
-		metrics, "cerver_http_deferred", "The deferred requests that wait to be completed.", http_metrics_type_gauge
+		metrics, "cerver_http_deferred", "The deferred requests that wait to be completed, with the streams of live events.", http_metrics_type_gauge
 	);
 
 	http_metrics_value (metrics, "cerver_http_deferred", (size_t) http_cerver_deferred_waiting (http_cerver));
@@ -938,6 +939,74 @@ static void http_metrics_events (String *metrics, const HttpCerver *http_cerver)
 			)
 		);
 	}
+
+}
+
+#define HTTP_METRICS_AFTER_WAIT_NAME				"cerver_http_after_wait_seconds"
+// the histogram has the label of a pool, like the ones of the requests
+#define HTTP_METRICS_AFTER_POOL						"after"
+
+// a value of the works that run after the responses
+typedef struct HttpMetricsAfter {
+
+	const char *name;
+	const char *help;
+	size_t offset;
+
+} HttpMetricsAfter;
+
+static const HttpMetricsAfter http_metrics_after_values[] = {
+	{
+		"cerver_http_after_total", "The works after the responses that the requests asked for.",
+		offsetof (HttpAfterStats, taken)
+	},
+	{
+		"cerver_http_after_completed_total", "The works after the responses that ran.",
+		offsetof (HttpAfterStats, completed)
+	},
+	{
+		"cerver_http_after_discarded_total", "The works after the responses that a stop discarded.",
+		offsetof (HttpAfterStats, discarded)
+	},
+	{
+		"cerver_http_after_rejected_total", "The works after the responses that had no place, memory or threads.",
+		offsetof (HttpAfterStats, rejected)
+	}
+};
+
+static const size_t http_metrics_n_after_values = (
+	sizeof (http_metrics_after_values) / sizeof (HttpMetricsAfter)
+);
+
+// the works that run after the responses, and the time that they waited for a thread
+static void http_metrics_after (String *metrics, const HttpCerver *http_cerver) {
+
+	HttpAfterStats stats;
+	ThpoolStats thpool_stats;
+	http_cerver_after_stats (http_cerver, &stats, &thpool_stats);
+
+	http_metrics_header (
+		metrics, "cerver_http_after", "The works after the responses that did not end.", http_metrics_type_gauge
+	);
+
+	http_metrics_value (metrics, "cerver_http_after", (size_t) stats.pending);
+
+	for (size_t index = 0; index < http_metrics_n_after_values; index++) {
+		const HttpMetricsAfter *value = &http_metrics_after_values[index];
+
+		http_metrics_header (metrics, value->name, value->help, http_metrics_type_counter);
+		http_metrics_value (metrics, value->name, *(const size_t *) ((const char *) &stats + value->offset));
+	}
+
+	http_metrics_header (
+		metrics, HTTP_METRICS_AFTER_WAIT_NAME,
+		"The time that the works of each request waited for a thread.", http_metrics_type_histogram
+	);
+
+	http_metrics_pool_histogram (
+		metrics, HTTP_METRICS_AFTER_WAIT_NAME, HTTP_METRICS_AFTER_POOL,
+		thpool_stats.wait_histogram, thpool_stats.wait_total_microseconds
+	);
 
 }
 
@@ -1320,6 +1389,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			http_metrics_deferred (metrics, http_cerver);
 
 			if (http_cerver->events) http_metrics_events (metrics, http_cerver);
+
+			http_metrics_after (metrics, http_cerver);
 
 			http_metrics_connection_requests (metrics, http_cerver);
 
