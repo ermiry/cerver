@@ -22,6 +22,7 @@
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/collections/dlist.h>
+#include <cerver/collections/htab.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 #include <cerver/connection/registry.h>
@@ -2548,6 +2549,21 @@ static void polls_leave_timeout (PollsPlayer *other) {
 
 }
 
+static void polls_wait_connections (const PollsCerver *polls, const size_t expected) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	size_t connections = htab_size (polls->cerver->client_sock_fd_map);
+	while ((connections != expected) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		connections = htab_size (polls->cerver->client_sock_fd_map);
+	}
+
+	test_check_unsigned_eq (connections, expected, NULL);
+
+}
+
 // the connection of the player is closed by the leave method of the game type, and its client leaves the cerver;
 // the other player stays in the lobby, and the next one gets the same fd
 static void polls_leave_closed (const PollsConfig *config, const PollsLeave leave) {
@@ -2577,6 +2593,9 @@ static void polls_leave_closed (const PollsConfig *config, const PollsLeave leav
 	if (!shutdown_first) polls_close (&player);
 
 	__atomic_store_n (&polls_leave_ends, false, __ATOMIC_SEQ_CST);
+
+	// the event of a disconnect is before the end of its client: until it, the cerver does not take the same fd again
+	polls_wait_connections (&polls, 1);
 
 	PollsPlayer next;
 	polls_connect (&next, &polls);
