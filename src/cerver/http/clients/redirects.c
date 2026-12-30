@@ -376,6 +376,9 @@ u8 http_client_redirect_follow (CerverHttpClientRequest *request) {
 	// other server, other port or other scheme: what the request had for the first one is not told to it
 	if (strcasecmp (request->destination, next->destination)) {
 		http_client_redirect_forget (request, http_client_private_headers, HTTP_CLIENT_PRIVATE_HEADERS);
+
+		free (request->host_header);
+		request->host_header = NULL;
 	}
 
 	const unsigned int status = cerver_http_client_response_status (&request->response);

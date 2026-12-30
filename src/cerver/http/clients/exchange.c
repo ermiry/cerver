@@ -72,6 +72,7 @@ static void http_client_exchange_ended (CerverHttpClientRequest *request, const 
 static void http_client_exchange_broken (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code, const bool unsent
 );
+static void http_client_dns_forget (const CerverHttpClientRequest *request);
 static void http_client_exchange_unopened (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
 );
@@ -1609,7 +1610,11 @@ static void http_client_exchange_send (CerverHttpClientRequest *request) {
 	const bool sent = request->connection->tls ?
 		http_client_exchange_send_secure (request) : http_client_exchange_send_clear (request);
 
-	if (!sent) http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, errno, http_client_exchange_is_unsent (request));
+	if (!sent) {
+		http_client_exchange_broken (
+			request, CERVER_HTTP_CLIENT_ERROR_SEND, errno, http_client_exchange_is_unsent (request)
+		);
+	}
 
 }
 
@@ -2158,7 +2163,11 @@ static void http_client_secure_sent (HttpClientConnection *connection, const int
 		if (connection->session) http_client_multiplex_mute (connection, -result);
 		else if (!request) http_client_connection_close (connection);
 		else if (!connection->secured) http_client_exchange_unopened (request, CERVER_HTTP_CLIENT_ERROR_TLS, -result);
-		else http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, -result, http_client_exchange_is_unsent (request));
+		else {
+			http_client_exchange_broken (
+				request, CERVER_HTTP_CLIENT_ERROR_SEND, -result, http_client_exchange_is_unsent (request)
+			);
+		}
 	}
 
 	else {
@@ -2271,6 +2280,9 @@ static void http_client_exchange_unopened (
 	if (alone) entry->streams_known = false;
 
 	const bool shared = alone && http_client_multiplex_is_only (entry);
+
+	// a server can have moved to another address: the next request asks for it again
+	http_client_dns_forget (request);
 
 	if (shared) http_client_multiplex_waiting_fail (entry, error, code);
 
@@ -2561,6 +2573,15 @@ static HttpClientDnsEntry *http_client_dns_find (HttpClientPool *pool, const Cer
 	}
 
 	return found;
+
+}
+
+static void http_client_dns_forget (const CerverHttpClientRequest *request) {
+
+	HttpClientPool *pool = http_client_pool_of (request->client, request->source.loop);
+	HttpClientDnsEntry *entry = pool ? http_client_dns_find (pool, request) : NULL;
+
+	if (entry) entry->expiry = 0;
 
 }
 
@@ -3620,7 +3641,8 @@ static void http_client_request_expired (EventSource *source) {
 	CerverHttpClientRequest *request = (CerverHttpClientRequest *) source;
 
 	if (!http_client_request_has_time (request)) {
-		if (request->queue) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
+		request->only_waited = (request->queue != NULL);
+		if (request->only_waited) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
 
 		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
 	}
@@ -3659,7 +3681,10 @@ static void http_client_connection_received (
 
 	if (connection->tls) http_client_secure_received (connection, completion);
 	else if (!request) http_client_connection_close (connection);
-	else if (completion->result < 0) http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, -completion->result, false);
+	else if (completion->result < 0) {
+		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, -completion->result, false);
+	}
+
 	else if (!completion->result) http_client_exchange_ended (request, true);
 	else http_client_exchange_received (request, completion->data, (size_t) completion->result);
 

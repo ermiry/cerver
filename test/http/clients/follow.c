@@ -73,6 +73,7 @@
 #define FOLLOW_STATUS_PERMANENT				308
 
 #define FOLLOW_ECHO							"/follow/echo"
+#define FOLLOW_HOST							"other.cerver.test"
 
 // a request that never gets anywhere, and the times that it is stopped
 #define FOLLOW_ENDLESS						1000000
@@ -172,6 +173,14 @@ static void follow_echo_handler (CerverHttpContext *context) {
 	);
 
 	(void) cerver_http_response_send (context, echo, (size_t) length);
+
+}
+
+static void follow_host_handler (CerverHttpContext *context) {
+
+	const CerverHttpView host = cerver_http_request_header_with_name (context, "Host");
+
+	(void) cerver_http_response_send (context, follow_text (host), (size_t) follow_length (host));
 
 }
 
@@ -289,6 +298,7 @@ static FollowServer *follow_server_start (const bool secure) {
 	}
 
 	test_check_ptr (cerver_http_group_get (group, "packed", follow_packed_handler));
+	test_check_ptr (cerver_http_group_get (group, "host", follow_host_handler));
 
 	server->cerver = cerver;
 
@@ -771,6 +781,41 @@ static void test_follow_private (void) {
 	follow_move (0, FOLLOW_STATUS_FOUND, follow_url (follow_secure, other->port, "/follow/move/1"));
 	follow_move (1, FOLLOW_STATUS_FOUND, follow_url (follow_secure, server->port, FOLLOW_ECHO));
 	follow_echo_is (follow_private_request (client, server), "GET|-|-|other|-|-|-|-");
+
+	cerver_http_client_delete (client);
+	follow_server_stop (other);
+	follow_server_stop (server);
+
+}
+
+static CerverHttpClientRequest *follow_host_request (CerverHttpClient *client, const FollowServer *server) {
+
+	CerverHttpClientRequest *request = follow_request (client, server, REQUEST_METHOD_GET, "/follow/move/0");
+
+	test_check_true (http_client_request_set_host (request, FOLLOW_HOST, strlen (FOLLOW_HOST)));
+
+	return request;
+
+}
+
+// a Host that was set is what a server is told, not where it is: a place without a server is in the one that answered,
+// and other server gets its own
+static void test_follow_host (void) {
+
+	FollowServer *server = follow_server_start (follow_secure);
+	FollowServer *other = follow_server_start (follow_secure);
+
+	CerverHttpClient *client = follow_client ();
+	cerver_http_client_set_max_redirects (client, FOLLOW_REDIRECTS);
+
+	follow_move (0, FOLLOW_STATUS_FOUND, "/follow/host");
+	follow_echo_is (follow_host_request (client, server), FOLLOW_HOST);
+
+	char expected[FOLLOW_URL_SIZE] = { 0 };
+	(void) snprintf (expected, sizeof (expected), "127.0.0.1:%u", (unsigned int) other->port);
+
+	follow_move (0, FOLLOW_STATUS_FOUND, follow_url (follow_secure, other->port, "/follow/host"));
+	follow_echo_is (follow_host_request (client, server), expected);
 
 	cerver_http_client_delete (client);
 	follow_server_stop (other);
@@ -1468,6 +1513,7 @@ static void follow_tests_run (void) {
 		test_run (test_follow_limit);
 		test_run (test_follow_handlers);
 		test_run (test_follow_private);
+		test_run (test_follow_host);
 		if (!follow_secure) test_run (test_follow_secure);
 		if (!follow_secure && !follow_http2) test_run (test_follow_early);
 		test_run (test_follow_stop);

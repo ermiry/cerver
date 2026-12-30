@@ -404,6 +404,7 @@ void http_client_request_free (CerverHttpClientRequest *request) {
 	if (request) {
 		http_client_response_end (&request->response);
 
+		free (request->host_header);
 		free (request->target);
 		free (request->headers);
 		free (request->content_type);
@@ -659,6 +660,21 @@ void cerver_http_client_request_set_timeout (
 
 #pragma region output
 
+bool http_client_request_set_host (
+	CerverHttpClientRequest *request, const char *host, const size_t length
+) {
+
+	char *copy = (length && (length < HTTP_CLIENT_HOST_HEADER_SIZE)) ? strndup (host, length) : NULL;
+
+	if (copy) {
+		free (request->host_header);
+		request->host_header = copy;
+	}
+
+	return copy != NULL;
+
+}
+
 void http_client_request_host_header (const CerverHttpClientRequest *request, char *host) {
 
 	const bool with_port = request->port != http_client_request_default_port (request);
@@ -684,6 +700,17 @@ void http_client_request_host_header (const CerverHttpClientRequest *request, ch
 	else {
 		(void) snprintf (host, HTTP_CLIENT_HOST_HEADER_SIZE, HTTP_CLIENT_HOST_FORMAT, request->host);
 	}
+
+}
+
+// the Host that is sent: the one that was set, or the one of the server
+static void http_client_request_host_sent (const CerverHttpClientRequest *request, char *host) {
+
+	if (request->host_header) {
+		(void) snprintf (host, HTTP_CLIENT_HOST_HEADER_SIZE, HTTP_CLIENT_HOST_FORMAT, request->host_header);
+	}
+
+	else http_client_request_host_header (request, host);
 
 }
 
@@ -744,7 +771,7 @@ static u8 http_client_request_write (CerverHttpClientRequest *request) {
 	u8 retval = 1;
 
 	char host[HTTP_CLIENT_HOST_HEADER_SIZE] = { 0 };
-	http_client_request_host_header (request, host);
+	http_client_request_host_sent (request, host);
 
 	const char *method = cerver_http_method_to_string (request->method);
 
@@ -841,7 +868,7 @@ static const char *http_client_request_scheme (const CerverHttpClientRequest *re
 static size_t http_client_request_list_start (const CerverHttpClientRequest *request) {
 
 	char host[HTTP_CLIENT_HOST_HEADER_SIZE] = { 0 };
-	http_client_request_host_header (request, host);
+	http_client_request_host_sent (request, host);
 
 	size_t size = http_client_request_field_size (
 		HTTP_CLIENT_METHOD_NAME, cerver_http_method_to_string (request->method)
@@ -915,7 +942,7 @@ u8 http_client_request_encode (const CerverHttpClientRequest *request, Http2Hpac
 	u8 errors = 0;
 
 	char host[HTTP_CLIENT_HOST_HEADER_SIZE] = { 0 };
-	http_client_request_host_header (request, host);
+	http_client_request_host_sent (request, host);
 
 	http2_hpack_encoder_begin (encoder);
 
