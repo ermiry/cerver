@@ -410,6 +410,9 @@ static void faults_http_tree (void) {
 	"GET /" FAULTS_HTTP_REQUEST_ROUTE "?" FAULTS_HTTP_REQUEST_QUERY " HTTP/1.1\r\n"	\
 	"Host: localhost\r\nAccept: text/plain\r\n\r\n"
 
+#define FAULTS_HTTP_DEFERRED_ROUTE		"deferred"
+#define FAULTS_HTTP_DEFERRED_REQUEST	"GET /" FAULTS_HTTP_DEFERRED_ROUTE " HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
 static const FaultsFunction faults_http_allocators[] = {
 	FAULTS_FUNCTION_MALLOC, FAULTS_FUNCTION_CALLOC, FAULTS_FUNCTION_REALLOC
 };
@@ -436,10 +439,43 @@ static void faults_http_request_handler (
 
 }
 
+// the requests that were deferred, and the ones whose data was released
+static unsigned int faults_http_deferred = 0;
+static unsigned int faults_http_deferred_released = 0;
+
+static void faults_http_deferred_notice (const HttpDeferredAbandon reason, void *args) {
+
+	(void) reason;
+	(void) args;
+
+}
+
+static void faults_http_deferred_release (void *args) {
+
+	*((unsigned int *) args) += 1;
+
+}
+
+static void faults_http_deferred_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer_with (
+		http_receive, faults_http_deferred_notice, &faults_http_deferred_released, faults_http_deferred_release
+	), 0, NULL);
+
+	faults_http_deferred += 1;
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, FAULTS_HTTP_DEFERRED_ROUTE);
+
+	test_check_unsigned_eq (http_receive_complete (http_receive), 0, NULL);
+
+}
+
 // a request of HTTP/1.1 is parsed and handled with the allocation after the passed ones failing
 // returns true if that allocation was reached, and failed
 static bool faults_http_request_failed (
-	Cerver *cerver, const FaultsFunction function, const unsigned int passed
+	Cerver *cerver, const char *request, const FaultsFunction function, const unsigned int passed
 ) {
 
 	int fds[2] = { -1, -1 };
@@ -459,7 +495,7 @@ static bool faults_http_request_failed (
 	HttpReceive *http_receive = http_receive_create (&cerver_receive);
 	test_check_ptr (http_receive);
 
-	char *bytes = strdup (FAULTS_HTTP_REQUEST);
+	char *bytes = strdup (request);
 	test_check_ptr (bytes);
 
 	const unsigned int before = faults_triggered (function);
@@ -497,6 +533,7 @@ static void faults_http_request (void) {
 
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	test_check_ptr (http_group_get (root, FAULTS_HTTP_REQUEST_ROUTE, faults_http_request_handler));
+	test_check_ptr (http_group_get (root, FAULTS_HTTP_DEFERRED_ROUTE, faults_http_deferred_handler));
 
 	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
 
@@ -505,13 +542,23 @@ static void faults_http_request (void) {
 
 	for (size_t index = 0; index < FAULTS_HTTP_N_ALLOCATORS; index++) {
 		unsigned int passed = 0;
-		while (faults_http_request_failed (cerver, faults_http_allocators[index], passed)) passed++;
+		while (faults_http_request_failed (cerver, FAULTS_HTTP_REQUEST, faults_http_allocators[index], passed)) passed++;
+
+		// one that is deferred ends once, with the memory that it has
+		passed = 0;
+		while (
+			faults_http_request_failed (cerver, FAULTS_HTTP_DEFERRED_REQUEST, faults_http_allocators[index], passed)
+		) passed++;
 	}
 
 	test_check_unsigned_gt (faults_http_request_whole, 0);
 	test_check_unsigned_eq (
 		faults_http_request_partial, 0, "a request was handled without a part of it that could not be saved"
 	);
+
+	test_check_unsigned_gt (faults_http_deferred, 0);
+	test_check_unsigned_eq (faults_http_deferred_released, faults_http_deferred, NULL);
+	test_check_unsigned_eq (http_cerver->n_deferred, 0, NULL);
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
