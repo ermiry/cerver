@@ -271,6 +271,7 @@ struct _HttpReceive;
 struct _HttpResponse;
 
 struct _HttpWebSocketRegistry;
+struct HttpEventsRegistry;
 struct HttpWebSocketHandshake;
 
 struct jwt;
@@ -641,6 +642,13 @@ struct _HttpCerver {
 
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct _HttpWebSocketRegistry *web_sockets;
+
+	/**
+	 * @brief The streams of live events, their limits and their stats (http_cerver_set_events_limits ()).
+	 *
+	 * @since 2.2
+	 */
+	struct HttpEventsRegistry *events;
 
 	/** @brief The requests answered with 408. */
 	size_t n_timeout_requests;

@@ -43,6 +43,7 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
@@ -228,6 +229,7 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->send_timeout = 0;
 
 		http_cerver->web_sockets = NULL;
+		http_cerver->events = NULL;
 
 		http_cerver->http2 = NULL;
 
@@ -436,6 +438,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		http_web_socket_registry_delete (http_cerver->web_sockets);
 
+		http_events_registry_release (http_cerver->events);
+
 		http_cerver_pools_delete (http_cerver);
 
 		str_delete (http_cerver->health_route);
@@ -492,6 +496,8 @@ HttpCerver *http_cerver_create (Cerver *cerver) {
 		http_cerver->mutex = thread_mutex_new ();
 
 		http_cerver->web_sockets = http_web_socket_registry_create ();
+
+		http_cerver->events = http_events_registry_create ();
 
 		(void) http_cerver_pools_create (http_cerver);
 	}

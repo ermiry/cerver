@@ -28,6 +28,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/connection.h"
 #include "cerver/http/http2/frame.h"
@@ -391,6 +392,12 @@ void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
 	// its WebSocket reads what it has, and then that the stream ended
 	http2_loop_tunnel_notify (stream);
 	if (stream->web_socket) http_web_socket_loop_request (stream->web_socket, HTTP_WEB_SOCKET_REQUEST_LEFT);
+
+	// its live events see that it left, also while their handler waits for the client
+	if (stream->events_blocked) {
+		stream->events_blocked = false;
+		http_events_loop_notify (stream->deferred.events);
+	}
 
 	// its job goes back to the queue of the connection, that ends it
 	if (stream->waiter.waiting) {
@@ -1218,6 +1225,172 @@ static void http2_loop_tunnels_abort (Http2Connection *connection) {
 
 #pragma endregion
 
+#pragma region live events
+
+// what the events of a stream can leave in its queue now: only what its client takes, so the ones of a client that
+// does not read stay in their own queue and take no place of the other streams
+// called with the mutex of the connection
+static size_t http2_loop_events_space (const Http2Stream *stream) {
+
+	const i64 window = stream->send_window - (i64) http2_bytes_count (&stream->queued);
+	const size_t space = http2_loop_tunnel_space (stream);
+
+	return (window <= 0) ? 0 : (((i64) space > window) ? (size_t) window : space);
+
+}
+
+// the events that waited go on, in the next step of the loop
+// called with the mutex of the connection
+static void http2_loop_events_wake (Http2Connection *connection) {
+
+	connection->events_blocked = false;
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		Http2Stream *stream = connection->streams[index];
+
+		if (stream && stream->events_blocked) {
+			if (http2_loop_events_space (stream)) {
+				stream->events_blocked = false;
+				http_events_loop_notify (stream->deferred.events);
+			}
+
+			else connection->events_blocked = true;
+		}
+	}
+
+}
+
+// called with the mutex of the connection; returns the bytes that were queued
+static size_t http2_loop_events_queue (
+	Http2Stream *stream, const struct iovec *parts, const int n_parts, bool *failed
+) {
+
+	size_t space = http2_loop_events_space (stream);
+	size_t written = 0;
+
+	for (int index = 0; space && !*failed && (index < n_parts); index++) {
+		const size_t length = (parts[index].iov_len < space) ? parts[index].iov_len : space;
+
+		if (length && http2_loop_bytes_add (stream, parts[index].iov_base, length)) *failed = true;
+		else {
+			space -= length;
+			written += length;
+		}
+	}
+
+	return written;
+
+}
+
+static ssize_t http2_loop_events_write (
+	HttpEventStream *events, const struct iovec *parts, const int n_parts
+) {
+
+	Http2Stream *stream = (Http2Stream *) events->owner;
+	Http2Connection *connection = stream->connection;
+
+	bool failed = false;
+	size_t written = 0;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (http2_loop_is_gone (stream) || stream->ended) failed = true;
+	else {
+		written = http2_loop_events_queue (stream, parts, n_parts, &failed);
+
+		if (written) {
+			http2_loop_sending_update (connection, stream);
+			http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
+		}
+
+		if (!failed && (written < http2_loop_parts_size (parts, n_parts))) {
+			stream->events_blocked = true;
+			connection->events_blocked = true;
+		}
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return failed ? -1 : (ssize_t) written;
+
+}
+
+static ssize_t http2_loop_events_flush (HttpEventStream *events) {
+
+	(void) events;
+
+	return 0;
+
+}
+
+// its connection is always watched
+static void http2_loop_events_watch (HttpEventStream *events, const bool writes) {
+
+	(void) events;
+	(void) writes;
+
+}
+
+// who completes the request ends the stream after what is in its queue; one that is cut is reset
+static void http2_loop_events_end (HttpEventStream *events, const bool cut) {
+
+	Http2Stream *stream = (Http2Stream *) events->owner;
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->events_blocked = false;
+
+	if (cut && !http2_loop_is_gone (stream)) {
+		http2_loop_stream_abort (connection, stream, HTTP2_ERROR_CANCEL);
+		http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	events->http_receive->stream.state = cut ? HTTP_STREAM_STATE_FAILED : HTTP_STREAM_STATE_ENDED;
+
+}
+
+static int http2_loop_events_fd (const HttpEventStream *events) {
+
+	(void) events;
+
+	return -1;
+
+}
+
+static const HttpEventTransport http2_loop_events_transport = {
+	false,
+	true,
+	http2_loop_events_write,
+	http2_loop_events_flush,
+	http2_loop_events_watch,
+	http2_loop_events_end,
+	http2_loop_events_fd
+};
+
+bool http2_loop_events_prepare (HttpEventStream *events) {
+
+	Http2Stream *stream = events->http_receive->http2;
+	EventLoop *loop = stream->connection->loop;
+
+	if (loop) {
+		events->transport = &http2_loop_events_transport;
+		events->owner = stream;
+		events->loop = loop;
+		events->lane = stream->lane;
+
+		http2_stream_events_start (stream);
+	}
+
+	return loop != NULL;
+
+}
+
+#pragma endregion
+
 #pragma region fill
 
 // called with the mutex of the connection
@@ -1320,6 +1493,7 @@ static void http2_loop_fill (Http2Connection *connection) {
 
 	if (connection->n_senders) (void) pthread_cond_broadcast (&connection->condition);
 	if (connection->tunnels_blocked) http2_loop_tunnels_wake (connection);
+	if (connection->events_blocked) http2_loop_events_wake (connection);
 
 }
 
@@ -1533,7 +1707,8 @@ static HttpDeferredAbandon http2_loop_deferred_check_stream (Http2Connection *co
 		reason = HTTP_DEFERRED_ABANDON_CLIENT;
 	}
 
-	else if ((stops || expired) && http_deferred_is_pending (deferred)) {
+	// the live events of a stream end by themselves
+	else if ((stops || expired) && !http_deferred_has_events (deferred) && http_deferred_is_pending (deferred)) {
 		if (http_deferred_abandon (deferred)) {
 			http2_loop_deferred_abandoned (connection, stream);
 			reason = stops ? HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT;

@@ -682,7 +682,7 @@ u32 http2_connection_window_next (Http2Connection *connection, u32 *stream_id) {
 #pragma region streams
 
 // the priority of a stream: what the application set, then what its client asked for; the streams of a client
-// that never sends a priority take turns, and so does the one of a WebSocket, that never ends
+// that never sends a priority take turns, and so do the ones of a WebSocket and of live events, that never end
 // called with the mutex of the connection
 static void http2_stream_priority_apply (Http2Stream *stream) {
 
@@ -690,7 +690,7 @@ static void http2_stream_priority_apply (Http2Stream *stream) {
 	const Http2PriorityOverride *override = &stream->priority_override;
 
 	Http2Priority priority = stream->client_priority;
-	if (!connection->prioritized || stream->tunnel) priority.incremental = true;
+	if (!connection->prioritized || stream->tunnel || stream->events) priority.incremental = true;
 
 	if (override->urgency) priority.urgency = override->priority.urgency;
 	if (override->incremental) priority.incremental = override->priority.incremental;
@@ -700,6 +700,19 @@ static void http2_stream_priority_apply (Http2Stream *stream) {
 
 	if (connection->loop) http2_loop_stream_urgency (stream, previous);
 	else if (connection->scheduler.n_queued) http2_connection_wake (connection);
+
+}
+
+void http2_stream_events_start (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->events = true;
+	if (stream->in_table) http2_stream_priority_apply (stream);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
 
 }
 

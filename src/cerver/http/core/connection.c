@@ -30,6 +30,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/responses/internal.h"
@@ -44,6 +45,10 @@
 
 // how much a buffer of a connection grows each time that it is full
 #define HTTP_CONNECTION_BUFFER_GROWTH		2
+
+// the most bytes of the events of a stream that TLS takes at once, the ones of a record, and in how many parts
+#define HTTP_CONNECTION_EVENTS_RECORD_SIZE		(1 << 14)
+#define HTTP_CONNECTION_EVENTS_RECORD_PARTS		(1 << 4)
 
 // a valid pointer for the parser when a request continues without bytes
 static const char http_connection_no_bytes[] = "";
@@ -2876,7 +2881,9 @@ static void http_connection_deferred_waiting (EventTask *task) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_DEFERRED);
 
-	if (http_deferred_is_pending (&connection->deferred)) {
+	if (http_deferred_has_events (&connection->deferred)) http_events_loop_attached (connection->deferred.events);
+
+	else if (http_deferred_is_pending (&connection->deferred)) {
 		http_connection_deferred_watch (connection);
 
 		if (connection->deferred.deadline) http_connection_deadline_set (connection, connection->deferred.deadline);
@@ -3057,23 +3064,153 @@ static void http_connection_deferred_expired (HttpConnection *connection) {
 }
 
 // the client left: the one that has the request is told, and it still completes it
-static void http_connection_deferred_ready (HttpConnection *connection) {
+// a stream of live events also waits for a socket that was full
+static void http_connection_deferred_ready (HttpConnection *connection, const unsigned int ready) {
+
+	HttpDeferred *deferred = &connection->deferred;
 
 	if (connection->deferred_answering) http_connection_deferred_answer_flush (connection);
 
 	else {
 		connection->source.silent = true;
 
-		http_deferred_notify (&connection->deferred, HTTP_DEFERRED_ABANDON_CLIENT);
+		if (!http_deferred_has_events (deferred)) http_deferred_notify (deferred, HTTP_DEFERRED_ABANDON_CLIENT);
+
+		else {
+			HttpEventStream *stream = deferred->events;
+
+			stream->watched = EVENT_INTEREST_NONE;
+
+			if (ready & (EVENT_READY_READ | EVENT_READY_ERROR)) (void) http_event_stream_end (stream, HTTP_EVENTS_CLOSE_CLIENT);
+
+			http_events_loop_writable (stream);
+		}
 	}
 
 }
 
 void http_connection_deferred_stop (HttpConnection *connection) {
 
-	if (connection->state == HTTP_CONNECTION_STATE_DEFERRED) {
+	// the live events already end by themselves
+	if ((connection->state == HTTP_CONNECTION_STATE_DEFERRED) && !http_deferred_has_events (&connection->deferred)) {
 		http_connection_deferred_give_up (connection, HTTP_DEFERRED_ABANDON_STOP);
 	}
+
+}
+
+#pragma endregion
+
+#pragma region live events
+
+static HttpConnection *http_connection_events_of (const HttpEventStream *stream) {
+
+	return (HttpConnection *) stream->owner;
+
+}
+
+// TLS takes everything that it is given, and keeps what the socket does not take: it gets one record at a time, after
+// the last one left, so the events of a client that does not read wait in their own queue, with its limit
+static size_t http_connection_events_write_tls (
+	TlsConnection *tls, const struct iovec *parts, const int n_parts, int *error
+) {
+
+	struct iovec record[HTTP_CONNECTION_EVENTS_RECORD_PARTS];
+	int n_record = 0;
+	size_t left = tls_connection_output_waiting (tls) ? 0 : HTTP_CONNECTION_EVENTS_RECORD_SIZE;
+
+	while (left && (n_record < n_parts) && (n_record < HTTP_CONNECTION_EVENTS_RECORD_PARTS)) {
+		record[n_record] = parts[n_record];
+		if (record[n_record].iov_len > left) record[n_record].iov_len = left;
+
+		left -= record[n_record].iov_len;
+		n_record += 1;
+	}
+
+	return n_record ? http_connection_send_tls (tls, record, n_record, error) : 0;
+
+}
+
+static ssize_t http_connection_events_write (
+	HttpEventStream *stream, const struct iovec *parts, const int n_parts
+) {
+
+	const HttpConnection *connection = http_connection_events_of (stream);
+	TlsConnection *tls = http_connection_tls (connection);
+
+	int error = 0;
+	const size_t written = tls ?
+		http_connection_events_write_tls (tls, parts, n_parts, &error) :
+		http_connection_send_plain (connection, parts, n_parts, &error);
+
+	return error ? -1 : (ssize_t) written;
+
+}
+
+// what TLS encrypted and the socket did not take
+static ssize_t http_connection_events_flush (HttpEventStream *stream) {
+
+	TlsConnection *tls = http_connection_tls (http_connection_events_of (stream));
+
+	return (tls && tls_connection_output_waiting (tls)) ? tls_connection_flush (tls) : 0;
+
+}
+
+// the socket is reported once for each time that it is watched
+static void http_connection_events_watch (HttpEventStream *stream, const bool writes) {
+
+	HttpConnection *connection = http_connection_events_of (stream);
+
+	const unsigned int interest = EVENT_INTEREST_ONCE
+		| (stream->http_cerver->half_close_is_gone ? EVENT_INTEREST_HANG_UP : EVENT_INTEREST_NONE)
+		| (writes ? EVENT_INTEREST_WRITE : EVENT_INTEREST_NONE);
+
+	if (interest != stream->watched) {
+		stream->watched = interest;
+
+		(void) event_poller_watch (connection->loop->poller, &connection->source, http_connection_fd (connection), interest);
+	}
+
+}
+
+static void http_connection_events_end (HttpEventStream *stream, const bool cut) {
+
+	HttpConnection *connection = http_connection_events_of (stream);
+
+	http_connection_unwatch (connection);
+
+	connection->receive.stream.state = cut ? HTTP_STREAM_STATE_FAILED : HTTP_STREAM_STATE_ENDED;
+
+	if (cut) (void) socket_shutdown (connection->peer->socket);
+
+}
+
+static int http_connection_events_fd (const HttpEventStream *stream) {
+
+	return http_connection_fd (http_connection_events_of (stream));
+
+}
+
+static const HttpEventTransport http_connection_events_transport = {
+	true,
+	false,
+	http_connection_events_write,
+	http_connection_events_flush,
+	http_connection_events_watch,
+	http_connection_events_end,
+	http_connection_events_fd
+};
+
+bool http_connection_events_prepare (HttpEventStream *stream) {
+
+	HttpConnection *connection = stream->http_receive->connection;
+	if (connection) {
+		stream->transport = &http_connection_events_transport;
+		stream->owner = connection;
+		stream->loop = connection->loop;
+		stream->lane = connection->lane;
+	}
+
+	return connection != NULL;
 
 }
 
@@ -3165,7 +3302,7 @@ void http_connection_ready (HttpConnection *connection, const unsigned int ready
 			break;
 
 		case HTTP_CONNECTION_STATE_DEFERRED:
-			http_connection_deferred_ready (connection);
+			http_connection_deferred_ready (connection, ready);
 			break;
 
 		// a connection in another state is not watched

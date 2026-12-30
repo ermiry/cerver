@@ -389,7 +389,14 @@ typedef enum EventTimerOwner {
 	 *
 	 * @since 2.1b-32
 	 */
-	EVENT_TIMER_OWNER_HTTP2				= 2
+	EVENT_TIMER_OWNER_HTTP2				= 2,
+	/**
+	 * @internal
+	 * @brief A stream of live events (http/events/loop.c).
+	 *
+	 * @since 2.2
+	 */
+	EVENT_TIMER_OWNER_EVENTS			= 3
 
 } EventTimerOwner;
 

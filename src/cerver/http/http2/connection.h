@@ -282,6 +282,11 @@ struct Http2Stream {
 	bool tunnel_blocked;
 	bool tunnel_aborted;
 
+	// it is answered with live events
+	bool events;
+	// they wait for a place in the queue, or for the window of the stream
+	bool events_blocked;
+
 	// the deferral of its response, the next one of the connection that waits, and its notice was asked for
 	HttpDeferred deferred;
 	struct Http2Stream *deferred_next;
@@ -363,6 +368,9 @@ struct Http2Connection {
 
 	// the one of the last GOAWAY that was sent, that never grows
 	u32 goaway_stream_id;
+
+	// a stream has live events that wait
+	bool events_blocked;
 
 	// the streams that have a WebSocket (RFC 8441)
 	Http2Stream *tunnels;
@@ -705,6 +713,9 @@ CERVER_HIDDEN bool http2_loop_refuse_head (Http2Stream *stream);
 // a stream of a connection of a loop leaves the table: nothing of it waits in the queues of the connection anymore
 // called with the mutex of the connection
 CERVER_HIDDEN void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream);
+
+// the stream is answered with live events, that never end: it takes turns with the other ones of its urgency
+CERVER_HIDDEN void http2_stream_events_start (Http2Stream *stream);
 
 // the data of a stream is not kept anymore: its window goes back to its client, when the limit of the connection lets it
 // called with the mutex of the connection

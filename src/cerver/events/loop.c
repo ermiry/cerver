@@ -23,6 +23,7 @@
 
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/security/internal.h"
 #include "cerver/http/websockets/internal.h"
@@ -1527,6 +1528,7 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 		http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
 	}
 	else if (timer->owner_type == EVENT_TIMER_OWNER_HTTP2) http2_loop_timeout ((struct Http2Connection *) timer->owner);
+	else if (timer->owner_type == EVENT_TIMER_OWNER_EVENTS) http_events_loop_timeout ((HttpEventStream *) timer->owner);
 	else http_connection_timeout ((HttpConnection *) timer->owner);
 
 }
