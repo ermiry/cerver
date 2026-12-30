@@ -83,6 +83,14 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   stays connected.
 - **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
   Before, `cerver_start ()` did not return until their send timeout.
+- **A response with a `Transfer-Encoding` and a `Content-Length` is sent with only one of them,** when a handler or the
+  default headers of the cerver set both. A response whose header is not complete is still sent as it is.
+- **For an HTTP/1.1 client, a body with that `Transfer-Encoding` is sent without its `Content-Length`,** as it was
+  written, and its connection is closed after it: the body has to be in chunks already.
+- **For an HTTP/1.0 client, and for the files and the streams of any version, the `Transfer-Encoding` is the one that is
+  not sent.** The body stays as it is, so an HTTP/1.0 client still gets the marks of the chunks that a handler wrote. As
+  it has no encoding anymore, cerver can compress it for a client that accepts it.
+- **A HEAD of a file, or of a video, gets the same choice as its GET.**
 
 ## 2.2b-3 (from 2.2b-2)
 
