@@ -33,9 +33,11 @@
 #include <cerver/core/start.h>
 #include <cerver/files/cerver.h>
 #include <cerver/files/send.h>
+#include <cerver/handler/errors.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
 #include <cerver/packets/packets.h>
+#include <cerver/packets/serializer.h>
 
 #include <cerver/threads/thpool.h>
 
@@ -654,10 +656,9 @@ static void stream_receive (const int fd, void *bytes, const size_t length) {
 
 }
 
-// reads the next packet of the cerver, without its data
-static PacketHeader stream_receive_packet (const int fd) {
+// reads the next packet of the cerver, with its data in the bytes
+static PacketHeader stream_receive_packet_data (const int fd, u8 *bytes) {
 
-	u8 bytes[STREAM_BUFFER_SIZE];
 	stream_receive (fd, bytes, PACKET_HEADER_SIZE);
 
 	PacketHeader header;
@@ -668,6 +669,30 @@ static PacketHeader stream_receive_packet (const int fd) {
 	stream_receive (fd, bytes, data_size);
 
 	return header;
+
+}
+
+// reads the next packet of the cerver, without its data
+static PacketHeader stream_receive_packet (const int fd) {
+
+	u8 bytes[STREAM_BUFFER_SIZE];
+
+	return stream_receive_packet_data (fd, bytes);
+
+}
+
+// reads the packets of the cerver until its error, that has to be of the type
+static void stream_wait_file_error (const int fd, const CerverErrorType error_type) {
+
+	u8 bytes[STREAM_BUFFER_SIZE];
+	PacketHeader header = stream_receive_packet_data (fd, bytes);
+	while (header.packet_type != PACKET_TYPE_ERROR) header = stream_receive_packet_data (fd, bytes);
+
+	ErrorMessage message;
+	test_check_int_eq ((int) serializer_decode (
+		&error_message_schema, bytes, header.packet_size - PACKET_HEADER_SIZE, NULL, &message
+	), SERIALIZER_RESULT_NONE, NULL);
+	test_check_unsigned_eq (message.error_type, (unsigned int) error_type, NULL);
 
 }
 
@@ -3609,8 +3634,8 @@ static void test_stream_poll_turns (void) {
 
 }
 
-// only a cerver with a files cerver as its data handles the requests for files:
-// the others answer with an error, and the connection goes on
+// only a cerver with a files cerver as its data handles the requests for files: the others answer with an error.
+// The connection goes on, except the one of an upload: the bytes of its file would be read as packets
 static void stream_files_request (
 	const CerverHandlerType handler_type, const u32 request_type,
 	const StreamFilesData data, const StreamFilesAccess access
@@ -3631,11 +3656,21 @@ static void stream_files_request (
 	stream_add_app (&buffer, 1);
 	stream_send (fd, &buffer);
 
-	test_check_unsigned_eq (
-		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "the packet behind the request was not handled"
-	);
+	const bool ends = (request_type == REQUEST_PACKET_TYPE_SEND_FILE);
+	if (ends) {
+		stream_wait_file_error (fd, CERVER_ERROR_SEND_FILE);
+		stream_wait_end (fd);
+		test_check_unsigned_eq (stream_app_packets, 0, "the bytes behind the upload were handled as packets");
+	}
 
-	stream_wait_packet (fd, (data == STREAM_FILES_DATA_OWN) ? PACKET_TYPE_REQUEST : PACKET_TYPE_ERROR);
+	else {
+		test_check_unsigned_eq (
+			test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "the packet behind the request was not handled"
+		);
+
+		if (data == STREAM_FILES_DATA_OWN) stream_wait_packet (fd, PACKET_TYPE_REQUEST);
+		else stream_wait_file_error (fd, CERVER_ERROR_GET_FILE);
+	}
 
 	(void) close (fd);
 

@@ -1351,7 +1351,10 @@ static void routing_client_send_file_request (const RoutingClient *routing, cons
 
 }
 
+// a service without files has no stats of them, its errors are counted by the client
 static unsigned int routing_service_file_requests (const RoutingService *service, const u32 request_type) {
+
+	if (!service->files) return 1;
 
 	const FileCerver *file_cerver = (const FileCerver *) service->cerver->cerver_data;
 
@@ -1364,7 +1367,7 @@ static unsigned int routing_service_file_requests (const RoutingService *service
 }
 
 // each service gets a request of a file, and it has one connection for the two clients
-static void routing_files (const u32 request_type, const char *uploads_path) {
+static void routing_files (const u32 request_type, const bool has_files, const char *uploads_path) {
 
 	routing_counters_reset ();
 
@@ -1377,7 +1380,7 @@ static void routing_files (const u32 request_type, const char *uploads_path) {
 	RoutingBalancer routing;
 	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
 	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
-		routing.services[i].files = true;
+		routing.services[i].files = has_files;
 		routing.services[i].uploads_path = uploads_path;
 		routing_service_start (&routing.services[i]);
 	}
@@ -1413,14 +1416,14 @@ static void routing_files (const u32 request_type, const char *uploads_path) {
 }
 
 // the bytes of a file that follow its packet end the connection of its client, but not the one of its service
-static void test_routing_files_bytes (void) {
+static void routing_files_bytes (const bool has_files) {
 
 	routing_counters_reset ();
 
 	RoutingBalancer routing;
 	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
 	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
-		routing.services[i].files = true;
+		routing.services[i].files = has_files;
 		routing_service_start (&routing.services[i]);
 	}
 
@@ -1448,11 +1451,22 @@ static void test_routing_files_bytes (void) {
 
 }
 
-static void test_routing_files_get (void) { routing_files (REQUEST_PACKET_TYPE_GET_FILE, NULL); }
+static void test_routing_files_get (void) { routing_files (REQUEST_PACKET_TYPE_GET_FILE, true, NULL); }
 
-static void test_routing_files_send (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, ROUTING_FILES_PATH); }
+static void test_routing_files_send (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, true, ROUTING_FILES_PATH); }
 
-static void test_routing_files_send_reject (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, NULL); }
+static void test_routing_files_send_reject (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, true, NULL); }
+
+static void test_routing_files_bytes (void) { routing_files_bytes (true); }
+
+// the services do not have files: the client gets the error, and the connection of the other clients goes on
+static void test_routing_files_none (void) {
+
+	routing_files (REQUEST_PACKET_TYPE_GET_FILE, false, NULL);
+	routing_files (REQUEST_PACKET_TYPE_SEND_FILE, false, NULL);
+	routing_files_bytes (false);
+
+}
 
 #pragma endregion
 
@@ -1485,6 +1499,7 @@ void routing_tests (void) {
 	test_routing_files_send ();
 	test_routing_files_send_reject ();
 	test_routing_files_bytes ();
+	test_routing_files_none ();
 
 	test_routing_teardown_stuck ();
 	test_routing_teardown_kept ();
