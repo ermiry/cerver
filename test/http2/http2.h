@@ -31,4 +31,6 @@ extern void http2_tests_auth (void);
 
 extern void http2_tests_values (void);
 
+extern void http2_tests_deferred (void);
+
 #endif
