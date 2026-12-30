@@ -19,6 +19,7 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/route.h"
@@ -886,6 +887,60 @@ static void http_metrics_deferred (String *metrics, const HttpCerver *http_cerve
 
 }
 
+static const char *const http_metrics_events_reasons[HTTP_EVENTS_CLOSE_SIZE] = {
+	[HTTP_EVENTS_CLOSE_NONE] = "none",
+	#define XX(num, name, string) [num] = #string,
+	HTTP_EVENTS_CLOSE_MAP (XX)
+	#undef XX
+};
+
+// the streams of live events, that are not in the durations of their routes
+static void http_metrics_events (String *metrics, const HttpCerver *http_cerver) {
+
+	HttpEventsRegistry *registry = http_cerver->events;
+
+	http_metrics_header (metrics, "cerver_events_streams", "The streams of live events that are open.", http_metrics_type_gauge);
+	http_metrics_value (metrics, "cerver_events_streams", (size_t) http_events_registry_count (registry));
+
+	http_metrics_header (
+		metrics, "cerver_events_streams_total", "The streams of live events that were opened.", http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_streams_total", CERVER_STATS_GET (registry->n_opened));
+
+	http_metrics_header (
+		metrics, "cerver_events_rejected_total", "The streams of live events over the limit of the cerver, or while it stopped.",
+		http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_rejected_total", CERVER_STATS_GET (registry->n_rejected));
+
+	http_metrics_header (
+		metrics, "cerver_events_published_total", "The events that were published in a channel.", http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_published_total", CERVER_STATS_GET (registry->n_published));
+
+	http_metrics_header (
+		metrics, "cerver_events_sent_total", "The messages that left to the clients, with the ones that keep a stream alive.",
+		http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_sent_total", CERVER_STATS_GET (registry->n_sent));
+
+	http_metrics_header (
+		metrics, "cerver_events_closed_total", "The streams of live events that closed, by reason.", http_metrics_type_counter
+	);
+
+	for (unsigned int reason = HTTP_EVENTS_CLOSE_NONE + 1; reason < HTTP_EVENTS_CLOSE_SIZE; reason++) {
+		char line[HTTP_METRICS_LINE_SIZE] = { 0 };
+		http_metrics_append (
+			metrics, line,
+			snprintf (
+				line, HTTP_METRICS_LINE_SIZE, "cerver_events_closed_total{reason=\"%s\"} %zu\n",
+				http_metrics_events_reasons[reason], (size_t) CERVER_STATS_GET (registry->n_closed[reason])
+			)
+		);
+	}
+
+}
+
 // calls the method for every endpoint of the cerver,
 // the ones of the groups and the ones of the first routes API
 typedef void (*HttpMetricsEndpointMethod)(String *metrics, const HttpEndpoint *endpoint);
@@ -1263,6 +1318,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			}
 
 			http_metrics_deferred (metrics, http_cerver);
+
+			if (http_cerver->events) http_metrics_events (metrics, http_cerver);
 
 			http_metrics_connection_requests (metrics, http_cerver);
 
