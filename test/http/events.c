@@ -116,6 +116,9 @@ static unsigned int events_rejected = 0;
 // the threads of the storm go on
 static bool events_storming = false;
 
+// the storm started: from then on a handler can have a client that already left
+static bool events_stormed = false;
+
 #pragma region handlers
 
 static void events_unavailable (const HttpReceive *receive) {
@@ -200,8 +203,8 @@ static void events_listen (const HttpReceive *receive, const HttpRequest *reques
 	if (stream) {
 		const u8 failed = http_event_stream_join (stream, events_channel) || http_event_stream_join (stream, events_channel);
 
-		// in the storm another thread can close it between both
-		test_check (!failed || __atomic_load_n (&events_storming, __ATOMIC_SEQ_CST), "a stream joins its channel, also twice");
+		// in the storm another thread can close it between both, and its client can leave before
+		test_check (!failed || __atomic_load_n (&events_stormed, __ATOMIC_SEQ_CST), "a stream joins its channel, also twice");
 		(void) http_event_stream_ready (stream);
 
 		test_counter_add (&events_opened);
@@ -1164,6 +1167,7 @@ static void events_test_storm (void) {
 	EventsServer server;
 	events_server_start (&server);
 
+	__atomic_store_n (&events_stormed, true, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&events_storming, true, __ATOMIC_SEQ_CST);
 
 	pthread_t publishers[2];
