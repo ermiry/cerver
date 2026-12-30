@@ -63,6 +63,9 @@
 // a WebSocket was aborted: its stream is reset
 #define HTTP2_LOOP_REQUEST_CANCEL				(1u << 4)
 
+// the idle connections that a new one looks at, at the limit, for one whose client received everything
+#define HTTP2_LOOP_EVICT_LOOKS					(1 << 5)
+
 // a timer goes past its deadline, never before it
 #define HTTP2_LOOP_TIMER_MARGIN					1
 
@@ -2314,12 +2317,47 @@ static void http2_loop_count (Http2Connection *connection) {
 
 #pragma region end
 
+// it is not an idle one anymore, that has the same links
+static void http2_loop_linger_link (Http2Connection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	if (connection->idle) http2_loop_idle_unlink (connection);
+
+	connection->lingers = true;
+	connection->idle_previous = loop->http2_linger_last;
+
+	if (loop->http2_linger_last) loop->http2_linger_last->idle_next = connection;
+	else loop->http2_linger_first = connection;
+
+	loop->http2_linger_last = connection;
+
+}
+
+static void http2_loop_linger_unlink (Http2Connection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	if (connection->idle_previous) connection->idle_previous->idle_next = connection->idle_next;
+	else loop->http2_linger_first = connection->idle_next;
+
+	if (connection->idle_next) connection->idle_next->idle_previous = connection->idle_previous;
+	else loop->http2_linger_last = connection->idle_previous;
+
+	connection->lingers = false;
+	connection->idle_next = NULL;
+	connection->idle_previous = NULL;
+
+}
+
 // the socket ends now, the threads that still use the connection see their streams cancelled
 static void http2_loop_shutdown (Http2Connection *connection) {
 
 	EventLoop *loop = connection->loop;
 
 	connection->loop_state = HTTP2_LOOP_STATE_ENDED;
+
+	if (connection->lingers) http2_loop_linger_unlink (connection);
 
 	(void) event_poller_remove (loop->poller, &connection->source);
 	event_wheel_remove (&loop->wheel, &connection->timer);
@@ -2379,6 +2417,19 @@ static void http2_loop_linger (Http2Connection *connection) {
 		http2_loop_deadline_add (connection, connection->linger_deadline);
 		(void) pthread_mutex_unlock (&connection->mutex);
 	}
+
+}
+
+// it can give its place to a new one from now on: while a handler of its requests runs, its place would not be free
+static void http2_loop_linger_offer (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const bool works = connection->n_jobs;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	const bool waits = (connection->loop_state == HTTP2_LOOP_STATE_LINGER) && connection->tail;
+
+	if (waits && !works && !connection->lingers) http2_loop_linger_link (connection);
 
 }
 
@@ -2693,6 +2744,7 @@ static void http2_loop_update (Http2Connection *connection) {
 		if (!connection->writes_ended) http2_loop_write (connection);
 
 		http2_loop_linger (connection);
+		http2_loop_linger_offer (connection);
 	}
 
 	if (http2_loop_has_deferred (connection)) http2_loop_deferred_check (connection);
@@ -3056,23 +3108,55 @@ void http2_loop_stop (EventLoop *loop) {
 
 }
 
-// an idle connection gives its place to a new one: its client is told, in one write, and the socket ends
-bool http2_loop_evict (EventLoop *loop) {
+// the one that has been idle the longest whose client received everything, among the first ones: with more of them that
+// still receive, a new connection would look at too many
+static Http2Connection *http2_loop_evict_received (const EventLoop *loop) {
 
 	Http2Connection *connection = loop->http2_idle_first;
-	const bool evicted = (connection != NULL);
 
-	if (evicted) {
-		http2_loop_close (connection);
-		http2_loop_write (connection);
-
-		(void) http_receive_drain_available (connection->socket->sock_fd);
-
-		http2_loop_end (connection, false);
-		http2_loop_update (connection);
+	unsigned int looked = 1;
+	while (connection && (socket_get_queued (connection->socket->sock_fd) > 0)) {
+		connection = (looked < HTTP2_LOOP_EVICT_LOOKS) ? connection->idle_next : NULL;
+		looked += 1;
 	}
 
-	return evicted;
+	return connection;
+
+}
+
+// an idle connection gives its place: its client is told, in one write, and the socket ends
+static void http2_loop_evict_idle (Http2Connection *connection) {
+
+	http2_loop_close (connection);
+	http2_loop_write (connection);
+
+	(void) http_receive_drain_available (connection->socket->sock_fd);
+
+	http2_loop_end (connection, false);
+	http2_loop_update (connection);
+
+}
+
+// a new connection takes the place of an idle one whose client received everything, then the one of the connection that
+// ends and waits the longest for its client, and at last the one of any idle one: the limit comes first
+bool http2_loop_evict (EventLoop *loop) {
+
+	Http2Connection *received = http2_loop_evict_received (loop);
+	Http2Connection *lingers = loop->http2_linger_first;
+	Http2Connection *idle = loop->http2_idle_first;
+
+	if (received) http2_loop_evict_idle (received);
+
+	else if (lingers) {
+		(void) http_receive_drain_available (lingers->socket->sock_fd);
+
+		http2_loop_shutdown (lingers);
+		http2_loop_update (lingers);
+	}
+
+	else if (idle) http2_loop_evict_idle (idle);
+
+	return received || lingers || idle;
 
 }
 

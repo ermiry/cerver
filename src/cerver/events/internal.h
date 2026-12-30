@@ -939,6 +939,10 @@ typedef struct EventLoop {
 	struct Http2Connection *http2_idle_first;
 	/** @internal @brief The last one that was idle. */
 	struct Http2Connection *http2_idle_last;
+	/** @internal @brief The first one of them that waits for its client to receive its end, NULL without one. */
+	struct Http2Connection *http2_linger_first;
+	/** @internal @brief The last one that waits for it. */
+	struct Http2Connection *http2_linger_last;
 
 	/** @internal @brief Every connection that the loop has taken; atomic. */
 	u64 n_accepted;
