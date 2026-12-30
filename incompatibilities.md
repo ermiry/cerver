@@ -54,8 +54,6 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   that had sent their request. Its port closes when none of them waits, so it can stay open that time after the request
   to stop, and `cerver_start ()` of a cerver with threads returns after it. With 0 the port closes at once, like
   before. A connection that sends nothing holds the drain like any other one that is in progress.
-  With threads and one listener, each connection that arrives when the cerver is idle costs a little more CPU, nothing
-  with 0.
   When the connections do not stop coming in all that time, a cerver with threads makes the kernel ignore the new ones,
   that try again a second later, and it has the same time again to accept the ones that wait: they get a 503 when the
   thpool has no place for them. So its port can be open for up to twice that time, 500 milliseconds by default.

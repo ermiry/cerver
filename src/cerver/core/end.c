@@ -227,6 +227,7 @@ bool cerver_stop_listener_settle (const i32 sock) {
 
 // the threads that accept end the listeners when no connection waits in them, and the stop pipe wakes them up;
 // only the shutdown () of an empty listener ends the wait of the one that is in accept (), with nothing to reset
+// a connection that waits already ends it, and the listener still takes the new ones until the last look
 // a signal handler that runs in that same thread can not know if its accept () starts again (SA_RESTART):
 // then it finds a socket that does not block
 static void cerver_stop_accept_wake (const Cerver *cerver) {
@@ -239,6 +240,7 @@ static void cerver_stop_accept_wake (const Cerver *cerver) {
 
 		if (
 			!pthread_equal (cerver->accept_thread_id, pthread_self ())
+			&& cerver_stop_listener_is_empty (cerver->sock)
 			&& !cerver_stop_listener_settle (cerver->sock)
 		) {
 			cerver_stop_listeners (cerver);

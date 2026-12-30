@@ -4164,12 +4164,6 @@ static int cerver_accept (
 
 }
 
-static bool cerver_accept_is_empty (const int error) {
-
-	return (error == EAGAIN) || (error == EWOULDBLOCK);
-
-}
-
 // another connection can wait behind one that was accepted, that went away or that was rejected without fds
 static bool cerver_accept_has_more (const int error) {
 
@@ -5082,26 +5076,27 @@ static u8 cerver_threads_listeners (Cerver *cerver) {
 
 }
 
-// no connection waits: the thread sleeps in accept (), that a signal with SA_RESTART does not end, until the next one
+// the thread sleeps in accept () until the next connection, a signal with SA_RESTART does not end it:
+// a stop always sees the mark or is seen here, and it only wakes up the thread when no connection does
 static void cerver_threads_single_wait (Cerver *cerver) {
 
-	(void) sock_set_blocking (cerver->sock, true);
 	__atomic_store_n (&cerver->accept_thread_waits, true, __ATOMIC_SEQ_CST);
 
 	if (cerver_is_running (cerver)) (void) cerver_accept_next (cerver, cerver->sock, CERVER_LISTENER_MAIN);
 
 	__atomic_store_n (&cerver->accept_thread_waits, false, __ATOMIC_SEQ_CST);
-	(void) sock_set_blocking (cerver->sock, false);
 
 }
 
 static void cerver_threads_single_accept (Cerver *cerver) {
 
 	while (cerver_is_running (cerver)) {
-		if (cerver_accept_is_empty (cerver_accept (cerver, cerver->sock, CERVER_LISTENER_MAIN))) {
-			cerver_threads_single_wait (cerver);
-		}
+		cerver_accept_wait_space (cerver);
+		cerver_threads_single_wait (cerver);
 	}
+
+	// what is left can go away before it is accepted
+	(void) sock_set_blocking (cerver->sock, false);
 
 	struct pollfd listener = CERVER_ZERO_INITIALIZER;
 	listener.fd = cerver->sock;
@@ -5112,7 +5107,7 @@ static void cerver_threads_single_accept (Cerver *cerver) {
 // a single listener waits in its accept ()
 static u8 cerver_threads_single (Cerver *cerver) {
 
-	if (cerver_threads_stop_accept_start (cerver) && sock_set_blocking (cerver->sock, false)) {
+	if (cerver_threads_stop_accept_start (cerver) && sock_set_blocking (cerver->sock, true)) {
 		cerver_threads_single_accept (cerver);
 	}
 

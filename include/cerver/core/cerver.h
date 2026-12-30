@@ -404,8 +404,8 @@ struct _Cerver {
 	 */
 	pthread_t accept_thread_id;
 	/**
-	 * @brief The thread of #accept_thread_id waits in accept () because its listener had no connections, only a
-	 * shutdown () of it from another thread ends that wait; read and written with __atomic.
+	 * @brief The thread of #accept_thread_id accepts from its only listener, that can block it: without connections
+	 * only a shutdown () from another thread ends that wait; read and written with __atomic.
 	 * @since 2.3
 	 */
 	bool accept_thread_waits;
