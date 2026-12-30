@@ -3606,11 +3606,13 @@ static u8 http_response_send_file_contents (
 	const bool no_body = http_response_status_has_no_body (response->status);
 	if (no_body && file->range.length) http_response_body_ignored (response->status);
 
-	// a HEAD request only receives the header, like the ones that are answered with a status without a body
+	// a HEAD request only receives the header, the same one of a GET, like the ones that are answered with a status
+	// without a body
 	if (no_body || http_response_is_head (http_receive)) {
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
-			response->header, response->header_len, NULL, 0, 0
+			response->header, response->header_len, NULL, 0,
+			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		);
 	}
 
@@ -3935,13 +3937,14 @@ static u8 http_response_handle_video_internal (
 
 		http_response_compile_header_with_cerver (response, http_receive->http_cerver);
 
-		// an empty video has no bytes to pipe, and a HEAD request only receives the header
-		const bool piped = bytes_range->chunk_size && !http_response_is_head (http_receive);
+		// an empty video has no bytes to pipe, and a HEAD request only receives the header, the same one of a GET
+		const bool head = http_response_is_head (http_receive);
+		const bool piped = bytes_range->chunk_size && !head;
 
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
 			response->header, response->header_len, NULL, 0,
-			piped ? HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY : 0
+			(piped || head) ? HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY : 0
 		);
 
 		if (!retval && piped) retval = http_response_handle_video_pipe (http_receive, video_fd, bytes_range);
