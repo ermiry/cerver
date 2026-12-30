@@ -859,6 +859,33 @@ static void http_metrics_connections (String *metrics, const HttpCerver *http_ce
 
 }
 
+// the requests whose handlers deferred their responses
+static void http_metrics_deferred (String *metrics, const HttpCerver *http_cerver) {
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred", "The deferred requests that wait to be completed.", http_metrics_type_gauge
+	);
+
+	http_metrics_value (metrics, "cerver_http_deferred", (size_t) http_cerver_deferred_waiting (http_cerver));
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred_total", "The requests whose handlers deferred their responses.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_value (metrics, "cerver_http_deferred_total", CERVER_STATS_GET (http_cerver->n_deferred_requests));
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred_abandoned_total", "The deferred requests that were not completed in time.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_value (
+		metrics, "cerver_http_deferred_abandoned_total", CERVER_STATS_GET (http_cerver->n_deferred_abandoned)
+	);
+
+}
+
 // calls the method for every endpoint of the cerver,
 // the ones of the groups and the ones of the first routes API
 typedef void (*HttpMetricsEndpointMethod)(String *metrics, const HttpEndpoint *endpoint);
@@ -1234,6 +1261,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			if (http_cerver->cerver && http_cerver->cerver->event_loops) {
 				http_metrics_connections (metrics, http_cerver);
 			}
+
+			http_metrics_deferred (metrics, http_cerver);
 
 			http_metrics_connection_requests (metrics, http_cerver);
 

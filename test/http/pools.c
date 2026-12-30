@@ -1390,6 +1390,9 @@ static void test_pools_isolation (void) {
 	pools_metrics_expect (server, "cerver_http_not_ready_requests_total 1\n", true);
 	pools_metrics_expect (server, "cerver_http_connections_accepted_total ", true);
 	pools_metrics_expect (server, "cerver_http_connections_idle 0\n", true);
+	pools_metrics_expect (server, "cerver_http_deferred 0\n", true);
+	pools_metrics_expect (server, "cerver_http_deferred_total 0\n", true);
+	pools_metrics_expect (server, "cerver_http_deferred_abandoned_total 0\n", true);
 
 	// the answer to a HEAD has no body
 	pools_request (server, pools_slow_head_request, response);
