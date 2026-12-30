@@ -19,6 +19,7 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
+#include <cerver/http/headers/types.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/compression.h>
@@ -49,6 +50,8 @@
 #define COMPRESSED_CLOSE					"\r\nConnection: close\r\n"
 #define COMPRESSED_KEEP						"\r\nConnection: keep-alive\r\n"
 #define COMPRESSED_ENCODING					"\r\nContent-Encoding: gzip\r\n"
+#define COMPRESSED_CHUNKED					"\r\nTransfer-Encoding: chunked\r\n"
+#define COMPRESSED_LAST_CHUNK				"\r\n0\r\n\r\n"
 
 typedef struct CompressedServer {
 
@@ -71,6 +74,9 @@ typedef struct CompressedResponse {
 	unsigned int lengths;
 	size_t length;
 
+	// its header says that its body comes in chunks
+	bool chunked;
+
 	// the connection ended before the bytes of its length
 	bool ended;
 
@@ -79,6 +85,10 @@ typedef struct CompressedResponse {
 static u16 compressed_port = COMPRESSED_PORT_BASE;
 
 static char compressed_body[COMPRESSED_BODY_SIZE];
+
+// the same body in one chunk and its last one
+static char compressed_chunks[COMPRESSED_BODY_SIZE + COMPRESSED_TAG_SIZE];
+static size_t compressed_chunks_size = 0;
 
 #pragma region application
 
@@ -124,6 +134,35 @@ static void compressed_unframed (const HttpReceive *receive, const HttpRequest *
 	(void) request;
 
 	(void) http_response_create_and_send (HTTP_STATUS_OK, compressed_body, COMPRESSED_BODY_SIZE, receive);
+
+}
+
+// a body that can be compressed, without its length
+static void compressed_unknown (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_set_data_ref (response, compressed_body, COMPRESSED_BODY_SIZE);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
+
+}
+
+// a body that its handler sends in chunks, with its own Transfer-Encoding
+static void compressed_chunked (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_header (response, HTTP_HEADER_TRANSFER_ENCODING, "chunked");
+	(void) http_response_set_data_ref (response, compressed_chunks, compressed_chunks_size);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
 
 }
 
@@ -190,6 +229,8 @@ static void compressed_server_start (CompressedServer *server, const CerverHandl
 	test_check_ptr (http_group_get (group, "helper", compressed_helper));
 	test_check_ptr (http_group_get (group, "empty", compressed_empty));
 	test_check_ptr (http_group_get (group, "unframed", compressed_unframed));
+	test_check_ptr (http_group_get (group, "unknown", compressed_unknown));
+	test_check_ptr (http_group_get (group, "chunked", compressed_chunked));
 
 	HttpEndpoint *tagged = http_group_get (group, "tagged", compressed_own);
 	test_check_ptr (tagged);
@@ -241,8 +282,18 @@ static void compressed_read (const int fd, const bool head, CompressedResponse *
 			const bool without_body = head
 				|| (response->status == HTTP_STATUS_NO_CONTENT) || (response->status == HTTP_STATUS_NOT_MODIFIED);
 
+			response->chunked = strstr (response->text, COMPRESSED_CHUNKED) != NULL;
+
 			if (without_body) expected = size;
 			else if (response->lengths) expected = size + response->length;
+		}
+
+		// the last chunk ends a body without a length
+		else if (
+			response->chunked && !response->lengths && (size >= strlen (COMPRESSED_LAST_CHUNK))
+			&& !memcmp (response->text + size - strlen (COMPRESSED_LAST_CHUNK), COMPRESSED_LAST_CHUNK, strlen (COMPRESSED_LAST_CHUNK))
+		) {
+			expected = size;
 		}
 	}
 
@@ -388,13 +439,39 @@ static void compressed_test_closed (const CerverHandlerType type) {
 	// a body without a length still ends with the close of its connection, and its response says it
 	int fd = compressed_connect (server.port);
 
-	compressed_exchange (fd, "GET", "compressed/unframed", "1.1", COMPRESSED_GZIP, &response);
-	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
-	test_check_true (response.lengths || compressed_has (&response, COMPRESSED_CLOSE));
-	if (!response.lengths) {
-		test_check_true (response.body_size > 0);
+	static const char *unframed[] = { "compressed/unframed", "compressed/unknown" };
+
+	for (unsigned int idx = 0; idx < (sizeof (unframed) / sizeof (unframed[0])); idx++) {
+		compressed_exchange (fd, "GET", unframed[idx], "1.1", NULL, &response);
+		test_check_unsigned_eq (response.status, HTTP_STATUS_OK, unframed[idx]);
+		test_check_unsigned_eq (response.lengths, 0, unframed[idx]);
+		test_check_false (compressed_has (&response, COMPRESSED_ENCODING));
+		test_check_true (compressed_has (&response, COMPRESSED_CLOSE));
+		test_check_unsigned_eq (response.body_size, COMPRESSED_BODY_SIZE, unframed[idx]);
 		compressed_check_closed (fd);
+
+		(void) close (fd);
+
+		fd = compressed_connect (server.port);
 	}
+
+	// the one that cerver compresses gets the length that it did not have, and keeps its connection
+	compressed_exchange (fd, "GET", "compressed/unknown", "1.1", COMPRESSED_GZIP, &response);
+	compressed_check_body (&response);
+	test_check_false (compressed_has (&response, COMPRESSED_CLOSE));
+	compressed_check_kept (fd);
+
+	// the body that its handler sends in chunks is not compressed: a response never has a Transfer-Encoding and a
+	// length. Cerver does not look at the chunks of a handler, so its connection is closed after them
+	compressed_exchange (fd, "GET", "compressed/chunked", "1.1", COMPRESSED_GZIP, &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_true (response.chunked);
+	test_check_unsigned_eq (response.lengths, 0, "no Content-Length with a Transfer-Encoding");
+	test_check_false (compressed_has (&response, COMPRESSED_ENCODING));
+	test_check_unsigned_eq (response.body_size, compressed_chunks_size, NULL);
+	test_check_true (!memcmp (response.text + response.header_size, compressed_chunks, compressed_chunks_size));
+	test_check_true (compressed_has (&response, COMPRESSED_CLOSE));
+	compressed_check_closed (fd);
 
 	(void) close (fd);
 
@@ -447,6 +524,13 @@ void http_tests_compressed (void) {
 	(void) printf ("Testing HTTP compressed responses in kept connections...\n");
 
 	(void) memset (compressed_body, 'a', sizeof (compressed_body));
+
+	compressed_chunks_size = (size_t) snprintf (compressed_chunks, sizeof (compressed_chunks), "%x\r\n", (unsigned int) COMPRESSED_BODY_SIZE);
+	(void) memset (compressed_chunks + compressed_chunks_size, 'a', COMPRESSED_BODY_SIZE);
+	compressed_chunks_size += COMPRESSED_BODY_SIZE;
+	compressed_chunks_size += (size_t) snprintf (
+		compressed_chunks + compressed_chunks_size, sizeof (compressed_chunks) - compressed_chunks_size, COMPRESSED_LAST_CHUNK
+	);
 
 	// without zlib nothing is compressed
 	if (http_compression_available ()) {
