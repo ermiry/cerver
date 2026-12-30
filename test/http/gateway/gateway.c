@@ -1,0 +1,15 @@
+#include <stdio.h>
+
+#include "../http.h"
+
+#include "gateway.h"
+
+void http_tests_gateway (void) {
+
+	(void) printf ("Testing HTTP gateways...\n");
+
+	http_tests_gateway_answers ();
+
+	(void) printf ("Done!\n");
+
+}

@@ -44,6 +44,8 @@ extern void http_tests_compression (void);
 
 extern void http_tests_proxy (void);
 
+extern void http_tests_gateway (void);
+
 extern void http_tests_parser (void);
 
 /*** integration ***/
