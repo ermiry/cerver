@@ -744,6 +744,13 @@ struct _HttpCerver {
 	 */
 	unsigned int n_pools;
 	/**
+	 * @brief The milliseconds that a request can wait for a thread in the pools that did not set their own
+	 * (http_cerver_set_queue_timeout ()), 0 for no time.
+	 *
+	 * @since 2.3
+	 */
+	u32 queue_timeout;
+	/**
 	 * @brief The cerver started its pools: a pool can not be created anymore.
 	 *
 	 * @since 2.1b-17

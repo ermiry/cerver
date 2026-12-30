@@ -179,6 +179,53 @@ unsigned int http_pool_wait_timeout (
 
 }
 
+void http_pool_set_queue_timeout (
+	HttpPool *pool, const u32 milliseconds
+) {
+
+	if (pool) {
+		pool->queue_timeout = milliseconds;
+		pool->queue_configured = true;
+	}
+
+}
+
+void http_cerver_set_queue_timeout (
+	HttpCerver *http_cerver, const u32 milliseconds
+) {
+
+	if (http_cerver) http_cerver->queue_timeout = milliseconds;
+
+}
+
+static u32 http_pool_queue_timeout (const struct HttpPool *pool, const HttpCerver *http_cerver) {
+
+	return (pool && pool->queue_configured) ? pool->queue_timeout : http_cerver->queue_timeout;
+
+}
+
+u64 http_pool_queue_limit (const struct HttpPool *pool, const struct _HttpReceive *http_receive) {
+
+	const u32 timeout = http_pool_queue_timeout (pool, http_receive->http_cerver);
+
+	u64 limit = (timeout && http_receive->completed) ? (http_receive->completed + timeout) : 0;
+
+	if (http_receive->deadline && (!limit || (http_receive->deadline < limit))) limit = http_receive->deadline;
+
+	return limit;
+
+}
+
+void http_pool_expired_count (struct HttpPool *pool, const bool gone) {
+
+	if (pool) {
+		(void) __atomic_add_fetch (&pool->n_expired, 1, __ATOMIC_RELAXED);
+
+		if (gone) (void) __atomic_add_fetch (&pool->n_expired_gone, 1, __ATOMIC_RELAXED);
+	}
+
+}
+
 void http_pool_parked_count (struct HttpPool *pool, const u64 milliseconds) {
 
 	if (pool) {

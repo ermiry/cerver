@@ -557,6 +557,18 @@ static size_t http_metrics_pool_unavailable (const HttpPool *pool) {
 
 }
 
+static size_t http_metrics_pool_expired (const HttpPool *pool) {
+
+	return (size_t) __atomic_load_n (&pool->n_expired, __ATOMIC_RELAXED);
+
+}
+
+static size_t http_metrics_pool_expired_gone (const HttpPool *pool) {
+
+	return (size_t) __atomic_load_n (&pool->n_expired_gone, __ATOMIC_RELAXED);
+
+}
+
 // a metric of the pools of the cerver, with a value for each pool
 typedef struct HttpMetricsPool {
 
@@ -595,6 +607,14 @@ static const HttpMetricsPool http_metrics_pools_values[] = {
 	{
 		"cerver_http_pool_unavailable_total", "The requests that were answered with 503 because their pool had no place for them.",
 		true, http_metrics_pool_unavailable
+	},
+	{
+		"cerver_http_pool_expired_total", "The requests that were answered with 503 because their time ended before a thread of their pool took them.",
+		true, http_metrics_pool_expired
+	},
+	{
+		"cerver_http_pool_expired_gone_total", "The requests whose time ended before a thread of their pool took them, and whose client had cut its connection.",
+		true, http_metrics_pool_expired_gone
 	}
 };
 

@@ -278,6 +278,7 @@ HttpCerver *http_cerver_new (void) {
 
 		(void) memset (http_cerver->pools, 0, sizeof (http_cerver->pools));
 		http_cerver->n_pools = 0;
+		http_cerver->queue_timeout = 0;
 		http_cerver->pools_started = false;
 
 		http_cerver->after = NULL;

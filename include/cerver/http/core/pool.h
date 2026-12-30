@@ -126,6 +126,38 @@ CERVER_EXPORT void http_pool_set_wait_timeout (
 	HttpPool *pool, const unsigned int seconds
 );
 
+/**
+ * @brief Sets the milliseconds that a request can wait for a thread of a pool, from its last byte: one that waited
+ * more is answered with 503 (with Retry-After) when a thread takes it, and its handler does not run. So a cerver with
+ * more requests than it can handle answers in time the ones that it can, instead of all of them late.
+ *
+ * The time has what the request waited in its event loop for a place in the queue and what it waited in the queue.
+ * Only the requests wait with this time: a connection that waits to be read and an authentication do not. A request
+ * with a time of its own (http_endpoint_set_timeout ()) has the shortest one of both. Without this call a pool uses
+ * the time of its cerver (http_cerver_set_queue_timeout ()).
+ *
+ * @param[in,out] pool the pool
+ * @param[in] milliseconds the milliseconds, 0 for no time
+ * @note The time is checked when a thread takes the request: while every thread of the pool is busy, no request is
+ * answered. Only with CERVER_HANDLER_TYPE_EVENTS, the other types have no queue of requests.
+ * @since 2.3
+ */
+CERVER_EXPORT void http_pool_set_queue_timeout (
+	HttpPool *pool, const u32 milliseconds
+);
+
+/**
+ * @brief Sets the milliseconds that a request can wait for a thread in the pools of an HTTP cerver that did not set
+ * their own, like http_pool_set_queue_timeout ().
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] milliseconds the milliseconds, 0 for no time: the default
+ * @since 2.3
+ */
+CERVER_EXPORT void http_cerver_set_queue_timeout (
+	HttpCerver *http_cerver, const u32 milliseconds
+);
+
 /** @} */
 
 /**

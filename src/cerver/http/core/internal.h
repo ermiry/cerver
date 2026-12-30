@@ -83,6 +83,35 @@ struct HttpPool {
 	/** @internal @brief The pool created its thpool and releases it. */
 	bool owns_thpool;
 
+	/**
+	 * @internal
+	 * @brief The time of the queue of the pool was set, without it the pool uses the one of its cerver.
+	 *
+	 * @since 2.3
+	 */
+	bool queue_configured;
+	/**
+	 * @internal
+	 * @brief The milliseconds that a request can wait for a thread of the pool, 0 for no time.
+	 *
+	 * @since 2.3
+	 */
+	u32 queue_timeout;
+	/**
+	 * @internal
+	 * @brief Every request whose time ended before a thread of the pool took it, answered with 503; atomic.
+	 *
+	 * @since 2.3
+	 */
+	u64 n_expired;
+	/**
+	 * @internal
+	 * @brief The ones of #n_expired whose client had already cut its connection; atomic.
+	 *
+	 * @since 2.3
+	 */
+	u64 n_expired_gone;
+
 	/** @internal @brief Every request that waited in its event loop for a place in the pool; atomic. */
 	u64 n_parked;
 	/** @internal @brief Every request that was answered with 503 because the pool had no place for it, at once or when its wait ended; atomic. */
@@ -110,6 +139,29 @@ struct HttpPool {
  * @return 0 on success, 1 on error
  */
 CERVER_HIDDEN unsigned int http_cerver_pools_create (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns when a request that waits for a thread of a pool is not handled anymore: the first one of the
+ * time of the queue of its pool (http_pool_set_queue_timeout ()) and the time of its endpoint
+ * (http_endpoint_set_timeout ()).
+ *
+ * @param[in] pool the pool of the request, NULL for the default one
+ * @param[in] http_receive the receive of the request, with its time started
+ * @return the milliseconds of the monotonic clock, 0 for a request that waits without a time
+ * @since 2.3
+ */
+CERVER_HIDDEN u64 http_pool_queue_limit (const struct HttpPool *pool, const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Counts a request whose time ended before a thread of its pool took it.
+ *
+ * @param[in,out] pool the pool, NULL is not counted
+ * @param[in] gone its client had already cut its connection
+ * @since 2.3
+ */
+CERVER_HIDDEN void http_pool_expired_count (struct HttpPool *pool, const bool gone);
 
 /**
  * @internal
