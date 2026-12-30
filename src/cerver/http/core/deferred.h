@@ -62,7 +62,14 @@ typedef enum HttpDeferredOutput {
 	/** @internal @brief The application. */
 	HTTP_DEFERRED_OUTPUT_WRITER			= 1,
 	/** @internal @brief Cerver, that answered an abandoned request with 503. */
-	HTTP_DEFERRED_OUTPUT_CERVER			= 2
+	HTTP_DEFERRED_OUTPUT_CERVER			= 2,
+	/**
+	 * @internal
+	 * @brief A stream of live events (http_event_stream_open ()): no other response is written.
+	 *
+	 * @since 2.2
+	 */
+	HTTP_DEFERRED_OUTPUT_EVENTS			= 3
 
 } HttpDeferredOutput;
 
@@ -108,6 +115,7 @@ typedef enum HttpDeferredCompletion {
 } HttpDeferredCompletion;
 
 struct HttpDeferred;
+struct HttpEventStream;
 
 /**
  * @internal
@@ -158,6 +166,14 @@ typedef struct HttpDeferred {
 	EventTask wait_task;
 	/** @internal @brief Tells the loop that the request was completed; both go through the same queue, in order. */
 	EventTask complete_task;
+
+	/**
+	 * @internal
+	 * @brief The live events that answer the request, that end it; NULL for any other response.
+	 *
+	 * @since 2.2
+	 */
+	struct HttpEventStream *events;
 
 	/** @internal @brief Where it waits. */
 	const HttpDeferredTransport *transport;
@@ -214,6 +230,39 @@ CERVER_HIDDEN void http_deferred_ended (HttpCerver *http_cerver);
  * @since 2.2
  */
 CERVER_HIDDEN void http_deferred_set_handled (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the handler of the request can defer its response now.
+ *
+ * @param[in] http_receive the receive, it can be NULL
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http_receive_can_defer (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The deferred request is answered with live events: it has no deadline of its own, nothing else is written and
+ * the application does not complete it.
+ *
+ * @param[in,out] deferred the deferral, in the thread of the handler
+ * @param[in] events the stream
+ * @since 2.2
+ */
+CERVER_HIDDEN void http_deferred_events_set (HttpDeferred *deferred, struct HttpEventStream *events);
+
+/** @internal @brief Returns whether the request is answered with live events. */
+CERVER_HIDDEN bool http_deferred_has_events (const HttpDeferred *deferred);
+
+/**
+ * @internal
+ * @brief Completes a deferred request like http_receive_complete (), also one that is answered with live events.
+ *
+ * @param[in] http_receive the receive
+ * @return 0 when it was completed, 1 when it was not deferred, was already completed or was abandoned
+ * @since 2.2
+ */
+CERVER_HIDDEN u8 http_receive_deferred_complete (const HttpReceive *http_receive);
 
 /** @internal @brief Returns whether nobody completed the request nor gave up on it. */
 CERVER_HIDDEN bool http_deferred_is_pending (const HttpDeferred *deferred);

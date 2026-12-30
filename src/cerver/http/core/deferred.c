@@ -64,6 +64,7 @@ void http_deferred_init (
 void http_deferred_clear (HttpDeferred *deferred) {
 
 	deferred->deadline = 0;
+	deferred->events = NULL;
 
 	deferred->callback = NULL;
 	deferred->args = NULL;
@@ -251,7 +252,7 @@ void http_deferred_set_handled (const HttpReceive *http_receive) {
 
 // only the handler of an endpoint, in its thread and while it runs, for a request that is complete and is not an
 // upgrade: nothing of the receive is read before that
-static bool http_receive_can_defer (const HttpReceive *http_receive) {
+bool http_receive_can_defer (const HttpReceive *http_receive) {
 
 	return http_receive && (http_receive == http_deferred_handled) && http_receive->deferred
 		&& !http_receive->web_socket && !http_receive->body_streaming
@@ -346,7 +347,7 @@ static HttpDeferredCompletion http_deferred_complete_take (HttpDeferred *deferre
 
 }
 
-u8 http_receive_complete (const HttpReceive *http_receive) {
+u8 http_receive_deferred_complete (const HttpReceive *http_receive) {
 
 	u8 retval = 1;
 
@@ -379,6 +380,33 @@ u8 http_receive_complete (const HttpReceive *http_receive) {
 	}
 
 	return retval;
+
+}
+
+u8 http_receive_complete (const HttpReceive *http_receive) {
+
+	const HttpDeferred *deferred = http_receive ? http_receive->deferred : NULL;
+
+	return (deferred && !http_deferred_has_events (deferred)) ? http_receive_deferred_complete (http_receive) : 1;
+
+}
+
+#pragma endregion
+
+#pragma region events
+
+void http_deferred_events_set (HttpDeferred *deferred, struct HttpEventStream *events) {
+
+	deferred->deadline = 0;
+	deferred->events = events;
+
+	__atomic_store_n (&deferred->output, HTTP_DEFERRED_OUTPUT_EVENTS, __ATOMIC_SEQ_CST);
+
+}
+
+bool http_deferred_has_events (const HttpDeferred *deferred) {
+
+	return deferred->events != NULL;
 
 }
 
