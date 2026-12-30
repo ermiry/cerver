@@ -151,6 +151,17 @@ static void http_events_complete (void *stream_ptr) {
 
 }
 
+// the job left the queue of its pool: a request that is parked for that pool can take its place
+static void http_events_complete_job (void *stream_ptr) {
+
+	const HttpEventStream *stream = (const HttpEventStream *) stream_ptr;
+
+	event_loop_space (stream->loop, stream->lane);
+
+	http_events_complete (stream_ptr);
+
+}
+
 // the request ends in its pool, because what follows it is of the application; a loop that stops ends it, because its
 // pools do not take jobs anymore
 // returns false when the pool has no place now
@@ -167,7 +178,7 @@ static bool http_events_complete_give (HttpEventStream *stream) {
 		http_events_complete (stream);
 	}
 
-	else if (dispatcher->submit_work (dispatcher, http_events_complete, http_events_complete, stream)) {
+	else if (dispatcher->submit_work (dispatcher, http_events_complete_job, http_events_complete, stream)) {
 		http_event_stream_release (stream);
 		given = false;
 	}

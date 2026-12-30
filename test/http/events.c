@@ -27,6 +27,7 @@
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 
+#include "cerver/events/internal.h"
 #include "cerver/http/events/internal.h"
 
 #include "../test.h"
@@ -58,6 +59,16 @@
 #define EVENTS_STORM_ROUNDS					(1 << 5)
 
 #define EVENTS_SMALL_QUEUE					(1 << 10)
+
+// the streams whose ends take the whole queue of the thpool, and the seconds of a request that waited for a tick
+#define EVENTS_PLACES						(1 << 2)
+// the loop of a connection is not known before
+#define EVENTS_PLACES_CLIENTS				(1 << 6)
+#define EVENTS_PLACES_LOOPS					2
+#define EVENTS_PLACES_ROUNDS				(1 << 5)
+#define EVENTS_PLACES_LATE					0.06
+#define EVENTS_PLACES_MAX_LATE				2
+#define EVENTS_PLACES_PAUSE					50000
 #define EVENTS_SHORT_HEARTBEAT				(1 << 8)
 #define EVENTS_LONG							3600000
 #define EVENTS_WAIT							10000
@@ -416,6 +427,38 @@ static void events_late (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
+// only the streams of the first loop stay
+static void events_place (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpEventStream *stream = http_event_stream_open (receive);
+	test_check_ptr (stream);
+
+	if (stream->loop->group->loops[0] == stream->loop) {
+		(void) http_event_stream_join (stream, events_channel);
+		(void) http_event_stream_ready (stream);
+	}
+
+	else http_event_stream_close (stream);
+
+	test_counter_add (&events_opened);
+
+}
+
+// has the only thread until the test lets it go
+static void events_hold (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const unsigned int released = __atomic_load_n (&events_rejected, __ATOMIC_SEQ_CST);
+	test_counter_add (&events_opened);
+	(void) test_wait_counter (&events_rejected, released + 1, TEST_WAIT_SECONDS * test_time_scale ());
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "held");
+
+}
+
 // publishes until the cerver stops, that waits for its handler
 static void events_busy (const HttpReceive *receive, const HttpRequest *request) {
 
@@ -509,6 +552,8 @@ static void events_server_prepare (EventsServer *server, const CerverHandlerType
 	(void) http_group_get (group, "plain", events_plain);
 	(void) http_group_get (group, "busy", events_busy);
 	(void) http_group_get (group, "late", events_late);
+	(void) http_group_get (group, "place", events_place);
+	(void) http_group_get (group, "hold", events_hold);
 	(void) http_group_get (group, "working", events_working);
 
 }
@@ -1025,6 +1070,80 @@ static void events_test_late (void) {
 
 }
 
+// the seconds that a request takes when the place it waits for is the one of the ends of the streams of the other loop
+static double events_places_round (EventsServer *server, const unsigned int round) {
+
+	EventsClient clients[EVENTS_PLACES_CLIENTS];
+	unsigned int n_clients = 0;
+
+	unsigned int opened = 0;
+	while ((opened < EVENTS_PLACES) && (n_clients < EVENTS_PLACES_CLIENTS)) {
+		const unsigned int before = __atomic_load_n (&events_opened, __ATOMIC_SEQ_CST);
+		(void) events_client_open (&clients[n_clients++], server->port, "place", NULL);
+		(void) test_wait_counter (&events_opened, before + 1, TEST_WAIT_SECONDS * test_time_scale ());
+		opened = http_cerver_events_count (server->http_cerver, events_channel);
+	}
+
+	test_check_unsigned_eq (opened, EVENTS_PLACES, NULL);
+
+	const unsigned int before = __atomic_load_n (&events_opened, __ATOMIC_SEQ_CST);
+	const char hold[] = "GET /events/hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+	const int holder = events_connect_try (server->port, 0);
+	(void) send (holder, hold, strlen (hold), MSG_NOSIGNAL);
+	(void) test_wait_counter (&events_opened, before + 1, TEST_WAIT_SECONDS * test_time_scale ());
+
+	(void) http_cerver_events_close (server->http_cerver, events_channel);
+	(void) usleep (EVENTS_PLACES_PAUSE * test_time_scale ());
+
+	// the loop of the request changes with the connections before it
+	const int other = (round & 1) ? events_connect_try (server->port, 0) : -1;
+
+	const char plain[] = "GET /events/plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+	const int fd = events_connect_try (server->port, 0);
+	(void) send (fd, plain, strlen (plain), MSG_NOSIGNAL);
+	test_check_unsigned_eq (
+		test_wait_counter (&server->cerver->event_loops->n_parked, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, "it has no place"
+	);
+	(void) usleep (EVENTS_PLACES_PAUSE * test_time_scale ());
+
+	const double start = test_wait_now ();
+	test_counter_add (&events_rejected);
+
+	char answer[EVENTS_ID_SIZE];
+	test_check_int_gt ((int) recv (fd, answer, sizeof (answer), 0), 0);
+	const double seconds = test_wait_now () - start;
+
+	(void) close (fd);
+	(void) close (holder);
+	if (other > -1) (void) close (other);
+	for (unsigned int idx = 0; idx < n_clients; idx++) events_client_close (&clients[idx]);
+
+	return seconds;
+
+}
+
+// the end of a stream leaves its place in the thpool to the requests that wait, also to the ones of another loop
+static void events_test_places (void) {
+
+	EventsServer server;
+	events_server_prepare (&server, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_thpool_n_threads (server.cerver, 1);
+	cerver_set_thpool_queue_size (server.cerver, EVENTS_PLACES);
+	cerver_set_io_threads (server.cerver, EVENTS_PLACES_LOOPS);
+	events_server_run (&server);
+
+	unsigned int late = 0;
+	for (unsigned int round = 0; round < EVENTS_PLACES_ROUNDS; round++) {
+		if (events_places_round (&server, round) > (EVENTS_PLACES_LATE * test_time_scale ())) late += 1;
+	}
+
+	(void) printf ("events: %u of %d requests waited for a tick\n", late, EVENTS_PLACES_ROUNDS);
+	test_check (late <= EVENTS_PLACES_MAX_LATE, "nobody told the loops that there was a place");
+
+	events_server_stop (&server);
+
+}
+
 static void events_test_times (void) {
 
 	const u32 heartbeat = test_milliseconds (EVENTS_SHORT_HEARTBEAT);
@@ -1231,6 +1350,7 @@ void http_tests_events (void) {
 	events_test_stop ();
 	events_test_burst ();
 	events_test_late ();
+	events_test_places ();
 	events_test_slow ();
 	events_test_none_lost ();
 	events_test_storm ();
