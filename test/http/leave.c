@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <netinet/in.h>
@@ -30,6 +31,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
+
+#include "cerver/core/internal.h"
 
 #include "../test.h"
 #include "http.h"
@@ -626,6 +629,44 @@ static void leave_test_signal_twice (
 	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
 
 	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
+
+	leave_server_delete (&server);
+
+}
+
+// a signal that can not wake up the thread of the delay stops the cerver at once, it does not leave forever
+static void leave_test_signal_pipe (const CerverHandlerType type) {
+
+	LeaveServer server;
+	leave_server_start (&server, type, LEAVE_DELAY_LONG_MILLISECONDS);
+
+	struct sigaction action;
+	struct sigaction previous;
+	(void) memset (&action, 0, sizeof (action));
+	action.sa_handler = leave_signal_ignorer;
+	test_check_int_eq (sigaction (SIGUSR1, &action, &previous), 0, NULL);
+
+	// the thread of the cerver creates the pipe before it arms the delay, and looks at it before it writes
+	test_check_true (__atomic_load_n (&server.cerver->stop_delay_armed, __ATOMIC_SEQ_CST));
+
+	// the pipe keeps a writer, so its reader is not told, but the cerver can not write in it
+	const int pipe_fd = server.cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE];
+	const int writer = dup (pipe_fd);
+	const int read_only = open ("/dev/null", O_RDONLY);
+	test_check_int_gt (writer, -1);
+	test_check_int_gt (read_only, -1);
+	test_check_int_eq (dup2 (read_only, pipe_fd), pipe_fd, NULL);
+	__atomic_store_n (&server.cerver->stop_delay_armed, true, __ATOMIC_SEQ_CST);
+
+	leave_signal_send (&server, SIGUSR1);
+
+	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+	test_check_false (cerver_is_running (server.cerver));
+
+	test_check_int_eq (sigaction (SIGUSR1, &previous, NULL), 0, NULL);
+
+	(void) close (read_only);
+	(void) close (writer);
 
 	leave_server_delete (&server);
 
@@ -1235,6 +1276,7 @@ static void leave_tests_model (const CerverHandlerType type) {
 	leave_test_signal (type, leave_signal_ignorer, 0);
 	leave_test_signal_twice (type, leave_signal_handler);
 	leave_test_signal_twice (type, leave_signal_ignorer);
+	leave_test_signal_pipe (type);
 	leave_test_signal_other (type, 0);
 	leave_test_signal_other (type, LEAVE_DELAY_LONG_MILLISECONDS);
 	leave_test_none (type);
