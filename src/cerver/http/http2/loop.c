@@ -2738,13 +2738,13 @@ static void http2_loop_check_drain (Http2Connection *connection) {
 }
 
 // a connection that came while its cerver was leaving (cerver_set_stop_delay ()) is told like the ones that the
-// loop had: it ends after the requests that it has
+// loop had, after its settings: it ends after the requests that it has
 static void http2_loop_check_leave (Http2Connection *connection) {
 
 	if (
 		(connection->loop_state == HTTP2_LOOP_STATE_OPEN)
 		&& !connection->closing && (connection->drain == HTTP2_DRAIN_NONE)
-		&& cerver_is_leaving (connection->cerver)
+		&& connection->settings_received && cerver_is_leaving (connection->cerver)
 	) {
 		http2_loop_drain (connection);
 	}
