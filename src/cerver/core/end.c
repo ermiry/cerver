@@ -353,9 +353,11 @@ static bool cerver_stop_delay_take (Cerver *cerver) {
 
 	bool taken = false;
 
+	// it is looked at again: a thread that can not wait disarms it first, and then it looks if the cerver is leaving
 	if (
 		__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
 		&& !__atomic_exchange_n (&cerver->stop_leaving, true, __ATOMIC_SEQ_CST)
+		&& __atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
 	) {
 		taken = (
 			write (
@@ -444,11 +446,11 @@ u8 cerver_stop_delay_start (Cerver *cerver) {
 			(cerver->stop_pipe[CERVER_STOP_PIPE_READ] >= 0)
 			&& !pipe2 (cerver->stop_delay_pipe, O_CLOEXEC | O_NONBLOCK)
 		) {
-			if (!thread_create_joinable (&cerver->stop_delay_thread_id, cerver_stop_delay_thread, cerver)) {
-				__atomic_store_n (&cerver->stop_delay_armed, true, __ATOMIC_SEQ_CST);
+			// it is armed before its thread starts, that disarms it when it can not wait
+			__atomic_store_n (&cerver->stop_delay_armed, true, __ATOMIC_SEQ_CST);
 
-				retval = 0;
-			}
+			retval = thread_create_joinable (&cerver->stop_delay_thread_id, cerver_stop_delay_thread, cerver) ? 1 : 0;
+			if (retval) __atomic_store_n (&cerver->stop_delay_armed, false, __ATOMIC_SEQ_CST);
 		}
 
 		else {
