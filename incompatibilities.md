@@ -32,7 +32,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   access log is the one of its headers. The metrics have new series: `cerver_events_streams`,
   `cerver_events_streams_total`, `cerver_events_rejected_total`, `cerver_events_published_total`,
   `cerver_events_sent_total` and `cerver_events_closed_total`.
-- **A cerver that stops closes its streams first,** and tells their clients to connect again in 1 to 5 seconds.
+- **A stream starts with the time to connect again,** a `retry:` of 1 to 5 seconds that is different for each one, so
+  the clients that are closed together do not come back together. An application can not send its own.
+- **A cerver that stops closes its streams first,** and tells their clients again when to connect.
 
 ## 2.1.5 (from 2.1.4)
 

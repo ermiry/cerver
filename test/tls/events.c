@@ -138,6 +138,11 @@ static void *events_tls_client (void *client_ptr) {
 		ends = (byte == ((ends % 2) ? '\n' : '\r')) ? (ends + 1) : 0;
 	}
 
+	// the time to connect again, of four digits
+	events_tls_expect (client, "d\r\nretry: ");
+	for (unsigned int idx = 0; idx < 4; idx++) test_check_int_gt (events_tls_byte (client), '0' - 1);
+	events_tls_expect (client, "\n\n\r\n");
+
 	for (unsigned int number = 1; number <= EVENTS_TLS_TOTAL; number++) {
 		char id[EVENTS_TLS_TEXT_SIZE];
 		const int id_length = snprintf (id, sizeof (id), "id: %u\ndata: ", number);
@@ -229,7 +234,7 @@ void tls_tests_events (const TestCertificates *certificates) {
 
 	// what is in the queue leaves before the end; the time for it starts when the channel is closed
 	for (unsigned int attempt = 0; attempt < EVENTS_TLS_ATTEMPTS; attempt++) {
-		if (__atomic_load_n (&http_cerver->events->n_sent, __ATOMIC_RELAXED) >= (EVENTS_TLS_CLIENTS * EVENTS_TLS_TOTAL)) break;
+		if (__atomic_load_n (&http_cerver->events->n_sent, __ATOMIC_RELAXED) >= (EVENTS_TLS_CLIENTS * (EVENTS_TLS_TOTAL + 1))) break;
 		(void) usleep (EVENTS_TLS_INTERVAL * test_time_scale ());
 	}
 

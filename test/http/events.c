@@ -103,6 +103,9 @@ typedef struct EventsClient {
 	// the last event, without its chunk
 	char event[EVENTS_BUFFER_SIZE];
 
+	// the milliseconds before it connects again, that come first
+	int retry;
+
 } EventsClient;
 
 typedef struct EventsReader {
@@ -236,7 +239,9 @@ static void events_format (const HttpReceive *receive, const HttpRequest *reques
 		{ NULL, NULL, "end\n", 4 },
 		{ NULL, NULL, NULL, 0 },
 		{ NULL, "", "\r\n\r\n", 4 },
-		{ "\xc3\xb1", NULL, "\xc3\xa9", 2 }
+		{ "\xc3\xb1", NULL, "\xc3\xa9", 2 },
+		// only cerver says when to connect again
+		{ NULL, NULL, "x\n\nretry: 1\n\n", 13 }
 	};
 
 	static const HttpEvent bad[] = {
@@ -640,6 +645,8 @@ static int events_byte (EventsClient *client) {
 }
 
 // returns the status of the response
+static int events_client_next (EventsClient *client);
+
 static unsigned int events_client_request (
 	EventsClient *client, const u16 port, const char *line, const char *last_id, const int receive_buffer
 ) {
@@ -666,6 +673,13 @@ static unsigned int events_client_request (
 		client->headers[size] = (char) byte;
 		size += 1;
 		client->headers[size] = '\0';
+	}
+
+	client->retry = 0;
+	if (strstr (client->headers, "text/event-stream") && (events_client_next (client) > 0)) {
+		test_check_int_eq (strncmp (client->event, "retry: ", strlen ("retry: ")), 0, "the time to connect again is the first");
+		client->retry = atoi (client->event + strlen ("retry: "));
+		test_check ((client->retry >= 1000) && (client->retry < 5000), "the time to connect again");
 	}
 
 	return (size > strlen ("HTTP/1.1 ")) ? (unsigned int) atoi (client->headers + strlen ("HTTP/1.1 ")) : 0;
@@ -766,7 +780,8 @@ static void events_test_format (void) {
 		"data: end\ndata: \n\n",
 		"data: \n\n",
 		"id: \ndata: \ndata: \ndata: \n\n",
-		"event: \xc3\xb1\ndata: \xc3\xa9\n\n"
+		"event: \xc3\xb1\ndata: \xc3\xa9\n\n",
+		"data: x\ndata: \ndata: retry: 1\ndata: \ndata: \n\n"
 	};
 
 	EventsClient client;
@@ -1208,6 +1223,18 @@ static void events_test_stop (void) {
 
 	(void) test_wait_counter (&events_opened, EVENTS_LISTENERS, TEST_WAIT_SECONDS * test_time_scale ());
 	events_publish_number (&server, 1);
+
+	// the ones that are closed together do not come back together
+	unsigned int different = 0;
+	for (unsigned int idx = 0; idx < EVENTS_LISTENERS; idx++) {
+		test_check_int_gt (clients[idx].retry, 0);
+
+		unsigned int before = 0;
+		while ((before < idx) && (clients[before].retry != clients[idx].retry)) before += 1;
+		if (before == idx) different += 1;
+	}
+
+	test_check (different > (EVENTS_LISTENERS / 2), "each stream has its own time to connect again");
 
 	const double start = test_wait_now ();
 	events_server_stop (&server);

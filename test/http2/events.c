@@ -93,6 +93,7 @@ typedef struct EventsText {
 	size_t size;
 	bool ended;
 	bool reset;
+	bool opened;
 	u32 error;
 
 } EventsText;
@@ -331,6 +332,21 @@ static void events_request (Http2TestClient *client, EventsText *text, const u32
 
 }
 
+// the first thing of a stream is the time to connect again
+static void events_opened (EventsText *text) {
+
+	char *end = text->opened ? NULL : strstr (text->text, "\n\n");
+	if (end) {
+		test_check_int_eq (strncmp (text->text, "retry: ", strlen ("retry: ")), 0, NULL);
+
+		const size_t size = (size_t) (end - text->text) + 2;
+		(void) memmove (text->text, text->text + size, text->size - size + 1);
+		text->size -= size;
+		text->opened = true;
+	}
+
+}
+
 // takes a frame to the stream that it is of; returns false when none came in the time
 static bool events_read (
 	Http2TestClient *client, EventsText *texts, const unsigned int count, const bool opens, const int timeout
@@ -349,6 +365,7 @@ static bool events_read (
 				(void) memcpy (text->text + text->size, frame.payload, frame.header.length);
 				text->size += frame.header.length;
 				text->text[text->size] = '\0';
+				if (strncmp (text->text, "{", 1)) events_opened (text);
 
 				// both windows are opened again, or only the one of the connection
 				if (frame.header.length) {
@@ -542,6 +559,7 @@ static void events_test_window (void) {
 			(void) memcpy (text->text + text->size, frame.payload, frame.header.length);
 			text->size += frame.header.length;
 			text->text[text->size] = '\0';
+			events_opened (text);
 		}
 
 		else if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
@@ -606,6 +624,7 @@ static void events_test_blocked (void) {
 					(void) memcpy (open->text + open->size, frame.payload, frame.header.length);
 					open->size += frame.header.length;
 					open->text[open->size] = '\0';
+					events_opened (open);
 				}
 			}
 

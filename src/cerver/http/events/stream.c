@@ -259,6 +259,12 @@ static void http_event_stream_start (HttpEventStream *stream, HttpResponse *resp
 		stream->cut = true;
 	}
 
+	// one that is cut later can not be told anything
+	else {
+		http_events_retry (stream);
+		http_events_flush (stream);
+	}
+
 	stream->attached = stream->transport->early;
 
 	(void) pthread_mutex_unlock (&stream->mutex);

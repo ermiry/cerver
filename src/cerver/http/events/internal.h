@@ -323,6 +323,12 @@ CERVER_HIDDEN bool http_receive_has_events (const struct _HttpReceive *http_rece
  */
 CERVER_HIDDEN void http_events_flush (HttpEventStream *stream);
 
+/**
+ * @internal @brief Tells the client a time to connect again that is different for each one, so the ones that are closed
+ * together do not come back together. Called with the mutex of the stream.
+ */
+CERVER_HIDDEN void http_events_retry (HttpEventStream *stream);
+
 /** @internal @brief Asks the loop to look at the stream, from any thread and with any mutex of the ones above. */
 CERVER_HIDDEN void http_events_loop_notify (HttpEventStream *stream);
 

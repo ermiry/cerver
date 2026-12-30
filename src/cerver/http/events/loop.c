@@ -228,6 +228,18 @@ static u64 http_events_mix (const HttpEventStream *stream) {
 
 }
 
+void http_events_retry (HttpEventStream *stream) {
+
+	HttpEventMessage *retry = http_event_message_retry (
+		HTTP_EVENTS_RETRY_MIN + (unsigned int) (http_events_mix (stream) % HTTP_EVENTS_RETRY_SPREAD)
+	);
+
+	// without memory the client connects again in its own time
+	if (retry) (void) http_event_queue_add (&stream->queue, retry);
+	http_event_message_release (retry);
+
+}
+
 void http_events_loop_init (HttpEventStream *stream) {
 
 	const HttpEventsRegistry *registry = stream->registry;
@@ -267,15 +279,7 @@ static void http_events_close_begin (HttpEventStream *stream, const u64 now) {
 		|| (stream->reason == HTTP_EVENTS_CLOSE_STOP) || (stream->reason == HTTP_EVENTS_CLOSE_APPLICATION);
 
 	if (ends && !stream->cut) {
-		if (stream->reason != HTTP_EVENTS_CLOSE_APPLICATION) {
-			HttpEventMessage *retry = http_event_message_retry (
-				HTTP_EVENTS_RETRY_MIN + (unsigned int) (http_events_mix (stream) % HTTP_EVENTS_RETRY_SPREAD)
-			);
-
-			// without memory the client connects again in its own time
-			if (retry) (void) http_event_queue_add (&stream->queue, retry);
-			http_event_message_release (retry);
-		}
+		if (stream->reason != HTTP_EVENTS_CLOSE_APPLICATION) http_events_retry (stream);
 
 		if (stream->transport->chunked && http_event_queue_add (&stream->queue, stream->registry->last)) stream->cut = true;
 	}
