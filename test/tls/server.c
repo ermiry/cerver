@@ -46,6 +46,7 @@
 #include <cerver/tls/tls.h>
 
 #include "cerver/crypto/provider.h"
+#include "cerver/events/internal.h"
 #include "cerver/tls/internal.h"
 
 #include "../test.h"
@@ -198,6 +199,16 @@
 
 static const unsigned char server_alpn_h2[] = { 2, 'h', '2' };
 static const unsigned char server_alpn_both[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+
+// the clients of a loop that does not read all of them in a step, and the looks that fit in a tick of its timers
+#define SERVER_BEHIND_CLIENTS				(1 << 3)
+#define SERVER_BEHIND_LOOKS					2
+#define SERVER_BEHIND_TICKS					(1 << 2)
+// the read of the clock of a step of the loop that comes after its wait
+#define SERVER_BEHIND_READ					2
+#define SERVER_BEHIND_CLOCK					(1 << 20)
+// the bytes of a request that come with the end of the handshake
+#define SERVER_BEHIND_HALF					10
 
 static const char *server_hello_request = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char *server_close_request = "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -2316,6 +2327,226 @@ static void test_server_handshake_timeout (const TestCertificates *certificates)
 
 }
 
+static u64 server_behind_now = 0;
+static u64 server_behind_late = 0;
+static unsigned int server_behind_reads = 0;
+
+static u64 server_behind_clock (void) {
+
+	return server_behind_now;
+
+}
+
+// its thread falls behind after its wait, and each look takes a part of a tick
+static u64 server_behind_clock_late (void) {
+
+	server_behind_reads += 1;
+
+	if (server_behind_reads == SERVER_BEHIND_READ) server_behind_now += server_behind_late;
+	else if (server_behind_reads > SERVER_BEHIND_READ) server_behind_now += EVENT_WHEEL_TICK / SERVER_BEHIND_LOOKS;
+
+	return server_behind_now;
+
+}
+
+// a step that reads some of the clients after the time of all of them, none of them ends; then one that reads the others
+static void server_behind_steps (EventLoop *loop) {
+
+	const int max_ready = loop->max_ready;
+
+	server_behind_reads = 0;
+	loop->max_ready = 1;
+
+	// not event_loop_set_clock (): it starts the timers again
+	loop->clock = server_behind_clock_late;
+	(void) event_loop_step (loop, 0);
+
+	loop->clock = server_behind_clock;
+	loop->max_ready = max_ready;
+
+	test_check_unsigned_eq (
+		event_loop_connections (loop), SERVER_BEHIND_CLIENTS, "a connection ended with its bytes not read"
+	);
+
+	(void) event_loop_step (loop, 0);
+	test_check_unsigned_eq (event_loop_connections (loop), SERVER_BEHIND_CLIENTS, NULL);
+
+}
+
+// clients that did not send anything yet, each one with its connection in the loop
+static void server_behind_connect (
+	EventLoop *loop, SSL_CTX *ctx, SSL *clients[SERVER_BEHIND_CLIENTS], int client_fds[SERVER_BEHIND_CLIENTS]
+) {
+
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		int fds[2] = { -1, -1 };
+		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+		struct sockaddr_storage address;
+		(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+		test_check_unsigned_eq (event_loop_adopt (loop, fds[1], &address, 0), 0, NULL);
+
+		client_fds[i] = fds[0];
+		clients[i] = SSL_new (ctx);
+		test_check_ptr (clients[i]);
+		(void) SSL_set_fd (clients[i], client_fds[i]);
+	}
+
+}
+
+// each flight of the clients, and their requests, arrive at a loop that does not read them all before their time ends:
+// all of them are read, and answered
+static void test_server_handshake_behind (const TestCertificates *certificates) {
+
+	TlsSettings *settings = server_settings (certificates);
+	tls_settings_set_handshake_timeout_milliseconds (settings, test_milliseconds (SERVER_SHORT_HANDSHAKE));
+
+	// its own loops have nothing to do: the clients are of a loop of this thread
+	TlsServer *server = server_start (settings);
+	const HttpCerver *http_cerver = (const HttpCerver *) server->cerver->cerver_data;
+
+	EventDispatcher dispatcher;
+	(void) memset (&dispatcher, 0, sizeof (EventDispatcher));
+	event_dispatcher_inline (&dispatcher);
+
+	EventLoop *loop = event_loop_create (server->cerver, &dispatcher);
+	test_check_ptr (loop);
+
+	server_behind_now = SERVER_BEHIND_CLOCK;
+	server_behind_late = http_cerver->idle_timeout + (SERVER_BEHIND_TICKS * EVENT_WHEEL_TICK);
+	event_loop_set_clock (loop, server_behind_clock);
+
+	SSL_CTX *ctx = SSL_CTX_new (TLS_client_method ());
+	test_check_ptr (ctx);
+
+	SSL *clients[SERVER_BEHIND_CLIENTS] = { NULL };
+	int client_fds[SERVER_BEHIND_CLIENTS] = { 0 };
+	server_behind_connect (loop, ctx, clients, client_fds);
+
+	(void) event_loop_step (loop, 0);
+
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) test_check_int_eq (SSL_connect (clients[i]), -1, NULL);
+	server_behind_steps (loop);
+
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) test_check_int_eq (SSL_connect (clients[i]), 1, NULL);
+	server_behind_steps (loop);
+
+	const int length = (int) strlen (server_hello_request);
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		test_check_int_eq (SSL_write (clients[i], server_hello_request, length), length, NULL);
+	}
+
+	server_behind_reads = 0;
+	const int max_ready = loop->max_ready;
+	loop->max_ready = 1;
+	loop->clock = server_behind_clock_late;
+	(void) event_loop_step (loop, 0);
+
+	loop->clock = server_behind_clock;
+	loop->max_ready = max_ready;
+	(void) event_loop_step (loop, 0);
+
+	static const char status[] = "HTTP/1.1 200";
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		char answer[sizeof (status)] = { 0 };
+		test_check_int_eq (SSL_read (clients[i], answer, sizeof (status) - 1), (int) sizeof (status) - 1, NULL);
+		test_check_str_eq (answer, status, NULL);
+
+		SSL_free (clients[i]);
+		(void) close (client_fds[i]);
+	}
+
+	SSL_CTX_free (ctx);
+	ERR_clear_error ();
+
+	for (unsigned int steps = 0; event_loop_connections (loop) && (steps < SERVER_BEHIND_CLIENTS); steps++) {
+		(void) event_loop_step (loop, 0);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (loop), 0, NULL);
+
+	event_loop_delete (loop);
+
+	server_stop (server);
+
+}
+
+// half of a request that comes with the end of a handshake is the start of it: with more bytes that its loop does not
+// read in time it ends as always
+static void test_server_half_behind (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+	const HttpCerver *http_cerver = (const HttpCerver *) server->cerver->cerver_data;
+
+	EventDispatcher dispatcher;
+	(void) memset (&dispatcher, 0, sizeof (EventDispatcher));
+	event_dispatcher_inline (&dispatcher);
+
+	EventLoop *loop = event_loop_create (server->cerver, &dispatcher);
+	test_check_ptr (loop);
+
+	server_behind_now = SERVER_BEHIND_CLOCK;
+	server_behind_late = http_cerver->idle_timeout + (SERVER_BEHIND_TICKS * EVENT_WHEEL_TICK);
+	event_loop_set_clock (loop, server_behind_clock);
+
+	SSL_CTX *ctx = SSL_CTX_new (TLS_client_method ());
+	test_check_ptr (ctx);
+
+	SSL *clients[SERVER_BEHIND_CLIENTS] = { NULL };
+	int client_fds[SERVER_BEHIND_CLIENTS] = { 0 };
+	server_behind_connect (loop, ctx, clients, client_fds);
+
+	(void) event_loop_step (loop, 0);
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) test_check_int_eq (SSL_connect (clients[i]), -1, NULL);
+	(void) event_loop_step (loop, 0);
+
+	// both are in the socket before the loop reads any of them
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		test_check_int_eq (SSL_connect (clients[i]), 1, NULL);
+		test_check_int_eq (SSL_write (clients[i], server_hello_request, SERVER_BEHIND_HALF), SERVER_BEHIND_HALF, NULL);
+	}
+	(void) event_loop_step (loop, 0);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
+
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		test_check_int_eq (SSL_write (clients[i], server_hello_request + SERVER_BEHIND_HALF, 1), 1, NULL);
+	}
+
+	const int max_ready = loop->max_ready;
+	server_behind_reads = 0;
+	loop->max_ready = 1;
+	loop->clock = server_behind_clock_late;
+	(void) event_loop_step (loop, 0);
+	loop->clock = server_behind_clock;
+	loop->max_ready = max_ready;
+
+	// the ones that were read in that step go on
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (http_cerver->n_timeout_requests) - timeouts, SERVER_BEHIND_CLIENTS - 1 - SERVER_BEHIND_LOOKS,
+		"the half of a request did not end in its time"
+	);
+
+	for (unsigned int i = 0; i < SERVER_BEHIND_CLIENTS; i++) {
+		SSL_free (clients[i]);
+		(void) close (client_fds[i]);
+	}
+
+	SSL_CTX_free (ctx);
+	ERR_clear_error ();
+
+	for (unsigned int steps = 0; event_loop_connections (loop) && (steps < SERVER_BEHIND_CLIENTS); steps++) {
+		(void) event_loop_step (loop, 0);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (loop), 0, NULL);
+
+	event_loop_delete (loop);
+
+	server_stop (server);
+
+}
+
 // reads until the responses of the expected requests arrived, returns how many arrived
 static unsigned int server_read_responses (RawTls *raw, const char *status_line, const unsigned int expected) {
 
@@ -3999,7 +4230,12 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_handshake_waits (certificates);
 
 	// with threads, the thread of each handshake waits for its own socket
-	if (server_handler_type == CERVER_HANDLER_TYPE_EVENTS) test_server_ktls_waits (certificates);
+	if (server_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		test_server_ktls_waits (certificates);
+
+		test_server_handshake_behind (certificates);
+		test_server_half_behind (certificates);
+	}
 
 	// an event loop stops accepting at its limit of connections, it never rejects one
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);

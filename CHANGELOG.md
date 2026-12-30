@@ -1,16 +1,15 @@
-Cerver 2.2.1 tells more clients when their connection is closed. It has no new functions, and an application of the 2.2 does not have to be built again.
+Cerver 2.2.2 keeps connections that a very late event loop closed with data that it had already received. Nothing changes in the API, and an application of the 2.2 does not have to be built again.
+
+All of it is only about the event loops (`CERVER_HANDLER_TYPE_EVENTS`), also what it says of TLS: they are optional and off by default.
 
 ## Fixed
-- A client of HTTP/1.0 that asked to keep its connection and gets a stream is told that the connection is closed: the response said `keep-alive`, and cerver closed it at its end
-- When a cerver is asked to stop while a handler works, its response says `Connection: close`. A stop that is asked after the header was sent can not be told
-- The examples `upload.c`, `multiple.c` and `auth.c` do not crash when their form does not have the `key` field
-
-## Tests
-- The test of a process without free descriptors does not fail anymore when the free ones are not together
-- The web tests that wait for a blocked request end with an error when it never arrives
+- An event loop that is very late does not close a new connection whose first data it has not read yet, in its request or in its handshake of TLS: it is read when its turn comes, and its timeouts start then
+- A connection that sends nothing is closed in time, as before
 
 ## Known limits
-- A response with a known length, from the memory or from a file, that takes longer than the send timeout (32 seconds by default) is cut, and its status was already sent. For big downloads with slow clients set a longer one with `http_cerver_set_send_timeout_milliseconds ()`, or send the response by pieces with a stream
+- Each part of a handshake of TLS that waited for its loop has the whole timeout again, so a handshake can last longer than it
+- A loop that never catches up keeps those connections, up to the maximum of connections of the cerver, or until it reads them: a handler that takes long belongs in a pool
+- A request that had already started, a kept connection that waits for its next request, and the streams of a connection of HTTP/2 have the same timeouts as before, also when their loop is late
 
-## To update from the 2.2
-- Both changes of the responses are in `incompatibilities.md`
+## To update from the 2.2.1
+- Replace the library: there is nothing to change in an application

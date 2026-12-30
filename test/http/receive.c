@@ -7329,16 +7329,25 @@ static void test_receive_loop_late_batch (Cerver *cerver) {
 }
 
 // the looks of a loop that is late take long and each one finds something: it stops looking when the time of a tick
-// passed, with connections that are still ready, and its timers expire in that same step
-static void test_receive_loop_late_slow (Cerver *cerver) {
+// passed, with connections that are still ready, and its timers expire in that same step. The one that sent nothing ends,
+// the ones whose bytes were not read stay until they are, and what is left of their request has its whole time from then
+static void test_receive_loop_late_slow (Cerver *cerver, const bool headers) {
 
-	current_case = "loop: the looks of a late loop take longer than a tick of its timers";
+	current_case = headers ?
+		"loop: the looks of a late loop take longer than a tick of its timers, the time of the headers" :
+		"loop: the looks of a late loop take longer than a tick of its timers";
 	current_mode = "whole";
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
-	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+	const unsigned int headers_timeout = http_cerver->headers_timeout;
+	if (headers) http_cerver_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+	else http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
 
 	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	const int silent_fd = test_receive_late_client ();
 
 	int client_fds[TEST_RECEIVE_SLOW_CONNECTIONS];
 	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) client_fds[idx] = test_receive_late_client ();
@@ -7354,7 +7363,77 @@ static void test_receive_loop_late_slow (Cerver *cerver) {
 	arrive.look = 0;
 	receive_loop->max_ready = max_ready;
 
-	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_SLOW_LOOKS, "the timers waited for the looks");
+	test_receive_kept_expect_closed (silent_fd);
+	test_check_unsigned_eq (
+		event_loop_connections (receive_loop), TEST_RECEIVE_SLOW_CONNECTIONS, "a connection ended with its bytes not read"
+	);
+
+	// they are read now, and the time of all of them starts in this step at the latest
+	manual_clock += EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT - (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK) - EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_SLOW_CONNECTIONS, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts, NULL);
+
+	// and it ends as always
+	manual_clock += (TEST_RECEIVE_LATE_TICKS + TEST_RECEIVE_LATE_TICKS) * EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts + TEST_RECEIVE_SLOW_CONNECTIONS, NULL
+	);
+
+	(void) close (silent_fd);
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) (void) close (client_fds[idx]);
+
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_headers_timeout_milliseconds (http_cerver, headers_timeout);
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
+
+}
+
+// a client that was heard has its time as always, also with more bytes that its loop did not read: one that sends a few
+// of them each time is not kept
+static void test_receive_loop_late_heard (Cerver *cerver) {
+
+	current_case = "loop: more bytes of a client that was heard, that its late loop did not read";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int client_fds[TEST_RECEIVE_SLOW_CONNECTIONS];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) client_fds[idx] = test_receive_late_client ();
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) {
+		test_check (send (client_fds[idx], "G", strlen ("G"), MSG_NOSIGNAL) > 0, "the first bytes were not sent");
+	}
+
+	(void) event_loop_step (receive_loop, 0);
+
+	const int max_ready = receive_loop->max_ready;
+	receive_loop->max_ready = 1;
+	arrive.look = EVENT_WHEEL_TICK / TEST_RECEIVE_SLOW_LOOKS;
+
+	test_receive_late_step (client_fds, TEST_RECEIVE_SLOW_CONNECTIONS, "ET");
+
+	arrive.look = 0;
+	receive_loop->max_ready = max_ready;
+
+	// the ones that were read in the looks go on
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (http_cerver->n_timeout_requests),
+		timeouts + TEST_RECEIVE_SLOW_CONNECTIONS - TEST_RECEIVE_SLOW_LOOKS, NULL
+	);
 
 	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) (void) close (client_fds[idx]);
 
@@ -7363,6 +7442,50 @@ static void test_receive_loop_late_slow (Cerver *cerver) {
 
 	test_receive_kept_end (cerver);
 
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
+
+}
+
+// the first byte of a client is read in the step in which its time ended, with a loop that is not behind: it has all of
+// its time again, and only once
+static void test_receive_loop_late_once (Cerver *cerver) {
+
+	current_case = "loop: the first byte of a client as its time ends";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	const unsigned int headers_timeout = http_cerver->headers_timeout;
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT * TEST_RECEIVE_KEPT_TIMEOUT);
+	http_cerver_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	const int client_fd = test_receive_late_client ();
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check (send (client_fd, "G", strlen ("G"), MSG_NOSIGNAL) > 0, "the first byte was not sent");
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts, NULL);
+
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT - (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts, NULL);
+
+	test_check (send (client_fd, "E", strlen ("E"), MSG_NOSIGNAL) > 0, "the second byte was not sent");
+	manual_clock += (TEST_RECEIVE_LATE_TICKS + TEST_RECEIVE_LATE_TICKS) * EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts + 1, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_headers_timeout_milliseconds (http_cerver, headers_timeout);
 	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
 
 }
@@ -8565,7 +8688,10 @@ static void test_receive_loop_kept (Cerver *cerver) {
 	test_receive_loop_kept_unread (cerver);
 	test_receive_loop_late (cerver);
 	test_receive_loop_late_batch (cerver);
-	test_receive_loop_late_slow (cerver);
+	test_receive_loop_late_slow (cerver, false);
+	test_receive_loop_late_slow (cerver, true);
+	test_receive_loop_late_heard (cerver);
+	test_receive_loop_late_once (cerver);
 	test_receive_loop_late_headers (cerver);
 	test_receive_loop_kept_close (cerver);
 	test_receive_loop_kept_requests (cerver);

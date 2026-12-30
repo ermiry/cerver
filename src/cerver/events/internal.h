@@ -795,6 +795,11 @@ typedef struct EventLoop {
 	u64 (*clock) (void);
 	/** @internal @brief The time of the current step. */
 	u64 now;
+	/**
+	 * @internal
+	 * @brief The last look at its poller before its timers still gave events: there can be more, that it has not read.
+	 */
+	bool behind;
 
 	/** @internal @brief Its lanes: the first one is the one of the default pool, the others are set with event_loop_lane_set (). */
 	EventLane lanes[EVENT_LOOP_LANES_SIZE];

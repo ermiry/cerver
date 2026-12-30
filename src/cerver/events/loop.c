@@ -1683,6 +1683,8 @@ static int event_loop_ready_look (EventLoop *loop) {
 			if (n_ready > 0) handled += n_ready;
 		}
 
+		loop->behind = (n_ready > 0);
+
 		// a request that was completed meanwhile does not expire with its response already written
 		handled += event_loop_given_handle (loop);
 

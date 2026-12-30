@@ -199,6 +199,13 @@ CERVER_EXPORT void http_cerver_set_deferred_timeout (
  * A wait that started before the stop of the cerver is not cut by it: with a timeout longer than the drain timeout and
  * its grace (#CERVER_DRAIN_GRACE_TIMEOUT), a client that sends nothing can keep the cerver from being drained.
  *
+ * With CERVER_HANDLER_TYPE_EVENTS, a connection whose first bytes are already in its socket is not closed while its
+ * event loop has too much to read to get to it: it is read when its turn comes, and its timeouts start then. Without
+ * bytes it is closed in time. A loop that never catches up keeps such connections until the limit of connections of the
+ * cerver (cerver_set_max_connections ()). Also the first bytes that come when the time of a connection just ended, and
+ * that are read before it is closed, start that time again, only once. A connection that is kept between two requests is
+ * not one of them: it is closed when its time ends.
+ *
  * An idle connection of HTTP/2 is kept for another timeout while its client still receives the end of its last
  * responses: something of them is pending when the first timeout ends, and at least 16 KB of it are acknowledged in
  * each one after that. A shorter timeout asks for a faster client, about 3 KB/s with 5 seconds. A client that is
