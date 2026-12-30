@@ -160,6 +160,9 @@ static void test_http_headers_get_type_by_letters (void) {
 		char lower[HTTP_HEADER_NAME_MAX + 1] = { 0 };
 		char upper[HTTP_HEADER_NAME_MAX + 1] = { 0 };
 		for (size_t idx = 0; idx < length; idx++) {
+			// the lookup only compares these without case
+			test_check (isalpha ((unsigned char) known[idx]) || (known[idx] == '-'), known);
+
 			lower[idx] = (char) tolower ((unsigned char) known[idx]);
 			upper[idx] = (char) toupper ((unsigned char) known[idx]);
 		}
