@@ -1662,7 +1662,8 @@ static void *deferred_edge_client (void *client_ptr) {
 
 }
 
-// the answer of the application, the one of cerver and a client that leaves, all at the same time
+// the answer of the application, the one of cerver and a client that leaves, all at the same time: it is for the sanitizers,
+// a response that is written after the one of cerver fails in the tests of the notice and of the full socket
 static void deferred_test_edge (const CerverHandlerType type) {
 
 	DeferredServer server;
