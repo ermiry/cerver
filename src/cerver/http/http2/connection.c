@@ -5090,7 +5090,8 @@ static double http2_connection_linger_deadline (const Http2Connection *connectio
 }
 
 // returns true when the client can still have a part of its responses to read, in the socket or in its own one: one
-// that sent nothing for a while is not reading, and the last frames of the connection alone are not waited for
+// that sent nothing for a while is not reading, and the last frames of the connection alone are not waited for. Neither
+// is the client of a connection that ends with an error
 static bool http2_connection_tail_starts (Http2Connection *connection, const int queued) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
@@ -5099,7 +5100,7 @@ static bool http2_connection_tail_starts (Http2Connection *connection, const int
 
 	const double silence = (connection->linger_started - connection->last_activity) * HTTP2_MILLISECONDS_PER_SECOND;
 
-	return (unread >= SOCKET_RECEIVES_MIN_SIZE)
+	return (connection->error == HTTP2_ERROR_NO_ERROR) && (unread >= SOCKET_RECEIVES_MIN_SIZE)
 		&& ((queued >= SOCKET_RECEIVES_MIN_SIZE) || (silence < HTTP2_CONNECTION_TAIL_MILLISECONDS));
 
 }
