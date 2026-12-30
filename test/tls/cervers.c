@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,6 +123,10 @@
 #define CERVERS_SLOW_PAUSE				(1 << 16)
 #define CERVERS_SLOW_NAME				"slow.bin"
 #define CERVERS_SLOW_END				"after the file"
+
+// what does not fit in the buffers of a client that does not read, and the seconds of the stop
+#define CERVERS_STOPPED_SIZE			(1 << 22)
+#define CERVERS_STOPPED_TIMEOUT			1
 
 #define CERVERS_SERVICES				2
 #define CERVERS_RECONNECT_SECONDS		1
@@ -2105,10 +2110,50 @@ static void cervers_slow_check (const TestCertificates *certificates, const bool
 
 }
 
+// the stop of a cerver ends the sends of its poll to a client that does not read, before their deadline
+static void cervers_stopped_check (const TestCertificates *certificates, const bool ktls) {
+
+	CerversCerver server;
+	RawTls *raw = NULL;
+	Socket *socket = cervers_slow_connect (&server, certificates, ktls, &raw);
+
+	char *data = (char *) calloc (1, CERVERS_STOPPED_SIZE);
+	test_check_ptr (data);
+
+	const bool stopped = true;
+	(void) pthread_mutex_lock (socket->write_mutex);
+	socket_send_set_stop (&stopped, CERVERS_STOPPED_TIMEOUT);
+
+	const double start = test_wait_now ();
+
+	int error = 0;
+	const u8 result = socket_send_buffer (
+		socket, data, CERVERS_STOPPED_SIZE, 0, CERVERS_SLOW_TIMEOUT, NULL, &error
+	);
+	const double elapsed = test_wait_now () - start;
+
+	socket_send_set_stop (NULL, 0);
+	(void) pthread_mutex_unlock (socket->write_mutex);
+
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_int_eq (error, EAGAIN, NULL);
+	test_check (elapsed < (double) (CERVERS_SLOW_TIMEOUT / 2), "the stop did not end the send");
+
+	free (data);
+
+	socket_delete (socket);
+	raw_tls_close (raw);
+	cervers_cerver_stop (&server);
+
+}
+
 static void test_cervers_slow (const TestCertificates *certificates) {
 
 	cervers_slow_check (certificates, false);
 	cervers_slow_check (certificates, true);
+
+	cervers_stopped_check (certificates, false);
+	cervers_stopped_check (certificates, true);
 
 }
 
