@@ -1062,16 +1062,14 @@ static void queue_admin_wait_handler (void *handler_data_ptr) {
 
 }
 
-// the cervers that keep their memory, LeakSanitizer finds them here
-static Cerver *queue_admin_kept[3] = { NULL, NULL, NULL };
-static Balancer *queue_admin_balancer = NULL;
+// the balancers that keep their memory, LeakSanitizer finds them here
+static Balancer *queue_balancers_kept[2] = { NULL, NULL };
 
 // two handlers of the admins hold the stop for the time of one, and then nothing that they can use is released
 static void queue_admin_wait (const bool direct) {
 
 	QueueCerver queue;
 	queue_admin_create (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, direct);
-	queue_admin_kept[direct] = queue.cerver;
 
 	const int client = queue_login (&queue, 1);
 	const int fd = queue_admin_login (&queue);
@@ -1589,12 +1587,14 @@ static void test_references_admin_unread (void) {
 
 }
 
+static void queue_cerver_data_delete (void *counter_ptr) { test_counter_add ((unsigned int *) counter_ptr); }
+
 // a client and an admin that do not end: the stop has a limit for each one of them
 static void test_references_admin_wait_client (void) {
 
 	QueueCerver queue;
 	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
-	queue_admin_kept[2] = queue.cerver;
+	cerver_set_cerver_data (queue.cerver, &queue_late, queue_cerver_data_delete);
 	cerver_set_drain_timeout (queue.cerver, QUEUE_STOP_SECONDS);
 
 	// the client is handled in the thread of its connection, that the drain waits for
@@ -1628,6 +1628,11 @@ static void test_references_admin_wait_client (void) {
 
 	// its thread deletes the client after the handler returns, and the next test counts from 0
 	queue_expect (&queue_deleted, 1, "the client was not deleted");
+
+	// the test knows that the first one released nothing
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the cerver was released with a handler that uses it");
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_late), 1, "the cerver was not released");
 
 	(void) close (client);
 	(void) close (fd);
@@ -2081,7 +2086,7 @@ static void test_references_balancer_admin (void) {
 		QUEUE_NAME, BALANCER_TYPE_ROUND_ROBIN, front.port, CERVER_DEFAULT_CONNECTION_QUEUE, 1
 	);
 	test_check_ptr (balancer);
-	queue_admin_balancer = balancer;
+	queue_balancers_kept[0] = balancer;
 
 	front.cerver = balancer->cerver;
 	cerver_set_reusable_address_flags (front.cerver, true);
@@ -2118,6 +2123,63 @@ static void test_references_balancer_admin (void) {
 
 	test_counter_add (&queue_gate);
 	queue_expect (&queue_handled, 1, NULL);
+
+	(void) close (fd);
+
+	queue_cerver_stop (&queue);
+
+}
+
+// a handler of the packets of a balancer tears it down: nothing joins its thread later
+static void queue_balancer_self_handler (void *handler_data_ptr) {
+
+	(void) handler_data_ptr;
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+
+	test_check_unsigned_eq (balancer_teardown (queue_balancers_kept[1]), 0, NULL);
+	test_counter_add (&queue_handled);
+
+}
+
+static void test_references_balancer_self (void) {
+
+	QueueCerver front;
+	front.port = queue_port++;
+	Balancer *balancer = balancer_create (
+		QUEUE_NAME, BALANCER_TYPE_ROUND_ROBIN, front.port, CERVER_DEFAULT_CONNECTION_QUEUE, 1
+	);
+	test_check_ptr (balancer);
+	queue_balancers_kept[1] = balancer;
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, CERVER_HANDLER_TYPE_POLL, false);
+
+	front.cerver = balancer->cerver;
+	cerver_set_reusable_address_flags (front.cerver, true);
+	cerver_set_handler_type (front.cerver, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_app_handlers (front.cerver, handler_create (queue_balancer_self_handler), NULL);
+	test_check_unsigned_eq (balancer_service_register (balancer, QUEUE_ADDRESS, queue.port), 0, NULL);
+
+	const unsigned int started = queue_read (&queue_events[CERVER_EVENT_STARTED]);
+	queue_event_register (front.cerver, CERVER_EVENT_STARTED, queue_event);
+
+	test_check_int_eq (pthread_create (&front.thread, NULL, queue_balancer_thread, balancer), 0, NULL);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], 1, "the balancer did not connect to its service");
+	queue_expect (&queue_events[CERVER_EVENT_STARTED], started + 1, "the balancer did not start");
+
+	const int fd = queue_connect (&front);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (front.cerver), 0, NULL);
+	queue_thread_join (front.thread, "balancer_start () did not return");
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()), 1,
+		"balancer_teardown () did not return"
+	);
 
 	(void) close (fd);
 
@@ -2420,6 +2482,7 @@ int main (void) {
 	test_run (test_references_broadcast_threads);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);
+	test_run (test_references_balancer_self);
 	test_run (test_references_send_queue);
 	test_run (test_references_start_late);
 	test_run (test_references_other_queue);

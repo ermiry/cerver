@@ -248,6 +248,15 @@ CERVER_HIDDEN void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Co
  */
 CERVER_HIDDEN bool admin_cerver_threads_wait (AdminCerver *admin_cerver);
 
+/**
+ * @internal
+ * @brief Detaches the threads that admin_cerver_threads_wait () did not join, so they release their own resources when
+ * they end. Only for a cerver that nobody tears down again: the next teardown would not wait for them.
+ *
+ * @param[in,out] admin_cerver the admin cerver, NULL does nothing
+ */
+CERVER_HIDDEN void admin_cerver_threads_detach (AdminCerver *admin_cerver);
+
 #ifdef __cplusplus
 }
 #endif
