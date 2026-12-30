@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2.2 (from 2.2.1)
+
+- **An event loop that is very late does not close a new connection whose first data it has not read yet,** in its
+  request or in its handshake of TLS: it is read when its turn comes, and its timeouts start then. Before, it was closed
+  when they ended. A connection that sends nothing is closed in time, as before.
+- **A handshake of TLS can last longer than its timeout in that case:** each part of it that waited for its loop has the
+  whole time again.
+- **A loop that never catches up keeps those connections,** up to the maximum of connections of the cerver, or until it
+  reads them: a handler that takes long belongs in a pool.
+- **The other waits have the same timeouts as before,** also when their loop is late: a request that had already
+  started, a kept connection that waits for its next request, and the streams of a connection of HTTP/2.
+
 ## 2.2.1 (from 2.2)
 
 - **A stream for an HTTP/1.0 client says `Connection: close`,** also when the client asked for `keep-alive`: HTTP/1.0 has
