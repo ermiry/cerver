@@ -221,7 +221,7 @@ static unsigned int event_loop_group_processors (void) {
 }
 
 // a loop for each I/O thread that the cerver asked for, or one for each processor
-static unsigned int event_loop_group_loops_count (const Cerver *cerver) {
+unsigned int event_loop_group_count (const Cerver *cerver) {
 
 	unsigned int count = cerver->n_io_threads ? cerver->n_io_threads : CERVER_DEFAULT_IO_THREADS;
 
@@ -239,7 +239,7 @@ static EventLoopGroup *event_loop_group_create (Cerver *cerver) {
 
 		event_loop_group_dispatchers (group);
 
-		group->n_loops = event_loop_group_loops_count (cerver);
+		group->n_loops = event_loop_group_count (cerver);
 		group->loops = (EventLoop **) calloc (group->n_loops, sizeof (EventLoop *));
 
 		if (!group->loops || event_loop_group_loops_create (group)) {

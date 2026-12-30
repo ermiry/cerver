@@ -501,6 +501,13 @@ struct _HttpEndpoint {
 	/** @brief The stats of the uploaded files. */
 	HttpRouteFileStats *file_stats;
 
+	/**
+	 * @brief The gateway that takes its requests, NULL for a handler of the application.
+	 *
+	 * @since 3.0b-43
+	 */
+	struct _CerverHttpGateway *gateway;
+
 };
 
 /** @brief The handler of a method in a route path, see struct _HttpEndpoint. */

@@ -14,7 +14,9 @@
 
 #include "cerver/config.h"
 
+#include "cerver/http/clients/client.h"
 #include "cerver/http/core/context.h"
+#include "cerver/http/gateway/gateway.h"
 #include "cerver/http/parser/parser.h"
 
 #ifdef __cplusplus
@@ -311,6 +313,92 @@ CERVER_PRIVATE void http_gateway_server_end (
 	HttpGatewayServer *server, const HttpGatewayServerResult result, const bool is_trial,
 	const u64 started, const u64 now
 );
+
+/**
+ * @internal
+ * @brief A server of a gateway: where it is and the HTTP client that calls it.
+ *
+ * Each one has its own client: its names, its connections and its limits are not of the others.
+ *
+ * @since 3.0b-43
+ */
+typedef struct HttpGatewayTarget {
+
+	/** @internal @brief Its url, without a path. */
+	char *url;
+	/** @internal @brief The bytes of #url. */
+	size_t url_length;
+
+	/** @internal @brief Its client. */
+	CerverHttpClient *client;
+
+} HttpGatewayTarget;
+
+/**
+ * @internal
+ * @brief A gateway. Only #servers and #random change after its cerver starts.
+ *
+ * @since 3.0b-43
+ */
+struct _CerverHttpGateway {
+
+	/** @internal @brief The HTTP cerver that owns it. */
+	struct _HttpCerver *http_cerver;
+	/** @internal @brief The group of its routes. */
+	CerverHttpGroup *group;
+
+	/** @internal @brief Its name in the Via header: random, so it finds a request that comes back. */
+	char name[HTTP_GATEWAY_NAME_SIZE];
+
+	/** @internal @brief The state of a sequence of random values; atomic. */
+	u64 random;
+
+	/** @internal @brief Its servers, and where each one is in the same position. */
+	HttpGatewayServer servers[HTTP_GATEWAY_MAX_SERVERS];
+	HttpGatewayTarget targets[HTTP_GATEWAY_MAX_SERVERS];
+	/** @internal @brief How many. */
+	unsigned int n_servers;
+
+	/** @internal @brief What each client gets when the cerver starts. */
+	u32 connect_timeout;
+	u32 idle_timeout;
+	unsigned int max_connections;
+	CerverHttpClientHttp2 http2;
+
+	/** @internal @brief The servers get the Host of the request. */
+	bool keep_host;
+
+};
+
+/**
+ * @internal
+ * @brief Gives each client of the gateways of a cerver its settings, before the first request.
+ *
+ * @param[in,out] http_cerver the HTTP cerver, that starts
+ * @retval 0 the gateways are ready, or there are none
+ * @retval 1 a gateway has no servers, or its cerver has no event loops
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN unsigned int http_gateways_init (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Releases a gateway and its clients.
+ *
+ * @param[in] gateway_ptr the gateway, of a cerver whose event loops ended; it can be NULL
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN void http_gateway_delete (void *gateway_ptr);
+
+/**
+ * @internal
+ * @brief The handler of the routes of a gateway: the request is sent to one of its servers, and it waits without a
+ * thread.
+ *
+ * @param[in,out] context the context of the request
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN void http_gateway_handler (CerverHttpContext *context);
 
 #ifdef __cplusplus
 }

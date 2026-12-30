@@ -40,6 +40,7 @@
 #include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiters.h"
+#include "cerver/http/gateway/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
@@ -129,6 +130,8 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->health = NULL;
 
 		http_cerver->metrics = NULL;
+
+		http_cerver->gateways = NULL;
 
 		http_cerver->tree = NULL;
 
@@ -339,6 +342,8 @@ void cerver_http_delete (void *cerver_http_ptr) {
 
 		dlist_delete (http_cerver->metrics);
 
+		dlist_delete (http_cerver->gateways);
+
 		http_tree_delete (http_cerver->tree);
 
 		str_delete (http_cerver->jwt_opt_key_name);
@@ -413,6 +418,8 @@ HttpCerver *cerver_http_create (Cerver *cerver) {
 		http_cerver->limiters = dlist_init (http_limiter_delete, NULL);
 
 		http_cerver->metrics = dlist_init (http_metric_delete, NULL);
+
+		http_cerver->gateways = dlist_init (http_gateway_delete, NULL);
 
 		http_cerver->tree = http_tree_create (http_cerver);
 
@@ -956,6 +963,8 @@ static unsigned int cerver_http_init_internal (
 	errors |= cerver_http_pools_start (http_cerver);
 
 	errors |= cerver_http_limiters_init (http_cerver);
+
+	errors |= http_gateways_init (http_cerver);
 
 	cerver_http_init_health (http_cerver);
 
