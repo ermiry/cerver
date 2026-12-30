@@ -22,7 +22,7 @@ The signal handler of the service calls `cerver_shutdown ()`, as before. With a 
 - closes each connection of HTTP/1.1 after its next response, that has `Connection: close`;
 - sends the `GOAWAY` of each connection of HTTP/2, that ends after the requests that it has.
 
-When the delay ends the cerver closes its port and it is drained. A second `cerver_shutdown ()`, like a second `SIGTERM`, ends the delay at once.
+When the delay ends the cerver accepts the connections that already wait in its port, for up to 250 milliseconds (`cerver_set_stop_accept_timeout ()`), twice that when they do not stop coming, closes it and is drained. A second `cerver_shutdown ()`, like a second `SIGTERM`, ends the delay at once.
 
 The WebSocket connections are closed with 1001 when the drain starts, not before; their clients connect again.
 
