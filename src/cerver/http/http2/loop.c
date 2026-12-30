@@ -24,6 +24,7 @@
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/access.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -1454,22 +1455,215 @@ static EventDispatcher *http2_loop_dispatcher (const Http2Stream *stream) {
 
 }
 
+#pragma region deferred
+
+static void http2_loop_deferred_link (Http2Connection *connection, Http2Stream *stream) {
+
+	stream->deferred_next = connection->deferred;
+	__atomic_store_n (&connection->deferred, stream, __ATOMIC_RELEASE);
+
+}
+
+// called with the mutex of the connection
+static void http2_loop_deferred_unlink (Http2Connection *connection, Http2Stream *stream) {
+
+	Http2Stream **link = &connection->deferred;
+	while (*link && (*link != stream)) link = &(*link)->deferred_next;
+
+	if (*link) __atomic_store_n (link, stream->deferred_next, __ATOMIC_RELEASE);
+
+	stream->deferred_next = NULL;
+
+}
+
+static double http2_loop_deferred_deadline (const Http2Stream *stream) {
+
+	return http_deferred_is_pending (&stream->deferred) ? http2_loop_seconds (stream->deferred.deadline) : 0;
+
+}
+
+// the request of a deferred response that nobody completed in time: its client gets a 503, or the reset of its stream
+// when a thread already writes its response; the stream keeps its place until its request is completed
+// called with the mutex of the connection
+static void http2_loop_deferred_abandoned (Http2Connection *connection, Http2Stream *stream) {
+
+	HttpCerver *http_cerver = connection->http_cerver;
+
+	CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
+
+	const bool answers = http_deferred_output_claim (&stream->deferred, HTTP_DEFERRED_OUTPUT_CERVER);
+
+	if (http2_loop_is_gone (stream)) return;
+
+	if (answers) {
+		CERVER_STATS_ADD (http_cerver->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1);
+
+		(void) http2_loop_queue_status (connection, stream->id, HTTP2_STATUS_UNAVAILABLE);
+
+		stream->handled = true;
+		http2_loop_answered (stream, HTTP2_STREAM_EVENT_SEND_HEADERS_END);
+
+		if (!stream->counted) {
+			stream->counted = true;
+			connection->n_counted += 1;
+		}
+	}
+
+	else {
+		http2_loop_stream_abort (connection, stream, HTTP2_ERROR_CANCEL);
+	}
+
+}
+
+// what the client, the time and the cerver say of a deferred request, 0 when nobody has to be told of it
+// one whose handler has not returned yet is tried again in the next tick
+// called with the mutex of the connection
+static HttpDeferredAbandon http2_loop_deferred_check_stream (Http2Connection *connection, Http2Stream *stream) {
+
+	HttpDeferredAbandon reason = (HttpDeferredAbandon) 0;
+
+	const u64 now = connection->loop->now;
+	HttpDeferred *deferred = &stream->deferred;
+
+	const bool stops = http_cerver_drain_is_expired (connection->http_cerver);
+	const bool expired = deferred->deadline && (now >= deferred->deadline);
+
+	if (http2_stream_is_cancelled (stream) && !stream->deferred_told) {
+		stream->deferred_told = true;
+		reason = HTTP_DEFERRED_ABANDON_CLIENT;
+	}
+
+	else if ((stops || expired) && http_deferred_is_pending (deferred)) {
+		if (http_deferred_abandon (deferred)) {
+			http2_loop_deferred_abandoned (connection, stream);
+			reason = stops ? HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT;
+		}
+
+		else {
+			deferred->deadline = now + EVENT_WHEEL_TICK;
+			http2_loop_deadline_add (connection, http2_loop_seconds (deferred->deadline));
+		}
+	}
+
+	return reason;
+
+}
+
+// the notice of a request runs without the mutex, with a reference to its stream: it can be completed meanwhile
+// returns true when a notice ran, so the other ones are looked at again
+static bool http2_loop_deferred_notify (Http2Connection *connection) {
+
+	HttpDeferredAbandon reason = (HttpDeferredAbandon) 0;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	Http2Stream *found = NULL;
+	for (Http2Stream *stream = connection->deferred; stream && !found; stream = stream->deferred_next) {
+		reason = http2_loop_deferred_check_stream (connection, stream);
+		if (reason) found = stream;
+	}
+
+	if (found) found->references += 1;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (found) {
+		http_deferred_notify (&found->deferred, reason);
+
+		(void) pthread_mutex_lock (&connection->mutex);
+		http2_stream_release (found);
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+	return found != NULL;
+
+}
+
+// without the mutex: the loop is told of a request that is deferred after this
+static bool http2_loop_has_deferred (const Http2Connection *connection) {
+
+	return __atomic_load_n (&connection->deferred, __ATOMIC_ACQUIRE) != NULL;
+
+}
+
+static void http2_loop_deferred_check (Http2Connection *connection) {
+
+	while (http2_loop_deferred_notify (connection));
+
+}
+
+#pragma endregion
+
 // the last thing that a thread does with a stream: the loop needs the mutex to see that the job ended,
 // so the connection is there until the thread leaves it
 static void http2_loop_job_done (Http2Stream *stream) {
 
 	Http2Connection *connection = stream->connection;
 
+	const bool deferred = http_deferred_get_state (&stream->deferred) != HTTP_DEFERRED_STATE_NONE;
+
 	(void) pthread_mutex_lock (&connection->mutex);
 
 	http2_stream_stopped (stream);
 	stream->job_ended = true;
+
+	http2_loop_deferred_unlink (connection, stream);
 
 	// the rest of its response can still wait for a window
 	if (!stream->in_table && !stream->web_socket) http2_stream_uncount (stream);
 	http2_stream_release (stream);
 
 	connection->n_jobs -= 1;
+
+	// a notice can complete a request in the thread of the loop, that is not in the update of its connection
+	if (deferred) http2_loop_again (connection, HTTP2_LOOP_REQUEST_JOB);
+	else http2_loop_request (connection, HTTP2_LOOP_REQUEST_JOB);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+static u64 http2_loop_deferred_now (const HttpDeferred *deferred) {
+
+	return ((const Http2Stream *) deferred->owner)->connection->loop->clock ();
+
+}
+
+// who completed the request ends it in its thread
+static void http2_loop_deferred_complete (HttpDeferred *deferred) {
+
+	Http2Stream *stream = (Http2Stream *) deferred->owner;
+
+	http2_stream_handle_end (stream);
+
+	http2_loop_job_done (stream);
+
+}
+
+static const HttpDeferredTransport http2_loop_deferred_transport = {
+	http2_loop_deferred_now, http2_loop_deferred_complete
+};
+
+static void http2_loop_deferred_init (Http2Stream *stream) {
+
+	http_deferred_init (&stream->deferred, &http2_loop_deferred_transport, stream);
+
+	stream->receive->deferred = &stream->deferred;
+
+}
+
+// the handler of the request deferred its response: its thread gives its place to the next request of the connection,
+// and the loop has its deadline and its client, before the request is of who completes it
+static void http2_loop_deferred_give (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	http2_stream_stopped (stream);
+
+	http2_loop_deferred_link (connection, stream);
+	http2_loop_deadline_add (connection, http2_loop_deferred_deadline (stream));
 
 	http2_loop_request (connection, HTTP2_LOOP_REQUEST_JOB);
 
@@ -1494,6 +1688,29 @@ static void http2_loop_job_waits (Http2Connection *connection, const double star
 
 }
 
+// a request that was completed before its handler returned, or while the loop is told of it, ends in this thread
+static void http2_loop_deferred_job (Http2Stream *stream) {
+
+	HttpDeferred *deferred = &stream->deferred;
+	HttpCerver *http_cerver = stream->connection->http_cerver;
+
+	bool ends = http_deferred_is_completed (deferred);
+	if (!ends) {
+		http2_loop_deferred_give (stream);
+
+		ends = !http_deferred_wait (deferred);
+	}
+
+	if (ends) {
+		http_deferred_notice_close (deferred);
+
+		http2_loop_deferred_complete (deferred);
+
+		http_deferred_ended (http_cerver);
+	}
+
+}
+
 static void http2_loop_job (void *stream_ptr) {
 
 	Http2Stream *stream = (Http2Stream *) stream_ptr;
@@ -1504,12 +1721,22 @@ static void http2_loop_job (void *stream_ptr) {
 
 	event_loop_space (connection->loop, stream->lane);
 
+	Http2Handled handled = HTTP2_HANDLED_ENDED;
+
 	// a stream that was reset while it waited has no one to answer
-	const bool waits = !http2_stream_is_cancelled (stream) && (http2_stream_handle (stream) == HTTP2_HANDLED_WAITS);
+	if (!http2_stream_is_cancelled (stream)) {
+		http2_loop_deferred_init (stream);
 
-	if (waits) http2_loop_job_waits (connection, started);
+		handled = http2_stream_handle (stream);
+	}
 
-	else http2_loop_job_done (stream);
+	switch (handled) {
+		case HTTP2_HANDLED_WAITS: http2_loop_job_waits (connection, started); break;
+
+		case HTTP2_HANDLED_DEFERRED: http2_loop_deferred_job (stream); break;
+
+		default: http2_loop_job_done (stream); break;
+	}
 
 }
 
@@ -2268,6 +2495,8 @@ static void http2_loop_update (Http2Connection *connection) {
 		http2_loop_linger (connection);
 	}
 
+	if (http2_loop_has_deferred (connection)) http2_loop_deferred_check (connection);
+
 	http2_loop_count (connection);
 
 	http2_connection_detached_delete (connection);
@@ -2476,6 +2705,10 @@ static void http2_loop_deadlines (Http2Connection *connection) {
 		if (connection->streams[index]) http2_loop_stream_deadline (connection, connection->streams[index]);
 	}
 
+	for (Http2Stream *stream = connection->deferred; stream; stream = stream->deferred_next) {
+		http2_loop_deadline_add (connection, http2_loop_deferred_deadline (stream));
+	}
+
 	http2_loop_deadline_add (connection, connection->output_deadline);
 	http2_loop_deadline_add (connection, connection->linger_deadline);
 	http2_loop_deadline_add (connection, connection->block_deadline);
@@ -2504,6 +2737,8 @@ void http2_loop_timeout (Http2Connection *connection) {
 		http2_loop_expire_waiting (connection, now);
 		http2_loop_expire_responses (connection, now);
 	}
+
+	http2_loop_deferred_check (connection);
 
 	http2_loop_deadlines (connection);
 
@@ -2567,6 +2802,11 @@ static void http2_loop_stop_connection (Http2Connection *connection) {
 
 	// it was already ending when its loop stopped, and its client can still open streams
 	else if (!connection->pending) http2_loop_count (connection);
+
+	// the deferred requests are not waited for anymore, before their clients are
+	if (http_cerver_drain_is_expired (connection->http_cerver) && http2_loop_has_deferred (connection)) {
+		http2_loop_update (connection);
+	}
 
 	// the time of the drain is over: a handler that works has the grace of the cerver, and a client does not
 	if (http_cerver_drain_is_expired (connection->http_cerver) && http2_loop_waits_client (connection)) {
