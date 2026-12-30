@@ -942,6 +942,10 @@ static int client_test_silent_listen (const u16 port, int *queued_fd) {
 	const int listen_fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (listen_fd > -1, "socket () failed");
 
+	// the connections that another program left in TIME_WAIT can have the port
+	const int reuse = 1;
+	test_check_int_eq (setsockopt (listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof (int)), 0, NULL);
+
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_in));
 	address.sin_family = AF_INET;
