@@ -81,6 +81,39 @@ CERVER_HIDDEN u8 cerver_teardown_drained (Cerver *cerver, bool *drained);
 
 /**
  * @internal
+ * @brief Returns whether the cerver is leaving, with __atomic: a stop was requested and it waits its delay
+ * (cerver_set_stop_delay ()), or it is already stopping. A web cerver that leaves answers that it is not ready and
+ * does not keep its connections for another request, but it still takes requests.
+ *
+ * @param[in] cerver the cerver
+ * @return true once a stop was requested, with a delay or without one; false for a NULL cerver
+ * @since 2.3
+ */
+CERVER_HIDDEN bool cerver_is_leaving (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Starts the thread that waits the stop delay of a cerver that has one, with its pipe; nothing is done
+ * without a delay.
+ *
+ * @param[in,out] cerver the cerver, in cerver_start ()
+ * @retval 0 the thread runs, or the cerver has no delay
+ * @retval 1 the pipe or the thread could not be created
+ * @since 2.3
+ */
+CERVER_HIDDEN u8 cerver_stop_delay_start (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Closes the ends of the pipe of the stop delay of a cerver that is deleted.
+ *
+ * @param[in,out] cerver the cerver
+ * @since 2.3
+ */
+CERVER_HIDDEN void cerver_stop_delay_pipe_close (Cerver *cerver);
+
+/**
+ * @internal
  * @brief Creates the stop pipe of a new cerver, both ends close on exec and do not block.
  *
  * @param[out] cerver the cerver

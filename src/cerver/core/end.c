@@ -66,9 +66,12 @@
 
 #pragma region end
 
+#define CERVER_STOP_DELAY_WAIT_FOREVER		-1
+
 static const char CERVER_STOP_PIPE_BYTE = 1;
 
 static const i64 CERVER_STOP_MICROSECONDS_PER_SECOND = 1000000;
+static const i64 CERVER_STOP_MICROSECONDS_PER_MILLISECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_MICROSECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_SECOND = 1000000000;
 
@@ -169,6 +172,8 @@ void cerver_stop_request (Cerver *cerver) {
 	const int saved_errno = errno;
 
 	if (cerver) {
+		__atomic_store_n (&cerver->stop_leaving, true, __ATOMIC_SEQ_CST);
+
 		__atomic_store_n (&cerver->stop_requested, true, __ATOMIC_SEQ_CST);
 
 		cerver_set_running (cerver, false);
@@ -188,6 +193,126 @@ void cerver_stop_request (Cerver *cerver) {
 	errno = saved_errno;
 
 }
+
+#pragma region delay
+
+void cerver_stop_delay_pipe_close (Cerver *cerver) {
+
+	for (unsigned int end = 0; end < CERVER_STOP_PIPE_ENDS; end++) {
+		if (cerver->stop_delay_pipe[end] >= 0) {
+			(void) close (cerver->stop_delay_pipe[end]);
+			cerver->stop_delay_pipe[end] = -1;
+		}
+	}
+
+}
+
+// the first request to stop a cerver with a delay only tells that it is leaving, and wakes up the thread that
+// waits the delay; the next one, or one that the thread can not get, stops it
+// it is called from signal handlers: only atomics and write ()
+// returns true when the thread of the delay stops the cerver later
+static bool cerver_stop_delay_take (Cerver *cerver) {
+
+	const int saved_errno = errno;
+
+	bool taken = false;
+
+	if (
+		__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
+		&& !__atomic_exchange_n (&cerver->stop_leaving, true, __ATOMIC_SEQ_CST)
+	) {
+		taken = (
+			write (
+				cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE],
+				&CERVER_STOP_PIPE_BYTE, sizeof (CERVER_STOP_PIPE_BYTE)
+			) == (ssize_t) sizeof (CERVER_STOP_PIPE_BYTE)
+		);
+	}
+
+	errno = saved_errno;
+
+	return taken;
+
+}
+
+// waits until a stop is requested: the pipe of the delay for one that waits, the stop pipe for one that does not
+// a signal interrupts the poll with EINTR, and the thread waits again
+// returns false when it can not wait: nobody asked for a stop
+static bool cerver_stop_delay_wait (const Cerver *cerver) {
+
+	struct pollfd pipes[CERVER_STOP_PIPE_ENDS] = CERVER_ZERO_INITIALIZER;
+	pipes[0].fd = cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ];
+	pipes[0].events = POLLIN;
+	pipes[1].fd = cerver->stop_pipe[CERVER_STOP_PIPE_READ];
+	pipes[1].events = POLLIN;
+
+	bool waits = true;
+	while (waits && !cerver_is_leaving (cerver)) {
+		waits = (poll (pipes, CERVER_STOP_PIPE_ENDS, CERVER_STOP_DELAY_WAIT_FOREVER) >= 0) || (errno == EINTR);
+	}
+
+	return cerver_is_leaving (cerver);
+
+}
+
+// the cerver that leaves keeps running the milliseconds of its delay, a stop in that time ends the wait
+static void *cerver_stop_delay_thread (void *cerver_ptr) {
+
+	Cerver *cerver = (Cerver *) cerver_ptr;
+
+	// a thread that can not wait leaves the stop to the requests, that stop the cerver at once from now on; one
+	// that it took while it was leaving is not lost
+	if (!cerver_stop_delay_wait (cerver)) {
+		__atomic_store_n (&cerver->stop_delay_armed, false, __ATOMIC_SEQ_CST);
+
+		if (cerver_is_leaving (cerver)) cerver_stop_request (cerver);
+	}
+
+	else if (!cerver_is_stopping (cerver)) {
+		cerver_stop_wait (cerver, (i64) cerver->stop_delay * CERVER_STOP_MICROSECONDS_PER_MILLISECOND);
+
+		cerver_stop_request (cerver);
+	}
+
+	return NULL;
+
+}
+
+u8 cerver_stop_delay_start (Cerver *cerver) {
+
+	u8 retval = 0;
+
+	if (cerver->stop_delay) {
+		retval = 1;
+
+		if (
+			(cerver->stop_pipe[CERVER_STOP_PIPE_READ] >= 0)
+			&& !pipe2 (cerver->stop_delay_pipe, O_CLOEXEC | O_NONBLOCK)
+		) {
+			if (!thread_create_joinable (&cerver->stop_delay_thread_id, cerver_stop_delay_thread, cerver)) {
+				__atomic_store_n (&cerver->stop_delay_armed, true, __ATOMIC_SEQ_CST);
+
+				retval = 0;
+			}
+		}
+
+		else {
+			cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ] = -1;
+			cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE] = -1;
+		}
+
+		if (retval) {
+			cerver_log_error (
+				"Failed to start the stop delay of cerver %s!", cerver->info->name
+			);
+		}
+	}
+
+	return retval;
+
+}
+
+#pragma endregion
 
 #pragma region calls
 
@@ -267,6 +392,7 @@ static bool cerver_shutdown_calls_wait (const Cerver *cerver) {
 #pragma endregion
 
 // stops accepting new connections and wakes up cerver_start ()
+// with a stop delay (cerver_set_stop_delay ()) the first call only tells that the cerver is leaving
 // it can be called after the cerver was stopped by a signal, and from a signal handler:
 // it does not log, cerver_start () logs the stop in its own thread
 // returns 0 on success, 1 on error
@@ -277,7 +403,7 @@ u8 cerver_shutdown (Cerver *cerver) {
 	if (cerver) {
 		const unsigned int place = cerver_shutdown_enter (cerver);
 
-		cerver_stop_request (cerver);
+		if (!cerver_stop_delay_take (cerver)) cerver_stop_request (cerver);
 
 		// a teardown in another thread can release the cerver from now on
 		cerver_shutdown_leave (place);
@@ -323,6 +449,7 @@ static void cerver_stop_threads (Cerver *cerver) {
 	cerver_thread_join (&cerver->update_interval_thread_id);
 	cerver_thread_join (&cerver->inactive_thread_id);
 	cerver_thread_join (&cerver->on_hold_poll_thread_id);
+	cerver_thread_join (&cerver->stop_delay_thread_id);
 
 }
 

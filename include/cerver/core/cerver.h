@@ -333,6 +333,35 @@ struct _Cerver {
 	 */
 	i32 stop_pipe[2];
 
+	/**
+	 * @brief The milliseconds between the first request to stop the cerver, when it starts to answer that it is not
+	 * ready, and the stop itself (cerver_set_stop_delay ()); 0 stops at once.
+	 * @since 2.3
+	 */
+	u32 stop_delay;
+	/**
+	 * @brief The cerver is leaving: a stop was requested and it waits its delay, or it is already stopping; read and
+	 * written with __atomic.
+	 * @since 2.3
+	 */
+	bool stop_leaving;
+	/**
+	 * @brief The thread of the stop delay runs, a request to stop is given to it; read and written with __atomic.
+	 * @since 2.3
+	 */
+	bool stop_delay_armed;
+	/**
+	 * @brief The pipe that tells the thread of the stop delay that a stop was requested, like #stop_pipe; -1 without
+	 * a delay.
+	 * @since 2.3
+	 */
+	i32 stop_delay_pipe[2];
+	/**
+	 * @brief The thread that waits the stop delay, 0 without one.
+	 * @since 2.3
+	 */
+	pthread_t stop_delay_thread_id;
+
 	/** @brief The connected clients. */
 	AVLTree *clients;
 	/** @brief The clients indexed by the socket of their connections. */
@@ -918,6 +947,26 @@ CERVER_EXPORT void cerver_set_drain_policy (
  */
 CERVER_EXPORT void cerver_set_drain_timeout (
 	Cerver *cerver, u32 drain_timeout
+);
+
+/**
+ * @brief Sets the milliseconds that the cerver waits between a request to stop (cerver_shutdown ()) and the stop
+ * itself, so a balancer takes it out before its port is closed.
+ *
+ * In that time the cerver still accepts connections and handles their requests, but it tells that it is leaving: a
+ * web cerver answers 503 in its ready route (http_cerver_set_ready_route ()), closes each connection of HTTP/1.1
+ * after its response (with "Connection: close") and sends the GOAWAY of each connection of HTTP/2, that ends with
+ * the requests that it has. A second request to stop ends the wait. The drain (cerver_set_drain_timeout ()) starts
+ * after it.
+ *
+ * A stop requested before cerver_start () and a cerver that stops by itself after an error do not wait.
+ *
+ * @param[in,out] cerver the cerver, before cerver_start ()
+ * @param[in] milliseconds the milliseconds, 0 for none; the default is 0
+ * @since 2.3
+ */
+CERVER_EXPORT void cerver_set_stop_delay (
+	Cerver *cerver, const u32 milliseconds
 );
 
 /**

@@ -1517,6 +1517,8 @@ u8 cerver_start (Cerver *cerver) {
 				errors |= http_cerver_health_start ((HttpCerver *) cerver->cerver_data);
 			}
 
+			errors |= cerver_stop_delay_start (cerver);
+
 			if (!errors) {
 				switch (cerver->protocol) {
 					case PROTOCOL_TCP: {

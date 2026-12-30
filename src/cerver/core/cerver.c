@@ -98,6 +98,13 @@ Cerver *cerver_new (void) {
 
 		cerver_stop_pipe_create (cerver);
 
+		cerver->stop_delay = 0;
+		cerver->stop_leaving = false;
+		cerver->stop_delay_armed = false;
+		cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ] = -1;
+		cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE] = -1;
+		cerver->stop_delay_thread_id = 0;
+
 		cerver->clients = NULL;
 		cerver->client_sock_fd_map = NULL;
 
@@ -241,6 +248,7 @@ void cerver_delete (void *ptr) {
 		}
 
 		cerver_stop_pipe_close (cerver);
+		cerver_stop_delay_pipe_close (cerver);
 
 		cerver_listeners_delete (cerver);
 
@@ -427,6 +435,12 @@ bool cerver_is_stopping (const Cerver *cerver) {
 
 }
 
+bool cerver_is_leaving (const Cerver *cerver) {
+
+	return cerver ? __atomic_load_n (&cerver->stop_leaving, __ATOMIC_SEQ_CST) : false;
+
+}
+
 // sets whether cerver_start () ignores SIGPIPE when the process has not set a handler for it,
 // writing to a connection that the client reset raises SIGPIPE, that by default kills the process
 // the default value is CERVER_DEFAULT_IGNORE_SIGPIPE
@@ -583,6 +597,14 @@ void cerver_set_drain_timeout (
 ) {
 
 	if (cerver) cerver->drain_timeout = drain_timeout;
+
+}
+
+void cerver_set_stop_delay (
+	Cerver *cerver, const u32 milliseconds
+) {
+
+	if (cerver) cerver->stop_delay = milliseconds;
 
 }
 
