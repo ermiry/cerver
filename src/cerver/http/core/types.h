@@ -275,6 +275,13 @@ struct _HttpCerver {
 	 */
 	DoubleList *metrics;
 
+	/**
+	 * @brief The gateways, see cerver_http_gateway_create ().
+	 *
+	 * @since 3.0b-43
+	 */
+	DoubleList *gateways;
+
 	/** @brief The smallest body that the endpoints with the compression setting compress. */
 	size_t compression_min_size;
 	/** @brief The level of the compression. */

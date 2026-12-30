@@ -1,0 +1,6 @@
+GET /api HTTP/1.1
+Host: a
+X-Forwarded-For: 198.51.100.1
+Via: 1.1 a, 2 b
+X-Real-IP: 198.51.100.1
+

@@ -77,6 +77,19 @@ typedef struct HttpStream {
 	/** @brief The handler was told in the log that its pieces are not sent. */
 	bool no_body_logged;
 
+	/**
+	 * @brief The head said the length of the body (http_response_stream_begin_with_length ()).
+	 *
+	 * @since 3.0b-43
+	 */
+	bool sized;
+	/**
+	 * @brief The bytes of that length that were not written.
+	 *
+	 * @since 3.0b-43
+	 */
+	u64 left;
+
 } HttpStream;
 
 /**
@@ -96,6 +109,25 @@ CERVER_PRIVATE u8 http_response_stream_begin (
 );
 
 /**
+ * @brief Works like http_response_stream_begin () with a body whose length is known: its head says it, and its
+ * connection can be kept without chunks.
+ *
+ * A body that is written with another length is aborted, as with http_response_stream_abort (): its client never takes
+ * it for a complete one.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[in,out] response the response, it must not have a Content-Length
+ * @param[in] length the bytes of the body
+ * @retval 0 the header was sent
+ * @retval 1 the same as http_response_stream_begin (), or the length could not be added
+ * @note For the internal methods of cerver.
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE u8 http_response_stream_begin_with_length (
+	const struct _HttpReceive *http_receive, struct _HttpResponse *response, const u64 length
+);
+
+/**
  * @brief Sends a piece of the body of a response started with http_response_stream_begin ().
  *
  * An empty piece is not sent, because it would end a chunked body; the pieces of a response to a HEAD request are
@@ -105,7 +137,8 @@ CERVER_PRIVATE u8 http_response_stream_begin (
  * @param[in] data the piece
  * @param[in] length the length of the piece
  * @retval 0 the piece was sent, or it was empty or for a HEAD request
- * @retval 1 the stream was not started, it failed before, or the piece was not sent
+ * @retval 1 the stream was not started, it failed before, or the piece was not sent: it is more than the length of its
+ * head, or its client is gone
  * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client is gone, so the next pieces
  * fail without being sent and the handler should stop producing them.
  * @note For the internal methods of cerver.
@@ -122,7 +155,8 @@ CERVER_PRIVATE u8 http_response_stream_write (
  *
  * @param[in] http_receive the receive of the request
  * @retval 0 the stream was ended, or it was already ended
- * @retval 1 a NULL receive, a stream that was not started or that failed, or the last chunk was not sent
+ * @retval 1 a NULL receive, a stream that was not started or that failed, the last chunk was not sent, or the body is
+ * shorter than the length of its head
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_stream_end (

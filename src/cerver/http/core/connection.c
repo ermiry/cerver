@@ -1069,21 +1069,45 @@ static void http_connection_output_pop (HttpConnection *connection) {
 
 }
 
+// its request timeout is the time that it can go without moving
+static bool http_connection_counts_progress (const HttpConnection *connection) {
+
+	return connection->receive.body_streaming || connection->progress;
+
+}
+
 // the bytes that left: a thread that waits for its client to read can go on
 static void http_connection_output_count (HttpConnection *connection, const size_t bytes) {
 
-	(void) __atomic_sub_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
+	const size_t queued = __atomic_sub_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
+
+	if (connection->watch.on_low && (queued <= connection->watch.low)) {
+		event_loop_settle_add (connection->loop, connection);
+	}
 
 	// only its loop adds; the thread that owns its request reads it when one of its writes fails
 	(void) __atomic_add_fetch (&connection->output_sent, bytes, __ATOMIC_SEQ_CST);
 
-	// the time of a request whose body is taken by pieces is the one without anything that moves
-	if (connection->deferred_deadline && connection->receive.body_streaming) http_connection_body_moved (connection);
+	// its client can take longer than the send timeout, while it takes something (http_connection_output_expired ())
+	if (connection->progress && !connection->stream) {
+		connection->output_since = connection->loop->now;
+		connection->output_budget = connection->send_timeout;
+	}
+
+	if (connection->deferred_deadline && http_connection_counts_progress (connection)) {
+		http_connection_body_moved (connection);
+	}
 
 	// the deadline of the output of a connection that carries streams is the one of what waited when it started
 	if (connection->http2) http2_connection_output_sent (connection->http2, bytes);
 
 	event_loop_output_sent (connection->loop);
+
+}
+
+size_t http_connection_output_waiting (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
 
 }
 
@@ -1672,6 +1696,8 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 	http_connection_output_drop (connection);
 
 	event_loop_output_sent (connection->loop);
+
+	if (connection->watch.on_gone) event_loop_settle_add (connection->loop, connection);
 
 	// nothing is left to wait for: a response that is deferred ends when it is completed
 	connection->deferred_deadline = 0;
@@ -2505,7 +2531,7 @@ u8 http_connection_defer_authentication (HttpConnection *connection) {
 // one, stays if it is earlier
 static void http_connection_deferred_bound (HttpConnection *connection) {
 
-	if (connection->receive.body_streaming && !connection->receive.authentication_deferred) {
+	if (http_connection_counts_progress (connection) && !connection->receive.authentication_deferred) {
 		http_connection_body_moved (connection);
 		return;
 	}
@@ -2757,6 +2783,9 @@ static void http_connection_deferred_ended (HttpConnection *connection) {
 
 	connection->deferred_deadline = 0;
 
+	connection->progress = false;
+	(void) memset (&connection->watch, 0, sizeof (HttpConnectionWatch));
+
 	if (__atomic_exchange_n (&connection->deferred_counted, false, __ATOMIC_SEQ_CST)) {
 		event_loop_connection_deferred (connection->loop, false);
 	}
@@ -2826,6 +2855,91 @@ static CerverHttpStatus http_connection_abandoned_status (const HttpConnection *
 static bool http_connection_deferred_is_waiting (const HttpConnection *connection) {
 
 	return __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_DEFERRED_WAITING;
+
+}
+
+void http_connection_defer_progress (HttpConnection *connection) {
+
+	connection->progress = true;
+
+	// the one of a body that is taken by pieces has its time from its start
+	if (!connection->receive.body_streaming) {
+		connection->body.timeout = connection->request_deadline ?
+			(connection->request_deadline - connection->request_started) : 0;
+	}
+
+	if (http_connection_deferred_is_waiting (connection)) http_connection_body_moved (connection);
+
+}
+
+void http_connection_on_low (
+	HttpConnection *connection, const size_t low, HttpConnectionTold on_low, void *data
+) {
+
+	connection->watch.on_low = on_low;
+	connection->watch.low_data = data;
+	connection->watch.low = low;
+
+	if (on_low && (http_connection_output_waiting (connection) <= low)) {
+		event_loop_settle_add (connection->loop, connection);
+	}
+
+}
+
+// what is asked for a request that is not deferred would stay for the next one of its connection
+bool http_connection_takes_gone (const HttpConnection *connection) {
+
+	const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
+
+	return event_loop_is_current (connection->loop) && !connection->receive.authentication_deferred
+		&& (deferred != HTTP_CONNECTION_DEFERRED_NONE) && (deferred != HTTP_CONNECTION_DEFERRED_COMPLETED);
+
+}
+
+void http_connection_on_gone (HttpConnection *connection, CerverHttpClientGone on_gone, void *data) {
+
+	connection->watch.on_gone = on_gone;
+	connection->watch.gone_data = data;
+
+	if (on_gone && http_connection_output_is_failed (connection)) {
+		event_loop_settle_add (connection->loop, connection);
+	}
+
+}
+
+// its request is of who completes it: one that was completed is told nothing, even if its loop has not ended it
+static bool http_connection_is_watched (const HttpConnection *connection) {
+
+	const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
+
+	return (connection->state == HTTP_CONNECTION_STATE_DISPATCHED)
+		&& (deferred != HTTP_CONNECTION_DEFERRED_NONE) && (deferred != HTTP_CONNECTION_DEFERRED_COMPLETED);
+
+}
+
+// each method is taken out before it runs: it can ask to be told again, or complete the request
+static void http_connection_watch_settle (HttpConnection *connection) {
+
+	HttpConnectionWatch *watch = &connection->watch;
+
+	if (http_connection_is_watched (connection)) {
+		if (http_connection_output_is_failed (connection)) {
+			const CerverHttpClientGone on_gone = watch->on_gone;
+
+			watch->on_low = NULL;
+			watch->on_gone = NULL;
+
+			if (on_gone) on_gone (&connection->receive, watch->gone_data);
+		}
+
+		else if (watch->on_low && (http_connection_output_waiting (connection) <= watch->low)) {
+			const HttpConnectionTold on_low = watch->on_low;
+
+			watch->on_low = NULL;
+
+			on_low (&connection->receive, watch->low_data);
+		}
+	}
 
 }
 
@@ -4858,7 +4972,8 @@ static bool http_connection_stream_output_send (HttpConnection *connection) {
 // client takes it, with its windows open and bytes of it in frames since the deadline started, gets its whole
 // send timeout again: it shares its connection with other streams, and each one sends a frame in its turn.
 // One that waits for its turn while the other ones send also gets it, but only a few times
-// returns false when nothing moved, or for a connection with a socket: its output fails
+// returns false when nothing moved, or for a connection with a socket whose request does not count its progress: its
+// output fails
 static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 	bool rearmed = false;
@@ -4869,6 +4984,16 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 		connection->output_budget = connection->send_timeout;
 		connection->output_waits = false;
 
+		http_connection_output_deadline (connection);
+
+		rearmed = true;
+	}
+
+	// the time of the one that waits for a client that takes it was moved without its timer
+	else if (
+		connection->progress && !connection->stream && connection->output_waits
+		&& ((connection->output_since + connection->output_budget) > connection->loop->now)
+	) {
 		http_connection_output_deadline (connection);
 
 		rearmed = true;
@@ -5419,7 +5544,10 @@ void http_connection_carrier_abandon (HttpConnection *carrier) {
 
 void http_connection_carrier_settle (HttpConnection *carrier) {
 
-	if (!carrier->http2) return;
+	if (!carrier->http2) {
+		http_connection_watch_settle (carrier);
+		return;
+	}
 
 	http2_connection_settle (carrier->http2);
 

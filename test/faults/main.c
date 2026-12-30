@@ -11,6 +11,7 @@
 #include "core.h"
 #include "crypto.h"
 #include "events.h"
+#include "gateway.h"
 #include "http.h"
 #include "http2.h"
 #include "json.h"
@@ -40,6 +41,7 @@ int main (void) {
 	faults_tests_body ();
 	faults_tests_http ();
 	faults_tests_clients ();
+	faults_tests_gateway ();
 	faults_tests_json ();
 	faults_tests_jwt ();
 	faults_tests_compression ();

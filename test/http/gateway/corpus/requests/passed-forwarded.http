@@ -1,0 +1,7 @@
+GET /api HTTP/1.1
+Host: a
+X-Forwarded-For: 1.1.1.1
+X-Forwarded-Proto: https
+X-Real-IP: 1.1.1.1
+Forwarded: for=1.1.1.1
+

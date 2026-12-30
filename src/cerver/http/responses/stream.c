@@ -49,6 +49,39 @@ static bool http_stream_has_no_body (const HttpReceive *http_receive) {
 
 }
 
+// sends the header of a stream: one with a length ends with its last byte, any other with its last chunk or its close
+static u8 http_stream_start (HttpReceive *receive, HttpResponse *response) {
+
+	u8 retval = 1;
+
+	if (!response->header) http_response_compile_header (response);
+
+	if (response->header) {
+		HttpStream *stream = &receive->stream;
+
+		stream->no_body = http_response_status_has_no_body (response->status);
+		stream->chunked = !stream->no_body && !stream->sized && http_stream_is_chunked (receive);
+		stream->until_close = !stream->sized && !stream->chunked && !http_stream_has_no_body (receive);
+		stream->state = HTTP_STREAM_STATE_STARTED;
+
+		retval = http_response_send_message (
+			receive, response->status,
+			response->header_is_raw ? NULL : &response->headers,
+			response->header, response->header_len, NULL, 0,
+			HTTP_RESPONSE_SEND_OPTION_STREAM
+		);
+
+		// a stream whose header was not sent can not continue
+		if (retval) stream->state = HTTP_STREAM_STATE_FAILED;
+
+		// its client finds the end once its last byte is written
+		else if (stream->sized && !http_stream_has_no_body (receive)) receive->framed = false;
+	}
+
+	return retval;
+
+}
+
 u8 http_response_stream_begin (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
@@ -66,28 +99,51 @@ u8 http_response_stream_begin (
 		}
 
 		else {
-			if (!response->header) http_response_compile_header (response);
-
-			if (response->header) {
-				receive->stream.no_body = http_response_status_has_no_body (response->status);
-				receive->stream.chunked = !receive->stream.no_body && http_stream_is_chunked (receive);
-				receive->stream.until_close = !receive->stream.chunked && !http_stream_has_no_body (receive);
-				receive->stream.state = HTTP_STREAM_STATE_STARTED;
-
-				retval = http_response_send_message (
-					receive, response->status,
-					response->header_is_raw ? NULL : &response->headers,
-					response->header, response->header_len, NULL, 0,
-					HTTP_RESPONSE_SEND_OPTION_STREAM
-				);
-
-				// a stream whose header was not sent can not continue
-				if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
-			}
+			retval = http_stream_start (receive, response);
 		}
 	}
 
 	return retval;
+
+}
+
+u8 http_response_stream_begin_with_length (
+	const HttpReceive *http_receive, HttpResponse *response, const u64 length
+) {
+
+	u8 retval = 1;
+
+	HttpReceive *receive = (HttpReceive *) http_receive;
+	if (receive && response && receive->cr->connection) {
+		if (receive->stream.state != HTTP_STREAM_STATE_NONE) {
+			cerver_log_error ("http_response_stream_begin_with_length () - The stream was already started");
+		}
+
+		else if (response->header || http_response_header_count (response, HTTP_HEADER_CONTENT_LENGTH)) {
+			cerver_log_error ("http_response_stream_begin_with_length () - The response already has its length or its header");
+		}
+
+		else if (!http_response_add_content_length_header (response, (size_t) length)) {
+			receive->stream.sized = true;
+			receive->stream.left = length;
+
+			retval = http_stream_start (receive, response);
+		}
+	}
+
+	return retval;
+
+}
+
+// a body that is not of the length of its head is cut: what was written of it can not be taken back
+static void http_stream_mismatch (HttpReceive *receive, const char *reason) {
+
+	cerver_log_with_date (
+		LOG_TYPE_WARNING, LOG_TYPE_HTTP,
+		"http_response_stream () - the body is %s than its Content-Length", reason
+	);
+
+	(void) http_response_stream_abort (receive);
 
 }
 
@@ -159,12 +215,18 @@ u8 http_response_stream_write (
 			retval = http_stream_write_chunk (http_receive, data, length);
 		}
 
+		else if (http_receive->stream.sized && (length > http_receive->stream.left)) {
+			http_stream_mismatch ((HttpReceive *) http_receive, "longer");
+		}
+
 		else {
 			struct iovec part;
 			part.iov_base = (void *) data;
 			part.iov_len = length;
 
 			retval = http_response_send_pieces (http_receive, &part, 1);
+
+			if (http_receive->stream.sized) ((HttpReceive *) http_receive)->stream.left -= length;
 		}
 
 		if (retval) ((HttpReceive *) http_receive)->stream.state = HTTP_STREAM_STATE_FAILED;
@@ -187,8 +249,17 @@ u8 http_response_stream_end (
 
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	if (receive) {
-		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
+		const bool sized = receive->stream.sized && !http_stream_has_no_body (receive);
+
+		if ((receive->stream.state == HTTP_STREAM_STATE_STARTED) && sized && receive->stream.left) {
+			http_stream_mismatch (receive, "shorter");
+		}
+
+		else if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
 			receive->stream.state = HTTP_STREAM_STATE_ENDED;
+
+			// its last byte is the end of the response
+			if (sized) receive->framed = true;
 
 			retval = 0;
 			if (receive->stream.chunked && !http_stream_has_no_body (receive)) {

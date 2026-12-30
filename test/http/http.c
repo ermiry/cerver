@@ -738,6 +738,9 @@ static void http_tests_main (void) {
 // the bodies that are taken by pieces run alone to be repeated, for each backend of the loops
 #define BODY_ONLY_VARIABLE					"BODY_ONLY"
 
+// the gateways run alone to be repeated, for each backend of the loops
+#define GATEWAY_ONLY_VARIABLE				"GATEWAY_ONLY"
+
 // the HTTP client with TLS runs alone to be repeated, for each backend of its event loop
 #define CLIENT_SECURE_ONLY_VARIABLE			"CLIENT_SECURE_ONLY"
 
@@ -795,6 +798,11 @@ int main (void) {
 
 	if (getenv (BODY_ONLY_VARIABLE)) {
 		http_tests_body ();
+		return 0;
+	}
+
+	if (getenv (GATEWAY_ONLY_VARIABLE)) {
+		http_tests_gateway ();
 		return 0;
 	}
 
@@ -884,6 +892,8 @@ int main (void) {
 	http_tests_conditional ();
 	http_tests_compression ();
 	http_tests_proxy ();
+
+	http_tests_gateway ();
 	http_tests_parser ();
 
 	http_tests_jwt ();

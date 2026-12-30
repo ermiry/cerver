@@ -1,0 +1,10 @@
+POST /api HTTP/1.1
+Host: a
+Transfer-Encoding: chunked
+Content-Length: 4
+
+0
+
+GET /hidden HTTP/1.1
+Host: a
+

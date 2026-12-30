@@ -1,0 +1,9 @@
+GET /api HTTP/1.1
+Host: a
+Connection: X-Hop, keep-alive
+X-Hop: 1
+X-Kept: 2
+Keep-Alive: timeout=5
+TE: trailers
+Proxy-Authorization: Basic YTpi
+

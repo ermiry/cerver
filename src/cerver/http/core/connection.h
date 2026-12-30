@@ -609,6 +609,38 @@ typedef struct HttpConnectionBody {
 
 /**
  * @internal
+ * @brief Called once by the loop of a deferred request with what who completes it asked to be told.
+ *
+ * It runs at the end of a step of the loop, never inside the send or the failure that it is about: it can write,
+ * abort and complete the request.
+ *
+ * @param[in,out] http_receive the receive of the request
+ * @param[in] data what was passed with the method
+ * @since 3.0b-43
+ */
+typedef void (*HttpConnectionTold) (HttpReceive *http_receive, void *data);
+
+/**
+ * @internal
+ * @brief What who completes a deferred request asked to be told, only of the loop.
+ *
+ * @since 3.0b-43
+ */
+typedef struct HttpConnectionWatch {
+
+	/** @internal @brief Called when the output has #low bytes or less, NULL without one. */
+	HttpConnectionTold on_low;
+	void *low_data;
+	size_t low;
+
+	/** @internal @brief Called when nothing else can be sent to the client, NULL without one. */
+	CerverHttpClientGone on_gone;
+	void *gone_data;
+
+} HttpConnectionWatch;
+
+/**
+ * @internal
  * @brief A connection of an event loop with the request that it is receiving.
  *
  * Its loop owns the connection and its socket: only the loop reads, sends and closes. The thread of a pool that
@@ -728,8 +760,9 @@ struct HttpConnection {
 
 	/**
 	 * @internal
-	 * @brief Of a connection that carries streams: it is in the ones of its loop that have something to settle
-	 * (streams that can send, that sent everything or that ended), and the one after it.
+	 * @brief It is in the ones of its loop that have something to settle, and the one after it: a connection that
+	 * carries streams (that can send, that sent everything or that ended), or one with something to tell
+	 * (HttpConnection::watch).
 	 *
 	 * @since 3.0b-22
 	 */
@@ -778,6 +811,22 @@ struct HttpConnection {
 	 * @since 3.0b-36
 	 */
 	HttpConnectionBody body;
+
+	/**
+	 * @internal
+	 * @brief What who completes its deferred request asked to be told.
+	 *
+	 * @since 3.0b-43
+	 */
+	HttpConnectionWatch watch;
+	/**
+	 * @internal
+	 * @brief The time of its deferred request is the one that it can go without sending anything, as the one of a
+	 * request whose body is taken by pieces (http_connection_defer_progress ()). Of the loop.
+	 *
+	 * @since 3.0b-43
+	 */
+	bool progress;
 
 	/** @internal @brief The first part of its output that has bytes to send; of its loop. */
 	HttpConnectionOutput *output_head;
@@ -1245,6 +1294,28 @@ CERVER_HIDDEN u8 http_connection_defer_authentication (HttpConnection *connectio
 
 /**
  * @internal
+ * @brief Asks to be told, once, when nothing else can be sent to the client of a deferred request, see
+ * cerver_http_context_on_client_gone ().
+ *
+ * @param[in,out] connection the connection, in its loop, with its response deferred
+ * @param[in] on_gone the method, NULL to not be told
+ * @param[in] data passed to the method
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_connection_on_gone (HttpConnection *connection, CerverHttpClientGone on_gone, void *data);
+
+/**
+ * @internal
+ * @brief Whether the application can ask to be told of the client of the request of a connection: from its loop, with
+ * its response deferred.
+ *
+ * @param[in] connection the connection
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN bool http_connection_takes_gone (const HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Gives the verdict of the authentication of the request of a connection: its loop runs again the step that
  * waited for it, where it ran.
  *
@@ -1255,6 +1326,44 @@ CERVER_HIDDEN u8 http_connection_defer_authentication (HttpConnection *connectio
  * @threadsafety Any thread, once for each request.
  */
 CERVER_HIDDEN u8 http_connection_authenticate (HttpConnection *connection, const bool authenticated);
+
+/**
+ * @internal
+ * @brief The request timeout of a deferred request counts from the last time that its client took something of its
+ * response, and not from its start: a long response is only cut when it stops.
+ *
+ * @param[in,out] connection the connection, in its loop, with its response deferred
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_connection_defer_progress (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Asks to be told, once, when the output of a deferred request has some bytes or less: who writes a long
+ * response goes on before its client has nothing left to take.
+ *
+ * It is told even if the output is already below, and it is not when the output fails.
+ *
+ * @param[in,out] connection the connection, in its loop, with its response deferred
+ * @param[in] low the bytes
+ * @param[in] on_low the method, NULL to not be told
+ * @param[in] data passed to the method
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_connection_on_low (
+	HttpConnection *connection, const size_t low, HttpConnectionTold on_low, void *data
+);
+
+/**
+ * @internal
+ * @brief The bytes of the responses of a connection that were written and not sent.
+ *
+ * @param[in] connection the connection
+ * @return the bytes
+ * @threadsafety Any thread.
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE size_t http_connection_output_waiting (const HttpConnection *connection);
 
 /**
  * @internal

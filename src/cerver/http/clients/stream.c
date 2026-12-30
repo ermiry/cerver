@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1565,7 +1566,7 @@ void http_client_session_add (HttpClientSession *session, CerverHttpClientReques
 	http_client_streams_add (&session->streams, request);
 
 	if (http_client_request_is_encodable (request, session->peer_max_header_list_size)) http_client_session_open (session, request);
-	else http_client_stream_fail (request, CERVER_HTTP_CLIENT_ERROR_SEND, 0);
+	else http_client_stream_fail (request, CERVER_HTTP_CLIENT_ERROR_SEND, EMSGSIZE);
 
 }
 

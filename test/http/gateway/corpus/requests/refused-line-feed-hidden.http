@@ -1,0 +1,7 @@
+GET /api HTTP/1.1
+Host: a
+X-A: b
+
+GET /hidden HTTP/1.1
+Host: a
+

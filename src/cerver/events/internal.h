@@ -1406,6 +1406,16 @@ CERVER_HIDDEN bool event_loop_group_settle (const EventLoopGroup *group, const u
 
 /**
  * @internal
+ * @brief The event loops that a cerver has when it starts.
+ *
+ * @param[in] cerver the cerver
+ * @return the loops, at least 1
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN unsigned int event_loop_group_count (const Cerver *cerver);
+
+/**
+ * @internal
  * @brief The second part of the drain of the loops, after the thpool was drained: the loops end when they have no
  * connections and their threads are joined.
  *

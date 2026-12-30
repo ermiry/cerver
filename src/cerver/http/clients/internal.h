@@ -773,6 +773,13 @@ struct _CerverHttpClientRequest {
 	char host[HTTP_CLIENT_HOST_SIZE];
 	/** @internal @brief Its host came in brackets: it is written like that in its Host header. */
 	bool ipv6;
+	/**
+	 * @internal
+	 * @brief The value of its Host header when it is not the one of its url, a copy; NULL without one.
+	 *
+	 * @since 3.0b-43
+	 */
+	char *host_header;
 	/** @internal @brief The port of its url. */
 	u16 port;
 	/** @internal @brief Its url is one of `https://`: its connection speaks TLS. @since 3.0b-41 */
@@ -929,6 +936,8 @@ struct _CerverHttpClientRequest {
 	 * @since 3.0b-19
 	 */
 	HttpClientDestination *queue;
+	/** @internal @brief Its time ended while it waited in #queue: it was never of a connection. @since 3.0b-43 */
+	bool only_waited;
 	/**
 	 * @internal
 	 * @brief The request that waits after it in #queue.
@@ -1418,6 +1427,21 @@ CERVER_HIDDEN bool http_client_encoding_piece (
  * @since 3.0b-42
  */
 CERVER_HIDDEN bool http_client_encoding_end (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Sets the Host header of a request, or its `:authority` with HTTP/2, in place of the one of its url. Its
+ * connection and the certificate of its server are still the ones of its url.
+ *
+ * @param[in,out] request a request that was not sent
+ * @param[in] host the value, copied; a valid one of another request
+ * @param[in] length the bytes of \p host
+ * @return false for a value that is empty or too long, or without memory
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE bool http_client_request_set_host (
+	struct _CerverHttpClientRequest *request, const char *host, const size_t length
+);
 
 /**
  * @internal

@@ -370,6 +370,58 @@ CERVER_EXPORT u8 cerver_http_context_defer (CerverHttpContext *context);
  */
 CERVER_EXPORT u8 cerver_http_context_complete (CerverHttpContext *context);
 
+/**
+ * @brief Called when nothing else can be sent to the client of a deferred request.
+ *
+ * @param[in,out] context the context of the request, that still has to be completed
+ * @param[in] data what was passed to cerver_http_context_on_client_gone ()
+ * @warning It runs in the event loop of the request: it must not wait.
+ * @since 3.0b-43
+ */
+typedef void (*CerverHttpClientGone) (CerverHttpContext *context, void *data);
+
+/**
+ * @brief Sets the method that the event loop of a deferred request calls, once, when nothing else can be sent to its
+ * client: a send failed because it left, it did not read in time, it reset its stream of HTTP/2, or the request was
+ * not completed before its request timeout. A piece that was not written without memory is only told by its return
+ * value.
+ *
+ * A stream that is written with cerver_http_response_stream_on_drained () needs it: its method is only called after
+ * bytes were sent, so without this one nobody completes the request of a client that left.
+ *
+ * @code
+ * (void) cerver_http_response_stream_on_drained (context, download_next, download);
+ *
+ * if (!cerver_http_context_defer (context)) {
+ *     (void) cerver_http_context_on_client_gone (context, download_gone, download);
+ * }
+ *
+ * void download_gone (CerverHttpContext *context, void *data) {
+ *     (void) cerver_http_context_complete (context);
+ *     free (data);
+ * }
+ * @endcode
+ *
+ * @param[in,out] context the context of the request, whose response is already deferred
+ * @param[in] gone the method, NULL to set none
+ * @param[in] data passed to the method
+ * @note It is told once each time that it is set: one that is set again after it was told is told again.
+ * @retval 0 the method was set; a client that is already gone is told after the handler returns
+ * @retval 1 a NULL context, a response that is not deferred, or a call that is not made from the event loop of the
+ * request, as the one of a handler of a pool of threads
+ * @warning **The request must still be completed, once:** by the method, or by who was going to do it.
+ * @warning Only for a request that is completed in its event loop, as the methods of
+ * cerver_http_response_stream_on_drained () do. Another thread can complete it and release \p data while the method
+ * runs, and nothing tells it apart: that one asks with cerver_http_context_client_is_gone () instead.
+ * @warning The client of HTTP/1.1 that leaves while nothing is being sent to it is not seen until the next write:
+ * cerver_http_context_client_is_gone () asks for it.
+ * @threadsafety The thread of the event loop of the request.
+ * @since 3.0b-43
+ */
+CERVER_EXPORT u8 cerver_http_context_on_client_gone (
+	CerverHttpContext *context, CerverHttpClientGone gone, void *data
+);
+
 /** @} */
 
 /**

@@ -119,6 +119,32 @@ CERVER_HIDDEN void http_response_writer_release (struct _HttpReceive *context);
 
 /**
  * @internal
+ * @brief cerver_http_response_stream_begin () with a body whose length is known, see
+ * http_response_stream_begin_with_length ().
+ *
+ * @param[in,out] context the context of the request
+ * @param[in] length the bytes of the body
+ * @retval 0 the header was sent
+ * @retval 1 the request was already answered, or the header was not sent
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE u8 http_response_writer_begin_with_length (struct _HttpReceive *context, const u64 length);
+
+/**
+ * @internal
+ * @brief Sends what the handler wrote in its context without a body: the response to a HEAD request, or one whose
+ * status has none.
+ *
+ * @param[in,out] context the context of the request
+ * @param[in] length the Content-Length that it says, NULL for none
+ * @retval 0 the header was sent
+ * @retval 1 the request was already answered, or the header was not sent
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE u8 http_response_writer_send_head (struct _HttpReceive *context, const u64 *length);
+
+/**
+ * @internal
  * @brief How the file of a static path is sent.
  */
 typedef struct HttpResponseFileOptions {

@@ -155,6 +155,22 @@ u8 cerver_http_context_complete (CerverHttpContext *context) {
 
 }
 
+u8 cerver_http_context_on_client_gone (
+	CerverHttpContext *context, CerverHttpClientGone gone, void *data
+) {
+
+	u8 retval = 1;
+
+	if (context && context->connection && http_connection_takes_gone (context->connection)) {
+		http_connection_on_gone (context->connection, gone, data);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
 // only the authentication handler of a request of an event loop defers its verdict, while it runs and in its
 // own thread
 static bool http_context_can_defer_authentication (const CerverHttpContext *context) {
