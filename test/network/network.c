@@ -1,13 +1,17 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <cerver/types/types.h>
 
 #include <cerver/network/network.h>
 
@@ -87,6 +91,38 @@ static void test_network_mapped (void) {
 	test_check_unsigned_eq (network_parse_address (NETWORK_TEST_IPV4, NETWORK_TEST_PORT, &address), 0, NULL);
 	test_check_false (sock_ip_is_mapped ((struct sockaddr *) &address));
 	test_check_false (sock_ip_is_mapped (NULL));
+
+}
+
+static void network_test_ipv4_text (const u32 value) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl (value);
+
+	char expected[INET_ADDRSTRLEN] = { 0 };
+	test_check_ptr (inet_ntop (AF_INET, &address.sin_addr, expected, sizeof (expected)));
+
+	// what follows the end of the text is not written
+	char ip[NETWORK_ADDRESS_STRING_SIZE];
+	(void) memset (ip, 'x', sizeof (ip));
+	test_check_unsigned_eq (sock_ip_to_string_actual ((const struct sockaddr *) &address, ip), 0, NULL);
+	test_check_str_eq (ip, expected, NULL);
+	test_check (ip[INET_ADDRSTRLEN] == 'x', "the text of an IPv4 is longer than its size");
+
+}
+
+// the text of an IPv4 is the one of inet_ntop (), with every value in each one of its numbers
+static void test_network_ipv4_text (void) {
+
+	for (u32 value = 0; value <= UINT8_MAX; value++) {
+		network_test_ipv4_text (value);
+		network_test_ipv4_text (value << 8);
+		network_test_ipv4_text (value << 16);
+		network_test_ipv4_text (value << 24);
+		network_test_ipv4_text ((value << 24) | (value << 16) | (value << 8) | value);
+	}
 
 }
 
@@ -348,6 +384,8 @@ int main (int argc, char **argv) {
 	test_network_parse_address ();
 
 	test_network_mapped ();
+
+	test_network_ipv4_text ();
 
 	test_network_resolve ();
 
