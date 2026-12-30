@@ -1468,6 +1468,54 @@ static void deferred_test_stop (const CerverHandlerType type, const CerverDrainP
 
 }
 
+// a rejected client that does not close its connection and a deferred request, both in a cerver that stops: the request
+// is answered as without that client, and the stop does not wait for the time of one after the time of the other
+static void deferred_test_stop_rejected (const CerverHandlerType type, const bool in_time) {
+
+	DeferredServer server;
+	(void) deferred_server_start (&server, type, 0);
+
+	static const char rejected[] = { "NOT A REQUEST\r\n\r\n" };
+	const int silent = deferred_connect (server.port);
+	test_check_int_eq ((int) send (silent, rejected, strlen (rejected), MSG_NOSIGNAL), (int) strlen (rejected), NULL);
+	test_check_unsigned_eq (deferred_read (silent, NULL), HTTP_STATUS_BAD_REQUEST, NULL);
+
+	const int fd = deferred_connect (server.port);
+	deferred_send (fd, "deferred/hold", 1, 1);
+	test_check_unsigned_eq (test_wait_counter (&deferred_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const double start = test_wait_now ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, deferred_stop_thread, &server), 0, NULL);
+
+	if (in_time) {
+		deferred_sleep (DEFERRED_SETTLE_MILLISECONDS);
+		deferred_job_run (&deferred_waiting[1]);
+		deferred_check_answer (fd, 1);
+	}
+
+	else {
+		test_check_unsigned_eq (deferred_read (fd, NULL), HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+		test_check_unsigned_eq (
+			test_wait_counter (&deferred_notices[HTTP_DEFERRED_ABANDON_STOP], 1, TEST_WAIT_SECONDS), 1, NULL
+		);
+
+		deferred_job_run (&deferred_waiting[1]);
+	}
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_unsigned_eq (deferred_deleted, 1, NULL);
+
+	const double seconds = test_wait_now () - start;
+	(void) printf ("\t\tthe stop with a rejected client took %.3f secs\n", seconds);
+	test_check_true (seconds < ((DEFERRED_DRAIN_TIMEOUT * test_time_scale ()) + DEFERRED_STOP_SECONDS));
+
+	(void) close (fd);
+	(void) close (silent);
+
+}
+
 // the 503 of a stop has one second for a client that does not read, less than the grace of the cerver, also when its
 // request is completed before that time ends
 static void deferred_test_stop_behind (const CerverHandlerType type, const bool early) {
@@ -1546,6 +1594,8 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_RUN, false);
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_REJECT, true);
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_REJECT, false);
+	deferred_test_stop_rejected (type, true);
+	deferred_test_stop_rejected (type, false);
 	deferred_test_stop_behind (type, true);
 	deferred_test_stop_behind (type, false);
 
