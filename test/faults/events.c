@@ -146,6 +146,11 @@ static bool faults_events_failed (HttpCerver *http_cerver, const FaultsFunction 
 		test_check_ptr (strstr (response, "event: live\nid: 7\ndata: live\n\n"));
 	}
 
+	// the live one never comes without the one that the client missed
+	const char *first = strstr (response, "event: missed\n");
+	const char *second = strstr (response, "event: live\n");
+	test_check (!second || (first && (first < second)), "a failure left a hole in the events");
+
 	for (unsigned int attempt = 0; attempt < FAULTS_EVENTS_ATTEMPTS; attempt++) {
 		if (!__atomic_load_n (&http_cerver->n_deferred, __ATOMIC_SEQ_CST) && !http_cerver_events_count (http_cerver, FAULTS_EVENTS_CHANNEL)) break;
 		(void) usleep (FAULTS_EVENTS_INTERVAL);
