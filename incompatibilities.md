@@ -3,6 +3,28 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-43 (from 3.0b-42)
+
+A gateway that sends the requests of a prefix to one of several servers, by HTTP/1.1 or HTTP/2, without a thread for
+each one and with the bodies by parts in both directions. Without a gateway nothing changes. No public structure
+changes.
+
+- **New: `cerver_http_gateway_create ()`** and the other functions of `cerver/http/gateway/gateway.h`.
+- **The path goes complete, with its prefix.** A gateway answers 400 to a path that its server could read as another
+  one: `.` and `..`, `;`, a backslash, a fragment, one that is not valid UTF-8, raw or escaped, a destination that is a
+  whole url, and the escapes of `/`, `\`, `.` and of the letters, the digits, `-`, `_` and `~`. The routes that are not
+  of a gateway do not change.
+- **It never repeats a `POST` or a `PATCH`** that could have been sent, nor any request with a part of its body sent.
+- **It answers** 502 when the server fails, 503 without a server or a place, 504 when it takes too long, 501 to an
+  `Upgrade` and 508 to a request that already went through it.
+- **After three failures in a row a server is out for 10 seconds,** and then one request tries it.
+- **With the servers of `https://`, a request whose time ends while it waits for a free connection** is answered with
+  504, and counts as a failure of its server. `cerver_http_gateway_set_max_connections ()` has to be enough for the
+  responses that take long.
+- **New: `cerver_http_context_on_client_gone ()`** calls a method when nothing else can be sent to the client of a
+  deferred request that its event loop completes. `cerver_http_response_stream_on_drained ()` does not change: it is
+  only called after bytes were sent.
+
 ## 3.0b-42 (from 3.0b-41)
 
 The HTTP client follows redirections and decompresses gzip. Both are off by default, and a client that does not turn
