@@ -1054,6 +1054,22 @@ static void server_test_heads_own_handler (const HttpReceive *http_receive, cons
 
 }
 
+// GET /encoded, a response with the Transfer-Encoding and the Content-Length of its handler
+static void server_test_encoded_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_header (response, HTTP_HEADER_TRANSFER_ENCODING, "chunked");
+	(void) http_response_add_header (response, HTTP_HEADER_CONNECTION, "keep-alive");
+	(void) http_response_add_content_length_header (response, strlen (server_test_released));
+	(void) http_response_set_data_ref (response, server_test_released, strlen (server_test_released));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
 // GET /heads/zip, a response that its endpoint compresses for a client that takes it
 static void server_test_heads_zip_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -1918,6 +1934,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "counted", server_test_counted_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "encoded", server_test_encoded_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "queue", server_test_queue_handler));
@@ -3892,6 +3909,33 @@ static void server_test_heads_compare (const char *path, const char *head, const
 
 	if (fields != compared) (void) fprintf (stderr, "%s: %u fields over HTTP/2, %u headers over HTTP/1.1\n", path, fields, compared);
 	test_check_unsigned_eq (fields, compared, "the head of HTTP/2 has fields that the one of HTTP/1.1 does not");
+
+}
+
+// the fields of the connection that a handler sets are not in the head of HTTP/2, that keeps the length of its body
+static void test_server_encoded (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "GET", "/encoded", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	server_test_check_fields (&response);
+	test_check_ptr (http2_client_response_field (&response, "content-length"));
+	server_test_check_body (&response, server_test_released, strlen (server_test_released));
+	http2_client_response_end (&response);
+
+	// the connection goes on
+	server_test_check_json (&client, 1 + SERVER_TEST_STREAM_STEP);
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 }
 
@@ -11256,6 +11300,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_endless);
 	test_run (test_server_response_interrupted);
 	test_run (test_server_empty);
+	test_run (test_server_encoded);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
 	test_run (test_server_response_cut);

@@ -24,6 +24,7 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/compression.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/tree.h>
 
 #include "../test.h"
@@ -51,6 +52,10 @@
 #define COMPRESSED_KEEP						"\r\nConnection: keep-alive\r\n"
 #define COMPRESSED_ENCODING					"\r\nContent-Encoding: gzip\r\n"
 #define COMPRESSED_CHUNKED					"\r\nTransfer-Encoding: chunked\r\n"
+
+#define COMPRESSED_HEADER_SIZE				(1 << 8)
+#define COMPRESSED_BYTES_FORMAT				\
+	"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu" COMPRESSED_CHUNKED "\r\n"
 #define COMPRESSED_LAST_CHUNK				"\r\n0\r\n\r\n"
 
 typedef struct CompressedServer {
@@ -166,6 +171,55 @@ static void compressed_chunked (const HttpReceive *receive, const HttpRequest *r
 
 }
 
+// the same chunks, with both the Transfer-Encoding and the Content-Length of its handler
+static void compressed_encoded (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_header (response, HTTP_HEADER_TRANSFER_ENCODING, "chunked");
+	(void) http_response_add_content_length_header (response, compressed_chunks_size);
+	(void) http_response_set_data_ref (response, compressed_chunks, compressed_chunks_size);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
+
+}
+
+// the same one, whose header is the bytes that its handler wrote
+static void compressed_bytes (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	char header[COMPRESSED_HEADER_SIZE] = { 0 };
+	const int length = snprintf (header, sizeof (header), COMPRESSED_BYTES_FORMAT, compressed_chunks_size);
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	http_response_set_header (response, strdup (header), (size_t) length);
+	(void) http_response_set_data_ref (response, compressed_chunks, compressed_chunks_size);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
+
+}
+
+// a stream, that cerver sends in chunks, with the Transfer-Encoding of its handler too
+static void compressed_stream (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_header (response, HTTP_HEADER_TRANSFER_ENCODING, "chunked");
+	(void) http_response_stream_begin (receive, response);
+	(void) http_response_stream_write (receive, compressed_body, COMPRESSED_BODY_SIZE);
+	(void) http_response_stream_end (receive);
+	http_response_return (response);
+
+}
+
 #pragma endregion
 
 #pragma region server
@@ -231,6 +285,9 @@ static void compressed_server_start (CompressedServer *server, const CerverHandl
 	test_check_ptr (http_group_get (group, "unframed", compressed_unframed));
 	test_check_ptr (http_group_get (group, "unknown", compressed_unknown));
 	test_check_ptr (http_group_get (group, "chunked", compressed_chunked));
+	test_check_ptr (http_group_get (group, "encoded", compressed_encoded));
+	test_check_ptr (http_group_get (group, "bytes", compressed_bytes));
+	test_check_ptr (http_group_get (group, "stream", compressed_stream));
 
 	HttpEndpoint *tagged = http_group_get (group, "tagged", compressed_own);
 	test_check_ptr (tagged);
@@ -509,6 +566,73 @@ static void compressed_test_closed (const CerverHandlerType type) {
 
 }
 
+// a handler that sets a Transfer-Encoding and a Content-Length: only one of them is sent, the one that its client reads
+static void compressed_test_encoded (const CerverHandlerType type) {
+
+	CompressedServer server;
+	compressed_server_start (&server, type);
+
+	CompressedResponse response;
+
+	static const char *paths[] = { "compressed/encoded", "compressed/bytes" };
+
+	for (unsigned int idx = 0; idx < (sizeof (paths) / sizeof (paths[0])); idx++) {
+		// HTTP/1.1 reads the chunks of the handler, and cerver does not know if they have their end
+		int fd = compressed_connect (server.port);
+
+		compressed_exchange (fd, "GET", paths[idx], "1.1", COMPRESSED_GZIP, &response);
+		test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+		test_check_true (response.chunked);
+		test_check_unsigned_eq (response.lengths, 0, "a Content-Length with a Transfer-Encoding");
+		test_check_false (compressed_has (&response, COMPRESSED_ENCODING));
+		test_check_unsigned_eq (response.body_size, compressed_chunks_size, NULL);
+		test_check_true (!memcmp (response.text + response.header_size, compressed_chunks, compressed_chunks_size));
+		test_check_true (compressed_has (&response, COMPRESSED_CLOSE));
+		compressed_check_closed (fd);
+
+		(void) close (fd);
+
+		// HTTP/1.0 does not have a Transfer-Encoding: the length is the one that it reads
+		fd = compressed_connect (server.port);
+
+		compressed_exchange (fd, "GET", paths[idx], "1.0", "Connection: keep-alive\r\n", &response);
+		test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+		test_check_false (response.chunked);
+		test_check_unsigned_eq (response.lengths, 1, "the length of a client of HTTP/1.0");
+		test_check_unsigned_eq (response.body_size, compressed_chunks_size, NULL);
+		test_check_true (compressed_has (&response, COMPRESSED_KEEP));
+		compressed_check_kept (fd);
+
+		(void) close (fd);
+	}
+
+	// the head is the one of the GET, and it ends with its header
+	int fd = compressed_connect (server.port);
+
+	compressed_exchange (fd, "HEAD", "compressed/encoded", "1.1", NULL, &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_true (response.chunked);
+	test_check_unsigned_eq (response.lengths, 0, NULL);
+	compressed_check_kept (fd);
+
+	// the chunks of a stream are the ones of cerver: its encoding is sent once, and its connection is kept
+	compressed_exchange (fd, "HEAD", "compressed/stream", "1.1", NULL, &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	const char *encoding = strstr (response.text, COMPRESSED_CHUNKED);
+	test_check_ptr (encoding);
+	test_check (!strstr (encoding + 1, COMPRESSED_CHUNKED), "the encoding of a stream was sent twice");
+	compressed_check_kept (fd);
+
+	(void) close (fd);
+
+	compressed_server_stop (&server);
+
+}
+
+static void compressed_test_encoded_events (void) { compressed_test_encoded (CERVER_HANDLER_TYPE_EVENTS); }
+
+static void compressed_test_encoded_threads (void) { compressed_test_encoded (CERVER_HANDLER_TYPE_THREADS); }
+
 static void compressed_test_kept_events (void) { compressed_test_kept (CERVER_HANDLER_TYPE_EVENTS); }
 
 static void compressed_test_kept_threads (void) { compressed_test_kept (CERVER_HANDLER_TYPE_THREADS); }
@@ -539,6 +663,9 @@ void http_tests_compressed (void) {
 		test_run (compressed_test_closed_events);
 		test_run (compressed_test_closed_threads);
 	}
+
+	test_run (compressed_test_encoded_events);
+	test_run (compressed_test_encoded_threads);
 
 	(void) printf ("Done!\n");
 

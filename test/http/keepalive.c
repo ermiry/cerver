@@ -78,6 +78,9 @@
 #define KEEPALIVE_STOP_TIMEOUT				(1 << 4)
 #define KEEPALIVE_DRAIN_TIMEOUT				(1 << 3)
 
+// the requests of a connection that wait for their "100 Continue"
+#define KEEPALIVE_CONTINUED					2
+
 #define KEEPALIVE_REQUESTS					(1 << 4)
 #define KEEPALIVE_MAX_REQUESTS				3
 #define KEEPALIVE_PIPELINED					3
@@ -122,6 +125,8 @@ static const char *keepalive_connection_header = { "Connection:" };
 
 static const char *keepalive_none = { "none" };
 static const char *keepalive_unframed_body = { "unframed-body" };
+static const char keepalive_continue[] = { "HTTP/1.1 100 Continue\r\n\r\n" };
+
 static const char *keepalive_closing_body = { "closing-body" };
 static const char *keepalive_valid_authorization = { "valid" };
 
@@ -1370,6 +1375,38 @@ static void test_keepalive_accepted_answered (void) {
 
 }
 
+// a client that waits for the "100 Continue" before its body: that one is not the response of its request, that keeps its
+// connection
+static void test_keepalive_continue (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_CONTINUED; idx++) {
+		keepalive_client_send (
+			&client,
+			"POST /keepalive/private HTTP/1.1\r\nHost: localhost\r\nAuthorization: valid\r\n"
+			"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+		);
+
+		char interim[sizeof (keepalive_continue)] = { 0 };
+		const size_t length = sizeof (keepalive_continue) - 1;
+		test_check_int_eq ((int) recv (client.fd, interim, length, MSG_WAITALL), (int) length, NULL);
+		test_check_str_eq (interim, keepalive_continue, NULL);
+
+		keepalive_client_send (&client, "{}");
+		keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+	}
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a response with its own "Connection: close" closes its connection
 static void test_keepalive_own_close (void) {
 
@@ -2162,6 +2199,7 @@ static void keepalive_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_keepalive_rejected);
 	test_run (test_keepalive_rejected_answered);
 	test_run (test_keepalive_accepted_answered);
+	test_run (test_keepalive_continue);
 	test_run (test_keepalive_own_close);
 	test_run (test_keepalive_own_keep);
 	test_run (test_keepalive_upgrade);
