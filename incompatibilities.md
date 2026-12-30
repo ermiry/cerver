@@ -3,6 +3,40 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.3 (from 2.2.3)
+
+- **`Cerver` has new fields:** everything that reads it has to be built again.
+- **A cerver can wait between the request to stop and its stop** with `cerver_set_stop_delay ()`, 0 by default. Without
+  it nothing changes.
+- **With a stop delay, the first `cerver_shutdown ()` does not stop the cerver:** `cerver_start ()` returns when the
+  delay ends, and `cerver_is_running ()` is true until then. In that time the cerver takes connections and requests,
+  its ready route answers 503, each connection of HTTP/1.1 is closed after its next response and each one of HTTP/2
+  gets its GOAWAY. An application that did something right after `cerver_shutdown ()` and expected the port to be
+  closed has to wait for `cerver_start ()` to return.
+- **With a stop delay, a second `cerver_shutdown ()` ends the wait** and the cerver stops at once: a signal handler
+  that is called twice (two `SIGTERM`) cuts the delay. Before, the second call did nothing.
+- **A stop requested before `cerver_start ()` does not wait the delay,** and neither does a cerver that stops by
+  itself after an error.
+- **`HttpReceive`, `HttpCerver` and `HttpRouteSettings` have new fields:** everything that reads them has to be built
+  again.
+- **An endpoint or a group can have a time for its requests** with `http_endpoint_set_timeout ()` and
+  `http_group_set_timeout ()`, and a handler asks how much it has left with `http_receive_get_time_left ()`. A handler
+  that runs is never interrupted: the time only stops, with 503, the requests that did not get a thread in it.
+- **A request can have a time in the queue of its pool** with `http_pool_set_queue_timeout ()` and
+  `http_cerver_set_queue_timeout ()`, and a pool can limit the requests that wait in the event loops for a place in it
+  with `http_pool_set_max_parked ()`. Over them a request is answered with 503 and its handler does not run. All of
+  them are off by default, and they only work with event loops (`CERVER_HANDLER_TYPE_EVENTS`).
+- **With event loops, a cerver with admin routes has one thread more:** the pool `admin`
+  (`HTTP_POOL_ADMIN_NAME`), that handles the admin routes and the metrics, so they are answered when the other threads
+  are busy. They are not handled by the threads of the cerver anymore, and the metrics of the pools have that pool. An
+  application that already has a pool named `admin` gives it to them.
+- **The metrics have new series:** `cerver_http_pool_expired_total`, `cerver_http_pool_expired_gone_total` and, for
+  each endpoint, `cerver_http_requests_unavailable_total`. `HttpRouteStats` has a new field for it.
+- **The 503 of a request that the cerver can not run asks its client to come back in 1, 2 or 3 seconds,** in turns,
+  with event loops. Before, its `Retry-After` was always 1 in HTTP/1.1, and the 503 of HTTP/2 did not have one.
+- **The 503 of HTTP/2 that the event loops write have a `retry-after`,** also the one of a deferred request whose time
+  ended.
+
 ## 2.2.3 (from 2.2.2)
 
 - **With event loops, the messages of a WebSocket with compression that are already decompressed and wait for its
