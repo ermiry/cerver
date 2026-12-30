@@ -233,7 +233,12 @@ bool http_proxy_is_trusted (
 
 	int family = 0;
 	unsigned char address[HTTP_PROXY_ADDRESS_SIZE] = { 0 };
-	if (http_cerver && http_proxy_address_parse (ip, ip_length, &family, address)) {
+
+	// without trusted proxies, the default, the address of every request is not parsed again
+	if (
+		http_cerver && (http_cerver->trusted_proxies != HTTP_TRUSTED_PROXIES_NONE)
+		&& http_proxy_address_parse (ip, ip_length, &family, address)
+	) {
 		switch (http_cerver->trusted_proxies) {
 			case HTTP_TRUSTED_PROXIES_NONE: break;
 
