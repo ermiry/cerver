@@ -4908,7 +4908,7 @@ static void test_server_body_memory (void) {
 	const long grown = server_test_memory () - before;
 
 	// a sanitizer keeps the memory that was released for a while: the process grows with what the test sends
-	#if !defined (__SANITIZE_ADDRESS__) && !defined (__SANITIZE_THREAD__)
+	#ifndef SERVER_HELD_SANITIZED
 	if (grown >= SERVER_TEST_MEMORY_LIMIT) (void) fprintf (stderr, "the process grew %ld kilobytes\n", grown);
 	test_check (grown < SERVER_TEST_MEMORY_LIMIT, "the stream kept the body that its handler already read");
 	#else
