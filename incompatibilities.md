@@ -42,6 +42,13 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   with event loops. Before, its `Retry-After` was always 1 in HTTP/1.1, and the 503 of HTTP/2 did not have one.
 - **The 503 of HTTP/2 that the event loops write have a `retry-after`,** also the one of a deferred request whose time
   ended.
+- **A client that sends a file to a cerver without files loses its connection:** it gets a `CERVER_ERROR_SEND_FILE`
+  (before, a `CERVER_ERROR_GET_FILE`) and the cerver ends the connection, because the bytes of the file follow its
+  packet and they were read as packets. The admins too. A client that is still sending the file can see only the end of
+  the connection, without the error. A request to get a file is answered like before, and its connection goes on.
+- **Behind a load balancer that error reaches the client that made the request,** also the one of a request to get a
+  file: before, the balancer discarded it. The connection of the balancer with its service goes on, because it is of
+  all its clients.
 
 ## 2.2.3 (from 2.2.2)
 
