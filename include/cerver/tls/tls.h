@@ -416,6 +416,10 @@ CERVER_EXPORT void tls_settings_set_ktls (TlsSettings *settings, const bool ktls
 /**
  * @brief Sets how long a handshake can take.
  *
+ * A client whose next part of the handshake is already in its socket is not late while its event loop has too much to
+ * read to get to it: when it is read, the handshake has its whole time again. **It is not a limit of the whole
+ * handshake:** each part that the client answers can have all of this time.
+ *
  * @param[in,out] settings the settings
  * @param[in] milliseconds the deadline of each handshake, the default is #TLS_HANDSHAKE_TIMEOUT_MILLISECONDS_DEFAULT
  */
