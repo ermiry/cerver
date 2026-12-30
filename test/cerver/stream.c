@@ -103,6 +103,11 @@
 // longer than any teardown, that takes less than the other one
 #define STREAM_UNREAD_SEND_TIMEOUT	120
 #define STREAM_UNREAD_SECONDS		4
+// the milliseconds that the poll waits for a client that does not read
+#define STREAM_POLL_SEND_TIMEOUT	400
+// the answers of a client that another thread sends to all the time, and the bytes of each packet of that thread
+#define STREAM_TURNS				64
+#define STREAM_TURNS_SIZE			(1 << 16)
 // with poll the handler runs in the thread of cerver_start (), that returns after its send timeout
 #define STREAM_UNREAD_POLL_TIMEOUT	2
 // the microseconds in which the buffers of the client get full
@@ -3237,6 +3242,7 @@ typedef struct StreamBroadcast {
 	Packet *packet;
 	u8 result;
 	size_t sent;
+	unsigned int ended;
 
 } StreamBroadcast;
 
@@ -3245,6 +3251,7 @@ static void *stream_broadcast_thread (void *broadcast_ptr) {
 	StreamBroadcast *broadcast = (StreamBroadcast *) broadcast_ptr;
 
 	broadcast->result = cerver_broadcast_to_all_clients (broadcast->cerver, broadcast->packet, &broadcast->sent);
+	test_counter_add (&broadcast->ended);
 
 	return NULL;
 
@@ -3306,7 +3313,7 @@ static void test_stream_broadcast_slow (void) {
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
-	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
 	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
 	test_check_ptr (broadcast.packet);
 
@@ -3331,6 +3338,241 @@ static void test_stream_broadcast_slow (void) {
 	test_check_unsigned_eq (broadcast.sent, 0, NULL);
 
 	packet_delete (broadcast.packet);
+	free (data);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+// the thread of the packet waits for a client that does not read, or it already ended
+static void stream_broadcast_wait (StreamBroadcast *broadcast, Socket *socket) {
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	bool done = false;
+	while (!done && (test_wait_now () < deadline)) {
+		done = __atomic_load_n (&broadcast->ended, __ATOMIC_SEQ_CST) || pthread_mutex_trylock (socket->write_mutex);
+		if (!done) {
+			(void) pthread_mutex_unlock (socket->write_mutex);
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+	test_check_true (done);
+
+}
+
+// asks without reading until the cerver ends the connection
+static void stream_flood (const int fd) {
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	for (unsigned int i = 0; i < STREAM_PACKETS; i++) stream_add (&buffer, PACKET_TYPE_TEST, 0, 0, NULL, 0);
+
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	size_t sent = 0;
+	bool ended = false;
+	while (!ended && (test_wait_now () < deadline)) {
+		const size_t offset = sent % buffer.length;
+		const ssize_t result = send (fd, buffer.bytes + offset, buffer.length - offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+
+		if (result > 0) sent += (size_t) result;
+		else if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) (void) nanosleep (&interval, NULL);
+		else ended = true;
+	}
+
+	test_check_true (ended);
+
+}
+
+// a client that asks and does not read loses its connection long before the send timeout, and the others go on
+static void test_stream_poll_unread (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver->poll_send_timeout, CERVER_DEFAULT_POLL_SEND_TIMEOUT, NULL);
+	cerver_set_send_timeout (cerver, STREAM_UNREAD_SEND_TIMEOUT);
+	cerver_set_poll_send_timeout_milliseconds (cerver, STREAM_POLL_SEND_TIMEOUT);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	const int slow = stream_connect (port);
+	stream_expect_clients (cerver, 2);
+
+	stream_flood (slow);
+	stream_expect_clients (cerver, 1);
+
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "a client that does not read stopped the cerver"
+	);
+
+	(void) close (slow);
+	(void) close (fd);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+static void stream_receive_broadcast (const int fd, char *data) {
+
+	u8 bytes[PACKET_HEADER_SIZE];
+	stream_receive (fd, bytes, PACKET_HEADER_SIZE);
+
+	PacketHeader header;
+	test_check_int_eq ((int) packet_header_decode (bytes, &header), PACKET_HEADER_RESULT_NONE, NULL);
+	test_check_int_eq ((int) header.packet_type, PACKET_TYPE_APP, NULL);
+	test_check_unsigned_eq (header.packet_size, PACKET_HEADER_SIZE + STREAM_BROADCAST_SIZE, NULL);
+
+	stream_receive (fd, data, STREAM_BROADCAST_SIZE);
+
+}
+
+// a client asks while another thread sends to it: it loses the answers and not its connection, and the others go on
+static void test_stream_poll_busy (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_send_timeout (cerver, STREAM_UNREAD_SEND_TIMEOUT);
+	cerver_set_poll_send_timeout_milliseconds (cerver, STREAM_POLL_SEND_TIMEOUT);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int slow = stream_connect (port);
+	stream_wait_packet (slow, PACKET_TYPE_CERVER);
+	stream_expect_clients (cerver, 1);
+
+	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
+	test_check_ptr (data);
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
+	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
+	test_check_ptr (broadcast.packet);
+
+	const Client *client = (const Client *) cerver->clients->root->id;
+	Socket *socket = ((const Connection *) dlist_start (client->connections)->data)->socket;
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, stream_broadcast_thread, &broadcast), 0, NULL);
+	stream_broadcast_wait (&broadcast, socket);
+
+	for (unsigned int i = 0; i < STREAM_PACKETS; i++) stream_send_packet (slow, PACKET_TYPE_TEST, 0);
+
+	const int fd = stream_connect (port);
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "a client that does not read stopped the cerver"
+	);
+	test_check_int_eq (pthread_tryjoin_np (thread, NULL), EBUSY, "the client got the packet without reading it");
+	stream_expect_clients (cerver, 2);
+
+	// it reads: the packet is whole, and its next answer gets to it
+	stream_receive_broadcast (slow, data);
+	stream_thread_join (thread, "cerver_broadcast_to_all_clients () did not return");
+	test_check_unsigned_eq (broadcast.sent, 1, NULL);
+	stream_send_packet (slow, PACKET_TYPE_TEST, 0);
+	stream_wait_packet (slow, PACKET_TYPE_TEST);
+
+	packet_delete (broadcast.packet);
+	free (data);
+	(void) close (fd);
+	(void) close (slow);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+typedef struct StreamTurns {
+
+	Cerver *cerver;
+	Packet *packet;
+	int fd;
+	unsigned int answers;
+	bool ended;
+
+} StreamTurns;
+
+// sends to every client, one packet after another
+static void *stream_turns_sender (void *turns_ptr) {
+
+	StreamTurns *turns = (StreamTurns *) turns_ptr;
+
+	size_t sent = 0;
+	while (!__atomic_load_n (&turns->ended, __ATOMIC_SEQ_CST)) {
+		(void) cerver_broadcast_to_all_clients (turns->cerver, turns->packet, &sent);
+	}
+
+	return NULL;
+
+}
+
+// reads all that comes, and counts the answers of the poll
+static void *stream_turns_reader (void *turns_ptr) {
+
+	StreamTurns *turns = (StreamTurns *) turns_ptr;
+
+	char *data = (char *) malloc (STREAM_TURNS_SIZE);
+	test_check_ptr (data);
+
+	while (__atomic_load_n (&turns->answers, __ATOMIC_SEQ_CST) < STREAM_TURNS) {
+		u8 bytes[PACKET_HEADER_SIZE];
+		stream_receive (turns->fd, bytes, PACKET_HEADER_SIZE);
+
+		PacketHeader header;
+		test_check_int_eq ((int) packet_header_decode (bytes, &header), PACKET_HEADER_RESULT_NONE, NULL);
+		test_check (header.packet_size <= (PACKET_HEADER_SIZE + STREAM_TURNS_SIZE), NULL);
+		stream_receive (turns->fd, data, header.packet_size - PACKET_HEADER_SIZE);
+
+		if (header.packet_type == PACKET_TYPE_TEST) test_counter_add (&turns->answers);
+	}
+
+	free (data);
+
+	return NULL;
+
+}
+
+// a client that reads gets its answers while another thread sends to it all the time
+static void test_stream_poll_turns (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_poll_send_timeout_milliseconds (cerver, CERVER_DEFAULT_POLL_SEND_TIMEOUT * test_time_scale ());
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	char *data = (char *) calloc (1, STREAM_TURNS_SIZE);
+	test_check_ptr (data);
+	StreamTurns turns = { cerver, NULL, stream_connect (port), 0, false };
+	turns.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_TURNS_SIZE);
+	test_check_ptr (turns.packet);
+	stream_expect_clients (cerver, 1);
+
+	pthread_t reader = 0;
+	test_check_int_eq (pthread_create (&reader, NULL, stream_turns_reader, &turns), 0, NULL);
+	pthread_t sender = 0;
+	test_check_int_eq (pthread_create (&sender, NULL, stream_turns_sender, &turns), 0, NULL);
+
+	// the next one is asked when the one before arrived: none is lost
+	for (unsigned int i = 1; i <= STREAM_TURNS; i++) {
+		stream_send_packet (turns.fd, PACKET_TYPE_TEST, 0);
+		test_check_unsigned_eq (
+			test_wait_counter (&turns.answers, i, TEST_WAIT_SECONDS), i, "a client that reads lost an answer"
+		);
+	}
+
+	// the client leaves, so the thread that sends does not wait for it
+	__atomic_store_n (&turns.ended, true, __ATOMIC_SEQ_CST);
+	stream_thread_join (reader, "the client did not read its answers");
+	(void) close (turns.fd);
+	stream_thread_join (sender, "cerver_broadcast_to_all_clients () did not return");
+
+	packet_delete (turns.packet);
 	free (data);
 	stream_expect_clients (cerver, 0);
 	stream_cerver_stop (&stream);
@@ -3432,6 +3674,9 @@ static const StreamTest stream_tests[] = {
 	{ "closed-by-other-threads", test_stream_closed_by_other_threads },
 	{ "broadcast", test_stream_broadcast },
 	{ "broadcast-slow", test_stream_broadcast_slow },
+	{ "poll-unread", test_stream_poll_unread },
+	{ "poll-busy", test_stream_poll_busy },
+	{ "poll-turns", test_stream_poll_turns },
 	{ "disconnect-accepted", test_stream_disconnect_accepted },
 	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
 	{ "disconnect-race", test_stream_disconnect_race },

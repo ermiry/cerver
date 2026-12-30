@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -33,6 +34,7 @@
 #include <cerver/load/end.h>
 #include <cerver/load/service.h>
 #include <cerver/load/start.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/tls/cerver.h>
@@ -109,6 +111,17 @@
 
 // what a client that sends records without data has sent before another one sends its packet
 #define CERVERS_FLOOD_STARTED			(1 << 16)
+
+// a file for a client that reads slowly: with TLS each piece of 2^16 that is encrypted takes it longer than the limit
+#define CERVERS_SLOW_FILE_SIZE			((1 << 18) + 3)
+#define CERVERS_SLOW_BLOCK				1000
+#define CERVERS_SLOW_LIMIT				600
+#define CERVERS_SLOW_TIMEOUT			64
+#define CERVERS_SLOW_BUFFER				(1 << 13)
+#define CERVERS_SLOW_READ				(1 << 12)
+#define CERVERS_SLOW_PAUSE				(1 << 16)
+#define CERVERS_SLOW_NAME				"slow.bin"
+#define CERVERS_SLOW_END				"after the file"
 
 #define CERVERS_SERVICES				2
 #define CERVERS_RECONNECT_SECONDS		1
@@ -1931,6 +1944,174 @@ static void test_cervers_refused (const TestCertificates *certificates) {
 
 #pragma endregion
 
+typedef struct CerversSlowReader {
+
+	RawTls *raw;
+	char *data;
+	size_t expected;
+	size_t received;
+
+} CerversSlowReader;
+
+static void *cervers_slow_thread (void *reader_ptr) {
+
+	CerversSlowReader *reader = (CerversSlowReader *) reader_ptr;
+
+	bool reading = true;
+	while (reading && (reader->received < reader->expected)) {
+		(void) usleep (CERVERS_SLOW_PAUSE);
+
+		const size_t left = reader->expected - reader->received;
+		const int result = SSL_read (
+			reader->raw->ssl, reader->data + reader->received,
+			(int) ((left < CERVERS_SLOW_READ) ? left : CERVERS_SLOW_READ)
+		);
+
+		reading = (result > 0);
+		if (reading) reader->received += (size_t) result;
+	}
+
+	return NULL;
+
+}
+
+// a piece of the file that is lost or sent twice changes what comes after it: each block is different
+static char cervers_slow_byte (const size_t index) {
+
+	return cervers_byte (index + (index / CERVERS_SLOW_BLOCK), 0);
+
+}
+
+static void cervers_slow_file_create (const char *filename) {
+
+	FILE *file = fopen (filename, "wb");
+	test_check_ptr (file);
+
+	for (size_t index = 0; index < CERVERS_SLOW_FILE_SIZE; index++) (void) fputc (cervers_slow_byte (index), file);
+
+	(void) fclose (file);
+
+}
+
+static void cervers_slow_received_check (const CerversSlowReader *reader) {
+
+	size_t same = 0;
+	while (
+		(same < reader->received) && (same < CERVERS_SLOW_FILE_SIZE)
+		&& (reader->data[same] == cervers_slow_byte (same))
+	) {
+		same += 1;
+	}
+
+	test_check_unsigned_eq (same, CERVERS_SLOW_FILE_SIZE, "the file of a slow client has other bytes");
+	test_check_unsigned_eq (reader->received, reader->expected, NULL);
+	test_check (!memcmp (reader->data + CERVERS_SLOW_FILE_SIZE, CERVERS_SLOW_END, strlen (CERVERS_SLOW_END)), NULL);
+
+}
+
+// a client that already read the first packet of the cerver, with small buffers in both sides
+// returns the socket of its connection, the caller releases it
+static Socket *cervers_slow_connect (
+	CerversCerver *server, const TestCertificates *certificates, const bool ktls, RawTls **raw
+) {
+
+	const u16 port = cervers_port++;
+
+	cervers_counters_reset ();
+
+	Cerver *cerver = cervers_echo_cerver_create (server, "tls-slow", port, CERVER_HANDLER_TYPE_THREADS);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, cervers_connected_event, server, NULL, false, false
+	), 0, NULL);
+
+	TlsSettings *settings = cervers_server_settings (certificates);
+	tls_settings_set_ktls (settings, ktls);
+	cervers_cerver_start (server, cerver, settings);
+
+	// a small window: what the client reads reaches the cerver soon
+	const int size = CERVERS_SLOW_BUFFER;
+	RawTlsOptions options = cervers_first_options (certificates);
+	options.receive_buffer = size;
+
+	*raw = raw_tls_connect (port, &options);
+	test_check_true ((*raw)->connected);
+
+	char info[CERVERS_BODY_SIZE];
+	test_check_int_gt (SSL_read ((*raw)->ssl, info, sizeof (info)), 0);
+	test_check_unsigned_eq (test_wait_counter (&connected_clients, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	Socket *socket = socket_reference (connected_connection->socket);
+	test_check_int_eq (setsockopt (socket->sock_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (size)), 0, NULL);
+
+	return socket;
+
+}
+
+// with a limit for the clients that do not read, one that reads slowly gets the same file, and what is sent after it
+static void cervers_slow_check (const TestCertificates *certificates, const bool ktls) {
+
+	CerversCerver server;
+	RawTls *raw = NULL;
+	Socket *socket = cervers_slow_connect (&server, certificates, ktls, &raw);
+
+	char path[CERVERS_PATH_SIZE];
+	(void) snprintf (path, sizeof (path), "%s/%s", folders.send, CERVERS_SLOW_NAME);
+	cervers_slow_file_create (path);
+	const int file_fd = open (path, O_RDONLY);
+	test_check (file_fd >= 0, NULL);
+
+	CerversSlowReader reader = { raw, NULL, CERVERS_SLOW_FILE_SIZE + strlen (CERVERS_SLOW_END), 0 };
+	reader.data = (char *) calloc (1, reader.expected);
+	test_check_ptr (reader.data);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, cervers_slow_thread, &reader), 0, NULL);
+
+	(void) pthread_mutex_lock (socket->write_mutex);
+	socket_send_set_limit (CERVERS_SLOW_LIMIT);
+
+	size_t sent = 0;
+	int error = 0;
+	const u8 result = socket_send_file (
+		socket, file_fd, CERVERS_SLOW_FILE_SIZE, CERVERS_SLOW_TIMEOUT, &sent, &error
+	);
+
+	socket_send_set_limit (0);
+
+	const u8 end_result = socket_send_buffer (
+		socket, CERVERS_SLOW_END, strlen (CERVERS_SLOW_END), 0, CERVERS_SLOW_TIMEOUT, NULL, NULL
+	);
+	(void) pthread_mutex_unlock (socket->write_mutex);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	cervers_slow_received_check (&reader);
+	test_check_unsigned_eq (result, 0, "a client that reads lost its file");
+	test_check_unsigned_eq (sent, CERVERS_SLOW_FILE_SIZE, NULL);
+	test_check_int_eq (error, 0, NULL);
+	test_check_unsigned_eq (end_result, 0, NULL);
+
+	if (ktls && test_ktls_check ("a file for a slow client")) {
+		test_check_true (cervers_cerver_stats (server.cerver).ktls_send > 0);
+	}
+
+	free (reader.data);
+	(void) close (file_fd);
+	(void) unlink (path);
+
+	socket_delete (socket);
+	raw_tls_close (raw);
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_slow (const TestCertificates *certificates) {
+
+	cervers_slow_check (certificates, false);
+	cervers_slow_check (certificates, true);
+
+}
+
 void tls_tests_cervers (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS cervers...\n");
@@ -1941,6 +2122,9 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_cervers_files_poll (certificates);
 	(void) printf ("\ttest_cervers_files_threads\n");
 	test_cervers_files_threads (certificates);
+
+	(void) printf ("\ttest_cervers_slow\n");
+	test_cervers_slow (certificates);
 
 	(void) printf ("\ttest_cervers_first_threads\n");
 	test_cervers_first_threads (certificates);
