@@ -13,4 +13,6 @@ extern void http_tests_gateway_answers (void);
 
 extern void http_tests_gateway_exchange (void);
 
+extern void http_tests_gateway_transfers (void);
+
 #endif
