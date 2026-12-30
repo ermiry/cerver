@@ -49,6 +49,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/registry.h"
@@ -610,6 +611,14 @@ static bool cerver_drain_grace (Cerver *cerver) {
 
 }
 
+// the streams of live events end, their clients connect again to another cerver
+static void cerver_drain_events (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	if (http_cerver && http_cerver->events) http_events_registry_go_away (http_cerver->events);
+
+}
+
 // waits for the connections in progress using the drain policy and timeout,
 // if they do not finish, a short grace is given before reporting them
 // a cerver configured with threads shuts its clients down and waits for them,
@@ -626,6 +635,9 @@ static bool cerver_drain (Cerver *cerver) {
 	bool in_time = true;
 
 	cerver->drained = true;
+
+	// also without requests in progress: from now on nothing is published
+	if (cerver->type == CERVER_TYPE_WEB) cerver_drain_events (cerver);
 
 	const bool connection_threads = thread_group_alive (&cerver->connection_threads) > 0;
 
