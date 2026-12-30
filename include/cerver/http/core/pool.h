@@ -158,6 +158,18 @@ CERVER_EXPORT void http_cerver_set_queue_timeout (
 	HttpCerver *http_cerver, const u32 milliseconds
 );
 
+/**
+ * @brief Sets the requests that can wait in their event loops for a place in the queue of a pool, with
+ * CERVER_OVERLOAD_POLICY_WAIT: with that many waiting, the next one is answered with 503 at once.
+ *
+ * @param[in,out] pool the pool
+ * @param[in] max_parked the requests, 0 for no limit: the default
+ * @since 2.3
+ */
+CERVER_EXPORT void http_pool_set_max_parked (
+	HttpPool *pool, const size_t max_parked
+);
+
 /** @} */
 
 /**

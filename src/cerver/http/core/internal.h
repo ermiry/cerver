@@ -99,6 +99,20 @@ struct HttpPool {
 	u32 queue_timeout;
 	/**
 	 * @internal
+	 * @brief The requests that can wait in their event loops for a place in the pool, 0 for no limit.
+	 *
+	 * @since 2.3
+	 */
+	size_t max_parked;
+	/**
+	 * @internal
+	 * @brief The requests that wait now in their event loops for a place in the pool; atomic.
+	 *
+	 * @since 2.3
+	 */
+	size_t parked;
+	/**
+	 * @internal
 	 * @brief Every request whose time ended before a thread of the pool took it, answered with 503; atomic.
 	 *
 	 * @since 2.3
@@ -162,6 +176,17 @@ CERVER_HIDDEN u64 http_pool_queue_limit (const struct HttpPool *pool, const stru
  * @since 2.3
  */
 CERVER_HIDDEN void http_pool_expired_count (struct HttpPool *pool, const bool gone);
+
+/**
+ * @internal
+ * @brief Counts a request that starts to wait in its event loop for a place in a pool, when the pool can have
+ * another one (http_pool_set_max_parked ()).
+ *
+ * @param[in,out] pool the pool, NULL always takes it and is not counted
+ * @return true when the request waits, false when the pool already has all the ones that it can
+ * @since 2.3
+ */
+CERVER_HIDDEN bool http_pool_park (struct HttpPool *pool);
 
 /**
  * @internal

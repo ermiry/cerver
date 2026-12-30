@@ -2142,15 +2142,13 @@ static void http2_loop_no_place (Http2Stream *stream) {
 
 	if (http2_loop_is_rejecting (stream->connection)) http2_loop_refuse (stream);
 
-	else if (http2_loop_can_wait (stream)) {
+	else if (http2_loop_can_wait (stream) && http_pool_park (stream->pool)) {
 		stream->waiter.owner = stream;
 		stream->waiter.lane = stream->lane;
 		stream->waiter.submit = http2_loop_waiter_submit;
 		stream->parked_since = stream->connection->loop->now;
 
 		event_loop_waiter_add (stream->connection->loop, &stream->waiter);
-
-		if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_parked, 1, __ATOMIC_RELEASE);
 	}
 
 	else http2_loop_unavailable (stream, true);

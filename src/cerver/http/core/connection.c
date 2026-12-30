@@ -1052,18 +1052,24 @@ static void http_connection_pool_refused (const HttpConnection *connection) {
 
 }
 
-// the job waits in the loop for a place in its pool, without a thread
+// the job waits in the loop for a place in its pool, without a thread; a pool that already has all the requests
+// that can wait for it (http_pool_set_max_parked ()) answers 503 now
 static void http_connection_park (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
+
+	if (!http_pool_park (connection->pool)) {
+		http_connection_pool_refused (connection);
+		http_connection_unavailable (connection);
+
+		return;
+	}
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_PARKED);
 
 	connection->parked_since = loop->now;
 
 	event_loop_park (loop, connection);
-
-	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_parked, 1, __ATOMIC_RELEASE);
 
 	http_connection_deadline_set (
 		connection,

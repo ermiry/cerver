@@ -198,6 +198,14 @@ void http_cerver_set_queue_timeout (
 
 }
 
+void http_pool_set_max_parked (
+	HttpPool *pool, const size_t max_parked
+) {
+
+	if (pool) pool->max_parked = max_parked;
+
+}
+
 static u32 http_pool_queue_timeout (const struct HttpPool *pool, const HttpCerver *http_cerver) {
 
 	return (pool && pool->queue_configured) ? pool->queue_timeout : http_cerver->queue_timeout;
@@ -226,9 +234,34 @@ void http_pool_expired_count (struct HttpPool *pool, const bool gone) {
 
 }
 
+// the count can pass the limit by the requests that the other loops park at the same time, never by more
+bool http_pool_park (struct HttpPool *pool) {
+
+	bool parked = true;
+
+	if (pool) {
+		const size_t waiting = __atomic_add_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+
+		(void) __atomic_add_fetch (&pool->n_parked, 1, __ATOMIC_RELEASE);
+
+		if (pool->max_parked && (waiting > pool->max_parked)) {
+			(void) __atomic_sub_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+			(void) __atomic_sub_fetch (&pool->n_parked, 1, __ATOMIC_RELEASE);
+
+			parked = false;
+		}
+	}
+
+	return parked;
+
+}
+
+// every request that parked stops waiting once, and it is counted here
 void http_pool_parked_count (struct HttpPool *pool, const u64 milliseconds) {
 
 	if (pool) {
+		(void) __atomic_sub_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+
 		const u64 microseconds = milliseconds * THPOOL_MICROSECONDS_PER_MILLISECOND;
 
 		(void) __atomic_add_fetch (
