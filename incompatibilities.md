@@ -59,6 +59,8 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   thpool has no place for them. So its port can be open for up to twice that time, 500 milliseconds by default.
   Before the port closes the kernel ignores the new connections, for about a millisecond: a client that connects then
   tries again a second later, instead of a reset, and finds the port closed or the next process that already opened it.
+  Where the system does not allow the filter that does it, a client of the same network whose packets start with 255
+  hops is not ignored, and it can still be reset.
   With event loops, the connections that still wait when that time ends are reset.
   It helps clients that are close: with the delay of a network, a connection that did not end its handshake when the
   port closes can still be reset. A stop delay behind a balancer (`cerver_set_stop_delay ()`) avoids it.
