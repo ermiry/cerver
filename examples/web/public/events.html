@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<title>Cerver live events</title>
+	</head>
+	<body>
+		<h1>Live events</h1>
+		<p id="state">Connecting...</p>
+		<form id="form">
+			<input id="text" autocomplete="off" maxlength="500" aria-label="Message">
+			<button>Publish</button>
+		</form>
+		<ul id="messages"></ul>
+		<script>
+			const state = document.getElementById ("state");
+			const text = document.getElementById ("text");
+			const seen = new Set ();
+			let source = null;
+
+			// an event can arrive twice, its id tells
+			const show = (event) => {
+				if (!seen.has (event.lastEventId)) {
+					seen.add (event.lastEventId);
+					const item = document.createElement ("li");
+					item.textContent = `${event.lastEventId}: ${event.data}`;
+					document.getElementById ("messages").append (item);
+				}
+			};
+
+			// the browser connects again by itself after a cut, but not after an error of the server, like a 502
+			const connect = () => {
+				source = new EventSource ("/events");
+				source.onopen = () => { state.textContent = "Connected"; };
+				source.addEventListener ("message", show);
+				source.onerror = () => {
+					state.textContent = "Connecting...";
+					if (source.readyState === EventSource.CLOSED) setTimeout (connect, 1000 + (Math.random () * 4000));
+				};
+			};
+
+			document.getElementById ("form").addEventListener ("submit", async (event) => {
+				event.preventDefault ();
+				await fetch ("/messages", { method: "POST", body: text.value });
+				text.value = "";
+			});
+
+			connect ();
+		</script>
+	</body>
+</html>
