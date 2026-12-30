@@ -83,6 +83,72 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
   Before, `cerver_start ()` did not return until their send timeout.
 
+## 2.2b-4 (from 2.2b-3)
+
+- **A connection of HTTP/2 that ends with an error does not wait for its client,** also when it still has responses to
+  read: it closes after 128 milliseconds, like before the 2.2b-2. It could wait for 4 seconds or more, and the stop of
+  the cerver waited for it. A slow client can lose the end of those responses.
+
+## 2.2b-3 (from 2.2b-2)
+
+`Socket` has new fields at its end, so it changes its size; the new one of `Cerver` does not change its size. The offsets
+of the other fields are the same and the library allocates both: an application only needs to be built again when it uses
+`sizeof (Socket)`, or has a `Socket` inside a struct of its own.
+
+- **A send of the main poll waits at most one second for a client:** with `CERVER_HANDLER_TYPE_POLL`, and while a
+  connection waits to authenticate with any handler type, a client that asks and does not read loses its connection
+  after that time, and not after the send timeout (32 seconds by default). Meanwhile no other client was answered. A
+  file only needs that the client takes some of it in each second. A slow client can be cut by a big packet: change
+  the limit with `cerver_set_poll_send_timeout_milliseconds ()`, 0 is the behavior of before.
+- **When another thread is sending to that client,** the send of the poll fails after the same time, and the client
+  stays connected.
+- **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
+  Before, `cerver_start ()` did not return until their send timeout.
+- **The header of a part of a `multipart/form-data` request can have up to 16 params** (the `name`, the `filename` and
+  the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it in
+  any of them is answered with 400 and its handler does not run; its connection is closed, and in HTTP/2 only its stream
+  ends.
+
+## 2.2b-2 (from 2.2b-1)
+
+An application does not need to be built again: the API only has two new functions.
+
+- **A request with more than 4096 pairs in its query, or in its form (a body with the type
+  `application/x-www-form-urlencoded`), is answered with 400 and its handler does not run.** Its connection is closed
+  after the response; in HTTP/2 only its stream ends. `http_pairs_set_max ()` sets another number for the whole
+  process, and with 0 there is no limit, like before.
+- **`http_parse_query_into_pairs ()` returns NULL for a query with more pairs than that limit.** A query without pairs
+  still gets an empty list.
+- **`arena_reset ()` keeps up to a mebibyte of the chunks of an arena,** and releases the rest; it kept all of them.
+- **The response that the `on_response ()` of `http_auth_request ()` sends also ends its connection of HTTP/1.1,**
+  like the one of an authentication handler, and it says it with `Connection: close`. With event loops it was closed
+  without saying it.
+- **A connection whose authentication answered and accepted a request with a body is closed after that body.** The
+  response already said `Connection: close`, but the connection was kept and the request behind it was handled.
+- **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,**
+  instead of 128 milliseconds: up to the send timeout with threads, and up to 256 seconds with
+  `CERVER_HANDLER_TYPE_EVENTS`. It does not wait for a client that has not sent anything for 4 seconds and whose
+  system already received almost everything.
+- **At the limit of connections, with `CERVER_HANDLER_TYPE_EVENTS`, an idle connection of HTTP/2 whose client received
+  everything gives its place first.**
+- **An idle connection of HTTP/2 is kept for another idle timeout while its client still receives its last
+  responses.**
+
+## 2.2b-1 (from 2.1)
+
+An application does not need to be built again: no function of the API changes, and no struct changes its size.
+
+- **In HTTP/1.1, a response that cerver compresses keeps its connection.** Before, every body that cerver compressed
+  was sent with `Connection: close`, also in a connection that was kept. A client that opened a connection for each
+  compressed response now reuses it: one that reads until the connection ends has to use the `Content-Length`.
+- **A body with the `Transfer-Encoding` of its handler is not compressed anymore:** it is sent as its handler wrote it,
+  and in HTTP/1.1 its connection is closed after it, as before.
+- **In HTTP/1.1, a response that an authentication handler sends ends its connection, also when the handler accepts the
+  request,** and it says it with `Connection: close`. Before, the connection of a rejection was closed without saying
+  it, and the one of a handler that answered and accepted was kept. In HTTP/2 the connection goes on, as before. A
+  request with a body that the handler accepts is the exception, until the 2.2b-2: its response says it, and the
+  connection can stay open.
+
 ## 2.1.5 (from 2.1.4)
 
 An application does not need to be built again: nothing of the API changes.
