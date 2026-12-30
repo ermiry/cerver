@@ -2980,6 +2980,18 @@ static bool http2_loop_waits_client (Http2Connection *connection) {
 
 }
 
+// what is ready for a client that is not waited for, like the 503 of a request that was not completed in time: what
+// the socket had not taken goes first, and the new frames after it
+static void http2_loop_write_last (Http2Connection *connection) {
+
+	http2_loop_write (connection);
+	if (connection->writes_more) http2_loop_write (connection);
+
+	// a close () with unread data answers with a RST that can destroy them
+	(void) http_receive_drain_available (connection->socket->sock_fd);
+
+}
+
 static void http2_loop_stop_connection (Http2Connection *connection) {
 
 	const bool rejects = connection->pending && http2_loop_is_rejecting (connection);
@@ -3003,6 +3015,7 @@ static void http2_loop_stop_connection (Http2Connection *connection) {
 
 	// the time of the drain is over: a handler that works has the grace of the cerver, and a client does not
 	if (http_cerver_drain_is_expired (connection->http_cerver) && http2_loop_waits_client (connection)) {
+		http2_loop_write_last (connection);
 		http2_loop_end (connection, false);
 		http2_loop_update (connection);
 	}

@@ -308,6 +308,27 @@ static void deferred_chain (const HttpReceive *receive, const HttpRequest *reque
 
 }
 
+// the notice of a request also completes it
+static void deferred_notice_completes (const HttpDeferredAbandon reason, void *args) {
+
+	test_counter_add (&deferred_notices[reason]);
+
+	test_counter_add (http_receive_complete ((const HttpReceive *) args) ? &deferred_late : &deferred_completed);
+
+}
+
+static void deferred_completes (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (
+		http_receive_defer_with (receive, deferred_notice_completes, (void *) receive, NULL), 0, NULL
+	);
+
+	test_counter_add (&deferred_held);
+
+}
+
 static void deferred_started (const HttpReceive *receive, const HttpRequest *request) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
@@ -369,6 +390,7 @@ static HttpCerver *deferred_server_start_streams (
 	(void) http_group_get (root, "started/:id", deferred_started);
 	(void) http_group_get (root, "sent/:id", deferred_sent);
 	(void) http_group_get (root, "chain/:id", deferred_chain);
+	(void) http_group_get (root, "notice/:id", deferred_completes);
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, deferred_server_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
@@ -809,6 +831,37 @@ static void deferred_test_stop (const CerverHandlerType type, const bool in_time
 
 }
 
+// the 503 of a stop is written before its connection ends, also when the notice completes the request at once and
+// nothing else keeps the connection
+static void deferred_test_stop_notice (const CerverHandlerType type) {
+
+	DeferredServer server;
+	(void) deferred_server_start (&server, type, 0);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server.port);
+	client.keep_goaways = true;
+	client.answer_pings = true;
+
+	deferred_request (&client, 1, "notice", 1);
+	test_check_unsigned_eq (test_wait_counter (&deferred_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, deferred_stop_thread, &server), 0, NULL);
+
+	Http2TestResponse response;
+	deferred_collect (&client, &response, 1);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_unsigned_eq (deferred_notices[HTTP_DEFERRED_ABANDON_STOP], 1, NULL);
+	test_check_unsigned_eq (deferred_late, 1, NULL);
+
+}
+
 static void deferred_tests_model (const CerverHandlerType type) {
 
 	deferred_test_race (type);
@@ -829,6 +882,7 @@ static void deferred_tests_model (const CerverHandlerType type) {
 
 	deferred_test_stop (type, true);
 	deferred_test_stop (type, false);
+	deferred_test_stop_notice (type);
 
 }
 
