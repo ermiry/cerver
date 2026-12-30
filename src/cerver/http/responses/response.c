@@ -61,6 +61,10 @@
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
 
+// the digits of the biggest size_t
+#define HTTP_RESPONSE_NUMBER_SIZE			20
+#define HTTP_RESPONSE_NUMBER_BASE			10
+
 // the header of the priority of a response (RFC 9218 section 5)
 static const char *http_response_priority_header = { "Priority" };
 
@@ -629,15 +633,34 @@ u8 http_response_add_content_type_header (
 
 }
 
+// writes the number in decimal, without an end
+// returns the length that was written
+static size_t http_response_number_write (char *end, const size_t number) {
+
+	char digits[HTTP_RESPONSE_NUMBER_SIZE];
+	size_t first = HTTP_RESPONSE_NUMBER_SIZE;
+
+	size_t left = number;
+	do {
+		first -= 1;
+		digits[first] = (char) ('0' + (left % HTTP_RESPONSE_NUMBER_BASE));
+		left /= HTTP_RESPONSE_NUMBER_BASE;
+	} while (left);
+
+	const size_t length = HTTP_RESPONSE_NUMBER_SIZE - first;
+	(void) memcpy (end, digits + first, length);
+
+	return length;
+
+}
+
 // the length of a body as the value of its header
 // returns the length of the value
 static size_t http_response_content_length_value (
 	const size_t length, char *value
 ) {
 
-	const int written = snprintf (value, HTTP_RESPONSE_CONTENT_LENGTH_SIZE, "%zu", length);
-
-	return (written > 0) ? (size_t) written : 0;
+	return http_response_number_write (value, length);
 
 }
 
@@ -946,24 +969,39 @@ HttpResponse *http_response_create (
 static const char http_response_header_end[] = { "\r\n" };
 static const size_t http_response_header_end_length = 2;
 
-// the status line and the Server header, the start of the header that HTTP/1.1 sends
+static const char http_response_status_start[] = { "HTTP/1.1 " };
+static const char http_response_server_line[] = { "\r\nServer: Cerver/" CERVER_VERSION "\r\n" };
+
+// returns the end of what was written
+static char *http_response_bytes_write (
+	char *end, const char *bytes, const size_t length
+) {
+
+	(void) memcpy (end, bytes, length);
+
+	return end + length;
+
+}
+
+// the status line and the Server header, the start of the header that HTTP/1.1 sends,
+// the longest one takes less than HTTP_RESPONSE_MAIN_HEADER_SIZE
 // returns the length that was written
 static size_t http_response_main_header (
 	const http_status status, char *main_header
 ) {
 
-	const int written = snprintf (
-		main_header, HTTP_RESPONSE_MAIN_HEADER_SIZE,
-		"HTTP/1.1 %u %s\r\nServer: Cerver/%s\r\n",
-		(unsigned int) status, http_status_to_string (status),
-		CERVER_VERSION
-	);
+	const char *reason = http_status_to_string (status);
 
-	// a truncated main header is never used beyond its buffer
-	return (written < 0) ? 0 : (
-		((size_t) written < HTTP_RESPONSE_MAIN_HEADER_SIZE) ?
-			(size_t) written : HTTP_RESPONSE_MAIN_HEADER_SIZE - 1
-	);
+	char *end = main_header;
+
+	end = http_response_bytes_write (end, http_response_status_start, sizeof (http_response_status_start) - 1);
+	end += http_response_number_write (end, (size_t) (unsigned int) status);
+	*end = ' ';
+	end += 1;
+	end = http_response_bytes_write (end, reason, strlen (reason));
+	end = http_response_bytes_write (end, http_response_server_line, sizeof (http_response_server_line) - 1);
+
+	return (size_t) (end - main_header);
 
 }
 
