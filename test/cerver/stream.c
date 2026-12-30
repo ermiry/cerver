@@ -103,6 +103,7 @@
 // longer than any teardown, that takes less than the other one
 #define STREAM_UNREAD_SEND_TIMEOUT	120
 #define STREAM_UNREAD_SECONDS		4
+#define STREAM_SECOND_MILLISECONDS	1000
 // the milliseconds that the poll waits for a client that does not read
 #define STREAM_POLL_SEND_TIMEOUT	400
 // the answers of a client that another thread sends to all the time, and the bytes of each packet of that thread
@@ -3257,7 +3258,6 @@ typedef struct StreamBroadcast {
 	Packet *packet;
 	u8 result;
 	size_t sent;
-	unsigned int ended;
 
 } StreamBroadcast;
 
@@ -3266,7 +3266,6 @@ static void *stream_broadcast_thread (void *broadcast_ptr) {
 	StreamBroadcast *broadcast = (StreamBroadcast *) broadcast_ptr;
 
 	broadcast->result = cerver_broadcast_to_all_clients (broadcast->cerver, broadcast->packet, &broadcast->sent);
-	test_counter_add (&broadcast->ended);
 
 	return NULL;
 
@@ -3328,7 +3327,7 @@ static void test_stream_broadcast_slow (void) {
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
-	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
 	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
 	test_check_ptr (broadcast.packet);
 
@@ -3359,22 +3358,12 @@ static void test_stream_broadcast_slow (void) {
 
 }
 
-// the thread of the packet waits for a client that does not read, or it already ended
-static void stream_broadcast_wait (StreamBroadcast *broadcast, Socket *socket) {
+// the client got the first bytes of the packet: its thread has the socket until the client reads the rest
+// a socket that is busy can still be the one of the thread that sent the packet before
+static void stream_broadcast_wait (const int fd) {
 
-	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
-	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
-
-	bool done = false;
-	while (!done && (test_wait_now () < deadline)) {
-		done = __atomic_load_n (&broadcast->ended, __ATOMIC_SEQ_CST) || pthread_mutex_trylock (socket->write_mutex);
-		if (!done) {
-			(void) pthread_mutex_unlock (socket->write_mutex);
-			(void) nanosleep (&interval, NULL);
-		}
-	}
-
-	test_check_true (done);
+	struct pollfd readable = { fd, POLLIN, 0 };
+	test_check_int_eq (poll (&readable, 1, TEST_WAIT_SECONDS * STREAM_SECOND_MILLISECONDS), 1, NULL);
 
 }
 
@@ -3493,16 +3482,13 @@ static void test_stream_poll_busy (void) {
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
-	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
 	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
 	test_check_ptr (broadcast.packet);
 
-	const Client *client = (const Client *) cerver->clients->root->id;
-	Socket *socket = ((const Connection *) dlist_start (client->connections)->data)->socket;
-
 	pthread_t thread = 0;
 	test_check_int_eq (pthread_create (&thread, NULL, stream_broadcast_thread, &broadcast), 0, NULL);
-	stream_broadcast_wait (&broadcast, socket);
+	stream_broadcast_wait (slow);
 
 	for (unsigned int i = 0; i < STREAM_PACKETS; i++) stream_send_packet (slow, PACKET_TYPE_TEST, 0);
 
