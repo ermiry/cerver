@@ -3,6 +3,24 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.15 (from 2.0.14)
+
+An application does not need to be built again: nothing of the API changes.
+
+- **The uploaded files of a request that a before middleware stops are removed when it ends, also in a cerver that keeps
+  the uploads.** A middleware that answers the request and wants its files, to read them after the response or to leave
+  them for something else, calls `http_request_multi_part_keep_files ()` before it returns
+  `HTTP_MIDDLEWARE_RESULT_STOP`, or moves each one with `http_multi_part_move_file ()`: a file that was moved is never
+  removed. The files that one middleware asked for stay when a later one stops the request. The files of a request that
+  reaches its handler are kept or deleted like before.
+- **A before middleware must not write `HttpRequest::keep_files`:** while the middlewares run it is false, and the value
+  that the request had comes back when they let it continue. `http_request_multi_part_keep_files ()` is what keeps them.
+- **A broadcast to the admins does not hold the connections that authenticate,** the ones of the other clients too, while
+  it waits for an admin that does not read. An admin that connects during a broadcast gets the next one.
+- **`cerver_teardown ()` waits for the broadcasts to the admins that already started,** also when their admins left and
+  when they wait for their turn. An application stops the threads that send them before it calls it: while they start
+  new ones, it does not end.
+
 ## 2.0.14 (from 2.0.13)
 
 An application does not need to be built again: nothing of the API changes.
