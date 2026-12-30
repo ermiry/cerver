@@ -8,6 +8,8 @@ void http_tests_gateway (void) {
 
 	(void) printf ("Testing HTTP gateways...\n");
 
+	http_tests_gateway_path ();
+
 	http_tests_gateway_answers ();
 
 	(void) printf ("Done!\n");
