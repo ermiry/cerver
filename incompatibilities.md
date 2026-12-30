@@ -22,6 +22,16 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   handler waits until the request is completed.
 - **The metrics have new series:** `cerver_http_deferred`, `cerver_http_deferred_total` and
   `cerver_http_deferred_abandoned_total`.
+- **`HttpCerver` has a new field, `events`:** everything that reads the ones after it has to be built again. No
+  function changed.
+- **A handler can answer with live events** (`cerver/http/events.h`), only with `CERVER_HANDLER_TYPE_EVENTS`. The
+  request ends when its stream closes, and `http_receive_complete ()` returns 1 for it.
+- **A stream counts as a connection of the cerver** (`cerver_set_max_connections ()`) and has a file descriptor. There
+  are at most `HTTP_EVENTS_DEFAULT_MAX_STREAMS` (1024), changed with `http_cerver_set_events_limits ()`.
+- **A stream has no part in the durations of its route.** The metrics have new series: `cerver_events_streams`,
+  `cerver_events_streams_total`, `cerver_events_rejected_total`, `cerver_events_published_total`,
+  `cerver_events_sent_total` and `cerver_events_closed_total`.
+- **A cerver that stops closes its streams first,** and tells their clients to connect again in 1 to 5 seconds.
 
 ## 2.1.5 (from 2.1.4)
 
