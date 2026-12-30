@@ -461,6 +461,22 @@ u8 cerver_http_client_set_tls (
 
 }
 
+void cerver_http_client_set_gzip (
+	CerverHttpClient *client, const bool gzip
+) {
+
+	if (client) client->gzip = gzip;
+
+}
+
+void cerver_http_client_set_max_redirects (
+	CerverHttpClient *client, const unsigned int redirects
+) {
+
+	if (client) client->max_redirects = redirects;
+
+}
+
 void cerver_http_client_set_unclean_close (
 	CerverHttpClient *client, const bool tolerated
 ) {
