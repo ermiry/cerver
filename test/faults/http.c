@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -33,6 +34,7 @@
 #include <cerver/http/routes/tree.h>
 
 #include "../test.h"
+#include "../websockets/raw.h"
 #include "faults.h"
 #include "http.h"
 #include "sweep.h"
@@ -54,6 +56,13 @@
 // the cerver without its routes, that never listens
 #define FAULTS_HTTP_TREE_PORT			7096
 #define FAULTS_HTTP_TREE_QUEUE			10
+
+// the starts of a cerver with a stop delay, each one without one of its threads: more than the threads that it creates
+#define FAULTS_HTTP_DELAY_PORT			7482
+#define FAULTS_HTTP_DELAY_THREADS		2
+#define FAULTS_HTTP_DELAY				(1 << 16)
+#define FAULTS_HTTP_DELAY_STARTS		(1 << 4)
+#define FAULTS_HTTP_DELAY_INTERVAL		(1 << 11)
 
 // a pair without memory for its key is not added (it copied the key into NULL)
 static void faults_http_query_pairs (void) {
@@ -699,6 +708,85 @@ static void faults_http_request (void) {
 
 }
 
+typedef struct FaultsHttpDelay {
+
+	Cerver *cerver;
+	// the threads that cerver_start () creates before the one that fails
+	unsigned int passed;
+	bool failed;
+	u8 result;
+	bool ended;
+
+} FaultsHttpDelay;
+
+static void *faults_http_delay_start (void *data) {
+
+	FaultsHttpDelay *start = (FaultsHttpDelay *) data;
+
+	const unsigned int before = faults_triggered (FAULTS_FUNCTION_THREAD);
+
+	faults_arm_after (FAULTS_FUNCTION_THREAD, true, FAULTS_ANY_SIZE, start->passed);
+	start->result = cerver_start (start->cerver);
+	faults_disarm (FAULTS_FUNCTION_THREAD);
+
+	start->failed = (faults_triggered (FAULTS_FUNCTION_THREAD) != before);
+	__atomic_store_n (&start->ended, true, __ATOMIC_RELEASE);
+
+	return NULL;
+
+}
+
+// returns true if cerver_start () failed because it could not create the thread that follows the passed ones
+static bool faults_http_delay_failed (const u32 delay, const unsigned int passed) {
+
+	Cerver *cerver = cerver_create_web ("faults-delay", FAULTS_HTTP_DELAY_PORT, FAULTS_HTTP_TREE_QUEUE);
+	test_check_ptr (cerver);
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, FAULTS_HTTP_DELAY_THREADS);
+	cerver_set_stop_delay (cerver, delay);
+
+	FaultsHttpDelay start = { cerver, passed, false, 0, false };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, faults_http_delay_start, &start), 0, NULL);
+
+	// it is stopped when it listens: every thread of its start was created
+	bool listens = false;
+	while (!listens && !__atomic_load_n (&start.ended, __ATOMIC_ACQUIRE)) {
+		const int fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT);
+		listens = (fd >= 0);
+		if (listens) (void) close (fd);
+		else (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	}
+
+	if (listens) {
+		test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+		test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	}
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check (!listens || !start.result, "a cerver that listened failed to start");
+	test_check (start.failed || !start.result, "a cerver failed to start without a fault");
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	return start.failed && start.result;
+
+}
+
+// a cerver without the thread of its stop delay does not start, it would stop without its delay
+static void faults_http_delay (void) {
+
+	unsigned int failures[2] = { 0, 0 };
+
+	for (unsigned int passed = 0; passed < FAULTS_HTTP_DELAY_STARTS; passed++) {
+		if (faults_http_delay_failed (0, passed)) failures[0] += 1;
+		if (faults_http_delay_failed (FAULTS_HTTP_DELAY, passed)) failures[1] += 1;
+	}
+
+	test_check_unsigned_eq (failures[1], failures[0] + 1, "the thread of the stop delay is not needed to start");
+
+}
+
 void faults_tests_http (void) {
 
 	(void) printf ("Testing FAULTS http...\n");
@@ -716,6 +804,8 @@ void faults_tests_http (void) {
 	faults_http_route_listeners ();
 
 	faults_http_tree ();
+
+	faults_http_delay ();
 
 	faults_http_after_start ();
 

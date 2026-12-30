@@ -65,6 +65,9 @@ typedef struct RawReader {
 // connects to the cerver in the family of CERVER_TEST_ADDRESS, retrying until it listens
 extern int raw_connect (const u16 port);
 
+// connects once, returns -1 when the cerver does not listen
+extern int raw_connect_try (const u16 port);
+
 // sends every byte
 extern void raw_send (const int fd, const void *data, const size_t size);
 
