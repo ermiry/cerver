@@ -103,7 +103,10 @@ typedef enum DeferredWork {
 	// completes without an answer
 	DEFERRED_WORK_NOTHING		= 1,
 	// writes a stream slowly, around the deadline of its request
-	DEFERRED_WORK_STREAM		= 2
+	DEFERRED_WORK_STREAM		= 2,
+	// answer with the functions that write the header without the list of a response
+	DEFERRED_WORK_JSON			= 3,
+	DEFERRED_WORK_TEXT			= 4
 
 } DeferredWork;
 
@@ -187,6 +190,16 @@ static void deferred_answer (const HttpReceive *receive, const unsigned int id) 
 
 }
 
+static void deferred_render (const HttpReceive *receive, const unsigned int id, const DeferredWork work) {
+
+	char json[DEFERRED_PIECE_SIZE];
+	const size_t length = (size_t) snprintf (json, sizeof (json), "{\"id\": %u}", id);
+
+	if (work == DEFERRED_WORK_JSON) (void) http_response_render_json (receive, HTTP_STATUS_OK, json, length);
+	else (void) http_response_render_text (receive, HTTP_STATUS_OK, json, length);
+
+}
+
 static void deferred_complete (const HttpReceive *receive) {
 
 	if (http_receive_complete (receive)) test_counter_add (&deferred_late);
@@ -219,6 +232,8 @@ static void deferred_job_run (const DeferredJob *job) {
 	switch (job->work) {
 		case DEFERRED_WORK_ANSWER: deferred_answer (job->receive, job->id); break;
 		case DEFERRED_WORK_STREAM: deferred_stream (job->receive, job->id); break;
+		case DEFERRED_WORK_JSON:
+		case DEFERRED_WORK_TEXT: deferred_render (job->receive, job->id, job->work); break;
 		default: break;
 	}
 
@@ -357,7 +372,8 @@ static void deferred_race (const HttpReceive *receive, const HttpRequest *reques
 	const unsigned int id = deferred_request_id (request);
 
 	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
-	deferred_push (receive, id, DEFERRED_WORK_ANSWER);
+	const DeferredWork works[] = { DEFERRED_WORK_ANSWER, DEFERRED_WORK_JSON, DEFERRED_WORK_TEXT };
+	deferred_push (receive, id, works[(id / DEFERRED_PIPELINED) % (sizeof (works) / sizeof (DeferredWork))]);
 
 	if (id % DEFERRED_PIPELINED) {
 		for (volatile unsigned int spin = 0; spin < ((id * DEFERRED_PIECE_SIZE) % DEFERRED_RESPONSE_SIZE); spin = spin + 1);
@@ -923,7 +939,7 @@ static void deferred_test_rejected (const CerverHandlerType type) {
 
 // a request that nobody completed in time, also when its deadline comes before its handler returns: its client gets
 // a 503, its notice runs once, and who completes it later is told
-static void deferred_test_timeout (const CerverHandlerType type, const char *path) {
+static void deferred_test_timeout (const CerverHandlerType type, const char *path, const DeferredWork work) {
 
 	DeferredServer server;
 	const HttpCerver *http_cerver = deferred_server_start (&server, type, DEFERRED_SHORT_TIMEOUT);
@@ -939,7 +955,8 @@ static void deferred_test_timeout (const CerverHandlerType type, const char *pat
 
 	test_check_true (http_receive_is_client_gone (deferred_waiting[1].receive));
 
-	// nothing of the application is sent after the answer of cerver
+	// nothing of the application is sent after the answer of cerver, with any function that answers
+	deferred_waiting[1].work = work;
 	deferred_job_run (&deferred_waiting[1]);
 	deferred_check_closed (fd);
 
@@ -1569,8 +1586,10 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	(void) printf ("\t\tabandoned\n");
 	deferred_test_nothing (type);
 	deferred_test_rejected (type);
-	deferred_test_timeout (type, "deferred/hold");
-	deferred_test_timeout (type, "deferred/slow");
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_ANSWER);
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_JSON);
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_TEXT);
+	deferred_test_timeout (type, "deferred/slow", DEFERRED_WORK_ANSWER);
 	deferred_test_started (type);
 	deferred_test_behind (type, false);
 	deferred_test_behind (type, true);
@@ -1633,7 +1652,7 @@ void http_tests_deferred (void) {
 	// the connections of a poll are also handled by the threads
 	(void) printf ("\tpoll\n");
 	deferred_test_race (CERVER_HANDLER_TYPE_POLL);
-	deferred_test_timeout (CERVER_HANDLER_TYPE_POLL, "deferred/hold");
+	deferred_test_timeout (CERVER_HANDLER_TYPE_POLL, "deferred/hold", DEFERRED_WORK_TEXT);
 	deferred_test_client (CERVER_HANDLER_TYPE_POLL);
 	deferred_threads = DEFERRED_THREADS;
 

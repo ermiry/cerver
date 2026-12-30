@@ -93,6 +93,7 @@ typedef struct AfterData {
 
 static u16 after_port = AFTER_PORT_BASE;
 
+static unsigned int after_answers = 0;
 static unsigned int after_taken = 0;
 static unsigned int after_refused = 0;
 static unsigned int after_started = 0;
@@ -163,9 +164,16 @@ static u8 after_ask (const HttpReceive *receive, const unsigned int number, cons
 
 }
 
+// one of each two answers has its header written without the list of a response
 static void after_answer (const HttpReceive *receive) {
 
-	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "after");
+	static const char json[] = { "{\"msg\": \"after\"}" };
+
+	if (__atomic_fetch_add (&after_answers, 1, __ATOMIC_SEQ_CST) % 2) {
+		(void) http_response_render_json (receive, HTTP_STATUS_OK, json, sizeof (json) - 1);
+	}
+
+	else (void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "after");
 
 }
 
