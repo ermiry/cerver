@@ -1039,6 +1039,10 @@ CerverHandlerError cerver_client_packet_handle (Packet *packet) {
 
 }
 
+#define CERVER_FILES_UNABLE_MESSAGE				"Unable to process request"
+
+#define CERVER_FILES_ROUTED_MESSAGE				"Files are not available behind a load balancer"
+
 // only the data of a files cerver is a FileCerver, the one of a custom cerver belongs to the application
 static bool cerver_has_files (const Cerver *cerver) {
 
@@ -1049,31 +1053,16 @@ static bool cerver_has_files (const Cerver *cerver) {
 
 }
 
-// answers a request for a file to a cerver that does not have them
-static void cerver_request_files_unable (const Packet *packet) {
-
-	#ifdef HANDLER_DEBUG
-	cerver_log_warning (
-		"Cerver %s is not able to handle requests for files",
-		packet->cerver->info->name
-	);
-	#endif
-
-	(void) error_packet_generate_and_send (
-		CERVER_ERROR_GET_FILE, "Unable to process request",
-		packet->cerver, packet->client, packet->connection
-	);
-
-}
-
 // the bytes of a file go in the socket behind its packet, and the connection of a load balancer is of all its clients:
 // the request is refused before any of them, and the error goes back to its client
-static bool cerver_request_files_routed (const Packet *packet, const CerverErrorType type) {
+static bool cerver_request_files_routed (
+	const Packet *packet, const CerverErrorType type, const char *error_message
+) {
 
 	const bool routed = (packet->header.route_id != 0);
 
 	if (routed) {
-		Packet *error_packet = error_packet_generate (type, "Files are not available behind a load balancer");
+		Packet *error_packet = error_packet_generate (type, error_message);
 		if (error_packet) {
 			packet_set_route_id (error_packet, packet->header.route_id);
 			packet_set_network_values (error_packet, packet->cerver, packet->client, packet->connection, NULL);
@@ -1086,6 +1075,23 @@ static bool cerver_request_files_routed (const Packet *packet, const CerverError
 
 }
 
+// answers a request for a file to a cerver that does not have them
+static void cerver_request_files_unable (const Packet *packet, const CerverErrorType type) {
+
+	#ifdef HANDLER_DEBUG
+	cerver_log_warning (
+		"Cerver %s is not able to handle requests for files",
+		packet->cerver->info->name
+	);
+	#endif
+
+	(void) error_packet_generate_and_send (
+		type, CERVER_FILES_UNABLE_MESSAGE,
+		packet->cerver, packet->client, packet->connection
+	);
+
+}
+
 static inline void cerver_request_get_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
@@ -1093,7 +1099,7 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 	// the threads of every connection update the stats of the files cerver
 	CERVER_STATS_ADD (file_cerver->stats->n_files_requests, 1);
 
-	if (cerver_request_files_routed (packet, CERVER_ERROR_GET_FILE)) {
+	if (cerver_request_files_routed (packet, CERVER_ERROR_GET_FILE, CERVER_FILES_ROUTED_MESSAGE)) {
 		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_requests, 1);
 		return;
 	}
@@ -1182,7 +1188,9 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 void cerver_request_get_file (Packet *packet) {
 
 	if (cerver_has_files (packet->cerver)) cerver_request_get_file_actual (packet);
-	else cerver_request_files_unable (packet);
+	else if (!cerver_request_files_routed (packet, CERVER_ERROR_GET_FILE, CERVER_FILES_UNABLE_MESSAGE)) {
+		cerver_request_files_unable (packet, CERVER_ERROR_GET_FILE);
+	}
 
 }
 
@@ -1204,7 +1212,7 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 
 	CERVER_STATS_ADD (file_cerver->stats->n_files_upload_requests, 1);
 
-	if (cerver_request_files_routed (packet, CERVER_ERROR_SEND_FILE)) {
+	if (cerver_request_files_routed (packet, CERVER_ERROR_SEND_FILE, CERVER_FILES_ROUTED_MESSAGE)) {
 		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_upload_requests, 1);
 		return;
 	}
@@ -1270,7 +1278,11 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 void cerver_request_send_file (Packet *packet) {
 
 	if (cerver_has_files (packet->cerver)) cerver_request_send_file_actual (packet);
-	else cerver_request_files_unable (packet);
+	else if (!cerver_request_files_routed (packet, CERVER_ERROR_SEND_FILE, CERVER_FILES_UNABLE_MESSAGE)) {
+		cerver_request_files_unable (packet, CERVER_ERROR_SEND_FILE);
+
+		cerver_request_send_file_end (packet);
+	}
 
 }
 
