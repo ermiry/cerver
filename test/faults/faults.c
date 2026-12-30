@@ -601,6 +601,29 @@ void faults_set_shutdown_done (void (*work) (void *), void *arguments) {
 
 }
 
+static void (*faults_listener_work) (void) = NULL;
+
+void faults_set_listener_shutdown (void (*work) (void)) {
+
+	__atomic_store_n (&faults_listener_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static void faults_listener_shutdown (const int fd) {
+
+	int listens = 0;
+	socklen_t length = sizeof (listens);
+
+	if (
+		__atomic_load_n (&faults_listener_work, __ATOMIC_SEQ_CST)
+		&& !getsockopt (fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &length) && listens
+	) {
+		void (*work) (void) = __atomic_exchange_n (&faults_listener_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+	}
+
+}
+
 // the shutdown () of the system, the one after this program
 static FaultsShutdown faults_shutdown_next (void) {
 
@@ -618,9 +641,53 @@ static FaultsShutdown faults_shutdown_next (void) {
 
 }
 
+typedef int (*FaultsSetsockopt) (int fd, int level, int name, const void *value, socklen_t length);
+
+static void (*faults_filter_work) (void) = NULL;
+
+void faults_set_listener_filter (void (*work) (void)) {
+
+	__atomic_store_n (&faults_filter_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+// the setsockopt () of the system, the one after this program
+static FaultsSetsockopt faults_setsockopt_next (void) {
+
+	static FaultsSetsockopt next = NULL;
+
+	FaultsSetsockopt found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "setsockopt");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsSetsockopt));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int setsockopt (
+	int fd, int level, int name, const void *value, socklen_t length
+) FAULTS_NO_THROW {
+
+	FaultsSetsockopt next = faults_setsockopt_next ();
+
+	if ((level == SOL_SOCKET) && (name == SO_ATTACH_FILTER)) {
+		void (*work) (void) = __atomic_exchange_n (&faults_filter_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+	}
+
+	return next ? next (fd, level, name, value, length) : FAULTS_SHUTDOWN_FAILED;
+
+}
+
 FAULTS_LINKAGE int shutdown (int fd, int how) FAULTS_NO_THROW {
 
 	FaultsShutdown next = faults_shutdown_next ();
+
+	faults_listener_shutdown (fd);
 
 	const int result = next ? next (fd, how) : FAULTS_SHUTDOWN_FAILED;
 

@@ -2,16 +2,19 @@
 #include <stddef.h>
 #include <stdio.h>
 
+#include <errno.h>
 #include <signal.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 #include <cerver/handler/handler.h>
 
@@ -34,6 +37,8 @@
 #define FAULTS_STOP_LIMIT_SECONDS	(CERVER_DRAIN_GRACE_TIMEOUT + (4 * test_time_scale ()))
 // more than the calls that are told apart (CERVER_SHUTDOWN_CALLS)
 #define FAULTS_STOP_THREADS			80
+// the milliseconds until a connection that the kernel ignored tries again, and more
+#define FAULTS_STOP_AGAIN			(8000 * test_time_scale ())
 
 static void *faults_stop_start (void *cerver_ptr) {
 
@@ -239,6 +244,102 @@ static void faults_stop_many (void) {
 
 }
 
+static int faults_stop_waits = -1;
+static int faults_stop_late = -1;
+
+static int faults_stop_connect (void) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (FAULTS_STOP_PORT);
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+
+	const int fd = socket (AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	(void) connect (fd, (const struct sockaddr *) &address, sizeof (address));
+
+	return fd;
+
+}
+
+// the cerver already accepted what waited in its listener, and it is about to ignore the new connections
+static void faults_stop_connect_waits (void) {
+
+	static const char request[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	const int fd = faults_stop_connect ();
+	(void) send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
+
+	__atomic_store_n (&faults_stop_waits, fd, __ATOMIC_SEQ_CST);
+
+}
+
+// the last moment: the cerver is about to close its listener
+static void faults_stop_connect_late (void) {
+
+	__atomic_store_n (&faults_stop_late, faults_stop_connect (), __ATOMIC_SEQ_CST);
+
+}
+
+static void faults_stop_wait (const int fd) {
+
+	struct pollfd client;
+	client.fd = fd;
+	client.events = POLLIN;
+	client.revents = 0;
+
+	test_check_int_gt (fd, -1);
+	test_check_int_eq (poll (&client, 1, (int) FAULTS_STOP_AGAIN), 1, NULL);
+
+}
+
+// a connection that arrives before the last look at a listener gets its response, and one that arrives after it is
+// refused, so its client knows that nothing was handled: the kernel never accepts it to reset it later
+static void faults_stop_arrives (const CerverHandlerType type, const bool listeners) {
+
+	Cerver *cerver = cerver_create_web (FAULTS_STOP_CERVER, FAULTS_STOP_PORT, FAULTS_STOP_QUEUE);
+	test_check_ptr (cerver);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_handler_type (cerver, type);
+	cerver_set_thpool_n_threads (cerver, 2);
+	if (listeners) test_check_unsigned_eq (cerver_listener_add (cerver, NULL, FAULTS_STOP_OTHER_PORT, NULL), 0, NULL);
+
+	pthread_t starter;
+	test_check_int_eq (pthread_create (&starter, NULL, faults_stop_start, cerver), 0, NULL);
+	while (!faults_stop_connects ()) (void) usleep (FAULTS_STOP_INTERVAL);
+
+	// the thread that accepts waits again
+	(void) usleep (FAULTS_STOP_PAUSE);
+
+	__atomic_store_n (&faults_stop_waits, -1, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&faults_stop_late, -1, __ATOMIC_SEQ_CST);
+	faults_set_listener_filter (faults_stop_connect_waits);
+	faults_set_listener_shutdown (faults_stop_connect_late);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	test_check_int_eq (pthread_join (starter, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+	faults_set_listener_filter (NULL);
+	faults_set_listener_shutdown (NULL);
+
+	const int late = __atomic_load_n (&faults_stop_late, __ATOMIC_SEQ_CST);
+	faults_stop_wait (late);
+	int error = 0;
+	socklen_t length = sizeof (error);
+	test_check_int_eq (getsockopt (late, SOL_SOCKET, SO_ERROR, &error, &length), 0, NULL);
+	test_check_int_eq (error, ECONNREFUSED, "a connection that arrived last was reset");
+	(void) close (late);
+
+	static const char expected[] = "HTTP/1.1 ";
+	char response[sizeof (expected)] = { 0 };
+	const int waits = __atomic_load_n (&faults_stop_waits, __ATOMIC_SEQ_CST);
+	faults_stop_wait (waits);
+	test_check_true (recv (waits, response, sizeof (response) - 1, 0) == (ssize_t) (sizeof (response) - 1));
+	test_check_str_eq (response, expected, "a connection that waited did not get its response");
+	(void) close (waits);
+
+}
+
 void faults_tests_stop (void) {
 
 	(void) printf ("Testing FAULTS stop...\n");
@@ -249,6 +350,11 @@ void faults_tests_stop (void) {
 	faults_stop_others ();
 
 	faults_stop_many ();
+
+	// the thread sleeps in accept (), it waits for its listeners in a poll (), and an event loop
+	faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, false);
+	faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, true);
+	faults_stop_arrives (CERVER_HANDLER_TYPE_EVENTS, false);
 
 	(void) printf ("Done!\n");
 
