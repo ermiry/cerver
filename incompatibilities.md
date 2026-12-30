@@ -34,6 +34,11 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   `cerver_events_sent_total` and `cerver_events_closed_total`.
 - **A stream starts with the time to connect again,** a `retry:` of 1 to 5 seconds that is different for each one, so
   the clients that are closed together do not come back together. An application can not send its own.
+- **In HTTP/2 a long burst closes the clients that read, too:** who publishes never waits, and only the loop writes. A
+  stream takes two times `max_queue` (2^16 bytes by default): about 700 events of 200 bytes without a pause, measured
+  with 500 clients and not guaranteed. They are the `cerver_events_closed_total{reason="slow"}` of the metrics, with the
+  clients that take nothing in the send timeout. A larger `max_queue` or pauses avoid it. Behind a proxy that uses
+  HTTP/1.1 with the cerver it does not apply.
 - **A cerver that stops closes its streams first,** and tells their clients again when to connect.
 
 ## 2.1.5 (from 2.1.4)
