@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 #include <cerver/types/types.h>
@@ -19,6 +20,7 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
+#include <cerver/http/core/settings.h>
 #include <cerver/http/headers/types.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
@@ -57,6 +59,8 @@
 #define COMPRESSED_BYTES_FORMAT				\
 	"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu" COMPRESSED_CHUNKED "\r\n"
 #define COMPRESSED_LAST_CHUNK				"\r\n0\r\n\r\n"
+
+#define COMPRESSED_FILE						"./test/web/public/index.html"
 
 typedef struct CompressedServer {
 
@@ -220,6 +224,24 @@ static void compressed_stream (const HttpReceive *receive, const HttpRequest *re
 
 }
 
+// a file, that cerver sends after its header
+static void compressed_file (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send_file (receive, HTTP_STATUS_OK, COMPRESSED_FILE);
+
+}
+
+// the same file as a video, whole for a request without a range
+static void compressed_video (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_handle_video (receive, COMPRESSED_FILE);
+
+}
+
 #pragma endregion
 
 #pragma region server
@@ -263,7 +285,10 @@ static int compressed_connect (const u16 port) {
 
 }
 
-static void compressed_server_start (CompressedServer *server, const CerverHandlerType type) {
+// the encoding is a default header of all its responses, NULL for none
+static void compressed_server_start_with (
+	CompressedServer *server, const CerverHandlerType type, const char *encoding
+) {
 
 	server->port = compressed_port++;
 	server->cerver = cerver_create_web ("test-compressed", server->port, CERVER_DEFAULT_CONNECTION_QUEUE);
@@ -275,6 +300,12 @@ static void compressed_server_start (CompressedServer *server, const CerverHandl
 
 	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
 	http_cerver_set_keep_alive (http_cerver, true);
+
+	if (encoding) {
+		test_check_unsigned_eq (
+			http_cerver_add_responses_header (http_cerver, HTTP_HEADER_TRANSFER_ENCODING, encoding), 0, NULL
+		);
+	}
 
 	HttpGroup *group = http_cerver_group_create (http_cerver, "compressed");
 	http_group_set_compression (group, true);
@@ -288,6 +319,8 @@ static void compressed_server_start (CompressedServer *server, const CerverHandl
 	test_check_ptr (http_group_get (group, "encoded", compressed_encoded));
 	test_check_ptr (http_group_get (group, "bytes", compressed_bytes));
 	test_check_ptr (http_group_get (group, "stream", compressed_stream));
+	test_check_ptr (http_group_get (group, "file", compressed_file));
+	test_check_ptr (http_group_get (group, "video", compressed_video));
 
 	HttpEndpoint *tagged = http_group_get (group, "tagged", compressed_own);
 	test_check_ptr (tagged);
@@ -299,6 +332,12 @@ static void compressed_server_start (CompressedServer *server, const CerverHandl
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, compressed_thread, server), 0, NULL);
 	(void) close (compressed_connect (server->port));
+
+}
+
+static void compressed_server_start (CompressedServer *server, const CerverHandlerType type) {
+
+	compressed_server_start_with (server, type, NULL);
 
 }
 
@@ -644,6 +683,52 @@ static void compressed_test_encoded (const CerverHandlerType type) {
 
 }
 
+// the bytes of a file are not in chunks, whatever the default headers of its cerver say: it is sent with its length only,
+// a HEAD gets the same header, and its connection is kept
+static void compressed_test_file (const CerverHandlerType type) {
+
+	struct stat status;
+	test_check_int_eq (stat (COMPRESSED_FILE, &status), 0, NULL);
+
+	CompressedServer server;
+	compressed_server_start_with (&server, type, "chunked");
+
+	static const char *paths[] = { "compressed/file", "compressed/video" };
+	static const char *versions[] = { "1.1", "1.0" };
+	static const char *methods[] = { "GET", "HEAD", "GET" };
+
+	for (unsigned int path = 0; path < (sizeof (paths) / sizeof (paths[0])); path++) {
+		for (unsigned int version = 0; version < (sizeof (versions) / sizeof (versions[0])); version++) {
+			const int fd = compressed_connect (server.port);
+
+			for (unsigned int method = 0; method < (sizeof (methods) / sizeof (methods[0])); method++) {
+				CompressedResponse response;
+				compressed_exchange (
+					fd, methods[method], paths[path], versions[version], "Connection: keep-alive\r\n", &response
+				);
+
+				test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+				test_check_false (response.chunked);
+				test_check_unsigned_eq (response.lengths, 1, "one Content-Length");
+				test_check_unsigned_eq (response.length, (size_t) status.st_size, NULL);
+				test_check_unsigned_eq (
+					response.body_size, strcmp (methods[method], "HEAD") ? response.length : 0, NULL
+				);
+				test_check_false (response.ended);
+			}
+
+			(void) close (fd);
+		}
+	}
+
+	compressed_server_stop (&server);
+
+}
+
+static void compressed_test_file_events (void) { compressed_test_file (CERVER_HANDLER_TYPE_EVENTS); }
+
+static void compressed_test_file_threads (void) { compressed_test_file (CERVER_HANDLER_TYPE_THREADS); }
+
 static void compressed_test_encoded_events (void) { compressed_test_encoded (CERVER_HANDLER_TYPE_EVENTS); }
 
 static void compressed_test_encoded_threads (void) { compressed_test_encoded (CERVER_HANDLER_TYPE_THREADS); }
@@ -681,6 +766,8 @@ void http_tests_compressed (void) {
 
 	test_run (compressed_test_encoded_events);
 	test_run (compressed_test_encoded_threads);
+	test_run (compressed_test_file_events);
+	test_run (compressed_test_file_threads);
 
 	(void) printf ("Done!\n");
 

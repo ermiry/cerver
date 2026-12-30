@@ -3682,7 +3682,8 @@ static const ServerTestFileRequest server_test_file_requests[] = {
 	{ "HEAD", "/file", { "range", "bytes=0-15" }, 200, 0 },
 	{ "GET", "/file", { "range", "bytes=4096-" }, 416, 0 },
 	{ "GET", "/nothing", { NULL, NULL }, 204, 0 },
-	{ "GET", "/video", { "range", "bytes=0-15" }, 206, SERVER_TEST_FILE_RANGE_SIZE }
+	{ "GET", "/video", { "range", "bytes=0-15" }, 206, SERVER_TEST_FILE_RANGE_SIZE },
+	{ "HEAD", "/video", { NULL, NULL }, 200, 0 }
 };
 
 #define SERVER_TEST_N_FILE_REQUESTS			(sizeof (server_test_file_requests) / sizeof (server_test_file_requests[0]))
