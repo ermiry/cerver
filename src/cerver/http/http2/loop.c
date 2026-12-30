@@ -1602,7 +1602,10 @@ static void http2_loop_write (Http2Connection *connection) {
 	}
 
 	// the windows that arrived while the output was written: their streams can send now
-	if (connection->windows_changed) http2_loop_windows_changed (connection);
+	if (connection->windows_changed) {
+		http2_loop_windows_changed (connection);
+		if (connection->events_blocked) http2_loop_events_wake (connection);
+	}
 
 	connection->writes_more = taken && (
 		http2_bytes_count (&connection->queue.control)

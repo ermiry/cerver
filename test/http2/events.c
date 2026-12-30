@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include <cerver/types/string.h>
 #include <cerver/types/types.h>
@@ -24,6 +25,7 @@
 #include <cerver/http/routes/tree.h>
 
 #include "cerver/http/events/internal.h"
+#include "cerver/http/http2/connection.h"
 
 #include "../test.h"
 #include "../websockets/raw.h"
@@ -54,6 +56,15 @@
 // small events that take more than the queue of a stream, and less than the window of its client
 #define EVENTS_BURST						((1 << 11) - (1 << 8))
 #define EVENTS_BURST_ROUNDS					(1 << 4)
+
+// a response that the output takes whole and the socket does not, and an event larger than the window of its stream
+#define EVENTS_WINDOW_BUFFER				(1 << 14)
+#define EVENTS_WINDOW_RESPONSE				(200 * (1 << 10))
+#define EVENTS_WINDOW_SMALL					(1 << 6)
+#define EVENTS_WINDOW_LARGE					(1 << 20)
+#define EVENTS_WINDOW_EVENT					(1 << 10)
+#define EVENTS_WINDOW_PAUSE					200000
+#define EVENTS_WINDOW_SECONDS				1
 
 #define EVENTS_WAIT							10000
 #define EVENTS_LEFT_SECONDS					4
@@ -170,6 +181,25 @@ static void events_fill (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
+// a large response over a socket with a small buffer
+static void events_window (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const int buffer = EVENTS_WINDOW_BUFFER;
+	(void) setsockopt (receive->http2->connection->socket->sock_fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (buffer));
+
+	char *body = (char *) malloc (EVENTS_WINDOW_RESPONSE);
+	(void) memset (body, 'b', EVENTS_WINDOW_RESPONSE);
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, body, EVENTS_WINDOW_RESPONSE);
+	(void) http_response_send (response, receive);
+	http_response_delete (response);
+
+	free (body);
+
+}
+
 static void events_plain (const HttpReceive *receive, const HttpRequest *request) {
 
 	(void) request;
@@ -212,6 +242,7 @@ static void events_server_start (EventsServer *server) {
 	(void) http_group_get (root, "live/:id", events_live);
 	(void) http_group_get (root, "plain", events_plain);
 	(void) http_group_get (root, "fill", events_fill);
+	(void) http_group_get (root, "window", events_window);
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, events_server_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
@@ -464,6 +495,78 @@ static void events_test_burst (void) {
 
 }
 
+// the window of a stream opens while the output of its connection waits for the socket: its event leaves after it
+static void events_test_window (void) {
+
+	EventsServer server;
+	events_server_start (&server);
+
+	Http2TestClient client;
+	http2_client_open (&client, server.port);
+
+	const int buffer = EVENTS_WINDOW_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer));
+
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { EVENTS_WINDOW_SMALL };
+	http2_client_start (&client, ids, values, 1);
+	client.auto_window = false;
+
+	EventsText *text = (EventsText *) calloc (1, sizeof (EventsText));
+	events_request (&client, text, 1, 0);
+	events_wait_live (1);
+
+	char *data = (char *) malloc (EVENTS_WINDOW_EVENT);
+	(void) memset (data, 'w', EVENTS_WINDOW_EVENT);
+	events_publish (&server, 1, data, EVENTS_WINDOW_EVENT);
+
+	// a response that is in the output whole, and that the socket does not take
+	http2_client_hold (&client);
+	http2_client_request (&client, 3, "GET", "/window", NULL, 0, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, EVENTS_WINDOW_LARGE);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, EVENTS_WINDOW_LARGE);
+	http2_client_flush (&client);
+	(void) usleep (EVENTS_WINDOW_PAUSE * test_time_scale ());
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, EVENTS_WINDOW_LARGE);
+	(void) usleep (EVENTS_WINDOW_PAUSE * test_time_scale ());
+
+	// nothing else is sent: a frame would wake its connection
+	size_t received = 0;
+	double answered = test_wait_now ();
+	while (!strstr (text->text, "\n\n")) {
+		Http2TestFrame frame;
+		test_check_true (http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT));
+
+		if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == 1)) {
+			(void) memcpy (text->text + text->size, frame.payload, frame.header.length);
+			text->size += frame.header.length;
+			text->text[text->size] = '\0';
+		}
+
+		else if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			received += frame.header.length;
+			answered = test_wait_now ();
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	const double seconds = test_wait_now () - answered;
+	(void) printf ("events: %.3f seconds after the response\n", seconds);
+	test_check (seconds < (EVENTS_WINDOW_SECONDS * test_time_scale ()), "the event waited with its window open");
+	test_check_unsigned_eq ((unsigned int) received, EVENTS_WINDOW_RESPONSE, "the response was not before the event");
+
+	free (data);
+	free (text);
+	http2_client_close (&client);
+
+	events_wait_closed (&server, HTTP_EVENTS_CLOSE_CLIENT, 1);
+
+	events_server_stop (&server);
+
+}
+
 // a stream whose window is closed is slow, and the other one of the same connection gets everything
 static void events_test_blocked (void) {
 
@@ -686,6 +789,7 @@ void http2_tests_events (void) {
 
 	events_test_basic ();
 	events_test_burst ();
+	events_test_window ();
 	events_test_blocked ();
 	events_test_left ();
 	events_test_none_lost ();
