@@ -1574,12 +1574,15 @@ static const http_header http_response_not_modified_headers[] = {
 static const size_t http_response_n_not_modified_headers = 4;
 
 // what a message sends of the headers of its response: all of them, all but the length of the body
-// that was compressed, only the ones that a 304 keeps, or all but the ones that describe a body that it never has
+// that was compressed, only the ones that a 304 keeps, all but the ones that describe a body that it never has,
+// all but the length of a body with the Transfer-Encoding of its handler, or all but that Transfer-Encoding
 #define HTTP_RESPONSE_FILTER_MAP(XX)		\
 	XX(0,	NONE)							\
 	XX(1,	COMPRESSED)						\
 	XX(2,	NOT_MODIFIED)					\
-	XX(3,	NO_CONTENT)
+	XX(3,	NO_CONTENT)						\
+	XX(4,	ENCODED)						\
+	XX(5,	IDENTITY)
 
 typedef enum HttpResponseFilter {
 
@@ -1681,14 +1684,20 @@ static bool http_response_filter_keeps (
 	bool keeps = true;
 
 	switch (filter) {
-		case HTTP_RESPONSE_FILTER_COMPRESSED:
+		case HTTP_RESPONSE_FILTER_ENCODED:
 			keeps = (type != HTTP_HEADER_CONTENT_LENGTH);
+			break;
+
+		case HTTP_RESPONSE_FILTER_IDENTITY:
+			keeps = (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
 
 		case HTTP_RESPONSE_FILTER_NOT_MODIFIED:
 			keeps = http_response_not_modified_keeps_header (type, name, name_length);
 			break;
 
+		// a body with a Transfer-Encoding is never compressed: the one of its header, if any, was already left out
+		case HTTP_RESPONSE_FILTER_COMPRESSED:
 		case HTTP_RESPONSE_FILTER_NO_CONTENT:
 			keeps = (type != HTTP_HEADER_CONTENT_LENGTH) && (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
@@ -2084,14 +2093,16 @@ static bool http_response_header_line_is (
 
 }
 
-// copies the lines of the header (without its empty line) into the arena,
-// the line of the length of the body is not copied, without content the one of its encoding is not either,
-// and without its entity tag the one of it is not
+// copies the lines of the header (without its empty line) into the arena, without the ones that the filter leaves out
+// (the length of the body, its encoding or both), and without its entity tag the one of it is not copied either
 // returns NULL on error
 static char *http_response_header_copy_without_body (
 	Arena *arena, const char *header, const size_t header_length,
-	const bool no_content, const bool no_etag, size_t *copy_length
+	const HttpResponseFilter filter, const bool no_etag, size_t *copy_length
 ) {
+
+	const bool no_length = (filter != HTTP_RESPONSE_FILTER_IDENTITY);
+	const bool no_encoding = (filter != HTTP_RESPONSE_FILTER_ENCODED);
 
 	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
 	if (copy) {
@@ -2102,8 +2113,8 @@ static char *http_response_header_copy_without_body (
 			const size_t with_end = ((size_t) (last - line) > line_length) ?
 				line_length + http_response_header_end_length : line_length;
 
-			const bool skipped = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
-				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING))
+			const bool skipped = (no_length && http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH))
+				|| (no_encoding && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING))
 				|| (no_etag && http_response_header_line_is (line, line_length, HTTP_HEADER_ETAG));
 
 			// the status line is always copied
@@ -2679,8 +2690,7 @@ static char *http_response_message_filter_bytes (
 	return (filter == HTTP_RESPONSE_FILTER_NOT_MODIFIED) ?
 		http_response_not_modified_header (arena, message->header, message->header_length, no_etag, header_length) :
 		http_response_header_copy_without_body (
-			arena, message->header, message->header_length,
-			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, no_etag, header_length
+			arena, message->header, message->header_length, filter, no_etag, header_length
 		);
 
 }
@@ -3050,6 +3060,31 @@ static void http_response_message_no_content (const HttpReceive *http_receive, H
 
 }
 
+// a response with the Transfer-Encoding of its handler never has a Content-Length too (RFC 9112 section 6.2). The bytes
+// of the handler are sent as they are: a client of HTTP/1.1 reads them with their encoding, and their connection is closed
+// after them, cerver does not know if they have their end. A client of HTTP/1.0 does not know any encoding (section 6.1),
+// and cerver delimits the files and the streams by itself: they are sent without the one of the handler
+// HTTP/2 never sends that header, its fields leave it out
+static void http_response_message_encoded (
+	const HttpReceive *http_receive, HttpResponseMessage *message, const unsigned int options
+) {
+
+	if (
+		http_receive->request && !http_receive->http2
+		&& (message->filter == HTTP_RESPONSE_FILTER_NONE)
+		&& http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
+	) {
+		const bool encoded = (http_receive->message.version == HTTP_PROTOCOL_VERSION_1_1)
+			&& !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM));
+
+		(void) http_response_message_filter (
+			http_request_get_arena (http_receive->request), message,
+			encoded ? HTTP_RESPONSE_FILTER_ENCODED : HTTP_RESPONSE_FILTER_IDENTITY
+		);
+	}
+
+}
+
 u8 http_response_send_message (
 	const HttpReceive *http_receive, const http_status status,
 	const HttpHeaders *headers,
@@ -3091,6 +3126,8 @@ u8 http_response_send_message (
 		);
 
 		http_response_message_no_content (http_receive, &message);
+
+		http_response_message_encoded (http_receive, &message, options);
 
 		bool answered = false;
 		if (
