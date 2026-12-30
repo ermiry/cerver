@@ -132,7 +132,7 @@ static unsigned int custom_authentication_handler (
 	http_request_multi_parts_print (request);
 
 	const char *key = http_request_multi_parts_get_value (request, "key");
-	if (!strcmp (key, "okay")) {
+	if (key && !strcmp (key, "okay")) {
 		cerver_log_success ("Success auth!");
 
 		retval = 0;
