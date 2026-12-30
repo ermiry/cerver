@@ -93,6 +93,13 @@ static void leave_signal_handler (int signal_number) {
 
 }
 
+// the handler of an application that only knows about the signal later, like the ones of Python
+static void leave_signal_ignorer (int signal_number) {
+
+	(void) signal_number;
+
+}
+
 static unsigned int leave_held = 0;
 static bool leave_gate = false;
 
@@ -380,9 +387,30 @@ static void leave_wait_leaving (const LeaveServer *server) {
 
 }
 
+static void leave_settle (void) {
+
+	(void) usleep ((useconds_t) test_milliseconds (LEAVE_SETTLE_MILLISECONDS) * LEAVE_MICROSECONDS_PER_MILLISECOND);
+
+}
+
+// a signal whose handler does nothing is only seen when it interrupts a wait of the thread of cerver_start (): that
+// thread can still be busy with the last connection, and an accept () that gets one with the signal returns it
+static void leave_signal_send (const LeaveServer *server, const int signal_number) {
+
+	leave_settle ();
+
+	test_check_int_eq (pthread_kill (server->thread, signal_number), 0, NULL);
+
+	leave_settle ();
+
+}
+
 // the request to stop comes from the handler of a real signal, that interrupts the thread of cerver_start (): the
-// cerver still waits its delay, and it takes requests in it; without SA_RESTART the wait of that thread fails
-static void leave_test_signal (const CerverHandlerType type, const int flags) {
+// cerver still waits its delay, and it takes requests in it; without SA_RESTART the wait of that thread fails, and
+// that is enough to ask for the stop when the handler does not
+static void leave_test_signal (
+	const CerverHandlerType type, void (*handler) (int), const int flags
+) {
 
 	const u32 delay = (u32) test_milliseconds (LEAVE_DELAY_MILLISECONDS);
 
@@ -394,13 +422,13 @@ static void leave_test_signal (const CerverHandlerType type, const int flags) {
 	struct sigaction action;
 	struct sigaction previous;
 	(void) memset (&action, 0, sizeof (action));
-	action.sa_handler = leave_signal_handler;
+	action.sa_handler = handler;
 	action.sa_flags = flags;
 	test_check_int_eq (sigaction (SIGTERM, &action, &previous), 0, NULL);
 
 	const u64 start = leave_now ();
 
-	test_check_int_eq (pthread_kill (server.thread, SIGTERM), 0, NULL);
+	leave_signal_send (&server, SIGTERM);
 
 	// its port is open after the signal, and it tells that it is leaving
 	leave_wait_leaving (&server);
@@ -414,12 +442,6 @@ static void leave_test_signal (const CerverHandlerType type, const int flags) {
 	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
 
 	leave_server_delete (&server);
-
-}
-
-static void leave_settle (void) {
-
-	(void) usleep ((useconds_t) test_milliseconds (LEAVE_SETTLE_MILLISECONDS) * LEAVE_MICROSECONDS_PER_MILLISECOND);
 
 }
 
@@ -566,7 +588,9 @@ static void leave_test_signal_space (void) {
 }
 
 // a second signal ends the wait
-static void leave_test_signal_twice (const CerverHandlerType type) {
+static void leave_test_signal_twice (
+	const CerverHandlerType type, void (*handler) (int)
+) {
 
 	LeaveServer server;
 	leave_server_start (&server, type, LEAVE_DELAY_LONG_MILLISECONDS);
@@ -576,14 +600,14 @@ static void leave_test_signal_twice (const CerverHandlerType type) {
 	struct sigaction action;
 	struct sigaction previous;
 	(void) memset (&action, 0, sizeof (action));
-	action.sa_handler = leave_signal_handler;
+	action.sa_handler = handler;
 	test_check_int_eq (sigaction (SIGTERM, &action, &previous), 0, NULL);
 
-	test_check_int_eq (pthread_kill (server.thread, SIGTERM), 0, NULL);
+	leave_signal_send (&server, SIGTERM);
 
 	leave_wait_leaving (&server);
 
-	test_check_int_eq (pthread_kill (server.thread, SIGTERM), 0, NULL);
+	leave_signal_send (&server, SIGTERM);
 
 	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
 
@@ -680,9 +704,11 @@ static void leave_tests_model (const CerverHandlerType type) {
 	leave_test_delay (type);
 	leave_test_time (type);
 	leave_test_twice (type);
-	leave_test_signal (type, 0);
-	leave_test_signal (type, SA_RESTART);
-	leave_test_signal_twice (type);
+	leave_test_signal (type, leave_signal_handler, 0);
+	leave_test_signal (type, leave_signal_handler, SA_RESTART);
+	leave_test_signal (type, leave_signal_ignorer, 0);
+	leave_test_signal_twice (type, leave_signal_handler);
+	leave_test_signal_twice (type, leave_signal_ignorer);
 	leave_test_none (type);
 	leave_test_before (type);
 	leave_test_starting (type);

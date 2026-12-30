@@ -422,10 +422,10 @@ static void event_loop_group_log_ready (const EventLoopGroup *group) {
 
 // a signal that interrupts the wait stops the cerver,
 // so its handler can run when cerver_start () returns, like an interrupted accept ()
-// the signal whose handler asked for a stop with a delay (cerver_set_stop_delay ()) does not: the cerver is leaving
+// with a stop delay (cerver_set_stop_delay ()) it does not stop it yet: the cerver is leaving
 static void event_loop_group_wait_failed (Cerver *cerver, const int error) {
 
-	if ((error == EINTR) && cerver_stop_delay_waits (cerver)) return;
+	if ((error == EINTR) && cerver_stop_delay_interrupted (cerver)) return;
 
 	if (error == EINTR) {
 		cerver_log_warning (

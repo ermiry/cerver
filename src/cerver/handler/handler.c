@@ -3939,8 +3939,8 @@ static void cerver_accept_wait_space (Cerver *cerver) {
 		while (cerver_is_running (cerver) && result) {
 			result = thpool_wait_space (cerver->thpool, CERVER_OVERLOAD_WAIT_TIMEOUT);
 
-			// the signal whose handler asked for a stop with a delay does not stop the cerver: it is leaving
-			if ((result == -1) && (errno == EINTR) && !cerver_stop_delay_waits (cerver)) {
+			// with a stop delay the signal does not stop the cerver yet: it is leaving
+			if ((result == -1) && (errno == EINTR) && !cerver_stop_delay_interrupted (cerver)) {
 				cerver_log_warning (
 					"Cerver %s was interrupted by a signal - stopping...",
 					cerver->info->name
@@ -4051,9 +4051,9 @@ static void cerver_accept_failed (
 	switch (error) {
 		// a signal stops the cerver,
 		// so its handler can run when cerver_start () returns
-		// the signal whose handler asked for a stop with a delay does not: the cerver still accepts while it leaves
+		// with a stop delay it does not stop it yet: the cerver still accepts while it leaves
 		case EINTR: {
-			if (!cerver_stop_delay_waits (cerver)) {
+			if (!cerver_stop_delay_interrupted (cerver)) {
 				cerver_log_warning (
 					"Cerver %s accept () was interrupted by a signal - stopping...",
 					cerver->info->name
@@ -4737,8 +4737,8 @@ static inline void cerver_poll_handle (
 
 static void cerver_poll_failed (Cerver *cerver, const int error) {
 
-	// the signal whose handler asked for a stop with a delay does not stop the cerver: it is leaving
-	if ((error == EINTR) && cerver_stop_delay_waits (cerver)) return;
+	// with a stop delay the signal does not stop the cerver yet: it is leaving
+	if ((error == EINTR) && cerver_stop_delay_interrupted (cerver)) return;
 
 	// a signal stops the cerver, so its handler can run when cerver_start () returns
 	if (error == EINTR) {

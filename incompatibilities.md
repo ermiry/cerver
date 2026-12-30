@@ -15,6 +15,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   closed has to wait for `cerver_start ()` to return.
 - **With a stop delay, a second `cerver_shutdown ()` ends the wait** and the cerver stops at once: a signal handler
   that is called twice (two `SIGTERM`) cuts the delay. Before, the second call did nothing.
+- **A signal that interrupts `cerver_start ()` also waits the stop delay,** when its handler does not call
+  `cerver_shutdown ()`: it is the first request to stop. A second signal that interrupts it ends the wait, whatever
+  its handler does.
 - **A stop requested before `cerver_start ()` does not wait the delay,** and neither does a cerver that stops by
   itself after an error.
 - **`HttpReceive`, `HttpCerver` and `HttpRouteSettings` have new fields:** everything that reads them has to be built

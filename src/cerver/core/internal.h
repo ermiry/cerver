@@ -105,14 +105,17 @@ CERVER_HIDDEN u8 cerver_stop_delay_start (Cerver *cerver);
 
 /**
  * @internal
- * @brief Returns whether the stop delay of a cerver took a request to stop and still waits: a signal that
- * interrupts a wait of the thread of cerver_start () does not stop the cerver then, its handler already asked for it.
+ * @brief A signal interrupted a wait of the thread of cerver_start (): with a stop delay it is the first request to
+ * stop, unless its handler already asked for it, and that thread goes on with its wait until the delay ends. The
+ * second interruption ends the delay.
  *
- * @param[in] cerver the cerver
- * @return true while the cerver is leaving with its delay, false once it stops and without a delay
+ * @param[in,out] cerver the cerver
+ * @return true when the cerver is leaving with its delay, false when the signal has to stop it now: without a delay,
+ * when it is already stopping, and for the second signal
+ * @note Only the thread of cerver_start () calls it, once for each EINTR.
  * @since 2.3
  */
-CERVER_HIDDEN bool cerver_stop_delay_waits (const Cerver *cerver);
+CERVER_HIDDEN bool cerver_stop_delay_interrupted (Cerver *cerver);
 
 /**
  * @internal

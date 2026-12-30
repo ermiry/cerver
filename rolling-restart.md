@@ -15,7 +15,7 @@ cerver_set_drain_policy (cerver, CERVER_DRAIN_POLICY_RUN);
 cerver_set_drain_timeout (cerver, 16);
 ```
 
-The signal handler of the service calls `cerver_shutdown ()`, as before. With a stop delay, the first call does not stop the cerver. In the time of the delay the cerver:
+The signal handler of the service calls `cerver_shutdown ()`, as before. With a stop delay, the first call does not stop the cerver. A signal whose handler does not call it, but interrupts `cerver_start ()`, also starts the delay, and a second one ends it. In the time of the delay the cerver:
 
 - still accepts connections and handles their requests;
 - answers 503 in its ready route (`http_cerver_set_ready_route ()`);

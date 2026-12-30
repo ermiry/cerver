@@ -101,6 +101,7 @@ Cerver *cerver_new (void) {
 		cerver->stop_delay = 0;
 		cerver->stop_leaving = false;
 		cerver->stop_delay_armed = false;
+		cerver->stop_delay_interrupted = false;
 		cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ] = -1;
 		cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE] = -1;
 		cerver->stop_delay_thread_id = 0;

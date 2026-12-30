@@ -351,6 +351,12 @@ struct _Cerver {
 	 */
 	bool stop_delay_armed;
 	/**
+	 * @brief A signal already interrupted the thread of cerver_start (), the next one ends the stop delay; only that
+	 * thread uses it.
+	 * @since 2.3
+	 */
+	bool stop_delay_interrupted;
+	/**
 	 * @brief The pipe that tells the thread of the stop delay that a stop was requested, like #stop_pipe; -1 without
 	 * a delay.
 	 * @since 2.3
@@ -958,6 +964,9 @@ CERVER_EXPORT void cerver_set_drain_timeout (
  * after its response (with "Connection: close") and sends the GOAWAY of each connection of HTTP/2, that ends with
  * the requests that it has. A second request to stop ends the wait. The drain (cerver_set_drain_timeout ()) starts
  * after it.
+ *
+ * A signal that interrupts cerver_start () starts the wait too, when its handler does not call cerver_shutdown (),
+ * and a second one ends it.
  *
  * A stop requested before cerver_start () and a cerver that stops by itself after an error do not wait.
  *
