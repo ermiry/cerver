@@ -189,6 +189,129 @@ CERVER_PRIVATE CerverHttpView http_gateway_headers_host (const CerverHttpHead *h
  */
 CERVER_PRIVATE void http_gateway_headers_end (HttpGatewayHeaders *headers);
 
+/** @internal @brief The most servers of a gateway: one bit of a word for each one. */
+#define HTTP_GATEWAY_MAX_SERVERS			64
+
+/** @internal @brief The most weight of a server. */
+#define HTTP_GATEWAY_MAX_WEIGHT				100
+
+/** @internal @brief The failures in a row that take a server out. */
+#define HTTP_GATEWAY_SERVER_FAILURES		3
+
+/** @internal @brief The milliseconds that a server is out before a request tries it. */
+#define HTTP_GATEWAY_SERVER_OUT_TIME		10000
+
+/**
+ * @internal
+ * @brief Whether a server takes requests.
+ *
+ * @since 3.0b-43
+ */
+typedef enum HttpGatewayServerState {
+
+	/** @internal @brief It takes requests. */
+	HTTP_GATEWAY_SERVER_STATE_IN		= 0,
+	/** @internal @brief It failed, it takes none until its time ends. */
+	HTTP_GATEWAY_SERVER_STATE_OUT		= 1,
+	/** @internal @brief One request is trying it, and it takes no other. */
+	HTTP_GATEWAY_SERVER_STATE_TRIAL		= 2
+
+} HttpGatewayServerState;
+
+/**
+ * @internal
+ * @brief How a request to a server ended.
+ *
+ * @since 3.0b-43
+ */
+typedef enum HttpGatewayServerResult {
+
+	/** @internal @brief The server answered, whatever its status. */
+	HTTP_GATEWAY_SERVER_RESULT_ANSWERED	= 0,
+	/** @internal @brief The server did not connect, did not answer in time, or ended without a response. */
+	HTTP_GATEWAY_SERVER_RESULT_FAILED	= 1,
+	/** @internal @brief The request ended for a reason that says nothing of the server, as a client that left. */
+	HTTP_GATEWAY_SERVER_RESULT_DROPPED	= 2
+
+} HttpGatewayServerResult;
+
+/**
+ * @internal
+ * @brief The health and the load of a server. Every event loop uses them, without a lock.
+ *
+ * @since 3.0b-43
+ */
+typedef struct HttpGatewayServer {
+
+	/** @internal @brief Its part of the requests, set before the first one. */
+	unsigned int weight;
+
+	/** @internal @brief The requests that it has now; atomic. */
+	unsigned int n_active;
+
+	/** @internal @brief The failures since its last response; atomic. */
+	unsigned int n_failures;
+
+	/** @internal @brief A value of HttpGatewayServerState; atomic. */
+	unsigned int state;
+
+	/** @internal @brief When a request can try it, also instead of one that takes too long, in milliseconds; atomic. */
+	u64 out_until;
+
+	/** @internal @brief When it came back the last time: what started before does not take it out; atomic. */
+	u64 in_since;
+
+} HttpGatewayServer;
+
+/**
+ * @internal
+ * @brief Chooses the server of a request and counts the request in it.
+ *
+ * A server whose time out ended takes one request, that tries it. Without one, two servers are taken at random, by
+ * their weight, and the one with less requests for its weight gets it.
+ *
+ * @param[in,out] servers the servers
+ * @param[in] n_servers how many, up to #HTTP_GATEWAY_MAX_SERVERS
+ * @param[in] now the time in milliseconds, of a clock that never goes back
+ * @param[in] random a random value
+ * @param[out] is_trial whether the request tries a server that was out
+ * @return the index of the server, that http_gateway_server_end () must be called for once; n_servers when none takes
+ * requests
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE unsigned int http_gateway_servers_choose (
+	HttpGatewayServer *servers, const unsigned int n_servers,
+	const u64 now, const u64 random, bool *is_trial
+);
+
+/**
+ * @internal
+ * @brief The head of a response arrived: the server works, and one that was tried takes requests again. The request is
+ * still in it until http_gateway_server_end (), that is told then that it is not a trial.
+ *
+ * @param[in,out] server the server
+ * @param[in] is_trial what http_gateway_servers_choose () said of the request
+ * @param[in] now the time in milliseconds
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_gateway_server_answered (HttpGatewayServer *server, const bool is_trial, const u64 now);
+
+/**
+ * @internal
+ * @brief Ends a request in its server.
+ *
+ * @param[in,out] server the server
+ * @param[in] result how the request ended
+ * @param[in] is_trial what http_gateway_servers_choose () said of the request
+ * @param[in] started the time when the server was chosen
+ * @param[in] now the time in milliseconds
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_gateway_server_end (
+	HttpGatewayServer *server, const HttpGatewayServerResult result, const bool is_trial,
+	const u64 started, const u64 now
+);
+
 #ifdef __cplusplus
 }
 #endif

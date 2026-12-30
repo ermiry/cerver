@@ -7,6 +7,8 @@ extern void http_tests_gateway_headers (void);
 
 extern void http_tests_gateway_corpus (void);
 
+extern void http_tests_gateway_servers (void);
+
 extern void http_tests_gateway_answers (void);
 
 #endif
