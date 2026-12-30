@@ -20,6 +20,7 @@
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/admin.h>
+#include <cerver/http/core/after.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/metrics.h>
@@ -413,6 +414,11 @@ static void faults_http_tree (void) {
 #define FAULTS_HTTP_DEFERRED_ROUTE		"deferred"
 #define FAULTS_HTTP_DEFERRED_REQUEST	"GET /" FAULTS_HTTP_DEFERRED_ROUTE " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
+// the first request of a cerver also creates the threads of its works
+#define FAULTS_HTTP_AFTER_ROUTE			"after"
+#define FAULTS_HTTP_AFTER_REQUEST		"GET /" FAULTS_HTTP_AFTER_ROUTE " HTTP/1.1\r\nHost: localhost\r\n\r\n"
+#define FAULTS_HTTP_AFTER_JOBS			3
+
 static const FaultsFunction faults_http_allocators[] = {
 	FAULTS_FUNCTION_MALLOC, FAULTS_FUNCTION_CALLOC, FAULTS_FUNCTION_REALLOC
 };
@@ -472,6 +478,46 @@ static void faults_http_deferred_handler (const HttpReceive *http_receive, const
 
 }
 
+// the works that were taken, and the ones whose data was released or was never taken
+static unsigned int faults_http_after_taken = 0;
+static unsigned int faults_http_after_refused = 0;
+static unsigned int faults_http_after_ran = 0;
+static unsigned int faults_http_after_released = 0;
+// the works that were taken and that the pool refused
+static unsigned int faults_http_after_dropped = 0;
+
+static void faults_http_after_work (void *data) {
+
+	(void) data;
+
+	test_counter_add (&faults_http_after_ran);
+
+}
+
+static void faults_http_after_release (void *data) {
+
+	test_counter_add ((unsigned int *) data);
+
+}
+
+static void faults_http_after_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	for (unsigned int idx = 0; idx < FAULTS_HTTP_AFTER_JOBS; idx++) {
+		if (http_receive_after (
+			http_receive, faults_http_after_work, faults_http_after_release, &faults_http_after_released
+		)) {
+			faults_http_after_refused += 1;
+		}
+
+		else faults_http_after_taken += 1;
+	}
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, FAULTS_HTTP_AFTER_ROUTE);
+
+}
+
 // a request of HTTP/1.1 is parsed and handled with the allocation after the passed ones failing
 // returns true if that allocation was reached, and failed
 static bool faults_http_request_failed (
@@ -519,6 +565,53 @@ static bool faults_http_request_failed (
 
 }
 
+// a cerver without threads for its works does not take them, and the ones that its pool refuses release their data
+static void faults_http_after_threads (Cerver *cerver) {
+
+	test_check_true (faults_http_request_failed (cerver, FAULTS_HTTP_AFTER_REQUEST, FAULTS_FUNCTION_THREAD, 0));
+	test_check_unsigned_eq (faults_http_after_refused, 1, "the first work had no threads");
+	test_check_unsigned_eq (faults_http_after_taken, FAULTS_HTTP_AFTER_JOBS - 1, "the next one starts them");
+
+	test_check_unsigned_eq (
+		test_wait_counter (&faults_http_after_released, faults_http_after_taken, TEST_WAIT_SECONDS),
+		faults_http_after_taken, NULL
+	);
+
+	const unsigned int ran = faults_http_after_ran;
+
+	faults_arm (FAULTS_FUNCTION_THPOOL, true, FAULTS_ANY_SIZE);
+	(void) faults_http_request_failed (cerver, FAULTS_HTTP_AFTER_REQUEST, FAULTS_FUNCTION_THREAD, 0);
+	faults_disarm (FAULTS_FUNCTION_THPOOL);
+
+	test_check_unsigned_eq (faults_http_after_released, faults_http_after_taken, NULL);
+	test_check_unsigned_eq (faults_http_after_ran, ran, "a pool that refused the works ran them");
+
+	faults_http_after_dropped = FAULTS_HTTP_AFTER_JOBS;
+
+}
+
+// a cerver whose works were configured does not start without their threads
+static void faults_http_after_start (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_after_pool (http_cerver, 1, 0);
+
+	faults_arm (FAULTS_FUNCTION_THREAD, true, FAULTS_ANY_SIZE);
+	const unsigned int errors = http_cerver_init (http_cerver);
+	faults_disarm (FAULTS_FUNCTION_THREAD);
+
+	test_check_unsigned_ne (errors, 0);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 // every allocation of a request of HTTP/1.1 fails once: a request that lost its url, its query or one of its headers
 // is never handled, it would be another one
 static void faults_http_request (void) {
@@ -534,8 +627,11 @@ static void faults_http_request (void) {
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	test_check_ptr (http_group_get (root, FAULTS_HTTP_REQUEST_ROUTE, faults_http_request_handler));
 	test_check_ptr (http_group_get (root, FAULTS_HTTP_DEFERRED_ROUTE, faults_http_deferred_handler));
+	test_check_ptr (http_group_get (root, FAULTS_HTTP_AFTER_ROUTE, faults_http_after_handler));
 
 	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	faults_http_after_threads (cerver);
 
 	faults_http_request_whole = 0;
 	faults_http_request_partial = 0;
@@ -549,6 +645,12 @@ static void faults_http_request (void) {
 		while (
 			faults_http_request_failed (cerver, FAULTS_HTTP_DEFERRED_REQUEST, faults_http_allocators[index], passed)
 		) passed++;
+
+		// each work is taken whole, or its data is still of its handler
+		passed = 0;
+		while (
+			faults_http_request_failed (cerver, FAULTS_HTTP_AFTER_REQUEST, faults_http_allocators[index], passed)
+		) passed++;
 	}
 
 	test_check_unsigned_gt (faults_http_request_whole, 0);
@@ -561,6 +663,11 @@ static void faults_http_request (void) {
 	test_check_unsigned_eq (http_cerver->n_deferred, 0, NULL);
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	test_check_unsigned_gt (faults_http_after_refused, 0);
+	test_check_unsigned_gt (faults_http_after_taken, 0);
+	test_check_unsigned_eq (faults_http_after_ran + faults_http_after_dropped, faults_http_after_taken, NULL);
+	test_check_unsigned_eq (faults_http_after_released, faults_http_after_taken, NULL);
 
 }
 
@@ -581,6 +688,8 @@ void faults_tests_http (void) {
 	faults_http_route_listeners ();
 
 	faults_http_tree ();
+
+	faults_http_after_start ();
 
 	faults_http_request ();
 
