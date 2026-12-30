@@ -1909,6 +1909,22 @@ static void http2_loop_deferred_job (Http2Stream *stream) {
 
 }
 
+static void http2_loop_unavailable (Http2Stream *stream, const bool no_place);
+
+// a request that waited for its thread more than the time of its pool or of its endpoint is not handled, like the
+// ones of HTTP/1.1: the clock is only read for a request with a time
+static bool http2_loop_job_expired (Http2Stream *stream) {
+
+	const u64 limit = http_pool_queue_limit (stream->pool, stream->receive);
+
+	const bool expired = limit && (event_clock_milliseconds () >= limit);
+
+	if (expired) http_pool_expired_count (stream->pool, false);
+
+	return expired;
+
+}
+
 static void http2_loop_job (void *stream_ptr) {
 
 	Http2Stream *stream = (Http2Stream *) stream_ptr;
@@ -1921,8 +1937,17 @@ static void http2_loop_job (void *stream_ptr) {
 
 	Http2Handled handled = HTTP2_HANDLED_ENDED;
 
+	const bool cancelled = http2_stream_is_cancelled (stream);
+
+	// its client gets a 503, and the thread is free for the requests that can still be answered in time
+	if (!cancelled && http2_loop_job_expired (stream)) {
+		http2_loop_unavailable (stream, false);
+
+		return;
+	}
+
 	// a stream that was reset while it waited has no one to answer
-	if (!http2_stream_is_cancelled (stream)) {
+	if (!cancelled) {
 		http2_loop_deferred_init (stream);
 
 		handled = http2_stream_handle (stream);
@@ -2001,18 +2026,23 @@ static bool http2_loop_can_wait (const Http2Stream *stream) {
 
 }
 
-// no thread has the request: its receive is still of the loop
-static void http2_loop_unavailable_count (Http2Stream *stream) {
+// a request that its pool had no place for is counted by its loop, that has its receive: no thread took it
+// one whose time ended in the queue of its pool had its place: it is only counted as expired, by the thread that took
+// it, while the loop can still receive the body of a request that is read by pieces
+static void http2_loop_unavailable_count (Http2Stream *stream, const bool no_place) {
 
 	HttpReceive *receive = stream->receive;
 
-	if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_unavailable, 1, __ATOMIC_RELEASE);
+	if (no_place && stream->pool) (void) __atomic_add_fetch (&stream->pool->n_unavailable, 1, __ATOMIC_RELEASE);
 
 	if (receive->endpoint) http_route_stats_unavailable (receive->endpoint->stats);
 
 	CERVER_STATS_ADD (stream->connection->cerver->stats->total_rejected_connections, 1);
 
+	if (!no_place) (void) pthread_mutex_lock (&stream->connection->mutex);
 	receive->received = (size_t) stream->received;
+	if (!no_place) (void) pthread_mutex_unlock (&stream->connection->mutex);
+
 	receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
 	receive->status = HTTP_STATUS_SERVICE_UNAVAILABLE;
 	http_access_request (receive);
@@ -2026,18 +2056,18 @@ bool http2_loop_refuse_head (Http2Stream *stream) {
 	const EventDispatcher *dispatcher = http2_loop_dispatcher (stream);
 
 	const bool refused = !http2_loop_can_wait (stream) && dispatcher->is_full (dispatcher);
-	if (refused) http2_loop_unavailable_count (stream);
+	if (refused) http2_loop_unavailable_count (stream, true);
 
 	return refused;
 
 }
 
 // the pool had no place for the request in the time that it waits for one
-static void http2_loop_unavailable (Http2Stream *stream) {
+static void http2_loop_unavailable (Http2Stream *stream, const bool no_place) {
 
 	Http2Connection *connection = stream->connection;
 
-	http2_loop_unavailable_count (stream);
+	http2_loop_unavailable_count (stream, no_place);
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
@@ -2123,7 +2153,7 @@ static void http2_loop_no_place (Http2Stream *stream) {
 		if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_parked, 1, __ATOMIC_RELEASE);
 	}
 
-	else http2_loop_unavailable (stream);
+	else http2_loop_unavailable (stream, true);
 
 }
 
@@ -2877,7 +2907,7 @@ static Http2Stream *http2_loop_take_waiting (Http2Connection *connection, const 
 static void http2_loop_expire_waiting (Http2Connection *connection, const double now) {
 
 	Http2Stream *stream = NULL;
-	while ((stream = http2_loop_take_waiting (connection, now, false))) http2_loop_unavailable (stream);
+	while ((stream = http2_loop_take_waiting (connection, now, false))) http2_loop_unavailable (stream, true);
 
 }
 
