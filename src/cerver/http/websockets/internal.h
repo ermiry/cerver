@@ -579,6 +579,14 @@ struct _HttpWebSocket {
 	HttpWebSocketBatch batch;
 	/** @internal @brief The events that the current job runs, the loop fills #batch meanwhile. */
 	HttpWebSocketBatch running;
+	/** @internal @brief The bytes that were read and are not parsed until the job of a full batch ends. */
+	u8 *held;
+	/** @internal @brief The bytes in #held. */
+	size_t held_size;
+	/** @internal @brief The size of #held. */
+	size_t held_capacity;
+	/** @internal @brief The parser stopped at a full batch, it goes on with #held, that can be empty. */
+	bool holds;
 	/** @internal @brief A job of the pool runs its events: the loop does not read the connection. */
 	bool job;
 	/** @internal @brief on_open () ran and the connection is in the registry. */
@@ -1127,6 +1135,25 @@ CERVER_HIDDEN void http_web_socket_receiver_setup (HttpWebSocket *web_socket);
  * @return true when the connection ends
  */
 CERVER_HIDDEN bool http_web_socket_receive_bytes (HttpWebSocket *web_socket, u8 *data, const size_t size);
+
+/**
+ * @internal
+ * @brief Goes on with the bytes that a full batch left (HttpWebSocket::holds), that it can leave again.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true when the connection ends
+ */
+CERVER_HIDDEN bool http_web_socket_receive_held (HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Tells if the messages that the loop has for the next job are enough: only the ones of a connection with
+ * compression can be larger than what was read.
+ *
+ * @param[in] web_socket the connection
+ * @return true when nothing else is parsed until its job runs
+ */
+CERVER_HIDDEN bool http_web_socket_batch_is_full (const HttpWebSocket *web_socket);
 
 /**
  * @internal

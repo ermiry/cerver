@@ -243,6 +243,17 @@ static int http_web_socket_receiver_message_end (HttpWebSocketReceiver *receiver
 
 }
 
+// a stop of the sink before the end of its message leaves bytes that are not inflated yet: they go on without
+// waiting for the next ones, that the peer can never send
+static bool http_web_socket_receiver_is_inflating (const HttpWebSocketReceiver *receiver) {
+
+	const HttpWebSocketDeflate *deflate = receiver->deflate;
+
+	return !receiver->ending && receiver->in_message && receiver->compressed
+		&& (deflate->pending_size || deflate->output_pending);
+
+}
+
 // the first frame of a message
 static int http_web_socket_receiver_message_begin (
 	HttpWebSocketReceiver *receiver, const HttpWebSocketFrame *frame
@@ -512,6 +523,13 @@ HttpWebSocketReceiveResult http_web_socket_receiver_execute (
 		// the end of a message that was stopped goes on before the next bytes (W4)
 		if ((receiver->result == HTTP_WEB_SOCKET_RECEIVE_RESULT_CONTINUE) && receiver->ending) {
 			(void) http_web_socket_receiver_message_end (receiver);
+		}
+
+		else if (
+			(receiver->result == HTTP_WEB_SOCKET_RECEIVE_RESULT_CONTINUE)
+			&& http_web_socket_receiver_is_inflating (receiver)
+		) {
+			(void) http_web_socket_receiver_data (receiver, NULL, 0, false);
 		}
 
 		if (receiver->result == HTTP_WEB_SOCKET_RECEIVE_RESULT_CONTINUE) {
