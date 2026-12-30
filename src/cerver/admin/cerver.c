@@ -20,7 +20,9 @@
 #include "cerver/admin/internal.h"
 #include "cerver/admin/poll.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
+#include "cerver/connection/internal.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
 #include "cerver/core/update.h"
@@ -373,32 +375,187 @@ u8 admin_cerver_get_current_admins (AdminCerver *admin_cerver) {
 
 }
 
+typedef struct AdminBroadcast {
+
+	Packet *packet;
+	bool split;
+
+	// NULL sends the packet
+	void **pieces;
+	size_t *sizes;
+	u32 n_pieces;
+
+} AdminBroadcast;
+
+// the broadcasts that did not return, each one in the stack of its thread, also the ones that wait for their turn:
+// they are not in the admin cerver, because an application can have it by value
+typedef struct AdminBroadcasting {
+
+	const AdminCerver *admin_cerver;
+	pthread_t thread;
+	bool sending;
+
+	struct AdminBroadcasting *next;
+
+} AdminBroadcasting;
+
+static AdminBroadcasting *admin_broadcasts = NULL;
+static pthread_mutex_t admin_broadcasts_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t admin_broadcasts_cond = PTHREAD_COND_INITIALIZER;
+
+// with the mutex: another thread sends to the admins of this admin cerver, or waits for its turn when sending is false
+static bool admin_cerver_is_broadcasting (const AdminCerver *admin_cerver, const bool sending) {
+
+	bool broadcasting = false;
+	for (const AdminBroadcasting *other = admin_broadcasts; other && !broadcasting; other = other->next) {
+		broadcasting = (other->admin_cerver == admin_cerver) && (other->sending || !sending)
+			&& !pthread_equal (other->thread, pthread_self ());
+	}
+
+	return broadcasting;
+
+}
+
+// one broadcast of each admin cerver at a time, so all the admins get them in the same order
+static void admin_cerver_broadcast_enter (AdminBroadcasting *broadcasting) {
+
+	(void) pthread_mutex_lock (&admin_broadcasts_mutex);
+
+	// before it waits, so the teardown also waits for it
+	broadcasting->next = admin_broadcasts;
+	admin_broadcasts = broadcasting;
+
+	while (admin_cerver_is_broadcasting (broadcasting->admin_cerver, true)) {
+		(void) pthread_cond_wait (&admin_broadcasts_cond, &admin_broadcasts_mutex);
+	}
+
+	broadcasting->sending = true;
+
+	(void) pthread_mutex_unlock (&admin_broadcasts_mutex);
+
+}
+
+static void admin_cerver_broadcast_leave (const AdminBroadcasting *broadcasting) {
+
+	(void) pthread_mutex_lock (&admin_broadcasts_mutex);
+
+	AdminBroadcasting **place = &admin_broadcasts;
+	while (*place != broadcasting) place = &(*place)->next;
+	*place = broadcasting->next;
+
+	(void) pthread_cond_broadcast (&admin_broadcasts_cond);
+
+	(void) pthread_mutex_unlock (&admin_broadcasts_mutex);
+
+}
+
+void admin_cerver_broadcasts_wait (const AdminCerver *admin_cerver) {
+
+	(void) pthread_mutex_lock (&admin_broadcasts_mutex);
+
+	while (admin_cerver_is_broadcasting (admin_cerver, false)) {
+		(void) pthread_cond_wait (&admin_broadcasts_cond, &admin_broadcasts_mutex);
+	}
+
+	(void) pthread_mutex_unlock (&admin_broadcasts_mutex);
+
+}
+
+// the admins of a broadcast, each one with a reference: they can end while it sends,
+// and with CLIENT_STATS the stats of the client are written after the send
+// returns NULL without admins, or when there is no memory for them
+static AdminTarget *admin_cerver_targets (AdminCerver *admin_cerver, size_t *n_targets, u8 *errors) {
+
+	AdminTarget *targets = NULL;
+
+	// the admins are registered and removed by other threads
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	const size_t n_admins = dlist_size (admin_cerver->admins);
+	if (n_admins) {
+		targets = (AdminTarget *) calloc (n_admins, sizeof (AdminTarget));
+		*errors = targets ? 0 : 1;
+	}
+
+	for (ListElement *le = dlist_start (admin_cerver->admins); targets && le; le = le->next) {
+		targets[*n_targets] = admin_target_get ((const Admin *) le->data);
+
+		(void) client_reference (targets[*n_targets].client);
+		(void) connection_reference (targets[*n_targets].connection);
+
+		*n_targets += 1;
+	}
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	return targets;
+
+}
+
+static u8 admin_cerver_broadcast_to_admin (
+	AdminCerver *admin_cerver, const AdminTarget *target, const AdminBroadcast *broadcast
+) {
+
+	u8 retval = 1;
+
+	if (broadcast->split) {
+		retval = admin_target_send_packet_split (admin_cerver, target, broadcast->packet);
+	}
+
+	else if (broadcast->pieces) {
+		retval = admin_target_send_packet_pieces (
+			admin_cerver, target, broadcast->packet, broadcast->pieces, broadcast->sizes, broadcast->n_pieces
+		);
+	}
+
+	else {
+		retval = admin_target_send_packet (admin_cerver, target, broadcast->packet);
+	}
+
+	return retval;
+
+}
+
+// an admin that does not read holds its broadcast, and the next ones, for up to the send timeout: without the lock of
+// the admins, because the threads that authenticate and receive from the others need it
+static u8 admin_cerver_broadcast (AdminCerver *admin_cerver, const AdminBroadcast *broadcast) {
+
+	u8 errors = 0;
+
+	AdminBroadcasting broadcasting = { admin_cerver, pthread_self (), false, NULL };
+	admin_cerver_broadcast_enter (&broadcasting);
+
+	size_t n_targets = 0;
+	AdminTarget *targets = admin_cerver_targets (admin_cerver, &n_targets, &errors);
+
+	for (size_t idx = 0; idx < n_targets; idx++) {
+		errors |= admin_cerver_broadcast_to_admin (admin_cerver, &targets[idx], broadcast);
+	}
+
+	// without a lock, the last reference deletes the data of the application; before the broadcast leaves,
+	// so the teardown waits for it too: the application can release what its delete method uses after that
+	for (size_t idx = 0; idx < n_targets; idx++) {
+		connection_unreference (targets[idx].connection);
+		client_unreference (targets[idx].client);
+	}
+
+	free (targets);
+
+	admin_cerver_broadcast_leave (&broadcasting);
+
+	return errors;
+
+}
+
 // broadcasts a packet to all connected admins in an admin cerver
 // returns 0 on success, 1 on error
 u8 admin_cerver_broadcast_to_admins (
 	AdminCerver *admin_cerver, Packet *packet
 ) {
 
-	u8 retval = 1;
+	const AdminBroadcast broadcast = { packet, false, NULL, NULL, 0 };
 
-	if (admin_cerver && packet) {
-		// the admins are registered and removed by other threads
-		(void) pthread_mutex_lock (admin_cerver->admins->mutex);
-
-		u8 errors = 0;
-		for (
-			ListElement *le = dlist_start (admin_cerver->admins);
-			le; le = le->next
-		) {
-			errors |= admin_send_packet ((Admin *) le->data, packet);
-		}
-
-		(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
-
-		retval = errors;
-	}
-
-	return retval;
+	return (admin_cerver && packet) ? admin_cerver_broadcast (admin_cerver, &broadcast) : 1;
 
 }
 
@@ -408,26 +565,9 @@ u8 admin_cerver_broadcast_to_admins_split (
 	AdminCerver *admin_cerver, Packet *packet
 ) {
 
-	u8 retval = 1;
+	const AdminBroadcast broadcast = { packet, true, NULL, NULL, 0 };
 
-	if (admin_cerver && packet) {
-		(void) pthread_mutex_lock (admin_cerver->admins->mutex);
-
-		u8 errors = 0;
-
-		for (
-			ListElement *le = dlist_start (admin_cerver->admins);
-			le; le = le->next
-		) {
-			errors |= admin_send_packet_split ((Admin *) le->data, packet);
-		}
-
-		(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
-
-		retval = errors;
-	}
-
-	return retval;
+	return (admin_cerver && packet) ? admin_cerver_broadcast (admin_cerver, &broadcast) : 1;
 
 }
 
@@ -438,24 +578,9 @@ u8 admin_cerver_broadcast_to_admins_pieces (
 	void **pieces, size_t *sizes, u32 n_pieces
 ) {
 
-	u8 retval = 1;
+	const AdminBroadcast broadcast = { packet, false, pieces, sizes, n_pieces };
 
-	if (admin_cerver && packet) {
-		(void) pthread_mutex_lock (admin_cerver->admins->mutex);
-
-		u8 errors = 0;
-		for (ListElement *le = dlist_start (admin_cerver->admins); le; le = le->next) {
-			errors |= admin_send_packet_pieces (
-				(Admin *) le->data, packet, pieces, sizes, n_pieces
-			);
-		}
-
-		(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
-
-		retval = errors;
-	}
-
-	return retval;
+	return (admin_cerver && packet) ? admin_cerver_broadcast (admin_cerver, &broadcast) : 1;
 
 }
 
