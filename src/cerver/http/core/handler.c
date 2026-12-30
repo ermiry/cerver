@@ -48,6 +48,7 @@
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
@@ -295,6 +296,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->reset_connection = false;
 	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
 	http_receive->close_without_wait = false;
+
+	http_receive->after = NULL;
+	http_receive->after_allowed = false;
 
 }
 
@@ -603,8 +607,8 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 
 }
 
-// what a request leaves when it ends: its uploads, the place of its upgrade,
-// the request with its data, the stats of its uploads and the parser of its parts
+// what a request leaves when it ends: its uploads, the place of its upgrade, the request with its data,
+// the stats of its uploads, the parser of its parts, and the works that run after its response
 static void http_receive_request_end (HttpReceive *http_receive) {
 
 	// a connection that is kept does not keep the place of the request that ended
@@ -633,6 +637,9 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 		multipart_parser_free (http_receive->mpart_parser);
 		http_receive->mpart_parser = NULL;
 	}
+
+	http_receive->after_allowed = false;
+	if (http_receive->after) http_after_submit (http_receive_after_take (http_receive));
 
 }
 
@@ -1038,6 +1045,8 @@ static void http_receive_handle_catch_all (
 	);
 	#endif
 
+	http_receive->after_allowed = true;
+
 	if (http_cerver->not_found_handler) {
 		// handle with not found route
 		http_cerver->not_found (http_receive, request);
@@ -1056,6 +1065,8 @@ static void http_receive_handle_catch_all (
 static void http_receive_handle_not_found (HttpReceive *http_receive) {
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_UNHANDLED;
+
+	http_receive->after_allowed = true;
 
 	http_receive->http_cerver->not_found (http_receive, http_receive->request);
 
@@ -1164,6 +1175,8 @@ static void http_receive_handler_run (
 static void http_receive_handle_endpoint (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 ) {
+
+	http_receive->after_allowed = true;
 
 	// the files of a request that a before middleware stops are removed with it, its handler never got them:
 	// they are only kept when the middleware asked for them with http_request_multi_part_keep_files ()
@@ -2736,6 +2749,8 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 
 	const HttpHandler handler = http_receive->http_cerver->tree->method_not_allowed_handler;
 	if (handler) {
+		http_receive->after_allowed = true;
+
 		handler (http_receive, http_receive->request);
 		return;
 	}

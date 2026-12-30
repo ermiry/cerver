@@ -43,6 +43,7 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
@@ -279,6 +280,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->n_pools = 0;
 		http_cerver->pools_started = false;
 
+		http_cerver->after = NULL;
+
 		http_cerver->health_route = NULL;
 		http_cerver->ready_route = NULL;
 
@@ -387,6 +390,9 @@ void http_cerver_delete (void *http_cerver_ptr) {
 	if (http_cerver_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) http_cerver_ptr;
 
+		// the works that still run in a cerver that was not torn down can use what follows
+		http_cerver_after_end (http_cerver);
+
 		http_health_delete (http_cerver->health);
 
 		http_rejected_delete (http_cerver->rejected);
@@ -441,6 +447,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 		http_events_registry_release (http_cerver->events);
 
 		http_cerver_pools_delete (http_cerver);
+
+		http_cerver_after_delete (http_cerver);
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
@@ -500,6 +508,8 @@ HttpCerver *http_cerver_create (Cerver *cerver) {
 		http_cerver->events = http_events_registry_create ();
 
 		(void) http_cerver_pools_create (http_cerver);
+
+		http_cerver->after = http_after_pool_create ();
 	}
 
 	return http_cerver;
@@ -1039,6 +1049,8 @@ static unsigned int http_cerver_init_internal (
 
 	// the thpool of the cerver was started before, the named pools start here
 	errors |= http_cerver_pools_start (http_cerver);
+
+	errors |= http_cerver_after_start (http_cerver);
 
 	http_cerver_init_health (http_cerver);
 

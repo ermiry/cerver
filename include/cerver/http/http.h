@@ -9,6 +9,7 @@
 #include "cerver/cerver.h"
 
 #include "cerver/http/core/admin.h"
+#include "cerver/http/core/after.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/health.h"

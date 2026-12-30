@@ -556,6 +556,21 @@ struct _HttpReceive {
 	 */
 	struct HttpDeferred *deferred;
 
+	/**
+	 * @brief The works that run after the response of the request (http_receive_after ()), NULL without any; a value
+	 * of each request. Only cerver reads it.
+	 *
+	 * @since 2.2
+	 */
+	struct HttpAfterJob *after;
+	/**
+	 * @brief The request reached its middlewares, or the handler of a request without an endpoint: it can ask for
+	 * works that run after its response.
+	 *
+	 * @since 2.2
+	 */
+	bool after_allowed;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */

@@ -751,6 +751,13 @@ struct _HttpCerver {
 	bool pools_started;
 
 	/**
+	 * @brief The pool of the works that run after the responses (http/core/after.h). Only cerver reads it.
+	 *
+	 * @since 2.2
+	 */
+	struct HttpAfterPool *after;
+
+	/**
 	 * @brief The path of the health route (http_cerver_set_health_route ()), NULL without one.
 	 *
 	 * @since 2.1b-17

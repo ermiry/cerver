@@ -144,7 +144,8 @@ typedef enum HttpEventPublish {
 /**
  * @brief Answers a request with a stream of events, that goes on after its handler returns.
  *
- * The request ends when the stream closes; its handler does not send another response.
+ * The request ends when the stream closes; its handler does not send another response. The works that it asked for before
+ * (http_receive_after ()) start when the stream opens, and their data is not of the handler anymore.
  *
  * @param[in] http_receive the receive of the request
  * @return the stream, valid until the handler returns (http_event_stream_reference ()); NULL when nothing was sent and

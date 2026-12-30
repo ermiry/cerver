@@ -16,6 +16,7 @@
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/events.h"
 #include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
@@ -251,6 +252,9 @@ static void http_event_stream_start (HttpEventStream *stream, HttpResponse *resp
 	);
 
 	http_deferred_events_set (http_receive->deferred, stream);
+
+	// they do not wait for the stream to close, and they would keep their places
+	http_receive_after_start (http_receive);
 
 	(void) pthread_mutex_lock (&stream->mutex);
 
