@@ -447,7 +447,7 @@ bool http_cerver_is_ready (const HttpCerver *http_cerver) {
 
 	bool ready = false;
 
-	if (http_cerver && cerver_is_running (http_cerver->cerver) && !cerver_is_stopping (http_cerver->cerver)) {
+	if (http_cerver && cerver_is_running (http_cerver->cerver) && !cerver_is_leaving (http_cerver->cerver)) {
 		ready = true;
 
 		for (unsigned int idx = 0; (idx < http_cerver->n_pools) && ready; idx++) {

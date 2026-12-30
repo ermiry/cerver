@@ -3117,7 +3117,7 @@ static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 			!http_cerver->keep_alive_requests
 			|| (http_receive->n_requests < http_cerver->keep_alive_requests)
 		)
-		&& !cerver_is_stopping (http_receive->cr->cerver)
+		&& !cerver_is_leaving (http_receive->cr->cerver)
 		&& !http_receive_thread_is_needed (http_receive);
 
 }
@@ -3159,6 +3159,8 @@ static bool http_receive_is_ending (const HttpReceive *http_receive) {
 
 }
 
+// a cerver that only leaves (cerver_set_stop_delay ()) keeps what it decided before the response: a connection whose
+// response did not say that it is closed can already have its next request, and it would be lost
 bool http_receive_keeps_connection (HttpReceive *http_receive) {
 
 	if (http_receive->keep_alive) {
