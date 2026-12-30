@@ -9876,6 +9876,13 @@ static void test_server_events_output_urgent (void) {
 #define SERVER_DRAIN_IDLE_TIMEOUT			(1 << 9)
 #define SERVER_DRAIN_SLOW_TIMEOUT			(1 << 11)
 
+// the socket of a client that takes little, the bytes that it reads before a WINDOW_UPDATE, the milliseconds after
+// each of its frames, and the ones that the cerver needs to end the connection of a client that reads nothing
+#define SERVER_DRAIN_RECEIVE_BUFFER			(1 << 14)
+#define SERVER_DRAIN_RECEIVE_UPDATE			(1 << 17)
+#define SERVER_DRAIN_RECEIVE_PAUSE			(1 << 7)
+#define SERVER_DRAIN_UNREAD_PAUSE			(3 << 10)
+
 // the clients that send requests while the cerver stops, and the requests that each one has at once
 #define SERVER_DRAIN_CLIENTS				4
 #define SERVER_DRAIN_REQUESTS				4
@@ -10212,6 +10219,98 @@ static void test_server_drain_idle_slow (void) {
 
 	http2_client_wait_goaways (&client, 1);
 	test_check (((test_wait_now () - released) * SERVER_TEST_MILLISECONDS_PER_SECOND) >= idle, "the connection was idle before its last request ended");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static ServerTest *server_drain_receives_start (void) {
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_SHORT_TIMEOUT);
+	http_cerver_set_idle_timeout_milliseconds (server->http_cerver, SERVER_DRAIN_IDLE_TIMEOUT);
+	http_cerver_set_keep_alive_timeout_milliseconds (server->http_cerver, SERVER_DRAIN_IDLE_TIMEOUT);
+	server_test_run (server);
+
+	return server;
+
+}
+
+// a client with big windows, whose socket takes little: most of the response waits in the one of the cerver
+static void server_drain_receives_request (Http2TestClient *client, const u16 port) {
+
+	server_drain_connect (client, port);
+
+	const int buffer = SERVER_DRAIN_RECEIVE_BUFFER;
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
+
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_LARGE_SIZE);
+	http2_client_request (client, 1, "GET", "/large", NULL, 0, true);
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_LARGE_SIZE);
+
+}
+
+// reads the response with a pause after each frame of its body, returns the bytes that arrived
+static size_t server_drain_receives_read (Http2TestClient *client, const unsigned int pause, const bool updates) {
+
+	size_t received = 0;
+	size_t updated = 0;
+
+	bool ended = false;
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			received += frame.header.length;
+			ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+
+			if (updates && !ended && ((received - updated) >= SERVER_DRAIN_RECEIVE_UPDATE)) {
+				http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, (u32) (received - updated));
+				updated = received;
+			}
+
+			if (pause) (void) usleep ((useconds_t) (pause * SERVER_TEST_MICROSECONDS));
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	return received;
+
+}
+
+// a slow client that still receives its last response is not idle: it has all of it
+static void test_server_drain_idle_receives (void) {
+
+	ServerTest *server = server_drain_receives_start ();
+
+	Http2TestClient client;
+	server_drain_receives_request (&client, server->port);
+
+	test_check_unsigned_eq (
+		server_drain_receives_read (&client, SERVER_DRAIN_RECEIVE_PAUSE, true), SERVER_TEST_LARGE_SIZE,
+		"the end of the response was lost"
+	);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// one that reads nothing does not keep its connection: it ended before the client reads what its socket had
+static void test_server_drain_idle_unread (void) {
+
+	ServerTest *server = server_drain_receives_start ();
+
+	Http2TestClient client;
+	server_drain_receives_request (&client, server->port);
+
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_DRAIN_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+
+	test_check_unsigned_eq (server_drain_receives_read (&client, 0, false), SERVER_TEST_LARGE_SIZE, NULL);
+	test_check (
+		http2_client_wait_end (&client, (int) test_milliseconds (SERVER_DRAIN_IDLE_TIMEOUT / 2)),
+		"a client that reads nothing keeps its connection"
+	);
 
 	http2_client_close (&client);
 	server_test_stop (server);
@@ -10645,6 +10744,8 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_reject_gone);
 	test_run (test_server_drain_idle);
 	test_run (test_server_drain_idle_slow);
+	test_run (test_server_drain_idle_receives);
+	test_run (test_server_drain_idle_unread);
 	test_run (test_server_drain_tunnel);
 	test_run (test_server_drain_tunnel_handler);
 	test_run (test_server_drain_queue);
