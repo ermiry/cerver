@@ -55,7 +55,7 @@ static int raw_tls_socket (const u16 port, const int receive_buffer) {
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd >= 0, NULL);
 
-	struct timeval timeout = { RAW_TLS_TIMEOUT_SECONDS, 0 };
+	struct timeval timeout = { RAW_TLS_TIMEOUT_SECONDS * (time_t) test_time_scale (), 0 };
 	(void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout));
 	(void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout));
 
