@@ -1341,6 +1341,25 @@ static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, c
 
 }
 
+// calls the authentication handler of a route: a response that it writes is the one of a rejection, whose connection is
+// closed, and it is written before cerver has the verdict. Without the connection kept meanwhile, the response says it
+static unsigned int http_receive_authentication_run (
+	HttpReceive *http_receive,
+	const HttpRouteSettings *found, HttpRequest *request
+) {
+
+	const bool keep_alive = http_receive->keep_alive;
+
+	http_receive->keep_alive = false;
+
+	const unsigned int result = found->authentication_handler (http_receive, request);
+
+	if (!http_receive->responded) http_receive->keep_alive = keep_alive;
+
+	return result;
+
+}
+
 // returns true if the route's custom authentication handler accepts the request
 static bool http_receive_handle_select_auth_custom (
 	HttpReceive *http_receive,
@@ -1351,7 +1370,7 @@ static bool http_receive_handle_select_auth_custom (
 
 	if (found->authentication_handler) {
 		authenticated = http_receive_handle_auth_custom_result (
-			http_receive, found->authentication_handler (http_receive, request)
+			http_receive, http_receive_authentication_run (http_receive, found, request)
 		);
 	}
 
