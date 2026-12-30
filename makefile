@@ -327,6 +327,7 @@ client: $(EXOBJS)
 web: $(EXOBJS)
 	@mkdir -p ./$(EXATARGET)/web
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/admin.o -o ./$(EXATARGET)/web/admin $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/after.o -o ./$(EXATARGET)/web/after $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/api.o ./$(EXABUILD)/users.o ./$(EXABUILD)/web/users.o -o ./$(EXATARGET)/web/api $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/auth.o ./$(EXABUILD)/users.o -o ./$(EXATARGET)/web/auth $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/deferred.o -o ./$(EXATARGET)/web/deferred $(EXALIBS)
