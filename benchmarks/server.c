@@ -39,6 +39,8 @@
 // BENCH_KEEP_ALIVE_FOLLOW in the environment is the microseconds that a thread looks for the next request
 // of its connection (0 never does), without it the cerver has its default
 // BENCH_HTTP2 in the environment serves HTTP/2 too, in the same port
+// BENCH_QUEUE_TIMEOUT in the environment is the milliseconds that a request can wait for a thread, and
+// BENCH_MAX_PARKED the requests that can wait in the loops for a place in the queue, without limits by default
 
 #define BENCH_SERVER_KEEP_ALIVE_VARIABLE	"BENCH_KEEP_ALIVE"
 #define BENCH_SERVER_KEEP_ALIVE_DISABLED	"0"
@@ -48,6 +50,10 @@
 #define BENCH_SERVER_POOL_VARIABLE			"BENCH_POOL"
 
 #define BENCH_SERVER_HTTP2_VARIABLE			"BENCH_HTTP2"
+
+#define BENCH_SERVER_QUEUE_VARIABLE			"BENCH_QUEUE_TIMEOUT"
+
+#define BENCH_SERVER_PARKED_VARIABLE		"BENCH_MAX_PARKED"
 
 // the milliseconds that GET /slow takes
 #define BENCH_SERVER_SLOW_MILLISECONDS		(1 << 6)
@@ -180,6 +186,20 @@ static void bench_server_pools (HttpCerver *http_cerver) {
 
 }
 
+static void bench_server_limits (HttpCerver *http_cerver) {
+
+	const char *milliseconds = getenv (BENCH_SERVER_QUEUE_VARIABLE);
+	if (milliseconds) http_cerver_set_queue_timeout (http_cerver, (u32) atoi (milliseconds));
+
+	const char *parked = getenv (BENCH_SERVER_PARKED_VARIABLE);
+	if (parked) {
+		http_pool_set_max_parked (
+			http_cerver_pool_get_with_name (http_cerver, HTTP_POOL_DEFAULT_NAME), (size_t) atol (parked)
+		);
+	}
+
+}
+
 int main (int argc, char **argv) {
 
 	const u16 port = (argc > BENCH_SERVER_ARGUMENT_PORT) ?
@@ -236,6 +256,8 @@ int main (int argc, char **argv) {
 		bench_server_routes ((HttpCerver *) bench_cerver->cerver_data);
 
 		bench_server_pools ((HttpCerver *) bench_cerver->cerver_data);
+
+		bench_server_limits ((HttpCerver *) bench_cerver->cerver_data);
 
 		(void) cerver_start (bench_cerver);
 
