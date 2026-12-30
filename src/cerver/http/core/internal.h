@@ -158,6 +158,27 @@ CERVER_PRIVATE bool http_cerver_drain_is_expired (const struct _HttpCerver *http
 
 /**
  * @internal
+ * @brief Waits for the requests whose handlers deferred their responses (http_receive_defer ()) to be completed.
+ *
+ * @param[in] http_cerver the HTTP cerver, it can be NULL
+ * @param[in] deadline when the wait ends, in event_clock_milliseconds (); #EVENT_LOOP_GROUP_NO_DEADLINE has no limit
+ * @return true when none is left
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http_cerver_deferred_drain (const struct _HttpCerver *http_cerver, const u64 deadline);
+
+/**
+ * @internal
+ * @brief The requests whose handlers deferred their responses and that were not completed.
+ *
+ * @param[in] http_cerver the HTTP cerver, it can be NULL
+ * @return the count
+ * @since 2.2
+ */
+CERVER_HIDDEN unsigned int http_cerver_deferred_waiting (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
  * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
  * share the deadline.
  *
@@ -1597,6 +1618,26 @@ CERVER_HIDDEN int http_receive_remote_rejected (HttpReceive *http_receive);
  * @param[in,out] http_receive the receive
  */
 CERVER_HIDDEN void http_receive_dispatch (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief What follows the handler of a request that deferred its response: the middlewares that run after it, the end
+ * of its stream, and the 500 of a request that was completed without a response.
+ *
+ * @param[in,out] http_receive the receive, of the thread that ends the request
+ * @since 2.2
+ */
+CERVER_HIDDEN void http_receive_dispatch_end (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Looks at the client of a request that another thread can be answering: nothing of the receive is written.
+ *
+ * @param[in] http_receive the receive
+ * @return true when nobody waits for its response
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http_receive_socket_is_gone (const HttpReceive *http_receive);
 
 /**
  * @internal

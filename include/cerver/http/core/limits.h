@@ -6,6 +6,8 @@
 #ifndef _CERVER_HTTP_CORE_LIMITS_H_
 #define _CERVER_HTTP_CORE_LIMITS_H_
 
+#include "cerver/types/types.h"
+
 #include "cerver/config.h"
 
 #include "cerver/http/core/http.h"
@@ -172,6 +174,21 @@ CERVER_EXPORT void http_cerver_set_request_timeout (
  */
 CERVER_EXPORT void http_cerver_set_request_timeout_milliseconds (
 	HttpCerver *http_cerver, const unsigned int request_timeout
+);
+
+/**
+ * @brief Sets the most milliseconds that a request whose handler deferred its response (http_receive_defer ()) waits
+ * to be completed, from the deferral.
+ *
+ * A request that is not completed in time is answered with 503, or its connection is cut when its response already
+ * started.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] timeout the milliseconds, 0 for no limit; the default is #HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT
+ * @since 2.2
+ */
+CERVER_EXPORT void http_cerver_set_deferred_timeout (
+	HttpCerver *http_cerver, const u32 timeout
 );
 
 /**

@@ -33,6 +33,7 @@
 #include "cerver/threads/thread.h"
 
 #include "cerver/http/core/access.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -928,8 +929,8 @@ void http2_connection_remove (Http2Connection *connection, Http2Stream *stream, 
 		connection->closed_streams[connection->closed_next] = stream->id;
 		connection->closed_next = (connection->closed_next + 1) % HTTP2_CONNECTION_CLOSED_MEMORY;
 
-		// a stream whose request is still handled after its client reset it keeps its place
-		if (finished || !stream->dispatched || (stream->job_ended && !stream->web_socket)) http2_stream_uncount (stream);
+		// a stream whose request is still handled after its client reset it, or after its time ended, keeps its place
+		if ((finished && !stream->deferred_abandoned) || !stream->dispatched || (stream->job_ended && !stream->web_socket)) http2_stream_uncount (stream);
 
 		http2_stream_release (stream);
 
@@ -4120,6 +4121,92 @@ static void http2_stream_memory_release (Http2Stream *stream) {
 
 }
 
+static u8 http2_stream_abandoned_answer (Http2Stream *stream) {
+
+	const Http2ResponseHead head = { HTTP2_STATUS_UNAVAILABLE, NULL };
+
+	struct timespec deadline = { 0, 0 };
+	http2_connection_deadline (stream->connection, &deadline);
+
+	int error = 0;
+
+	return http2_stream_send_head (stream, &head, NULL, 0, true, &deadline, NULL, &error);
+
+}
+
+// a stream whose response was sent whole, or that its client reset, has nothing to stop
+static void http2_stream_abandoned_cut (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const bool cuts = stream->in_table && (stream->state != HTTP2_STREAM_STATE_CLOSED)
+		&& !http2_stream_is_cancelled (stream);
+	if (cuts) {
+		http2_stream_cancel (connection, stream);
+		http2_connection_remember_reset (connection, stream->id);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (cuts) connection->transport->reset (stream, HTTP2_ERROR_CANCEL);
+
+}
+
+// the thread that waits for a deferred request that nobody completed in time is the only one that writes its response,
+// or it stops the one that writes it
+bool http2_stream_abandoned (Http2Stream *stream, const bool answers) {
+
+	bool answered = false;
+
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+	stream->deferred_abandoned = true;
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+	if (answers) answered = !http2_stream_abandoned_answer (stream);
+	else http2_stream_abandoned_cut (stream);
+
+	return answered;
+
+}
+
+// the end of a request that was handled: its log, its data and its stream
+// the stream of an abandoned request already ended
+static void http2_stream_handled (Http2Stream *stream, const bool opened, const bool tunneled) {
+
+	HttpReceive *http_receive = stream->receive;
+
+	const bool abandoned = http_receive_is_abandoned (http_receive) || stream->deferred_abandoned;
+
+	http_receive->received = (size_t) http2_stream_received (stream);
+
+	http_access_request (http_receive);
+
+	// the thread of the connection does not use the receive after it dispatched its request:
+	// it is deleted here, without the mutex of the connection
+	stream->receive = NULL;
+	http_receive_delete (http_receive);
+
+	http2_stream_memory_release (stream);
+
+	// the stream of a WebSocket goes on after its request
+	if (tunneled) return;
+
+	if (opened) http2_stream_tunnel_failed (stream);
+
+	else if (!abandoned || stream->ended) http2_stream_finish (stream);
+
+}
+
+void http2_stream_handle_end (Http2Stream *stream) {
+
+	http_receive_dispatch_end (stream->receive);
+
+	http2_stream_handled (stream, false, false);
+
+}
+
 // what a thread does with a request after it authenticated it
 typedef enum Http2Authorized {
 
@@ -4242,13 +4329,11 @@ static Http2Authorized http2_stream_authorize (Http2Stream *stream) {
 
 // the request of the stream is handled by its receive, that the thread of the connection filled:
 // what follows its head is what a thread of HTTP/1.1 does after the headers of a request
-bool http2_stream_handle (Http2Stream *stream) {
+static Http2Handled http2_stream_handle_request (Http2Stream *stream) {
 
 	HttpReceive *http_receive = stream->receive;
 
 	Http2Authorized authorized = HTTP2_AUTHORIZED_ENDED;
-
-	http_receive_log_enter (http_receive);
 
 	// the response of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
 	bool opened = false;
@@ -4262,11 +4347,7 @@ bool http2_stream_handle (Http2Stream *stream) {
 	// its authentication and what follows it can wait or run methods of the application
 	else authorized = http2_stream_authorize (stream);
 
-	if (authorized == HTTP2_AUTHORIZED_WAITS) {
-		cerver_log_context_leave ();
-
-		return true;
-	}
+	if (authorized == HTTP2_AUTHORIZED_WAITS) return HTTP2_HANDLED_WAITS;
 
 	if ((authorized == HTTP2_AUTHORIZED_COMPLETE) && http2_stream_parts_parse (stream, http_receive)) {
 		// the stream of the request ended: its trailers are all there, and they live as long as the stream; the
@@ -4274,6 +4355,8 @@ bool http2_stream_handle (Http2Stream *stream) {
 		if (!stream->streaming && stream->has_trailers) http_receive->request->trailers = &stream->trailers;
 
 		http_receive_message_complete (http_receive);
+
+		if (http_receive_is_deferred (http_receive)) return HTTP2_HANDLED_DEFERRED;
 
 		if (stream->streaming) http2_stream_body_release (stream);
 
@@ -4284,27 +4367,20 @@ bool http2_stream_handle (Http2Stream *stream) {
 		);
 	}
 
-	http_receive->received = (size_t) http2_stream_received (stream);
+	http2_stream_handled (stream, opened, tunneled);
 
-	http_access_request (http_receive);
+	return HTTP2_HANDLED_ENDED;
 
+}
+
+// the context of the log has its own ids: the stream can already be of another thread when it ends
+Http2Handled http2_stream_handle (Http2Stream *stream) {
+
+	http_receive_log_enter (stream->receive);
+	const Http2Handled handled = http2_stream_handle_request (stream);
 	cerver_log_context_leave ();
 
-	// the thread of the connection does not use the receive after it dispatched its request:
-	// it is deleted here, without the mutex of the connection
-	stream->receive = NULL;
-	http_receive_delete (http_receive);
-
-	http2_stream_memory_release (stream);
-
-	// the stream of a WebSocket goes on after its request
-	if (!tunneled) {
-		if (opened) http2_stream_tunnel_failed (stream);
-
-		else http2_stream_finish (stream);
-	}
-
-	return false;
+	return handled;
 
 }
 
@@ -4330,7 +4406,8 @@ static void http2_stream_work (void *stream_ptr) {
 	Http2Connection *connection = stream->connection;
 
 	// a stream that was reset while it waited in the queue has no one to answer
-	const bool waits = !http2_stream_is_cancelled (stream) && http2_stream_handle (stream);
+	// this thread waits for a request that was deferred, so it was always handled
+	const bool waits = !http2_stream_is_cancelled (stream) && (http2_stream_handle (stream) == HTTP2_HANDLED_WAITS);
 
 	if (waits) http2_connection_job_end (connection);
 

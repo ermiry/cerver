@@ -26,6 +26,7 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/types.h"
+#include "cerver/events/internal.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
@@ -71,6 +72,9 @@
 #include "cerver/utils/base64.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
+
+// how often a cerver that stops looks at its deferred requests
+#define HTTP_CERVER_DEFERRED_POLL_NANOSECONDS		10000000L
 
 HttpResponse *oki_doki = NULL;
 HttpResponse *bad_request_error = NULL;
@@ -215,6 +219,10 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->headers_timeout = HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT_MILLISECONDS;
 		http_cerver->request_timeout = HTTP_CERVER_DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
+		http_cerver->deferred_timeout = HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT;
+		http_cerver->n_deferred = 0;
+		http_cerver->n_deferred_requests = 0;
+		http_cerver->n_deferred_abandoned = 0;
 		http_cerver->idle_timeout = HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 		http_cerver->send_timeout = 0;
@@ -315,6 +323,33 @@ void http_cerver_drain_expire (HttpCerver *http_cerver) {
 bool http_cerver_drain_is_expired (const HttpCerver *http_cerver) {
 
 	return http_cerver && __atomic_load_n (&http_cerver->drain_expired, __ATOMIC_ACQUIRE);
+
+}
+
+unsigned int http_cerver_deferred_waiting (const HttpCerver *http_cerver) {
+
+	return http_cerver ? __atomic_load_n (&http_cerver->n_deferred, __ATOMIC_ACQUIRE) : 0;
+
+}
+
+static void http_cerver_deferred_sleep (void) {
+
+	const struct timespec interval = { 0, HTTP_CERVER_DEFERRED_POLL_NANOSECONDS };
+
+	(void) nanosleep (&interval, NULL);
+
+}
+
+bool http_cerver_deferred_drain (const HttpCerver *http_cerver, const u64 deadline) {
+
+	while (
+		http_cerver_deferred_waiting (http_cerver)
+		&& ((deadline == EVENT_LOOP_GROUP_NO_DEADLINE) || (event_clock_milliseconds () < deadline))
+	) {
+		http_cerver_deferred_sleep ();
+	}
+
+	return !http_cerver_deferred_waiting (http_cerver);
 
 }
 

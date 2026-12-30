@@ -390,6 +390,18 @@ CERVER_HIDDEN ssize_t http2_stream_body_read (
  */
 CERVER_HIDDEN bool http2_stream_is_cancelled (const Http2Stream *stream);
 
+/**
+ * @internal
+ * @brief Ends the stream of a deferred request that nobody completed in time, in the thread that waits for it: with a
+ * 503, or with a reset when another thread already writes its response.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] answers its response was not started
+ * @return true when its client was answered
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http2_stream_abandoned (Http2Stream *stream, const bool answers);
+
 #ifdef __cplusplus
 }
 #endif

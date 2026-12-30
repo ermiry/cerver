@@ -1207,7 +1207,7 @@ static void http_response_mark_responded (const HttpReceive *http_receive) {
 // the milliseconds that all the sends of a response take together:
 // the send timeout of the HTTP cerver, or the one of its cerver (secs),
 // or CERVER_DEFAULT_SEND_TIMEOUT, so a client that never reads can not keep a thread forever
-static u32 http_response_send_timeout (const HttpReceive *http_receive) {
+u32 http_response_send_timeout (const HttpReceive *http_receive) {
 
 	const Cerver *cerver = http_receive->cr->cerver;
 

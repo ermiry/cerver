@@ -25,6 +25,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -281,6 +282,14 @@ struct Http2Stream {
 	bool tunnel_blocked;
 	bool tunnel_aborted;
 
+	// the deferral of its response, the next one of the connection that waits, and its notice was asked for
+	HttpDeferred deferred;
+	struct Http2Stream *deferred_next;
+	bool deferred_told;
+
+	// without an event loop, nobody completed its request in time: it keeps its place until its thread ends
+	bool deferred_abandoned;
+
 };
 
 // how a connection without errors ends (RFC 9113 section 6.8)
@@ -347,6 +356,10 @@ struct Http2Connection {
 	unsigned int n_counted;
 	unsigned int n_jobs;
 	u32 last_stream_id;
+
+	// the streams whose handlers deferred their responses, of a connection of an event loop: one that its client reset
+	// is not in the table anymore
+	Http2Stream *deferred;
 
 	// the one of the last GOAWAY that was sent, that never grows
 	u32 goaway_stream_id;
@@ -619,9 +632,22 @@ CERVER_HIDDEN void http2_stream_given (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
 
-// returns true when the request was only authenticated and waits for its body: its job ended, it can already be
-// with another thread, and the stream must not be used
-CERVER_HIDDEN bool http2_stream_handle (Http2Stream *stream);
+// what a thread did with the request of a stream
+typedef enum Http2Handled {
+
+	// it ended
+	HTTP2_HANDLED_ENDED		= 0,
+	// it was only authenticated and waits for its body: its job ended, it can already be with another thread, and the
+	// stream must not be used
+	HTTP2_HANDLED_WAITS		= 1,
+	// its response was deferred: who completes it ends it, with http2_stream_handle_end ()
+	HTTP2_HANDLED_DEFERRED	= 2
+
+} Http2Handled;
+
+CERVER_HIDDEN Http2Handled http2_stream_handle (Http2Stream *stream);
+
+CERVER_HIDDEN void http2_stream_handle_end (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_failed (Http2Stream *stream);
 

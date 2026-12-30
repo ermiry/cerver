@@ -1505,7 +1505,7 @@ static void http2_loop_job (void *stream_ptr) {
 	event_loop_space (connection->loop, stream->lane);
 
 	// a stream that was reset while it waited has no one to answer
-	const bool waits = !http2_stream_is_cancelled (stream) && http2_stream_handle (stream);
+	const bool waits = !http2_stream_is_cancelled (stream) && (http2_stream_handle (stream) == HTTP2_HANDLED_WAITS);
 
 	if (waits) http2_loop_job_waits (connection, started);
 

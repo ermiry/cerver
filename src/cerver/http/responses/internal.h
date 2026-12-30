@@ -210,6 +210,15 @@ CERVER_HIDDEN u8 http_response_send_file_with_options (
 	const HttpResponseFileOptions *options
 );
 
+/**
+ * @internal
+ * @brief Returns the milliseconds that all the sends of a response take together.
+ *
+ * @param[in] http_receive the receive
+ * @since 2.2
+ */
+CERVER_HIDDEN u32 http_response_send_timeout (const struct _HttpReceive *http_receive);
+
 #ifdef __cplusplus
 }
 #endif

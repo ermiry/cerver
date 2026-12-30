@@ -154,6 +154,53 @@ CERVER_HIDDEN void cerver_log_context_leave (void);
 
 /**
  * @internal
+ * @brief The size of an id of a request and its end, see HTTP_REQUEST_ID_SIZE.
+ */
+#define LOG_CONTEXT_ID_SIZE				65
+
+/**
+ * @internal
+ * @brief The request that a thread is in, while it ends another one.
+ *
+ * @since 2.2
+ */
+typedef struct LogContext {
+
+	/** @internal @brief Its id. */
+	char request_id[LOG_CONTEXT_ID_SIZE];
+
+	/** @internal @brief Its trace id. */
+	char trace_id[LOG_CONTEXT_ID_SIZE];
+
+	/** @internal @brief The parts of it that the thread is in. */
+	unsigned int levels;
+
+} LogContext;
+
+/**
+ * @internal
+ * @brief The thread ends another request, that can be from inside the one that it is in.
+ *
+ * It ends with cerver_log_context_restore (), in the same thread.
+ *
+ * @param[out] previous the request that the thread was in
+ * @param[in] request_id the id of the other one, "" or NULL without one; it is copied
+ * @param[in] trace_id its trace id, "" or NULL without one; it is copied
+ * @since 2.2
+ */
+CERVER_HIDDEN void cerver_log_context_replace (LogContext *previous, const char *request_id, const char *trace_id);
+
+/**
+ * @internal
+ * @brief The thread goes back to the request that it was in.
+ *
+ * @param[in] previous the one of cerver_log_context_replace ()
+ * @since 2.2
+ */
+CERVER_HIDDEN void cerver_log_context_restore (const LogContext *previous);
+
+/**
+ * @internal
  * @brief Returns whether the log is written in JSON.
  *
  * @return true with LOG_FORMAT_JSON

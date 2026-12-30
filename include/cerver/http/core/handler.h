@@ -548,6 +548,14 @@ struct _HttpReceive {
 	 */
 	bool close_without_wait;
 
+	/**
+	 * @brief Where the response of the request is deferred (http_receive_defer ()), of the owner of the receive; NULL
+	 * when its requests can not be deferred. Only cerver reads it.
+	 *
+	 * @since 2.2
+	 */
+	struct HttpDeferred *deferred;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */
@@ -790,6 +798,121 @@ CERVER_PRIVATE void http_receive_client_left (
 CERVER_PRIVATE void http_receive_response_failed (
 	const HttpReceive *http_receive, const int error
 );
+
+/** @} */
+
+/**
+ * @defgroup http_deferred Deferred responses
+ *
+ * A handler that needs something that takes time (another service, a report, a job of its own) defers its response
+ * and returns: with event loops the request waits without a thread, and any thread answers it later.
+ *
+ * @code{.c}
+ * static void report_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+ *
+ *     if (http_receive_defer (http_receive)) (void) http_response_send (busy_error, http_receive);
+ *     else report_start (http_receive);    // returns at once
+ *
+ * }
+ *
+ * // any thread, later
+ * static void report_done (const HttpReceive *http_receive, const char *json, const size_t length) {
+ *
+ *     (void) http_response_json_custom_reference_send (http_receive, HTTP_STATUS_OK, json, length);
+ *     (void) http_receive_complete (http_receive);
+ *
+ * }
+ * @endcode
+ * @{
+ */
+
+/**
+ * @brief Why a deferred request was abandoned.
+ *
+ * @since 2.2
+ */
+typedef enum HttpDeferredAbandon {
+
+	/** @brief It was not completed in time (http_cerver_set_deferred_timeout ()): its client was answered or cut. */
+	HTTP_DEFERRED_ABANDON_TIMEOUT	= 1,
+	/**
+	 * @brief Its client left. With half closed clients allowed (http_cerver_set_half_close_is_gone ()), one that only
+	 * ended its side still waits for the response: the notice comes when its connection is reset or closed.
+	 */
+	HTTP_DEFERRED_ABANDON_CLIENT	= 2,
+	/** @brief The cerver stops and the time of its drain ended: its client was answered or cut. */
+	HTTP_DEFERRED_ABANDON_STOP		= 3
+
+} HttpDeferredAbandon;
+
+/**
+ * @brief The notice that nobody waits for the response of a deferred request anymore, to stop its work.
+ *
+ * It runs in a thread of cerver that serves other clients: it must not wait, only tell the one that has the work.
+ * The request is still completed by the one that has it, and the notice does not get its receive, that another thread
+ * can be completing. It never runs before the handler returns, so the handler can prepare its work after it defers.
+ * It can still be running when http_receive_complete () returns: only delete_args says that args are not used anymore.
+ *
+ * @param[in] reason why
+ * @param[in] args the args of http_receive_defer_with ()
+ * @since 2.2
+ */
+typedef void (*HttpDeferredAbandoned) (const HttpDeferredAbandon reason, void *args);
+
+/**
+ * @brief Defers the response of a request: its handler returns without answering it, and the request waits until
+ * http_receive_complete ().
+ *
+ * The receive, the request and its values stay valid until the request is completed. What follows the handler (the
+ * middlewares that run after it, the end of its stream and the access log) runs in the thread that completes it, or in
+ * the one of the handler when it did not return yet.
+ *
+ * A request that is not completed in its time (http_cerver_set_deferred_timeout ()) is answered with 503, or cut when
+ * its response already started. One whose whole response was sent is abandoned too until it is completed: its client
+ * has the response, and its HTTP/1.1 connection is closed.
+ *
+ * Without event loops, the thread of the handler waits after the handler returns and runs what follows it, so
+ * no thread is saved.
+ *
+ * @param[in] http_receive the receive
+ * @retval 0 the response is deferred
+ * @retval 1 it is not, and the request ends when its handler returns: a NULL receive, a call outside of the handler
+ * of an endpoint or from another thread, a second call, a WebSocket or a body that is read by pieces
+ * @warning **A deferred request must be completed, once,** also when its client left or its time ended: its memory
+ * and its connection are kept until then, and a cerver that stops with one of them does not release its memory.
+ * @since 2.2
+ */
+CERVER_EXPORT u8 http_receive_defer (const HttpReceive *http_receive);
+
+/**
+ * @brief The same as http_receive_defer (), with a notice when nobody waits for the response anymore.
+ *
+ * @param[in] http_receive the receive
+ * @param[in] abandoned called once at most, NULL without a notice
+ * @param[in] args passed to abandoned
+ * @param[in] delete_args releases args, called once when neither the notice nor the request use them; it can run in
+ * the thread that completes the request, in the one of its handler or in the one of the notice. It can be NULL
+ * @retval 0 the response is deferred
+ * @retval 1 it is not (http_receive_defer ()), args still belong to the caller
+ * @since 2.2
+ */
+CERVER_EXPORT u8 http_receive_defer_with (
+	const HttpReceive *http_receive,
+	HttpDeferredAbandoned abandoned, void *args, void (*delete_args) (void *args)
+);
+
+/**
+ * @brief Completes a request whose response was deferred: a request without a response is answered with 500.
+ *
+ * @param[in] http_receive the receive, that is not valid after this call
+ * @retval 0 the request was completed
+ * @retval 1 a NULL receive, a request that is not deferred, or one that cerver already gave up on, that ends now
+ * @warning It is called once for each deferred request: after the first call, the memory of the receive can be the
+ * one of another request.
+ * @threadsafety Any thread, also the handler of the request before it returns.
+ * @since 2.2
+ */
+CERVER_EXPORT u8 http_receive_complete (const HttpReceive *http_receive);
 
 /** @} */
 
