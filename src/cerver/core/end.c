@@ -235,6 +235,15 @@ static bool cerver_stop_delay_take (Cerver *cerver) {
 
 }
 
+// the signal whose handler asked for the stop also interrupts the wait of the thread of cerver_start (): with a
+// stop delay that took the request, that thread goes on with its wait until the delay ends
+bool cerver_stop_delay_waits (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
+		&& cerver_is_leaving (cerver) && !cerver_is_stopping (cerver);
+
+}
+
 // waits until a stop is requested: the pipe of the delay for one that waits, the stop pipe for one that does not
 // a signal interrupts the poll with EINTR, and the thread waits again
 // returns false when it can not wait: nobody asked for a stop
