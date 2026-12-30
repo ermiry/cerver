@@ -2008,6 +2008,8 @@ static void http2_loop_unavailable_count (Http2Stream *stream) {
 
 	if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_unavailable, 1, __ATOMIC_RELEASE);
 
+	if (receive->endpoint) http_route_stats_unavailable (receive->endpoint->stats);
+
 	CERVER_STATS_ADD (stream->connection->cerver->stats->total_rejected_connections, 1);
 
 	receive->received = (size_t) stream->received;

@@ -1041,6 +1041,17 @@ static bool http_connection_pool_is_full (const HttpConnection *connection) {
 
 }
 
+// a request that its pool had no place for: at once, or when its wait ended
+static void http_connection_pool_refused (const HttpConnection *connection) {
+
+	const HttpEndpoint *endpoint = connection->receive.endpoint;
+
+	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_unavailable, 1, __ATOMIC_RELEASE);
+
+	if (endpoint) http_route_stats_unavailable (endpoint->stats);
+
+}
+
 // the job waits in the loop for a place in its pool, without a thread
 static void http_connection_park (HttpConnection *connection) {
 
@@ -1074,13 +1085,6 @@ static bool http_connection_can_wait (const HttpConnection *connection) {
 		&& http_pool_wait_timeout (loop->cerver, connection->pool)
 		&& !__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)
 		&& !__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE);
-
-}
-
-// a request that its pool had no place for: at once, or when its wait ended
-static void http_connection_pool_refused (const HttpConnection *connection) {
-
-	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_unavailable, 1, __ATOMIC_RELEASE);
 
 }
 

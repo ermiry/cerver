@@ -197,6 +197,15 @@ struct _HttpRouteStats {
 	/** @brief The requests whose process time was inside each bucket (they are not cumulative). */
 	size_t duration_buckets[HTTP_ROUTE_STATS_DURATION_BUCKETS];
 
+	/**
+	 * @brief The requests that were answered with 503 before their handler ran: their pool had no place for them,
+	 * or their time ended while they waited for a thread (http_pool_set_queue_timeout (),
+	 * http_endpoint_set_timeout ()). They are not in #n_requests.
+	 *
+	 * @since 2.3
+	 */
+	size_t n_unavailable;
+
 };
 
 /** @brief The stats of the requests of a method of a route, see struct _HttpRouteStats. */
@@ -232,6 +241,16 @@ CERVER_PRIVATE void http_route_stats_update (
 	HttpRouteStats *route_stats,
 	const double process_time,
 	const size_t request_size, const size_t response_size
+);
+
+/**
+ * @brief Counts a request of a route that was answered with 503 before its handler ran.
+ *
+ * @param[in,out] route_stats the stats, NULL is not counted
+ * @since 2.3
+ */
+CERVER_PRIVATE void http_route_stats_unavailable (
+	HttpRouteStats *route_stats
 );
 
 /**

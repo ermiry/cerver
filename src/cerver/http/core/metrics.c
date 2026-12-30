@@ -1082,6 +1082,17 @@ static void http_metrics_endpoint_requests (String *metrics, const HttpEndpoint 
 
 }
 
+static void http_metrics_endpoint_unavailable (String *metrics, const HttpEndpoint *endpoint) {
+
+	HttpRouteStats snapshot;
+	http_metrics_endpoint_snapshot (endpoint, &snapshot);
+
+	http_metrics_endpoint_value (
+		metrics, endpoint, "cerver_http_requests_unavailable_total", snapshot.n_unavailable
+	);
+
+}
+
 static void http_metrics_endpoint_received (String *metrics, const HttpEndpoint *endpoint) {
 
 	HttpRouteStats snapshot;
@@ -1147,6 +1158,14 @@ static void http_metrics_endpoints_all (String *metrics, const HttpCerver *http_
 	);
 
 	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_requests);
+
+	http_metrics_header (
+		metrics, "cerver_http_requests_unavailable_total",
+		"The requests of each endpoint that were answered with 503 before their handler ran.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_unavailable);
 
 	http_metrics_header (
 		metrics, "cerver_http_request_bytes_total", "The bytes received by each endpoint.",
