@@ -38,6 +38,13 @@ int main (int argc, char **argv) {
 		return 0;
 	}
 
+	if (getenv ("EVENTS_ONLY")) {
+		tls_tests_events (&certificates);
+		test_certificates_delete (&certificates);
+		cerver_end ();
+		return 0;
+	}
+
 	// it stays first: it creates a process, & the other tests can leave threads that are still ending
 	tls_tests_configuration (&certificates);
 
@@ -50,6 +57,7 @@ int main (int argc, char **argv) {
 	tls_tests_listeners (&certificates);
 	tls_tests_disconnect (&certificates);
 	tls_tests_deferred (&certificates);
+	tls_tests_events (&certificates);
 
 	test_certificates_delete (&certificates);
 

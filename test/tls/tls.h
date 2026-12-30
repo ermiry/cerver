@@ -205,4 +205,6 @@ extern void tls_tests_disconnect (const TestCertificates *certificates);
 
 extern void tls_tests_deferred (const TestCertificates *certificates);
 
+extern void tls_tests_events (const TestCertificates *certificates);
+
 #endif
