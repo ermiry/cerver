@@ -895,6 +895,8 @@ static void *cerver_tls_maintenance_thread (void *maintenance_ptr) {
 	CerverTlsMaintenance *maintenance = (CerverTlsMaintenance *) maintenance_ptr;
 	CerverTls *tls = maintenance->tls;
 
+	(void) cerver_thread_enter (maintenance->cerver);
+
 	if (tls->reload_signal) cerver_tls_signal_unblock (tls);
 
 	while (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
@@ -997,7 +999,7 @@ static u8 cerver_tls_handshakes_start (const Cerver *cerver, CerverTls *tls) {
 		tls->handshakes = thpool_create (tls->settings->handshake_threads);
 		if (tls->handshakes) thpool_set_name (tls->handshakes, CERVER_TLS_HANDSHAKES_NAME);
 
-		retval = !tls->handshakes || thpool_init (tls->handshakes);
+		retval = !tls->handshakes || thpool_init_of (tls->handshakes, cerver);
 	}
 
 	return retval;

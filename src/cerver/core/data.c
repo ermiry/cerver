@@ -502,17 +502,31 @@ u8 cerver_request_handlers_start (Cerver *cerver) {
 
 }
 
-bool cerver_request_handlers_detach_current (Cerver *cerver) {
+bool cerver_request_handlers_is_current (const Cerver *cerver) {
 
 	bool current = false;
 
 	for (unsigned int type = 0; type < CERVER_REQUEST_PACKET_TYPES; type++) {
 		for (u32 request = 0; !current && (request < cerver->request_handlers_size[type]); request++) {
-			current = handler_detach_current (cerver->request_handlers[type][request]);
+			current = handler_is_current (cerver->request_handlers[type][request]);
 		}
 	}
 
 	return current;
+
+}
+
+bool cerver_request_handlers_wait (Cerver *cerver, const struct timespec *limit) {
+
+	bool ended = true;
+
+	for (unsigned int type = 0; type < CERVER_REQUEST_PACKET_TYPES; type++) {
+		for (u32 request = 0; request < cerver->request_handlers_size[type]; request++) {
+			ended = handler_stop_until (cerver->request_handlers[type][request], limit) && ended;
+		}
+	}
+
+	return ended;
 
 }
 

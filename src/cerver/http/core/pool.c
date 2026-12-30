@@ -302,7 +302,7 @@ void http_cerver_pools_delete (struct _HttpCerver *http_cerver) {
 
 // the thpool of a named pool, with its own threads and its own queue
 // returns 0 on success, 1 on error
-static unsigned int http_pool_start (HttpPool *pool) {
+static unsigned int http_pool_start (HttpPool *pool, const struct _Cerver *cerver) {
 
 	unsigned int errors = 1;
 
@@ -312,7 +312,7 @@ static unsigned int http_pool_start (HttpPool *pool) {
 
 		errors = pool->queue_size ? thpool_set_queue_size (thpool, pool->queue_size) : 0;
 
-		errors |= thpool_init (thpool);
+		errors |= thpool_init_of (thpool, cerver);
 	}
 
 	// the threads that started end with the thpool
@@ -351,7 +351,7 @@ static unsigned int http_cerver_pools_start_named (HttpCerver *http_cerver) {
 		HttpPool *pool = http_cerver->pools[idx];
 
 		// a cerver that is initialized again keeps the threads that it has
-		if (!pool->owns_thpool) errors = http_pool_start (pool);
+		if (!pool->owns_thpool) errors = http_pool_start (pool, http_cerver->cerver);
 
 		if (!errors) http_pool_start_log (pool);
 	}

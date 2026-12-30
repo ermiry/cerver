@@ -10,6 +10,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/core/internal.h"
+
 #include "cerver/threads/thread.h"
 
 #include "cerver/utils/log.h"
@@ -246,10 +248,20 @@ static void thread_group_count (ThreadGroup *group, const bool started) {
 
 }
 
+static __thread const ThreadGroup *thread_group_current = NULL;
+
+bool thread_group_is_current (const ThreadGroup *group) {
+
+	return group && (thread_group_current == group);
+
+}
+
 static void *thread_group_run (void *group_work_ptr) {
 
 	ThreadGroupWork *group_work = (ThreadGroupWork *) group_work_ptr;
 	ThreadGroup *group = group_work->group;
+
+	thread_group_current = group;
 
 	(void) group_work->work (group_work->args);
 

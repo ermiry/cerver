@@ -578,7 +578,7 @@ static u8 cerver_one_time_init_thpool (Cerver *cerver) {
 					errors |= thpool_set_queue_size (cerver->thpool, cerver->thpool_queue_size);
 				}
 
-				errors |= thpool_init (cerver->thpool);
+				errors |= thpool_init_of (cerver->thpool, cerver);
 			}
 
 			else {
@@ -1229,6 +1229,8 @@ static void *cerver_inactive_thread (void *args) {
 	if (args) {
 		Cerver *cerver = (Cerver *) args;
 
+		(void) cerver_thread_enter (cerver);
+
 		while (cerver_is_running (cerver)) {
 			cerver_sleep (cerver, cerver->check_inactive_interval);
 
@@ -1464,6 +1466,9 @@ u8 cerver_start (Cerver *cerver) {
 		// the stop of a start that failed is not one that the application requested
 		if (cerver_start_cancelled (cerver)) return cerver->start_failed ? 1 : 0;
 
+		// the direct handlers and the events run in this thread, that can be the one that tears it down later
+		const Cerver *previous = cerver_thread_enter (cerver);
+
 		cerver_start_ignore_sigpipe (cerver);
 
 		if (!cerver_one_time_init (cerver)) {
@@ -1563,6 +1568,8 @@ u8 cerver_start (Cerver *cerver) {
 		cerver_tls_signals_restore (cerver);
 
 		if (!retval) cerver_start_stopped_log (cerver);
+
+		(void) cerver_thread_enter (previous);
 
 		// a teardown in another thread can release the cerver from now on
 		__atomic_store_n (&cerver->accept_thread_running, false, __ATOMIC_SEQ_CST);

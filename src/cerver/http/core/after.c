@@ -9,6 +9,7 @@
 
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
+#include "cerver/core/internal.h"
 #include "cerver/events/internal.h"
 
 #include "cerver/http/core/after.h"
@@ -76,14 +77,14 @@ static Thpool *http_after_pool_thpool (const HttpAfterPool *pool) {
 
 }
 
-static Thpool *http_after_thpool_create (const HttpAfterPool *pool) {
+static Thpool *http_after_thpool_create (const HttpAfterPool *pool, const struct _Cerver *cerver) {
 
 	Thpool *thpool = thpool_create (pool->n_threads);
 	if (thpool) {
 		thpool_set_name (thpool, HTTP_AFTER_POOL_NAME);
 
 		// the threads that started end with the thpool
-		if (thpool_set_queue_size (thpool, pool->max_jobs) || thpool_init (thpool)) {
+		if (thpool_set_queue_size (thpool, pool->max_jobs) || thpool_init_of (thpool, cerver)) {
 			thpool_destroy (thpool);
 			thpool = NULL;
 		}
@@ -95,7 +96,7 @@ static Thpool *http_after_thpool_create (const HttpAfterPool *pool) {
 
 // starts the threads once, when the cerver starts or with the first work
 // returns 0 when they run, 1 on error
-static unsigned int http_after_pool_start (HttpAfterPool *pool) {
+static unsigned int http_after_pool_start (HttpAfterPool *pool, const struct _Cerver *cerver) {
 
 	if (!pool) return 1;
 
@@ -105,7 +106,7 @@ static unsigned int http_after_pool_start (HttpAfterPool *pool) {
 
 	Thpool *thpool = pool->thpool;
 	if (!thpool) {
-		thpool = http_after_thpool_create (pool);
+		thpool = http_after_thpool_create (pool, cerver);
 
 		__atomic_store_n (&pool->thpool, thpool, __ATOMIC_RELEASE);
 	}
@@ -138,7 +139,7 @@ unsigned int http_cerver_after_start (HttpCerver *http_cerver) {
 	if (pool) __atomic_store_n (&pool->started, true, __ATOMIC_RELEASE);
 
 	// without its pool it would never take a work
-	const unsigned int errors = (!pool || pool->configured) ? http_after_pool_start (pool) : 0;
+	const unsigned int errors = (!pool || pool->configured) ? http_after_pool_start (pool, http_cerver->cerver) : 0;
 
 	if (errors) {
 		cerver_log_error (
@@ -321,13 +322,13 @@ static bool http_receive_after_allowed (const HttpReceive *http_receive) {
 
 }
 
-static HttpAfterJob *http_after_job_create (HttpAfterPool *pool) {
+static HttpAfterJob *http_after_job_create (HttpAfterPool *pool, const struct _Cerver *cerver) {
 
 	HttpAfterJob *job = NULL;
 
 	if (
 		!__atomic_load_n (&pool->discarding, __ATOMIC_SEQ_CST)
-		&& !http_after_pool_start (pool) && http_after_place_take (pool)
+		&& !http_after_pool_start (pool, cerver) && http_after_place_take (pool)
 	) {
 		job = (HttpAfterJob *) calloc (1, sizeof (HttpAfterJob));
 
@@ -357,7 +358,9 @@ u8 http_receive_after (
 	if (work && http_receive_after_allowed (http_receive)) {
 		HttpAfterJob **end = http_receive_after_end ((HttpReceive *) http_receive);
 
-		HttpAfterJob *job = end ? http_after_job_create (http_receive->http_cerver->after) : NULL;
+		HttpAfterJob *job = end ? http_after_job_create (
+			http_receive->http_cerver->after, http_receive->http_cerver->cerver
+		) : NULL;
 		if (job) {
 			job->work = work;
 			job->delete_data = delete_data;

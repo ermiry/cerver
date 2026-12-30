@@ -47,6 +47,8 @@ static void *event_loop_group_thread (void *loop_ptr) {
 
 	EventLoop *loop = (EventLoop *) loop_ptr;
 
+	(void) cerver_thread_enter (loop->cerver);
+
 	(void) thread_set_name ("events-%u", loop->id);
 
 	event_loop_run (loop);
