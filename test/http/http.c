@@ -826,6 +826,9 @@ static void http_tests_main (void) {
 // the stop delay runs alone to be repeated, its thread races with the signals and the stop of its cerver
 #define LEAVE_ONLY_VARIABLE					"LEAVE_ONLY"
 
+// the limits of a cerver with more requests than it can handle run alone to be repeated, they depend on their times
+#define LOAD_ONLY_VARIABLE					"LOAD_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -868,6 +871,11 @@ int main (void) {
 
 	if (getenv (LEAVE_ONLY_VARIABLE)) {
 		http_tests_leave ();
+		return 0;
+	}
+
+	if (getenv (LOAD_ONLY_VARIABLE)) {
+		http_tests_load ();
 		return 0;
 	}
 
@@ -960,6 +968,9 @@ int main (void) {
 
 	// the wait between the request to stop a cerver and its stop
 	http_tests_leave ();
+
+	// the time of the requests in the queues of the pools and in their endpoints, and the pool of the admin routes
+	http_tests_load ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
