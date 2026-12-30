@@ -3,8 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <strings.h>
+
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/headers/header.h>
+#include <cerver/http/headers/internal.h>
 
 #include "../../test.h"
 
@@ -90,6 +93,87 @@ static void test_http_headers_get_string (void) {
 	test_check_str_eq (http_header_to_string ((const http_header) 85), HEADER_OTHER, NULL);
 	test_check_str_eq (http_header_to_string ((const http_header) 100), HEADER_OTHER, NULL);
 	test_check_str_eq (http_header_to_string ((const http_header) 1024), HEADER_OTHER, NULL);
+
+}
+
+#define TEST_HEADERS_BYTES				256
+
+// the lookup without a table: the name of each type, one after the other
+static http_header test_http_header_type_expected (const char *name) {
+
+	unsigned int type = 0;
+	while (
+		(type < HTTP_HEADERS_MAX)
+		&& strcasecmp (http_header_to_string ((const http_header) type), name)
+	) {
+		type += 1;
+	}
+
+	return (http_header) type;
+
+}
+
+static void test_http_header_type_check (const char *name, const size_t name_length) {
+
+	const http_header expected = test_http_header_type_expected (name);
+	test_check_unsigned_eq (http_header_type_with_string (name), expected, name);
+
+	// the byte that follows the name is not a part of it
+	char longer[HTTP_HEADER_NAME_MAX + 2];
+	(void) memcpy (longer, name, name_length);
+	longer[name_length] = 'x';
+	longer[name_length + 1] = '\0';
+	test_check_unsigned_eq (http_header_type_with_name (longer, name_length), expected, name);
+
+}
+
+// each letter of a known name with all the other values, without it and twice
+static void test_http_header_type_letters (const char *known) {
+
+	const size_t length = strlen (known);
+	char name[HTTP_HEADER_NAME_MAX + 1];
+
+	for (size_t idx = 0; idx < length; idx++) {
+		(void) memcpy (name, known, length + 1);
+		for (unsigned int byte = 1; byte < TEST_HEADERS_BYTES; byte++) {
+			name[idx] = (char) byte;
+			test_http_header_type_check (name, length);
+		}
+
+		(void) memcpy (name, known, idx);
+		(void) memcpy (name + idx, known + idx + 1, length - idx);
+		test_http_header_type_check (name, length - 1);
+
+		(void) memcpy (name, known, idx + 1);
+		(void) memcpy (name + idx + 1, known + idx, length - idx + 1);
+		test_http_header_type_check (name, length + 1);
+	}
+
+}
+
+static void test_http_headers_get_type_by_letters (void) {
+
+	for (unsigned int type = 0; type < HTTP_HEADERS_MAX; type++) {
+		const char *known = http_header_to_string ((const http_header) type);
+		const size_t length = strlen (known);
+
+		char lower[HTTP_HEADER_NAME_MAX + 1] = { 0 };
+		char upper[HTTP_HEADER_NAME_MAX + 1] = { 0 };
+		for (size_t idx = 0; idx < length; idx++) {
+			lower[idx] = (char) tolower ((unsigned char) known[idx]);
+			upper[idx] = (char) toupper ((unsigned char) known[idx]);
+		}
+
+		test_check_unsigned_eq (http_header_type_with_string (known), type, known);
+		test_check_unsigned_eq (http_header_type_with_string (lower), type, known);
+		test_check_unsigned_eq (http_header_type_with_string (upper), type, known);
+
+		test_http_header_type_letters (known);
+	}
+
+	test_check_unsigned_eq (http_header_type_with_string (NULL), HTTP_HEADER_UNDEFINED, NULL);
+	test_check_unsigned_eq (http_header_type_with_string (""), HTTP_HEADER_UNDEFINED, NULL);
+	test_check_unsigned_eq (http_header_type_with_name ("", 0), HTTP_HEADER_UNDEFINED, NULL);
 
 }
 
@@ -832,6 +916,8 @@ void http_tests_headers (void) {
 	test_http_headers_get_string ();
 
 	test_http_headers_get_type_by_string ();
+
+	test_http_headers_get_type_by_letters ();
 
 	test_http_header_type_by_string ();
 
