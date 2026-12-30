@@ -51,6 +51,7 @@
 #include <cerver/http/responses/conditional.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
+#include <cerver/http/routes/middleware.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/settings.h>
@@ -9362,6 +9363,46 @@ static const ServerOrder server_orders[] = {
 
 #define SERVER_ORDER_COUNT					(sizeof (server_orders) / sizeof (server_orders[0]))
 
+// the connection of the last request, it lives until its client closes it
+static Http2Connection *server_order_connection = NULL;
+
+static HttpMiddlewareResult server_order_before (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	__atomic_store_n (&server_order_connection, http_receive->http2->connection, __ATOMIC_SEQ_CST);
+
+	return HTTP_MIDDLEWARE_RESULT_CONTINUE;
+
+}
+
+static unsigned int server_order_queued (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const unsigned int queued = connection->scheduler.n_queued;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return queued;
+
+}
+
+// a response whose head arrived can still read its file: the window of the connection opens once each one waits for it
+static void server_order_wait_queued (const unsigned int expected, const double deadline) {
+
+	Http2Connection *connection = __atomic_load_n (&server_order_connection, __ATOMIC_SEQ_CST);
+	test_check_ptr (connection);
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	while ((server_order_queued (connection) < expected) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (server_order_queued (connection), expected, "a response does not wait for the window");
+
+}
+
 static void server_order_request (
 	Http2TestClient *client, const u32 stream_id, const char *path, const char *priority
 ) {
@@ -9380,6 +9421,37 @@ static void server_order_update (Http2TestClient *client, const u32 stream_id, c
 	(void) memcpy (payload + HTTP2_FRAME_WORD_SIZE, priority, length);
 
 	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PRIORITY_UPDATE, 0, 0, payload, HTTP2_FRAME_WORD_SIZE + length);
+
+}
+
+// waits for the heads of the responses and the whole window of the connection, and then for all of them in the queue
+static void server_order_wait (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count) {
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	bool arrived = false;
+	while (!arrived && (test_wait_now () < deadline)) {
+		test_check_false (http2_client_collect (client, responses, count, HTTP2_TEST_CLIENT_QUIET));
+
+		size_t received = 0;
+		unsigned int heads = 0;
+		for (unsigned int index = 0; index < count; index++) {
+			received += responses[index].body_size;
+			if (responses[index].status) heads += 1;
+		}
+
+		arrived = (heads == count) && (received >= HTTP2_WINDOW_DEFAULT_SIZE);
+	}
+
+	size_t received = 0;
+	for (unsigned int index = 0; index < count; index++) {
+		test_check_unsigned_eq (responses[index].status, 200, "the head of a response did not arrive");
+		received += responses[index].body_size;
+	}
+
+	test_check_unsigned_eq (received, HTTP2_WINDOW_DEFAULT_SIZE, "the data is not the window of the connection");
+
+	server_order_wait_queued (count, deadline);
 
 }
 
@@ -9448,11 +9520,7 @@ static void server_order_check (const u16 port, const ServerOrder *order) {
 
 	// both responses wait for the window of the connection
 	client.auto_window = false;
-	test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
-	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) {
-		test_check_unsigned_eq (responses[index].status, 200, NULL);
-	}
-	test_check_unsigned_eq (responses[0].body_size + responses[1].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
+	server_order_wait (&client, responses, SERVER_ORDER_STREAMS);
 
 	if (order->late) {
 		server_order_update (&client, order->updated, order->late);
@@ -9470,7 +9538,9 @@ static void server_order_check (const u16 port, const ServerOrder *order) {
 static void test_server_order (void) {
 
 	server_test_file_create (SERVER_TEST_LARGE_SIZE);
-	ServerTest *server = server_test_start (NULL);
+	ServerTest *server = server_test_create (NULL, NULL);
+	test_check_unsigned_eq (http_cerver_add_before (server->http_cerver, server_order_before), 0, NULL);
+	server_test_run (server);
 
 	for (size_t index = 0; index < SERVER_ORDER_COUNT; index++) server_order_check (server->port, &server_orders[index]);
 
@@ -9518,6 +9588,7 @@ static ServerTest *server_order_start_many (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	cerver_set_thpool_n_threads (server->cerver, SERVER_ORDER_MANY_THREADS);
+	test_check_unsigned_eq (http_cerver_add_before (server->http_cerver, server_order_before), 0, NULL);
 	server_test_run (server);
 
 	return server;
@@ -9537,19 +9608,15 @@ static void server_order_wait_many (Http2TestClient *client, const u16 port, con
 	Http2TestResponse responses[SERVER_ORDER_MANY];
 	http2_client_response_init (&responses[0], SERVER_ORDER_FIRST);
 	server_order_request (client, SERVER_ORDER_FIRST, "/large", "i");
-	test_check_false (http2_client_collect (client, responses, 1, HTTP2_TEST_CLIENT_QUIET));
-	test_check_unsigned_eq (responses[0].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
+	server_order_wait (client, responses, 1);
 
 	for (unsigned int index = 1; index < SERVER_ORDER_MANY; index++) {
 		http2_client_response_init (&responses[index], (2 * index) + 1);
 		server_order_request (client, (2 * index) + 1, path, priority);
 	}
 
-	test_check_false (http2_client_collect (client, responses, SERVER_ORDER_MANY, HTTP2_TEST_CLIENT_QUIET));
-	for (unsigned int index = 0; index < SERVER_ORDER_MANY; index++) {
-		test_check_unsigned_eq (responses[index].status, 200, NULL);
-		http2_client_response_end (&responses[index]);
-	}
+	server_order_wait (client, responses, SERVER_ORDER_MANY);
+	for (unsigned int index = 0; index < SERVER_ORDER_MANY; index++) http2_client_response_end (&responses[index]);
 
 }
 
