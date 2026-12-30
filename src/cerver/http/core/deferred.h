@@ -11,6 +11,7 @@
 #include <stdbool.h>
 
 #include <pthread.h>
+#include <sys/uio.h>
 
 #include "cerver/types/types.h"
 
@@ -151,6 +152,9 @@ typedef struct HttpDeferred {
 	bool abandoned;
 	/** @internal @brief Its response is a stream that only ends with its connection; atomic. */
 	bool open_ended;
+
+	/** @internal @brief The request is a HEAD, written before another thread has the deferral. */
+	bool head;
 
 	/** @internal @brief When the wait ends, in the clock of its transport; 0 without a limit. */
 	u64 deadline;
@@ -311,6 +315,15 @@ CERVER_HIDDEN bool http_deferred_output_claim (HttpDeferred *deferred, const Htt
  * @since 2.2
  */
 CERVER_HIDDEN void http_receive_deferred_open_ended (const HttpReceive *http_receive, const bool open_ended);
+
+/**
+ * @internal
+ * @brief Returns the 503 of an abandoned request, without its body for a HEAD.
+ *
+ * @param[in] deferred the deferral
+ * @since 2.2
+ */
+CERVER_HIDDEN struct iovec http_deferred_unavailable_part (const HttpDeferred *deferred);
 
 /**
  * @internal

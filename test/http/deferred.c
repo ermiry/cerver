@@ -1177,6 +1177,38 @@ static void deferred_test_continue (const CerverHandlerType type) {
 
 }
 
+// the 503 of a HEAD has the headers of any other one, without its body
+static void deferred_test_head (const CerverHandlerType type) {
+
+	DeferredServer server;
+	(void) deferred_server_start (&server, type, DEFERRED_SHORT_TIMEOUT);
+
+	const int fd = deferred_connect (server.port);
+
+	static const char request[] = { "HEAD /deferred/hold/1 HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	test_check_int_eq ((int) send (fd, request, strlen (request), MSG_NOSIGNAL), (int) strlen (request), NULL);
+
+	char response[DEFERRED_RESPONSE_SIZE] = { 0 };
+	size_t total = 0;
+	ssize_t received = 0;
+	while ((received = recv (fd, response + total, sizeof (response) - 1 - total, 0)) > 0) total += (size_t) received;
+	test_check_int_eq ((int) received, 0, NULL);
+	(void) close (fd);
+
+	test_check_int_eq (strncmp (response, "HTTP/1.1 503 ", strlen ("HTTP/1.1 503 ")), 0, NULL);
+	test_check_ptr (strstr (response, "\r\nContent-Length: 33\r\n"));
+
+	const char *end = strstr (response, "\r\n\r\n");
+	test_check_ptr (end);
+	test_check_str_eq (end, "\r\n\r\n", NULL);
+
+	deferred_complete (deferred_waiting[1].receive);
+	test_check_unsigned_eq (deferred_late, 1, NULL);
+
+	deferred_server_stop (&server);
+
+}
+
 // a response that was sent whole is not followed by anything when its time ends
 static void deferred_test_sent (const CerverHandlerType type) {
 
@@ -1447,6 +1479,7 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	deferred_test_behind (type, false);
 	deferred_test_behind (type, true);
 	deferred_test_continue (type);
+	deferred_test_head (type);
 	deferred_test_open_ended (type);
 	deferred_test_limited (type, true);
 	deferred_test_limited (type, false);

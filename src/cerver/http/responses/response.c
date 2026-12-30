@@ -1368,7 +1368,7 @@ static u8 http_response_send_vector (
 
 // the response to a HEAD request is sent without its body,
 // it is handled by its own handler or by the GET handler of its path
-static bool http_response_is_head (const HttpReceive *http_receive) {
+bool http_response_is_head (const HttpReceive *http_receive) {
 
 	return http_receive->head
 		|| (http_receive->request && (http_receive->request->method == REQUEST_METHOD_HEAD));

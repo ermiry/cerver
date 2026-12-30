@@ -2832,8 +2832,6 @@ void http_connection_completed (HttpConnection *connection) {
 // a deferred request is of who completes it: its loop has its socket, its deadline and its notice, and it does not
 // read nor write its receive. Its connection waits for the task of who completes it, also after it was abandoned
 
-static const char http_connection_deferred_unavailable[] = HTTP_RESPONSE_SERVICE_UNAVAILABLE;
-
 static u64 http_connection_deferred_now (const HttpDeferred *deferred) {
 
 	return ((const HttpConnection *) deferred->owner)->loop->clock ();
@@ -2960,9 +2958,7 @@ static void http_connection_deferred_answer_wait (HttpConnection *connection) {
 // the response that nobody started is the 503 of cerver, that nothing of the application follows
 static bool http_connection_deferred_answer (HttpConnection *connection) {
 
-	const struct iovec part = {
-		(void *) http_connection_deferred_unavailable, sizeof (http_connection_deferred_unavailable) - 1
-	};
+	const struct iovec part = http_deferred_unavailable_part (&connection->deferred);
 
 	size_t sent = 0;
 	int error = 0;

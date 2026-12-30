@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <time.h>
 
 #include <pthread.h>
@@ -64,6 +65,7 @@ void http_deferred_init (
 void http_deferred_clear (HttpDeferred *deferred) {
 
 	deferred->deadline = 0;
+	deferred->head = false;
 	deferred->events = NULL;
 
 	deferred->callback = NULL;
@@ -96,6 +98,18 @@ bool http_deferred_is_pending (const HttpDeferred *deferred) {
 	const HttpDeferredState state = http_deferred_get_state (deferred);
 
 	return (state == HTTP_DEFERRED_STATE_ASKED) || (state == HTTP_DEFERRED_STATE_WAITING);
+
+}
+
+struct iovec http_deferred_unavailable_part (const HttpDeferred *deferred) {
+
+	const size_t body = deferred->head ? strlen (HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY) : 0;
+
+	const struct iovec part = {
+		(void *) http_deferred_unavailable, strlen (http_deferred_unavailable) - body
+	};
+
+	return part;
 
 }
 
@@ -276,6 +290,7 @@ u8 http_receive_defer_with (
 		deferred->delete_args = delete_args;
 
 		deferred->deadline = timeout ? (deferred->transport->now (deferred) + timeout) : 0;
+		deferred->head = http_response_is_head (http_receive);
 
 		// a response that already started is of who writes it: cerver does not answer in the middle of it
 		__atomic_store_n (
@@ -450,11 +465,9 @@ void http_deferred_waiter_begin (HttpDeferredWaiter *waiter, HttpReceive *http_r
 
 }
 
-static bool http_deferred_waiter_answer (Socket *socket, const u32 timeout) {
+static bool http_deferred_waiter_answer (const HttpDeferred *deferred, Socket *socket, const u32 timeout) {
 
-	struct iovec part = {
-		(void *) http_deferred_unavailable, sizeof (http_deferred_unavailable) - 1
-	};
+	struct iovec part = http_deferred_unavailable_part (deferred);
 
 	struct timespec deadline = { 0, 0 };
 	socket_deadline_create_milliseconds (&deadline, timeout);
@@ -483,7 +496,7 @@ static void http_deferred_waiter_abandoned (
 	if (http_receive->http2) answered = http2_stream_abandoned (http_receive->http2, answers);
 	else if (answers) {
 		answered = http_deferred_waiter_answer (
-			socket, stops ? HTTP_DEFERRED_STOP_MILLISECONDS : http_response_send_timeout (http_receive)
+			deferred, socket, stops ? HTTP_DEFERRED_STOP_MILLISECONDS : http_response_send_timeout (http_receive)
 		);
 	}
 	else http_deferred_cut (deferred, socket);
