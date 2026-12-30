@@ -42,6 +42,7 @@
 #include "cerver/http/http2/queue.h"
 #include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
+#include "cerver/http/responses/internal.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/websocket.h"
@@ -72,6 +73,9 @@
 
 // the bytes of a file that are read at once
 #define HTTP2_LOOP_FILE_SIZE					(1 << 14)
+
+// the field of the seconds after which the client of a 503 can come back
+static const char http2_loop_retry_after[] = "retry-after";
 
 // the part of the threads of a pool that the requests of a connection use, one at least
 #define HTTP2_LOOP_POOL_PART					2
@@ -498,12 +502,31 @@ static void http2_loop_windows (Http2Connection *connection) {
 
 }
 
+// a 503 asks its client to come back later, like the ones of HTTP/1.1
+static u8 http2_loop_encode_status (Http2Connection *connection, const unsigned int status) {
+
+	u8 retval = http2_response_head_encode (connection->encoder, status, NULL, 0);
+
+	if (!retval && (status == HTTP2_STATUS_UNAVAILABLE)) {
+		const char *seconds = http_response_unavailable_retry_after ();
+
+		const Http2HpackField field = {
+			http2_loop_retry_after, sizeof (http2_loop_retry_after) - 1, seconds, strlen (seconds), false
+		};
+
+		retval = http2_hpack_encoder_add (connection->encoder, &field);
+	}
+
+	return retval;
+
+}
+
 // called with the mutex of the connection
 static u8 http2_loop_queue_status (Http2Connection *connection, const u32 stream_id, const unsigned int status) {
 
 	http2_hpack_encoder_begin (connection->encoder);
 
-	const u8 failed = http2_response_head_encode (connection->encoder, status, NULL, 0);
+	const u8 failed = http2_loop_encode_status (connection, status);
 	if (failed) http2_connection_encoder_failed (connection);
 
 	return failed ? failed : http2_loop_queue_block (connection, stream_id, HTTP2_FRAME_FLAG_END_STREAM);

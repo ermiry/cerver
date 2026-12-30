@@ -4964,6 +4964,7 @@ u8 http_response_send_service_unavailable (const int sock_fd) {
 }
 
 // the 503 of a request that the cerver can not run, with each one of the seconds that its client is asked to wait
+// every one of the seconds has a digit
 #define HTTP_RESPONSE_UNAVAILABLE_RETRY(seconds)				\
 	"HTTP/1.1 503 Service Unavailable\r\n"						\
 	"Content-Type: application/json\r\n"						\
@@ -4979,6 +4980,8 @@ static const char *const http_response_unavailable_retries[] = {
 	HTTP_RESPONSE_UNAVAILABLE_RETRY ("3")
 };
 
+static const char *const http_response_unavailable_seconds[] = { "1", "2", "3" };
+
 #define HTTP_RESPONSE_UNAVAILABLE_RETRIES		\
 	(sizeof (http_response_unavailable_retries) / sizeof (http_response_unavailable_retries[0]))
 
@@ -4990,6 +4993,12 @@ static unsigned int http_response_unavailable_turn = 0;
 static unsigned int http_response_unavailable_next (void) {
 
 	return __atomic_fetch_add (&http_response_unavailable_turn, 1, __ATOMIC_RELAXED) % HTTP_RESPONSE_UNAVAILABLE_RETRIES;
+
+}
+
+const char *http_response_unavailable_retry_after (void) {
+
+	return http_response_unavailable_seconds[http_response_unavailable_next ()];
 
 }
 
