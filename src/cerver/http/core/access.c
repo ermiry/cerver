@@ -15,6 +15,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/request.h"
@@ -217,7 +218,8 @@ static void http_access_route_stats (
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
-	if (endpoint) {
+	// a stream of live events lasts as long as its client: it is not the time of a request
+	if (endpoint && !http_receive_has_events (http_receive)) {
 		http_route_stats_update (
 			endpoint->stats, process_time, http_receive->received, http_receive->sent
 		);

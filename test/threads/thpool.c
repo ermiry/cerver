@@ -57,7 +57,11 @@
 #define THPOOL_FAILURE_ALARM			16
 
 #if defined (__SANITIZE_ADDRESS__) || defined (__SANITIZE_THREAD__)
-#define THPOOL_TEST_SANITIZER
+	#define THPOOL_TEST_SANITIZER
+#elif defined (__has_feature)
+	#if __has_feature (thread_sanitizer) || __has_feature (address_sanitizer)
+		#define THPOOL_TEST_SANITIZER
+	#endif
 #endif
 
 #define THPOOL_TEST_PRELOAD_VARIABLE	"LD_PRELOAD"

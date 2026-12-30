@@ -90,7 +90,13 @@ unsigned int http_remote_answer (HttpReceive *http_receive) {
 	HttpRemote *remote = connection->remote;
 	connection->remote = NULL;
 
+	// a response that on_response () writes ends its connection, like the one of an authentication handler, and says it
+	const bool keep_alive = http_receive->keep_alive;
+	http_receive->keep_alive = false;
+
 	const unsigned int verdict = http_remote_respond (http_receive, remote);
+
+	if (!http_receive->responded) http_receive->keep_alive = keep_alive;
 
 	http_remote_delete (remote);
 

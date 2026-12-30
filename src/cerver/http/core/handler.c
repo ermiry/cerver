@@ -40,6 +40,7 @@
 
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -47,6 +48,7 @@
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
@@ -295,6 +297,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
 	http_receive->close_without_wait = false;
 
+	http_receive->after = NULL;
+	http_receive->after_allowed = false;
+
 }
 
 // what belongs to the connection, and the values of its first request
@@ -329,6 +334,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 
 		http_receive->http2 = NULL;
 		http_receive->detached_next = NULL;
+
+		http_receive->deferred = NULL;
 
 		http_headers_init (&http_receive->trailers);
 		http_receive->trailers_dropped = false;
@@ -600,8 +607,8 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 
 }
 
-// what a request leaves when it ends: its uploads, the place of its upgrade,
-// the request with its data, the stats of its uploads and the parser of its parts
+// what a request leaves when it ends: its uploads, the place of its upgrade, the request with its data,
+// the stats of its uploads, the parser of its parts, and the works that run after its response
 static void http_receive_request_end (HttpReceive *http_receive) {
 
 	// a connection that is kept does not keep the place of the request that ended
@@ -630,6 +637,9 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 		multipart_parser_free (http_receive->mpart_parser);
 		http_receive->mpart_parser = NULL;
 	}
+
+	http_receive->after_allowed = false;
+	if (http_receive->after) http_after_submit (http_receive_after_take (http_receive));
 
 }
 
@@ -954,6 +964,16 @@ static HttpClientState http_receive_client_state_check (const HttpReceive *http_
 
 }
 
+// without the state that the receive keeps, that the thread that has the request uses
+bool http_receive_socket_is_gone (const HttpReceive *http_receive) {
+
+	const HttpClientState state = http_receive_client_state_check (http_receive);
+
+	return (state == HTTP_CLIENT_STATE_RESET)
+		|| ((state == HTTP_CLIENT_STATE_CLOSED) && http_receive->http_cerver->half_close_is_gone);
+
+}
+
 HttpClientState http_receive_get_client_state (const HttpReceive *http_receive) {
 
 	HttpClientState state = HTTP_CLIENT_STATE_RESET;
@@ -981,7 +1001,8 @@ bool http_receive_is_client_gone (const HttpReceive *http_receive) {
 
 		gone = (state == HTTP_CLIENT_STATE_RESET)
 			|| ((state == HTTP_CLIENT_STATE_CLOSED) && http_receive->http_cerver->half_close_is_gone)
-			|| http_receive->response_failed;
+			|| http_receive->response_failed
+			|| http_receive_is_abandoned (http_receive);
 	}
 
 	return gone;
@@ -1024,6 +1045,8 @@ static void http_receive_handle_catch_all (
 	);
 	#endif
 
+	http_receive->after_allowed = true;
+
 	if (http_cerver->not_found_handler) {
 		// handle with not found route
 		http_cerver->not_found (http_receive, request);
@@ -1042,6 +1065,8 @@ static void http_receive_handle_catch_all (
 static void http_receive_handle_not_found (HttpReceive *http_receive) {
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_UNHANDLED;
+
+	http_receive->after_allowed = true;
 
 	http_receive->http_cerver->not_found (http_receive, http_receive->request);
 
@@ -1119,31 +1144,52 @@ static u8 http_receive_parse_values (HttpRequest *request, bool *refused) {
 
 }
 
-// runs the before middlewares, the handler and the after middlewares
+// what follows the handler: the after middlewares, and the end of a stream that the handler did not end
+static void http_receive_handle_endpoint_end (
+	HttpReceive *http_receive, const HttpEndpoint *endpoint
+) {
 
+	http_middlewares_run_after (&endpoint->resolved.middlewares, http_receive, http_receive->request);
+
+	if (http_response_stream_is_active (http_receive)) {
+		(void) http_response_stream_end (http_receive);
+	}
+
+}
+
+// only the handler of an endpoint, while it runs, can defer the response of its request
+static void http_receive_handler_run (
+	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
+) {
+
+	http_deferred_set_handled (http_receive);
+
+	endpoint->handler (http_receive, request);
+
+	http_deferred_set_handled (NULL);
+
+}
+
+// runs the before middlewares, the handler and what follows it, that a request whose handler deferred its response
+// leaves to who completes it (http_receive_dispatch_end ())
 static void http_receive_handle_endpoint (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 ) {
 
-	const HttpMiddlewares *middlewares = &endpoint->resolved.middlewares;
+	http_receive->after_allowed = true;
 
 	// the files of a request that a before middleware stops are removed with it, its handler never got them:
 	// they are only kept when the middleware asked for them with http_request_multi_part_keep_files ()
 	const bool keep_files = request->keep_files;
 	request->keep_files = false;
 
-	if (http_middlewares_run_before (middlewares, http_receive, request)) {
+	if (http_middlewares_run_before (&endpoint->resolved.middlewares, http_receive, request)) {
 		request->keep_files = request->keep_files || keep_files;
 
-		endpoint->handler (http_receive, request);
+		http_receive_handler_run (http_receive, request, endpoint);
 	}
 
-	http_middlewares_run_after (middlewares, http_receive, request);
-
-	// a stream that the handler did not end is ended by cerver
-	if (http_response_stream_is_active (http_receive)) {
-		(void) http_response_stream_end (http_receive);
-	}
+	if (!http_receive_is_deferred (http_receive)) http_receive_handle_endpoint_end (http_receive, endpoint);
 
 }
 
@@ -1295,6 +1341,26 @@ static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, c
 
 }
 
+// calls the authentication handler of a route: a response that it writes is the one of a rejection, whose connection is
+// closed, and it is written before cerver has the verdict. Without the connection kept meanwhile, the response says it.
+// The handler can not leave its response for later: the one of a request is always written before its handler returns
+static unsigned int http_receive_authentication_run (
+	HttpReceive *http_receive,
+	const HttpRouteSettings *found, HttpRequest *request
+) {
+
+	const bool keep_alive = http_receive->keep_alive;
+
+	http_receive->keep_alive = false;
+
+	const unsigned int result = found->authentication_handler (http_receive, request);
+
+	if (!http_receive->responded) http_receive->keep_alive = keep_alive;
+
+	return result;
+
+}
+
 // returns true if the route's custom authentication handler accepts the request
 static bool http_receive_handle_select_auth_custom (
 	HttpReceive *http_receive,
@@ -1305,7 +1371,7 @@ static bool http_receive_handle_select_auth_custom (
 
 	if (found->authentication_handler) {
 		authenticated = http_receive_handle_auth_custom_result (
-			http_receive, found->authentication_handler (http_receive, request)
+			http_receive, http_receive_authentication_run (http_receive, found, request)
 		);
 	}
 
@@ -2235,7 +2301,8 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	return authorized;
+	// any other value than the ones of the parser would only tell it that the request has no body
+	return http_receive_parser_result (authorized);
 
 }
 
@@ -2703,6 +2770,8 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 
 	const HttpHandler handler = http_receive->http_cerver->tree->method_not_allowed_handler;
 	if (handler) {
+		http_receive->after_allowed = true;
+
 		handler (http_receive, http_receive->request);
 		return;
 	}
@@ -2946,12 +3015,30 @@ bool http_receive_dispatch_is_inline (const HttpReceive *http_receive) {
 
 }
 
+// the request was handled: one that nobody answered is answered with 500
+static void http_receive_dispatch_answered (HttpReceive *http_receive) {
+
+	http_receive_handle_unanswered (http_receive);
+
+	// the client left while its response was sent; a rejected request is still one, so its files are removed
+	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
+		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
+	}
+
+}
+
 // handles a complete request: a file of the static paths, its endpoint or the catch all handler,
 // and the request that its handler did not answer
 // the request of an event loop that was not authorized with its headers is authorized first
 static void http_receive_dispatch_handle (HttpReceive *http_receive) {
 
 	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
+
+	// without a loop that has the deferred requests of the receive, this thread waits for them
+	const bool waits = !http_receive->deferred;
+
+	HttpDeferredWaiter waiter;
+	if (waits) http_deferred_waiter_begin (&waiter, http_receive);
 
 	switch (http_receive->type) {
 		case HTTP_RECEIVE_TYPE_FILE:
@@ -2963,12 +3050,36 @@ static void http_receive_dispatch_handle (HttpReceive *http_receive) {
 			break;
 	}
 
-	http_receive_handle_unanswered (http_receive);
+	if (!http_receive_is_deferred (http_receive)) http_receive_dispatch_answered (http_receive);
 
-	// the client left while its response was sent; a rejected request is still one, so its files are removed
-	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
-		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
+	if (waits) http_deferred_waiter_end (&waiter, http_receive);
+
+}
+
+// cerver already gave up on an abandoned request: it is not answered again
+static void http_receive_dispatch_end_handle (HttpReceive *http_receive) {
+
+	http_receive_handle_endpoint_end (http_receive, http_receive->endpoint);
+
+	if (http_receive_is_abandoned (http_receive)) {
+		http_receive->responded = true;
+		http_receive->keep_alive = false;
+
+		// one that nobody started is answered by cerver, that can be about to do it
+		if (http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
+			http_receive->status = HTTP_STATUS_SERVICE_UNAVAILABLE;
+		}
 	}
+
+	http_receive_dispatch_answered (http_receive);
+
+}
+
+void http_receive_dispatch_end (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	http_receive_dispatch_end_handle (http_receive);
+	cerver_log_context_leave ();
 
 }
 
@@ -2993,11 +3104,13 @@ static bool http_receive_thread_is_needed (const HttpReceive *http_receive) {
 // the connection can handle another request: the cerver keeps its connections, the client asked for it,
 // the connection has not reached its requests and the cerver is not stopping
 // the bytes that follow an upgrade are not a request
+// a response that was written before the end of its request, by its authentication, already said that it is closed
 static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 
 	const HttpCerver *http_cerver = http_receive->http_cerver;
 
 	return http_cerver->keep_alive
+		&& !http_receive->responded
 		&& http_receive->keep_alive_requested
 		&& !http_receive->message.upgrade
 		&& (
@@ -3073,6 +3186,25 @@ void http_receive_message_complete (HttpReceive *http_receive) {
 
 }
 
+// a request that was refused already has its response, its parser had to stop with it
+static bool http_receive_is_refused (const HttpReceive *http_receive) {
+
+	bool refused = false;
+
+	switch (http_receive->receive_status) {
+		case HTTP_RECEIVE_STATUS_TIMEOUT:
+		case HTTP_RECEIVE_STATUS_PARSER_ERROR:
+		case HTTP_RECEIVE_STATUS_LIMIT:
+		case HTTP_RECEIVE_STATUS_REJECTED:
+		case HTTP_RECEIVE_STATUS_UPLOAD_ERROR: refused = true; break;
+
+		default: break;
+	}
+
+	return refused;
+
+}
+
 // the endpoint and its authentication were resolved in on_headers_complete,
 // now that the body is complete the request is handled
 // the request of an event loop is not handled in the parser: its loop answers it or gives it to the pool
@@ -3092,7 +3224,7 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+	if (http_receive_parts_end (http_receive) || http_receive_is_refused (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;

@@ -22,6 +22,8 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/security/internal.h"
 #include "cerver/http/websockets/internal.h"
@@ -1291,7 +1293,7 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 // of the loop that waits idle for its next request: the idle ones never keep new clients out
 static bool event_loop_accept_has_place (const EventLoop *loop, const bool at_limit) {
 
-	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first;
+	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first || loop->http2_linger_first;
 
 }
 
@@ -1478,6 +1480,15 @@ static void event_loop_cut_connections (EventLoop *loop) {
 
 }
 
+// the time of the drain ended: the requests whose handler deferred their response are not waited for anymore
+static void event_loop_deferred_stop (EventLoop *loop) {
+
+	for (HttpConnection *connection = loop->active; connection; connection = connection->active_next) {
+		http_connection_deferred_stop (connection);
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1490,6 +1501,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 		if (!__atomic_load_n (&loop->stopped, __ATOMIC_RELAXED)) event_loop_closing_limit (loop);
 
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+
+		if (http_cerver_drain_is_expired ((const HttpCerver *) loop->cerver->cerver_data)) event_loop_deferred_stop (loop);
 
 		if (event_loop_is_cutting (loop)) event_loop_cut_connections (loop);
 
@@ -1515,6 +1528,7 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 		http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
 	}
 	else if (timer->owner_type == EVENT_TIMER_OWNER_HTTP2) http2_loop_timeout ((struct Http2Connection *) timer->owner);
+	else if (timer->owner_type == EVENT_TIMER_OWNER_EVENTS) http_events_loop_timeout ((HttpEventStream *) timer->owner);
 	else http_connection_timeout ((HttpConnection *) timer->owner);
 
 }

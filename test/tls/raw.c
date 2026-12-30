@@ -50,14 +50,18 @@
 #define RAW_TLS_RECORD_IV_SIZE				12
 #define RAW_TLS_LABEL_SIZE					(1 << 6)
 
-static int raw_tls_socket (const u16 port) {
+static int raw_tls_socket (const u16 port, const int receive_buffer) {
 
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd >= 0, NULL);
 
-	struct timeval timeout = { RAW_TLS_TIMEOUT_SECONDS, 0 };
+	struct timeval timeout = { RAW_TLS_TIMEOUT_SECONDS * (time_t) test_time_scale (), 0 };
 	(void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout));
 	(void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout));
+
+	if (receive_buffer) {
+		(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof (receive_buffer));
+	}
 
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (address));
@@ -183,7 +187,7 @@ RawTls *raw_tls_connect (const u16 port, const RawTlsOptions *options) {
 	RawTls *raw = (RawTls *) calloc (1, sizeof (RawTls));
 	test_check_ptr (raw);
 
-	raw->fd = raw_tls_socket (port);
+	raw->fd = raw_tls_socket (port, options->receive_buffer);
 	raw->ctx = SSL_CTX_new (TLS_client_method ());
 	test_check_ptr (raw->ctx);
 
@@ -358,7 +362,7 @@ void raw_tls_peer_name (const RawTls *raw, char *name, size_t size) {
 
 bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t size, const bool closes) {
 
-	const int fd = raw_tls_socket (port);
+	const int fd = raw_tls_socket (port, 0);
 	test_check_int_eq ((int) send (fd, bytes, size, MSG_NOSIGNAL), (int) size, NULL);
 	if (closes) (void) shutdown (fd, SHUT_WR);
 

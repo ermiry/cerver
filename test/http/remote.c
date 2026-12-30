@@ -99,6 +99,8 @@
 
 #define REMOTE_STATUS_OFFSET				9
 
+#define REMOTE_CONNECTION_CLOSE				"Connection: close\r\n"
+
 static const char *remote_good_token = "good";
 static const char *remote_bad_token = "bad";
 
@@ -181,6 +183,32 @@ static unsigned int remote_answered (
 
 }
 
+// the same one, that writes the response of a request that it rejects
+static unsigned int remote_answered_response (
+	const HttpReceive *receive, const HttpRequest *request, const HttpAuthResponse *response, void *data
+) {
+
+	const unsigned int result = remote_answered (receive, request, response, data);
+
+	if (result) (void) http_response_json_error_send (receive, HTTP_STATUS_FORBIDDEN, "Not here!");
+
+	return result;
+
+}
+
+// the same one, that writes a response and accepts its request
+static unsigned int remote_answered_accepted (
+	const HttpReceive *receive, const HttpRequest *request, const HttpAuthResponse *response, void *data
+) {
+
+	(void) remote_answered (receive, request, response, data);
+
+	(void) http_response_json_error_send (receive, HTTP_STATUS_FORBIDDEN, "Not here!");
+
+	return 0;
+
+}
+
 // where the authentication of a path asks: the service at once or slowly, with a timeout shorter than the slow
 // answer, or a port where nothing listens
 static void remote_destination (const HttpRequest *request, char *url, const size_t size, unsigned int *timeout) {
@@ -215,7 +243,9 @@ static void remote_destination (const HttpRequest *request, char *url, const siz
 }
 
 // the token of the request goes to the service
-static unsigned int remote_authenticate (const HttpReceive *receive, const HttpRequest *request) {
+static unsigned int remote_ask (
+	const HttpReceive *receive, const HttpRequest *request, HttpAuthResponseHandler on_response
+) {
 
 	const String *authorization = http_request_get_header (request, HTTP_HEADER_AUTHORIZATION);
 
@@ -229,7 +259,27 @@ static unsigned int remote_authenticate (const HttpReceive *receive, const HttpR
 
 	const HttpAuthRequest remote = { REQUEST_METHOD_GET, url, headers, 1, NULL, 0, timeout };
 
-	return http_auth_request (receive, &remote, remote_answered, NULL);
+	return http_auth_request (receive, &remote, on_response, NULL);
+
+}
+
+static unsigned int remote_authenticate (const HttpReceive *receive, const HttpRequest *request) {
+
+	return remote_ask (receive, request, remote_answered);
+
+}
+
+// an authentication whose rejection has its own response
+static unsigned int remote_authenticate_answered (const HttpReceive *receive, const HttpRequest *request) {
+
+	return remote_ask (receive, request, remote_answered_response);
+
+}
+
+// an authentication that has its own response and accepts
+static unsigned int remote_authenticate_welcomed (const HttpReceive *receive, const HttpRequest *request) {
+
+	return remote_ask (receive, request, remote_answered_accepted);
 
 }
 
@@ -268,6 +318,14 @@ static void remote_secret (const HttpReceive *receive, const HttpRequest *reques
 
 	(void) request;
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "secret");
+
+}
+
+// a handler of a request that its authentication already answered
+static void remote_silent (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) receive;
+	(void) request;
 
 }
 
@@ -411,6 +469,18 @@ static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType
 	http_group_set_authentication_handler (accepted, remote_authenticate_accepted);
 	(void) http_group_get (accepted, "fast", remote_secret);
 
+	HttpGroup *answered = http_cerver_group_create (http_cerver, "answered");
+	http_group_set_auth (answered, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (answered, remote_authenticate_answered);
+	(void) http_group_get (answered, "fast", remote_secret);
+	(void) http_group_post (answered, "fast", remote_secret);
+
+	HttpGroup *welcomed = http_cerver_group_create (http_cerver, "welcomed");
+	http_group_set_auth (welcomed, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (welcomed, remote_authenticate_welcomed);
+	(void) http_group_get (welcomed, "fast", remote_silent);
+	(void) http_group_post (welcomed, "fast", remote_silent);
+
 	HttpGroup *late = http_cerver_group_create (http_cerver, "late");
 	http_group_set_auth (late, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_group_set_authentication_handler (late, remote_authenticate_late);
@@ -465,16 +535,16 @@ static void remote_send (const int fd, const char *method, const char *path, con
 }
 
 // reads one response whole (its headers and the body of its Content-Length), returns its status, 0 without one
-static unsigned int remote_read (const int fd) {
+static unsigned int remote_read_response (const int fd, char response[REMOTE_RESPONSE_SIZE]) {
 
-	char response[REMOTE_RESPONSE_SIZE];
+	response[0] = '\0';
 	size_t size = 0;
 	char *end = NULL;
 	size_t expected = 0;
 
 	bool reading = true;
-	while (reading && (size < (sizeof (response) - 1))) {
-		const ssize_t received = recv (fd, response + size, (end ? expected : (sizeof (response) - 1)) - size, 0);
+	while (reading && (size < (REMOTE_RESPONSE_SIZE - 1))) {
+		const ssize_t received = recv (fd, response + size, (end ? expected : (REMOTE_RESPONSE_SIZE - 1)) - size, 0);
 		reading = (received > 0);
 
 		if (reading) {
@@ -491,6 +561,14 @@ static unsigned int remote_read (const int fd) {
 	}
 
 	return (end && (size > REMOTE_STATUS_OFFSET)) ? (unsigned int) atoi (response + REMOTE_STATUS_OFFSET) : 0;
+
+}
+
+static unsigned int remote_read (const int fd) {
+
+	char response[REMOTE_RESPONSE_SIZE];
+
+	return remote_read_response (fd, response);
 
 }
 
@@ -621,6 +699,49 @@ static void remote_check_kept (const u16 port) {
 
 }
 
+// a rejection that writes its own response says that its connection is closed, without a body and with one; before it,
+// an authentication that accepts and writes nothing keeps the connection
+static void remote_check_rejected_answered (const u16 port, const char *method, const char *body) {
+
+	char response[REMOTE_RESPONSE_SIZE];
+
+	const int fd = remote_connect (port);
+
+	remote_send (fd, method, "/answered/fast", remote_good_token, body);
+	test_check_unsigned_eq (remote_read_response (fd, response), 200, NULL);
+	test_check (!strstr (response, REMOTE_CONNECTION_CLOSE), "a connection that is kept said that it is closed");
+
+	remote_send (fd, method, "/answered/fast", remote_bad_token, body);
+	test_check_unsigned_eq (remote_read_response (fd, response), 403, NULL);
+	test_check (strstr (response, REMOTE_CONNECTION_CLOSE) != NULL, "a connection that is closed did not say it");
+
+	char byte = 0;
+	test_check_int_eq ((int) recv (fd, &byte, sizeof (byte), 0), 0, NULL);
+
+	(void) close (fd);
+
+}
+
+// a response of an authentication that accepts its request ends the connection too: the request behind it is not handled
+static void remote_check_accepted_answered (const u16 port, const char *method, const char *body) {
+
+	char response[REMOTE_RESPONSE_SIZE];
+
+	const int fd = remote_connect (port);
+
+	remote_send (fd, method, "/welcomed/fast", remote_good_token, body);
+	remote_send (fd, method, "/welcomed/fast", remote_good_token, body);
+
+	test_check_unsigned_eq (remote_read_response (fd, response), 403, NULL);
+	test_check (strstr (response, REMOTE_CONNECTION_CLOSE) != NULL, "a connection that is closed did not say it");
+
+	char byte = 0;
+	test_check_int_eq ((int) recv (fd, &byte, sizeof (byte), 0), 0, NULL);
+
+	(void) close (fd);
+
+}
+
 // the thread that authenticates by itself keeps its connection to the service: the requests of its clients,
 // each one in a connection of its own, do not open one to the service each
 static void remote_check_service_kept (const u16 port) {
@@ -705,6 +826,10 @@ static void remote_check_model (const CerverHandlerType type) {
 	if (type == CERVER_HANDLER_TYPE_EVENTS) {
 		remote_check_latency (server.port);
 		remote_check_kept (server.port);
+		remote_check_rejected_answered (server.port, "GET", NULL);
+		remote_check_rejected_answered (server.port, "POST", remote_body);
+		remote_check_accepted_answered (server.port, "GET", NULL);
+		remote_check_accepted_answered (server.port, "POST", remote_body);
 		remote_check_waits_without_thread (server.port);
 	}
 

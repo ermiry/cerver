@@ -31,6 +31,34 @@ struct _Socket;
 
 /**
  * @internal
+ * @brief The bytes that a socket still has to send, or that the other end did not acknowledge.
+ *
+ * @param[in] sock_fd the file descriptor of a socket of TCP
+ * @return the bytes, -1 on error
+ */
+CERVER_HIDDEN int socket_get_queued (const int sock_fd);
+
+/**
+ * @internal
+ * @brief The bytes that the other end acknowledges at least between two calls of socket_still_receives ().
+ */
+#define SOCKET_RECEIVES_MIN_SIZE		(1 << 14)
+
+/**
+ * @internal
+ * @brief If the other end still receives what the socket had: it is called once in each wait of the caller.
+ *
+ * What the socket has is at most its send buffer, and each call that returns true after the first one takes
+ * #SOCKET_RECEIVES_MIN_SIZE bytes of it, so the calls that return true have an end.
+ *
+ * @param[in] sock_fd the file descriptor of a socket of TCP
+ * @param[in,out] before what the socket had in the last call, 0 for the first one, that only needs something pending
+ * @return false when nothing is pending, or when too little of it was acknowledged since the last call
+ */
+CERVER_HIDDEN bool socket_still_receives (const int sock_fd, int *before);
+
+/**
+ * @internal
  * @brief Waits until a full socket can be written again, its deadline ends or another thread sets a flag.
  *
  * The flag only ends the wait of a socket that is still full: the client of any other one is reading.
@@ -44,11 +72,28 @@ CERVER_HIDDEN bool socket_wait_writable_or_cancelled (
 	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 );
 
+/**
+ * @internal
+ * @brief Works as socket_wait_writable_or_cancelled (), while the peer takes some bytes every idle milliseconds.
+ *
+ * @param[in] sock_fd the socket
+ * @param[in] idle the milliseconds, 0 to wait until the deadline
+ * @param[in] deadline the deadline of the whole wait, it must not be NULL
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @return true when it can be written
+ */
+CERVER_HIDDEN bool socket_wait_writable_idle (
+	const int sock_fd, const u32 idle, const struct timespec *deadline, const bool *cancelled
+);
+
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {
 
 	/** @brief The socket. */
 	int sock_fd;
+
+	/** @brief The milliseconds that the peer has to take some bytes, 0 for only the deadline. */
+	u32 idle;
 
 	/** @brief The calls to sendfile () can wait: each one has a limit of time and of bytes. */
 	bool blocking;
@@ -67,8 +112,9 @@ typedef struct SocketFileSend {
  *
  * @param[out] send the state, socket_file_send_end () ends it
  * @param[in] sock_fd the socket
+ * @param[in] idle the milliseconds that the peer has to take some bytes, 0 for only the deadline
  */
-CERVER_HIDDEN void socket_file_send_start (SocketFileSend *send, const int sock_fd);
+CERVER_HIDDEN void socket_file_send_start (SocketFileSend *send, const int sock_fd, const u32 idle);
 
 /**
  * @internal

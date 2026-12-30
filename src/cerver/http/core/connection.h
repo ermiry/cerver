@@ -22,6 +22,7 @@
 #include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
 
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/http2/frame.h"
 
@@ -103,7 +104,15 @@ typedef enum HttpConnectionState {
 	 *
 	 * @since 2.1b-24
 	 */
-	HTTP_CONNECTION_STATE_REMOTE			= 9
+	HTTP_CONNECTION_STATE_REMOTE			= 9,
+	/**
+	 * @internal
+	 * @brief Its handler deferred its response (http_receive_defer ()): it waits without a thread, and its request is
+	 * of who completes it; the loop only has its socket.
+	 *
+	 * @since 2.2
+	 */
+	HTTP_CONNECTION_STATE_DEFERRED			= 10
 
 } HttpConnectionState;
 
@@ -354,6 +363,20 @@ struct HttpConnection {
 	/** @internal @brief When its job started to wait for a place in its pool, in the milliseconds of its loop. */
 	u64 parked_since;
 
+	/**
+	 * @internal
+	 * @brief The deferral of its request.
+	 *
+	 * @since 2.2
+	 */
+	HttpDeferred deferred;
+	/** @internal @brief The connection is kept after its deferred request, set by who completed it. */
+	bool deferred_kept;
+	/** @internal @brief The response of its deferred request was cut, set by who completed it. */
+	bool deferred_cut;
+	/** @internal @brief The 503 of its deferred request waits for a client that has not read what is before it. */
+	bool deferred_answering;
+
 	/** @internal @brief The next connection of the list where it is: the completed ones, the parked ones or the recycled ones. */
 	struct HttpConnection *list_next;
 
@@ -499,6 +522,16 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void http_connection_cut (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Gives up on the request of a connection whose handler deferred its response, when its cerver does not wait for
+ * it anymore; nothing is done with one in another state.
+ *
+ * @param[in,out] connection the connection
+ * @since 2.2
+ */
+CERVER_HIDDEN void http_connection_deferred_stop (HttpConnection *connection);
 
 /**
  * @internal

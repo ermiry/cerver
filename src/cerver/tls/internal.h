@@ -623,6 +623,7 @@ CERVER_HIDDEN size_t tls_connection_output_waiting (TlsConnection *connection);
  * @param[in] file_fd the file
  * @param[in,out] offset where it starts, advanced by what was sent; NULL for the offset of the file
  * @param[in] size the bytes
+ * @param[in] idle the milliseconds that the peer has to take some bytes, 0 for only the deadline
  * @param[in] deadline the deadline, never NULL
  * @param[in] cancelled a flag that ends the wait of a full socket, set with an atomic store and read only with a
  * deadline; it can be NULL
@@ -633,7 +634,7 @@ CERVER_HIDDEN size_t tls_connection_output_waiting (TlsConnection *connection);
  */
 CERVER_HIDDEN u8 tls_connection_send_file_until (
 	TlsConnection *connection, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 );
 
 /**

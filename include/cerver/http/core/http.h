@@ -102,6 +102,13 @@
 	(HTTP_CERVER_DEFAULT_REQUEST_TIMEOUT * HTTP_MILLISECONDS_PER_SECOND)
 
 /**
+ * @brief The default milliseconds that a request whose handler deferred its response waits to be completed.
+ *
+ * @since 2.2
+ */
+#define HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT		60000
+
+/**
  * @brief The default seconds that a connection can wait without receiving anything; a request that stops arriving
  * for longer ends, with 408 if it had started.
  */
@@ -264,6 +271,7 @@ struct _HttpReceive;
 struct _HttpResponse;
 
 struct _HttpWebSocketRegistry;
+struct HttpEventsRegistry;
 struct HttpWebSocketHandshake;
 
 struct jwt;
@@ -607,6 +615,25 @@ struct _HttpCerver {
 	/** @brief The milliseconds to receive a complete request, 0 disables the timeout. */
 	unsigned int request_timeout;
 
+	/**
+	 * @brief The milliseconds that a request whose handler deferred its response waits to be completed, 0 for no
+	 * limit (http_cerver_set_deferred_timeout ()).
+	 *
+	 * @since 2.2
+	 */
+	u32 deferred_timeout;
+	/**
+	 * @brief The requests whose handler deferred its response and that were not completed, atomic: the cerver waits
+	 * for them when it stops.
+	 *
+	 * @since 2.2
+	 */
+	unsigned int n_deferred;
+	/** @brief Every request whose handler deferred its response. */
+	size_t n_deferred_requests;
+	/** @brief The ones that were not completed in time: their client was answered with 503, or cut. */
+	size_t n_deferred_abandoned;
+
 	/** @brief The most milliseconds without receiving anything, it is never disabled. */
 	unsigned int idle_timeout;
 
@@ -615,6 +642,13 @@ struct _HttpCerver {
 
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct _HttpWebSocketRegistry *web_sockets;
+
+	/**
+	 * @brief The streams of live events, their limits and their stats (http_cerver_set_events_limits ()).
+	 *
+	 * @since 2.2
+	 */
+	struct HttpEventsRegistry *events;
 
 	/** @brief The requests answered with 408. */
 	size_t n_timeout_requests;
@@ -715,6 +749,13 @@ struct _HttpCerver {
 	 * @since 2.1b-17
 	 */
 	bool pools_started;
+
+	/**
+	 * @brief The pool of the works that run after the responses (http/core/after.h). Only cerver reads it.
+	 *
+	 * @since 2.2
+	 */
+	struct HttpAfterPool *after;
 
 	/**
 	 * @brief The path of the health route (http_cerver_set_health_route ()), NULL without one.

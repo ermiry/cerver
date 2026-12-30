@@ -64,6 +64,12 @@ typedef struct Http2Server {
 	 */
 	bool rejecting;
 
+	/**
+	 * @internal @brief The milliseconds that a connection of an event loop waits at most for a client that still
+	 * receives the end of its last response.
+	 */
+	u32 tail_limit;
+
 } Http2Server;
 
 /**
@@ -389,6 +395,18 @@ CERVER_HIDDEN ssize_t http2_stream_body_read (
  * @return true for a stream that was cancelled
  */
 CERVER_HIDDEN bool http2_stream_is_cancelled (const Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief Ends the stream of a deferred request that nobody completed in time, in the thread that waits for it: with a
+ * 503, or with a reset when another thread already writes its response.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] answers its response was not started
+ * @return true when its client was answered
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http2_stream_abandoned (Http2Stream *stream, const bool answers);
 
 #ifdef __cplusplus
 }

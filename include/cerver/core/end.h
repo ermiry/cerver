@@ -49,6 +49,10 @@ CERVER_PRIVATE void cerver_stop_request (Cerver *cerver);
  * @note Any thread can call it. cerver_teardown () waits for the calls that already started before it releases the
  * cerver, for up to #CERVER_DRAIN_GRACE_TIMEOUT seconds, and it does not release its memory when one did not return in
  * them. A call that starts later uses a cerver that was released: the application stops calling it before.
+ * @note With CERVER_HANDLER_TYPE_POLL the direct handlers run in the thread of cerver_start (), so it returns when
+ * the one that is running does: one that sends to a client that does not read ends its send with its own limit
+ * (cerver_set_poll_send_timeout_milliseconds (), cerver_set_send_timeout ()), or with the drain timeout after the stop
+ * (cerver_set_drain_timeout ()) when it is less.
  */
 CERVER_EXPORT u8 cerver_shutdown (Cerver *cerver);
 

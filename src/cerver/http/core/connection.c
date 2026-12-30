@@ -26,9 +26,11 @@
 
 #include "cerver/http/core/access.h"
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/responses/internal.h"
@@ -44,9 +46,14 @@
 // how much a buffer of a connection grows each time that it is full
 #define HTTP_CONNECTION_BUFFER_GROWTH		2
 
+// the most bytes of the events of a stream that TLS takes at once, the ones of a record, and in how many parts
+#define HTTP_CONNECTION_EVENTS_RECORD_SIZE		(1 << 14)
+#define HTTP_CONNECTION_EVENTS_RECORD_PARTS		(1 << 4)
+
 // a valid pointer for the parser when a request continues without bytes
 static const char http_connection_no_bytes[] = "";
 
+static void http_connection_deferred_init (HttpConnection *connection);
 static void http_connection_end (HttpConnection *connection);
 static void http_connection_settle (HttpConnection *connection, const HttpConnectionNext next);
 static void http_connection_unavailable (HttpConnection *connection);
@@ -184,6 +191,8 @@ HttpConnection *http_connection_new (void) {
 		event_source_init (&connection->source, EVENT_SOURCE_TYPE_CONNECTION, connection);
 		connection->timer.owner = connection;
 
+		http_connection_deferred_init (connection);
+
 		if (http_connection_restore (connection)) {
 			http_connection_delete (connection);
 			connection = NULL;
@@ -209,6 +218,7 @@ const char *http_connection_state_string (const HttpConnectionState state) {
 		case HTTP_CONNECTION_STATE_IDLE: name = "Idle"; break;
 		case HTTP_CONNECTION_STATE_HANDSHAKE: name = "Handshake"; break;
 		case HTTP_CONNECTION_STATE_REMOTE: name = "Remote"; break;
+		case HTTP_CONNECTION_STATE_DEFERRED: name = "Deferred"; break;
 		default: break;
 	}
 
@@ -221,12 +231,14 @@ const char *http_connection_state_string (const HttpConnectionState state) {
 #pragma region state
 
 // a connection is pending until a thread of the pool handles its request, or until it ends;
-// one that waits idle for its next request has nothing that a drain has to wait for
+// one that waits idle for its next request has nothing that a drain has to wait for, and the deferred ones are counted
+// by their cerver
 static bool http_connection_state_is_pending (const HttpConnectionState state) {
 
 	return (state != HTTP_CONNECTION_STATE_NONE)
 		&& (state != HTTP_CONNECTION_STATE_DISPATCHED)
-		&& (state != HTTP_CONNECTION_STATE_IDLE);
+		&& (state != HTTP_CONNECTION_STATE_IDLE)
+		&& (state != HTTP_CONNECTION_STATE_DEFERRED);
 
 }
 
@@ -246,7 +258,8 @@ static void http_connection_set_state (
 bool http_connection_is_loop_owned (const HttpConnection *connection) {
 
 	return (connection->state != HTTP_CONNECTION_STATE_AUTH)
-		&& (connection->state != HTTP_CONNECTION_STATE_DISPATCHED);
+		&& (connection->state != HTTP_CONNECTION_STATE_DISPATCHED)
+		&& (connection->state != HTTP_CONNECTION_STATE_DEFERRED);
 
 }
 
@@ -343,7 +356,7 @@ static u64 http_connection_read_deadline (const HttpConnection *connection) {
 static u64 http_connection_send_timeout (const HttpConnection *connection) {
 
 	const Cerver *cerver = connection->loop->cerver;
-	const HttpCerver *http_cerver = connection->receive.http_cerver;
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
 
 	u64 timeout = (u64) CERVER_DEFAULT_SEND_TIMEOUT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND;
 	if (http_cerver && http_cerver->send_timeout) timeout = http_cerver->send_timeout;
@@ -504,6 +517,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 	http_connection_buffer_clear (&connection->output);
 	connection->output_failed = false;
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
+	connection->deferred_answering = false;
 
 	connection->closing_deadline = 0;
 	connection->unread = false;
@@ -1769,6 +1783,7 @@ static unsigned int http_connection_start (HttpConnection *connection, Connectio
 	unsigned int retval = http_receive_prepare (&connection->receive, &connection->cerver_receive, &resources);
 	if (!retval) {
 		connection->receive.connection = connection;
+		connection->receive.deferred = &connection->deferred;
 
 		http_connection_request_deadlines (connection);
 
@@ -2331,13 +2346,79 @@ static void http_connection_remote_give (HttpConnection *connection, const HttpR
 
 }
 
-// the request was handled, or its authentication waits for a remote request in the loop
+// who completed the request ends it in its thread, so the methods of the application that delete its data never run in
+// the one of the loop: what follows its handler, its log and its data; the loop keeps the connection or closes it, and
+// it is the only one that closes its socket
+static void http_connection_deferred_end (HttpConnection *connection) {
+
+	HttpReceive *receive = &connection->receive;
+	const EventLoop *loop = connection->loop;
+
+	http_receive_dispatch_end (receive);
+
+	const bool keeps = http_receive_keeps_connection (receive);
+
+	// a stream without chunks that was cut: its loop does not close the connection, that is the end of its body
+	connection->deferred_cut = receive->reset_connection;
+	if (connection->deferred_cut) http_deferred_connection_cut (connection->peer->socket);
+
+	http_access_request (receive);
+
+	if (loop->observer) loop->observer (receive, loop->observer_args);
+
+	connection->deferred_kept = !http_receive_reset (receive) && keeps;
+
+	event_loop_task_push (connection->loop, &connection->deferred.complete_task);
+
+}
+
+// the handler deferred its response: its thread leaves the request to who completes it
+// a request that was already completed ends here like any other; one that is completed while the loop is told that it
+// waits is ended here, and it goes back to the loop behind that task
+// returns true when the thread has the next request of the connection to handle it
+static bool http_connection_work_deferred (HttpConnection *connection) {
+
+	HttpDeferred *deferred = &connection->deferred;
+	HttpCerver *http_cerver = connection->receive.http_cerver;
+
+	bool handles = false;
+
+	if (http_deferred_is_completed (deferred)) {
+		http_deferred_notice_close (deferred);
+
+		http_receive_dispatch_end (&connection->receive);
+
+		http_deferred_clear (deferred);
+
+		handles = http_connection_work_end (connection);
+
+		http_deferred_ended (http_cerver);
+	}
+
+	else {
+		event_loop_task_push (connection->loop, &deferred->wait_task);
+
+		if (!http_deferred_wait (deferred)) {
+			http_deferred_notice_close (deferred);
+
+			http_connection_deferred_end (connection);
+
+			http_deferred_ended (http_cerver);
+		}
+	}
+
+	return handles;
+
+}
+
+// the request was handled, its handler deferred it, or its authentication waits for a remote request in the loop
 // returns true when the thread has the next request of the connection to handle it
 static bool http_connection_work_handled (HttpConnection *connection) {
 
 	bool handles = false;
 
 	if (http_remote_is_waiting (&connection->receive)) http_connection_remote_give (connection, HTTP_REMOTE_STAGE_DISPATCH);
+	else if (http_receive_is_deferred (&connection->receive)) handles = http_connection_work_deferred (connection);
 	else handles = http_connection_work_end (connection);
 
 	return handles;
@@ -2746,6 +2827,417 @@ void http_connection_completed (HttpConnection *connection) {
 
 #pragma endregion
 
+#pragma region deferred
+
+// a deferred request is of who completes it: its loop has its socket, its deadline and its notice, and it does not
+// read nor write its receive. Its connection waits for the task of who completes it, also after it was abandoned
+
+static u64 http_connection_deferred_now (const HttpDeferred *deferred) {
+
+	return ((const HttpConnection *) deferred->owner)->loop->clock ();
+
+}
+
+static void http_connection_deferred_complete (HttpDeferred *deferred) {
+
+	http_connection_deferred_end ((HttpConnection *) deferred->owner);
+
+}
+
+static const HttpDeferredTransport http_connection_deferred_transport = {
+	http_connection_deferred_now, http_connection_deferred_complete
+};
+
+static HttpCerver *http_connection_deferred_cerver (const HttpConnection *connection) {
+
+	return (HttpCerver *) connection->loop->cerver->cerver_data;
+
+}
+
+// only a request with a notice is told that its client left; its socket is reported once
+static void http_connection_deferred_watch (HttpConnection *connection) {
+
+	const HttpCerver *http_cerver = http_connection_deferred_cerver (connection);
+
+	if (connection->deferred.callback) {
+		(void) event_poller_watch (
+			connection->loop->poller, &connection->source, http_connection_fd (connection),
+			EVENT_INTEREST_ONCE | (http_cerver->half_close_is_gone ? EVENT_INTEREST_HANG_UP : EVENT_INTEREST_NONE)
+		);
+	}
+
+}
+
+// the handler left the request to who completes it, that can have done it already
+static void http_connection_deferred_waiting (EventTask *task) {
+
+	HttpConnection *connection = (HttpConnection *) task->owner;
+
+	connection->job = HTTP_CONNECTION_JOB_NONE;
+
+	event_loop_connection_attach (connection->loop, connection);
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_DEFERRED);
+
+	if (http_deferred_has_events (&connection->deferred)) http_events_loop_attached (connection->deferred.events);
+
+	else if (http_deferred_is_pending (&connection->deferred)) {
+		http_connection_deferred_watch (connection);
+
+		if (connection->deferred.deadline) http_connection_deadline_set (connection, connection->deferred.deadline);
+	}
+
+}
+
+// the request ended in the thread that completed it: its connection starts its next request, or it is closed
+static void http_connection_deferred_completed (EventTask *task) {
+
+	HttpConnection *connection = (HttpConnection *) task->owner;
+
+	const u64 deadline = connection->deadline;
+	http_connection_deadline_clear (connection);
+
+	http_deferred_clear (&connection->deferred);
+
+	if (connection->deferred_kept) http_connection_next (connection);
+
+	else if (connection->deferred_cut) {
+		connection->unread = true;
+
+		http_connection_end (connection);
+	}
+
+	else {
+		connection->unread = true;
+
+		// its client can still be reading the 503, that keeps its deadline
+		if (connection->deferred_answering) {
+			connection->deferred_answering = false;
+			connection->next = HTTP_CONNECTION_NEXT_CLOSE;
+
+			http_connection_set_state (connection, HTTP_CONNECTION_STATE_WRITE);
+
+			(void) http_connection_wait (connection, EVENT_INTEREST_WRITE, deadline);
+		}
+
+		else http_connection_close (connection);
+	}
+
+}
+
+static void http_connection_deferred_init (HttpConnection *connection) {
+
+	http_deferred_init (&connection->deferred, &http_connection_deferred_transport, connection);
+
+	connection->deferred.wait_task.run = http_connection_deferred_waiting;
+	connection->deferred.complete_task.run = http_connection_deferred_completed;
+
+}
+
+static void http_connection_deferred_answered (HttpConnection *connection) {
+
+	http_connection_tls_close (connection);
+
+	socket_end_writes (connection->peer->socket);
+
+}
+
+// a cerver that stops only waits for a moment, less than its grace
+static u64 http_connection_deferred_answer_deadline (const HttpConnection *connection) {
+
+	u64 timeout = http_connection_send_timeout (connection);
+
+	if (
+		(timeout > HTTP_DEFERRED_STOP_MILLISECONDS)
+		&& http_cerver_drain_is_expired (http_connection_deferred_cerver (connection))
+	) {
+		timeout = HTTP_DEFERRED_STOP_MILLISECONDS;
+	}
+
+	return connection->loop->now + timeout;
+
+}
+
+// a client that does not read the response before this one leaves no place for it: what is left waits for the socket
+static void http_connection_deferred_answer_wait (HttpConnection *connection) {
+
+	const unsigned int failed = event_poller_watch (
+		connection->loop->poller, &connection->source, http_connection_fd (connection), EVENT_INTEREST_WRITE
+	);
+
+	if (failed) (void) socket_shutdown (connection->peer->socket);
+
+	else {
+		connection->deferred_answering = true;
+
+		http_connection_deadline_set (connection, http_connection_deferred_answer_deadline (connection));
+	}
+
+}
+
+// the response that nobody started is the 503 of cerver, that nothing of the application follows
+static bool http_connection_deferred_answer (HttpConnection *connection) {
+
+	const struct iovec part = http_deferred_unavailable_part (&connection->deferred);
+
+	size_t sent = 0;
+	int error = 0;
+	const u8 failed = http_connection_send (connection, &part, 1, &sent, &error);
+
+	if (!failed && http_connection_output_is_pending (connection)) http_connection_deferred_answer_wait (connection);
+	else http_connection_deferred_answered (connection);
+
+	return !failed;
+
+}
+
+// the socket has place for what is left of the 503, or its client left; the receive is of who completes the request
+static void http_connection_deferred_answer_flush (HttpConnection *connection) {
+
+	TlsConnection *tls = http_connection_tls (connection);
+
+	int failure = 0;
+	bool full = false;
+
+	if (tls) http_connection_flush_tls (tls, &failure, &full);
+	else http_connection_flush_plain (connection, &failure, &full);
+
+	if (failure || !full) {
+		connection->deferred_answering = false;
+
+		http_connection_unwatch (connection);
+		http_connection_deadline_clear (connection);
+
+		if (failure) (void) socket_shutdown (connection->peer->socket);
+		else http_connection_deferred_answered (connection);
+	}
+
+}
+
+// a client that did not read the 503 in the time of a response
+static void http_connection_deferred_answer_expired (HttpConnection *connection) {
+
+	connection->deferred_answering = false;
+
+	http_connection_unwatch (connection);
+
+	(void) socket_shutdown (connection->peer->socket);
+
+}
+
+// the client of an abandoned request is answered, or cut in the middle of the response that a thread writes: the TLS
+// is of that thread, so only the socket is shut down; who completes the request finds it closed
+static void http_connection_deferred_abandoned (HttpConnection *connection) {
+
+	HttpCerver *http_cerver = http_connection_deferred_cerver (connection);
+
+	CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
+
+	if (http_deferred_output_claim (&connection->deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
+		if (http_connection_deferred_answer (connection)) {
+			CERVER_STATS_ADD (http_cerver->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1);
+		}
+	}
+
+	else {
+		http_deferred_cut (&connection->deferred, connection->peer->socket);
+	}
+
+}
+
+// nobody completed the request in time, or its cerver does not wait for it anymore
+// one whose handler has not returned yet is tried again in the next tick
+static void http_connection_deferred_give_up (HttpConnection *connection, const HttpDeferredAbandon reason) {
+
+	HttpDeferred *deferred = &connection->deferred;
+
+	if (http_deferred_abandon (deferred)) {
+		http_connection_deadline_clear (connection);
+
+		http_connection_deferred_abandoned (connection);
+
+		http_deferred_notify (deferred, reason);
+	}
+
+	else if (http_deferred_is_pending (deferred)) {
+		http_connection_deadline_set (connection, connection->loop->now + EVENT_WHEEL_TICK);
+	}
+
+}
+
+static void http_connection_deferred_expired (HttpConnection *connection) {
+
+	if (connection->deferred_answering) http_connection_deferred_answer_expired (connection);
+
+	else {
+		http_connection_deferred_give_up (
+			connection,
+			http_cerver_drain_is_expired (http_connection_deferred_cerver (connection)) ?
+				HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT
+		);
+	}
+
+}
+
+// the client left: the one that has the request is told, and it still completes it
+// a stream of live events also waits for a socket that was full
+static void http_connection_deferred_ready (HttpConnection *connection, const unsigned int ready) {
+
+	HttpDeferred *deferred = &connection->deferred;
+
+	if (connection->deferred_answering) http_connection_deferred_answer_flush (connection);
+
+	else {
+		connection->source.silent = true;
+
+		if (!http_deferred_has_events (deferred)) http_deferred_notify (deferred, HTTP_DEFERRED_ABANDON_CLIENT);
+
+		else {
+			HttpEventStream *stream = deferred->events;
+
+			stream->watched = EVENT_INTEREST_NONE;
+
+			if (ready & (EVENT_READY_READ | EVENT_READY_ERROR)) (void) http_event_stream_end (stream, HTTP_EVENTS_CLOSE_CLIENT);
+
+			http_events_loop_writable (stream);
+		}
+	}
+
+}
+
+void http_connection_deferred_stop (HttpConnection *connection) {
+
+	// the live events already end by themselves
+	if ((connection->state == HTTP_CONNECTION_STATE_DEFERRED) && !http_deferred_has_events (&connection->deferred)) {
+		http_connection_deferred_give_up (connection, HTTP_DEFERRED_ABANDON_STOP);
+
+		// the 503 of one that was abandoned before the stop
+		if (connection->deferred_answering) {
+			const u64 deadline = http_connection_deferred_answer_deadline (connection);
+			if (deadline < connection->deadline) http_connection_deadline_set (connection, deadline);
+		}
+	}
+
+}
+
+#pragma endregion
+
+#pragma region live events
+
+static HttpConnection *http_connection_events_of (const HttpEventStream *stream) {
+
+	return (HttpConnection *) stream->owner;
+
+}
+
+// TLS takes everything that it is given, and keeps what the socket does not take: it gets one record at a time, after
+// the last one left, so the events of a client that does not read wait in their own queue, with its limit
+static size_t http_connection_events_write_tls (
+	TlsConnection *tls, const struct iovec *parts, const int n_parts, int *error
+) {
+
+	struct iovec record[HTTP_CONNECTION_EVENTS_RECORD_PARTS];
+	int n_record = 0;
+	size_t left = tls_connection_output_waiting (tls) ? 0 : HTTP_CONNECTION_EVENTS_RECORD_SIZE;
+
+	while (left && (n_record < n_parts) && (n_record < HTTP_CONNECTION_EVENTS_RECORD_PARTS)) {
+		record[n_record] = parts[n_record];
+		if (record[n_record].iov_len > left) record[n_record].iov_len = left;
+
+		left -= record[n_record].iov_len;
+		n_record += 1;
+	}
+
+	return n_record ? http_connection_send_tls (tls, record, n_record, error) : 0;
+
+}
+
+static ssize_t http_connection_events_write (
+	HttpEventStream *stream, const struct iovec *parts, const int n_parts
+) {
+
+	const HttpConnection *connection = http_connection_events_of (stream);
+	TlsConnection *tls = http_connection_tls (connection);
+
+	int error = 0;
+	const size_t written = tls ?
+		http_connection_events_write_tls (tls, parts, n_parts, &error) :
+		http_connection_send_plain (connection, parts, n_parts, &error);
+
+	return error ? -1 : (ssize_t) written;
+
+}
+
+// what TLS encrypted and the socket did not take
+static ssize_t http_connection_events_flush (HttpEventStream *stream) {
+
+	TlsConnection *tls = http_connection_tls (http_connection_events_of (stream));
+
+	return (tls && tls_connection_output_waiting (tls)) ? tls_connection_flush (tls) : 0;
+
+}
+
+// the socket is reported once for each time that it is watched
+static void http_connection_events_watch (HttpEventStream *stream, const bool writes) {
+
+	HttpConnection *connection = http_connection_events_of (stream);
+
+	const unsigned int interest = EVENT_INTEREST_ONCE
+		| (stream->http_cerver->half_close_is_gone ? EVENT_INTEREST_HANG_UP : EVENT_INTEREST_NONE)
+		| (writes ? EVENT_INTEREST_WRITE : EVENT_INTEREST_NONE);
+
+	if (interest != stream->watched) {
+		stream->watched = interest;
+
+		(void) event_poller_watch (connection->loop->poller, &connection->source, http_connection_fd (connection), interest);
+	}
+
+}
+
+static void http_connection_events_end (HttpEventStream *stream, const bool cut) {
+
+	HttpConnection *connection = http_connection_events_of (stream);
+
+	http_connection_unwatch (connection);
+
+	connection->receive.stream.state = cut ? HTTP_STREAM_STATE_FAILED : HTTP_STREAM_STATE_ENDED;
+
+	if (cut) (void) socket_shutdown (connection->peer->socket);
+
+}
+
+static int http_connection_events_fd (const HttpEventStream *stream) {
+
+	return http_connection_fd (http_connection_events_of (stream));
+
+}
+
+static const HttpEventTransport http_connection_events_transport = {
+	true,
+	false,
+	http_connection_events_write,
+	http_connection_events_flush,
+	http_connection_events_watch,
+	http_connection_events_end,
+	http_connection_events_fd
+};
+
+bool http_connection_events_prepare (HttpEventStream *stream) {
+
+	HttpConnection *connection = stream->http_receive->connection;
+	if (connection) {
+		stream->transport = &http_connection_events_transport;
+		stream->owner = connection;
+		stream->loop = connection->loop;
+		stream->lane = connection->lane;
+	}
+
+	return connection != NULL;
+
+}
+
+#pragma endregion
+
 #pragma region events
 
 // the client of an idle connection sent something (or it left): the loop takes the connection out
@@ -2831,6 +3323,10 @@ void http_connection_ready (HttpConnection *connection, const unsigned int ready
 			http_connection_handshake (connection);
 			break;
 
+		case HTTP_CONNECTION_STATE_DEFERRED:
+			http_connection_deferred_ready (connection, ready);
+			break;
+
 		// a connection in another state is not watched
 		default:
 			http_connection_unwatch (connection);
@@ -2885,6 +3381,10 @@ static void http_connection_expired (HttpConnection *connection) {
 		case HTTP_CONNECTION_STATE_REMOTE:
 			http_remote_loop_cancel (connection->loop, connection);
 			http_connection_remote_answered (connection);
+			break;
+
+		case HTTP_CONNECTION_STATE_DEFERRED:
+			http_connection_deferred_expired (connection);
 			break;
 
 		// an idle connection has no timer: its loop checks its idle ones (http_connection_idle_expired ())
@@ -2991,7 +3491,8 @@ void http_connection_abort (HttpConnection *connection) {
 			}
 			break;
 
-		// the other states end by themselves: a write, or a job of the pool
+		// the other states end by themselves: a write, a job of the pool, or a request that was deferred, that has
+		// the time of the drain (http_connection_deferred_stop ())
 		default: break;
 	}
 

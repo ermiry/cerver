@@ -15,6 +15,22 @@ int main (int argc, char **argv) {
 	// a peer that leaves is a failed send, never a signal
 	(void) signal (SIGPIPE, SIG_IGN);
 
+	// the deferred responses run alone to be repeated, their threads race with their loops
+	if (getenv ("DEFERRED_ONLY")) {
+		http2_tests_deferred ();
+		return 0;
+	}
+
+	if (getenv ("EVENTS_ONLY")) {
+		http2_tests_events ();
+		return 0;
+	}
+
+	if (getenv ("AFTER_ONLY")) {
+		http2_tests_after ();
+		return 0;
+	}
+
 	(void) printf ("Testing HTTP/2...\n");
 
 	http2_tests_huffman ();
@@ -42,6 +58,12 @@ int main (int argc, char **argv) {
 	http2_tests_auth ();
 
 	http2_tests_values ();
+
+	http2_tests_deferred ();
+
+	http2_tests_events ();
+
+	http2_tests_after ();
 
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 

@@ -19,6 +19,8 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/core/works.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/route.h"
@@ -859,6 +861,155 @@ static void http_metrics_connections (String *metrics, const HttpCerver *http_ce
 
 }
 
+// the requests whose handlers deferred their responses
+static void http_metrics_deferred (String *metrics, const HttpCerver *http_cerver) {
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred", "The deferred requests that wait to be completed, with the streams of live events.", http_metrics_type_gauge
+	);
+
+	http_metrics_value (metrics, "cerver_http_deferred", (size_t) http_cerver_deferred_waiting (http_cerver));
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred_total", "The requests whose handlers deferred their responses, with the streams of live events.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_value (metrics, "cerver_http_deferred_total", CERVER_STATS_GET (http_cerver->n_deferred_requests));
+
+	http_metrics_header (
+		metrics, "cerver_http_deferred_abandoned_total", "The deferred requests that were not completed in time.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_value (
+		metrics, "cerver_http_deferred_abandoned_total", CERVER_STATS_GET (http_cerver->n_deferred_abandoned)
+	);
+
+}
+
+static const char *const http_metrics_events_reasons[HTTP_EVENTS_CLOSE_SIZE] = {
+	[HTTP_EVENTS_CLOSE_NONE] = "none",
+	#define XX(num, name, string) [num] = #string,
+	HTTP_EVENTS_CLOSE_MAP (XX)
+	#undef XX
+};
+
+// the streams of live events, that are not in the durations of their routes
+static void http_metrics_events (String *metrics, const HttpCerver *http_cerver) {
+
+	HttpEventsRegistry *registry = http_cerver->events;
+
+	http_metrics_header (metrics, "cerver_events_streams", "The streams of live events that are open.", http_metrics_type_gauge);
+	http_metrics_value (metrics, "cerver_events_streams", (size_t) http_events_registry_count (registry));
+
+	http_metrics_header (
+		metrics, "cerver_events_streams_total", "The streams of live events that were opened.", http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_streams_total", CERVER_STATS_GET (registry->n_opened));
+
+	http_metrics_header (
+		metrics, "cerver_events_rejected_total", "The streams of live events over the limit of the cerver, or while it stopped.",
+		http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_rejected_total", CERVER_STATS_GET (registry->n_rejected));
+
+	http_metrics_header (
+		metrics, "cerver_events_published_total", "The events that were published in a channel.", http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_published_total", CERVER_STATS_GET (registry->n_published));
+
+	http_metrics_header (
+		metrics, "cerver_events_sent_total", "The messages that left to the clients, with the ones that keep a stream alive.",
+		http_metrics_type_counter
+	);
+	http_metrics_value (metrics, "cerver_events_sent_total", CERVER_STATS_GET (registry->n_sent));
+
+	http_metrics_header (
+		metrics, "cerver_events_closed_total", "The streams of live events that closed, by reason.", http_metrics_type_counter
+	);
+
+	for (unsigned int reason = HTTP_EVENTS_CLOSE_NONE + 1; reason < HTTP_EVENTS_CLOSE_SIZE; reason++) {
+		char line[HTTP_METRICS_LINE_SIZE] = { 0 };
+		http_metrics_append (
+			metrics, line,
+			snprintf (
+				line, HTTP_METRICS_LINE_SIZE, "cerver_events_closed_total{reason=\"%s\"} %zu\n",
+				http_metrics_events_reasons[reason], (size_t) CERVER_STATS_GET (registry->n_closed[reason])
+			)
+		);
+	}
+
+}
+
+#define HTTP_METRICS_AFTER_WAIT_NAME				"cerver_http_after_wait_seconds"
+// the histogram has the label of a pool, like the ones of the requests
+#define HTTP_METRICS_AFTER_POOL						"after"
+
+// a value of the works that run after the responses
+typedef struct HttpMetricsAfter {
+
+	const char *name;
+	const char *help;
+	size_t offset;
+
+} HttpMetricsAfter;
+
+static const HttpMetricsAfter http_metrics_after_values[] = {
+	{
+		"cerver_http_after_total", "The works after the responses that the requests asked for.",
+		offsetof (HttpAfterStats, taken)
+	},
+	{
+		"cerver_http_after_completed_total", "The works after the responses that ran.",
+		offsetof (HttpAfterStats, completed)
+	},
+	{
+		"cerver_http_after_discarded_total", "The works after the responses that a stop discarded.",
+		offsetof (HttpAfterStats, discarded)
+	},
+	{
+		"cerver_http_after_rejected_total", "The works after the responses that had no place, memory or threads.",
+		offsetof (HttpAfterStats, rejected)
+	}
+};
+
+static const size_t http_metrics_n_after_values = (
+	sizeof (http_metrics_after_values) / sizeof (HttpMetricsAfter)
+);
+
+// the works that run after the responses, and the time that they waited for a thread
+static void http_metrics_after (String *metrics, const HttpCerver *http_cerver) {
+
+	HttpAfterStats stats;
+	ThpoolStats thpool_stats;
+	http_cerver_after_stats (http_cerver, &stats, &thpool_stats);
+
+	http_metrics_header (
+		metrics, "cerver_http_after", "The works after the responses that did not end.", http_metrics_type_gauge
+	);
+
+	http_metrics_value (metrics, "cerver_http_after", (size_t) stats.pending);
+
+	for (size_t index = 0; index < http_metrics_n_after_values; index++) {
+		const HttpMetricsAfter *value = &http_metrics_after_values[index];
+
+		http_metrics_header (metrics, value->name, value->help, http_metrics_type_counter);
+		http_metrics_value (metrics, value->name, *(const size_t *) ((const char *) &stats + value->offset));
+	}
+
+	http_metrics_header (
+		metrics, HTTP_METRICS_AFTER_WAIT_NAME,
+		"The time that the works of each request waited for a thread.", http_metrics_type_histogram
+	);
+
+	http_metrics_pool_histogram (
+		metrics, HTTP_METRICS_AFTER_WAIT_NAME, HTTP_METRICS_AFTER_POOL,
+		thpool_stats.wait_histogram, thpool_stats.wait_total_microseconds
+	);
+
+}
+
 // calls the method for every endpoint of the cerver,
 // the ones of the groups and the ones of the first routes API
 typedef void (*HttpMetricsEndpointMethod)(String *metrics, const HttpEndpoint *endpoint);
@@ -1234,6 +1385,12 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			if (http_cerver->cerver && http_cerver->cerver->event_loops) {
 				http_metrics_connections (metrics, http_cerver);
 			}
+
+			http_metrics_deferred (metrics, http_cerver);
+
+			if (http_cerver->events) http_metrics_events (metrics, http_cerver);
+
+			http_metrics_after (metrics, http_cerver);
 
 			http_metrics_connection_requests (metrics, http_cerver);
 

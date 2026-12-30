@@ -78,6 +78,9 @@
 #define KEEPALIVE_STOP_TIMEOUT				(1 << 4)
 #define KEEPALIVE_DRAIN_TIMEOUT				(1 << 3)
 
+// the requests of a connection that wait for their "100 Continue"
+#define KEEPALIVE_CONTINUED					2
+
 #define KEEPALIVE_REQUESTS					(1 << 4)
 #define KEEPALIVE_MAX_REQUESTS				3
 #define KEEPALIVE_PIPELINED					3
@@ -122,6 +125,8 @@ static const char *keepalive_connection_header = { "Connection:" };
 
 static const char *keepalive_none = { "none" };
 static const char *keepalive_unframed_body = { "unframed-body" };
+static const char keepalive_continue[] = { "HTTP/1.1 100 Continue\r\n\r\n" };
+
 static const char *keepalive_closing_body = { "closing-body" };
 static const char *keepalive_valid_authorization = { "valid" };
 
@@ -333,6 +338,32 @@ static unsigned int keepalive_authentication_handler (
 
 }
 
+// the same one, that writes the response of a request that it rejects
+static unsigned int keepalive_answered_authentication_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const unsigned int result = keepalive_authentication_handler (http_receive, request);
+
+	if (result) (void) http_response_json_error_send (http_receive, HTTP_STATUS_FORBIDDEN, "Not here!");
+
+	return result;
+
+}
+
+// writes a response and accepts its request
+static unsigned int keepalive_accepted_authentication_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_json_error_send (http_receive, HTTP_STATUS_FORBIDDEN, "Not here!");
+
+	return 0;
+
+}
+
 static const HttpWebSocketHandlers keepalive_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
@@ -356,6 +387,16 @@ static void keepalive_routes (HttpCerver *http_cerver) {
 	test_check_ptr (private_endpoint);
 	http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_endpoint_set_authentication_handler (private_endpoint, keepalive_authentication_handler);
+
+	HttpEndpoint *answered_endpoint = http_group_post (group, "answered", keepalive_state_handler);
+	test_check_ptr (answered_endpoint);
+	http_endpoint_set_auth (answered_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (answered_endpoint, keepalive_answered_authentication_handler);
+
+	HttpEndpoint *accepted_endpoint = http_group_post (group, "accepted", keepalive_silent_handler);
+	test_check_ptr (accepted_endpoint);
+	http_endpoint_set_auth (accepted_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (accepted_endpoint, keepalive_accepted_authentication_handler);
 
 	// GET /keepalive/socket, a WebSocket endpoint that only takes the connection
 	test_check_ptr (http_group_web_socket_add (group, "socket", &keepalive_web_socket_handlers));
@@ -1277,6 +1318,95 @@ static void test_keepalive_rejected (void) {
 
 }
 
+// an authentication that writes the response of its rejection, for requests that are complete when it runs: the
+// response says that the connection is closed, one that does not know it would lose its next request
+static void test_keepalive_rejected_answered (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	keepalive_client_send (&client, keepalive_ok_request);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	// an authentication that accepts and answers nothing keeps the connection
+	keepalive_client_send (
+		&client,
+		"POST /keepalive/answered HTTP/1.1\r\nHost: localhost\r\nAuthorization: valid\r\nContent-Length: 0\r\n\r\n"
+	);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	keepalive_client_send (
+		&client,
+		"POST /keepalive/answered HTTP/1.1\r\nHost: localhost\r\nAuthorization: wrong\r\nContent-Length: 0\r\n\r\n"
+	);
+	keepalive_client_expect_close (&client, "HTTP/1.1 403", NULL);
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
+// an authentication that writes a response and accepts its request, before the body arrives: the response said that the
+// connection is closed, so it is closed when the body is complete, and the request behind it is not handled
+static void test_keepalive_accepted_answered (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	keepalive_client_send (
+		&client,
+		"POST /keepalive/accepted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+		"POST /keepalive/accepted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+	);
+	keepalive_client_expect_close (&client, "HTTP/1.1 403", NULL);
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
+// a client that waits for the "100 Continue" before its body: that one is not the response of its request, that keeps its
+// connection
+static void test_keepalive_continue (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_CONTINUED; idx++) {
+		keepalive_client_send (
+			&client,
+			"POST /keepalive/private HTTP/1.1\r\nHost: localhost\r\nAuthorization: valid\r\n"
+			"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+		);
+
+		char interim[sizeof (keepalive_continue)] = { 0 };
+		const size_t length = sizeof (keepalive_continue) - 1;
+		test_check_int_eq ((int) recv (client.fd, interim, length, MSG_WAITALL), (int) length, NULL);
+		test_check_str_eq (interim, keepalive_continue, NULL);
+
+		keepalive_client_send (&client, "{}");
+		keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+	}
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a response with its own "Connection: close" closes its connection
 static void test_keepalive_own_close (void) {
 
@@ -2067,6 +2197,9 @@ static void keepalive_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_keepalive_unanswered);
 	test_run (test_keepalive_state);
 	test_run (test_keepalive_rejected);
+	test_run (test_keepalive_rejected_answered);
+	test_run (test_keepalive_accepted_answered);
+	test_run (test_keepalive_continue);
 	test_run (test_keepalive_own_close);
 	test_run (test_keepalive_own_keep);
 	test_run (test_keepalive_upgrade);

@@ -26,6 +26,7 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/types.h"
+#include "cerver/events/internal.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
@@ -42,6 +43,8 @@
 #include "cerver/http/core/metric.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/core/works.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
@@ -71,6 +74,9 @@
 #include "cerver/utils/base64.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
+
+// how often a cerver that stops looks at its deferred requests
+#define HTTP_CERVER_DEFERRED_POLL_NANOSECONDS		10000000L
 
 HttpResponse *oki_doki = NULL;
 HttpResponse *bad_request_error = NULL;
@@ -215,11 +221,16 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->headers_timeout = HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT_MILLISECONDS;
 		http_cerver->request_timeout = HTTP_CERVER_DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
+		http_cerver->deferred_timeout = HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT;
+		http_cerver->n_deferred = 0;
+		http_cerver->n_deferred_requests = 0;
+		http_cerver->n_deferred_abandoned = 0;
 		http_cerver->idle_timeout = HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 		http_cerver->send_timeout = 0;
 
 		http_cerver->web_sockets = NULL;
+		http_cerver->events = NULL;
 
 		http_cerver->http2 = NULL;
 
@@ -268,6 +279,8 @@ HttpCerver *http_cerver_new (void) {
 		(void) memset (http_cerver->pools, 0, sizeof (http_cerver->pools));
 		http_cerver->n_pools = 0;
 		http_cerver->pools_started = false;
+
+		http_cerver->after = NULL;
 
 		http_cerver->health_route = NULL;
 		http_cerver->ready_route = NULL;
@@ -318,6 +331,33 @@ bool http_cerver_drain_is_expired (const HttpCerver *http_cerver) {
 
 }
 
+unsigned int http_cerver_deferred_waiting (const HttpCerver *http_cerver) {
+
+	return http_cerver ? __atomic_load_n (&http_cerver->n_deferred, __ATOMIC_ACQUIRE) : 0;
+
+}
+
+static void http_cerver_deferred_sleep (void) {
+
+	const struct timespec interval = { 0, HTTP_CERVER_DEFERRED_POLL_NANOSECONDS };
+
+	(void) nanosleep (&interval, NULL);
+
+}
+
+bool http_cerver_deferred_drain (const HttpCerver *http_cerver, const u64 deadline) {
+
+	while (
+		http_cerver_deferred_waiting (http_cerver)
+		&& ((deadline == EVENT_LOOP_GROUP_NO_DEADLINE) || (event_clock_milliseconds () < deadline))
+	) {
+		http_cerver_deferred_sleep ();
+	}
+
+	return !http_cerver_deferred_waiting (http_cerver);
+
+}
+
 // the bucket of a connection by its requests: the first power of two that is not less than them
 static unsigned int http_cerver_connection_requests_bucket (const size_t n_requests) {
 
@@ -349,6 +389,9 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 	if (http_cerver_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) http_cerver_ptr;
+
+		// the works that still run in a cerver that was not torn down can use what follows
+		http_cerver_after_end (http_cerver);
 
 		http_health_delete (http_cerver->health);
 
@@ -401,7 +444,11 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		http_web_socket_registry_delete (http_cerver->web_sockets);
 
+		http_events_registry_release (http_cerver->events);
+
 		http_cerver_pools_delete (http_cerver);
+
+		http_cerver_after_delete (http_cerver);
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
@@ -458,7 +505,11 @@ HttpCerver *http_cerver_create (Cerver *cerver) {
 
 		http_cerver->web_sockets = http_web_socket_registry_create ();
 
+		http_cerver->events = http_events_registry_create ();
+
 		(void) http_cerver_pools_create (http_cerver);
+
+		http_cerver->after = http_after_pool_create ();
 	}
 
 	return http_cerver;
@@ -998,6 +1049,8 @@ static unsigned int http_cerver_init_internal (
 
 	// the thpool of the cerver was started before, the named pools start here
 	errors |= http_cerver_pools_start (http_cerver);
+
+	errors |= http_cerver_after_start (http_cerver);
 
 	http_cerver_init_health (http_cerver);
 

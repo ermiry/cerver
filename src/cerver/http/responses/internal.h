@@ -210,6 +210,24 @@ CERVER_HIDDEN u8 http_response_send_file_with_options (
 	const HttpResponseFileOptions *options
 );
 
+/**
+ * @internal
+ * @brief Returns the milliseconds that all the sends of a response take together.
+ *
+ * @param[in] http_receive the receive
+ * @since 2.2
+ */
+CERVER_HIDDEN u32 http_response_send_timeout (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the response of a request is sent without its body, the one of a HEAD.
+ *
+ * @param[in] http_receive the receive
+ * @since 2.2
+ */
+CERVER_HIDDEN bool http_response_is_head (const struct _HttpReceive *http_receive);
+
 #ifdef __cplusplus
 }
 #endif

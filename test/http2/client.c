@@ -376,7 +376,7 @@ void http2_client_send_data (
 			const bool last = ((sent + fits) == length);
 			const u8 flags = (last && end_stream) ? HTTP2_FRAME_FLAG_END_STREAM : 0;
 
-			http2_client_send_frame (client, HTTP2_FRAME_TYPE_DATA, flags, stream_id, bytes + sent, fits);
+			http2_client_send_frame (client, HTTP2_FRAME_TYPE_DATA, flags, stream_id, bytes ? (bytes + sent) : NULL, fits);
 
 			client->send_window -= (i64) fits;
 			*http2_client_stream_window (client, stream_id) -= (i64) fits;

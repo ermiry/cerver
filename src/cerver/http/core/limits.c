@@ -228,6 +228,14 @@ void http_cerver_set_request_timeout_milliseconds (
 
 }
 
+void http_cerver_set_deferred_timeout (
+	HttpCerver *http_cerver, const u32 timeout
+) {
+
+	if (http_cerver) http_cerver->deferred_timeout = timeout;
+
+}
+
 void http_cerver_set_idle_timeout_milliseconds (
 	HttpCerver *http_cerver, const unsigned int idle_timeout
 ) {

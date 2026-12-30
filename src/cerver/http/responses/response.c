@@ -30,6 +30,7 @@
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -1207,7 +1208,7 @@ static void http_response_mark_responded (const HttpReceive *http_receive) {
 // the milliseconds that all the sends of a response take together:
 // the send timeout of the HTTP cerver, or the one of its cerver (secs),
 // or CERVER_DEFAULT_SEND_TIMEOUT, so a client that never reads can not keep a thread forever
-static u32 http_response_send_timeout (const HttpReceive *http_receive) {
+u32 http_response_send_timeout (const HttpReceive *http_receive) {
 
 	const Cerver *cerver = http_receive->cr->cerver;
 
@@ -1290,6 +1291,25 @@ static void http_response_send_failed (
 
 }
 
+// the first write of a deferred response takes it: cerver answers one that nobody started when its time ends, and
+// from then on nothing of the application leaves
+// returns true when the caller can write
+static bool http_response_output_take (const HttpReceive *http_receive) {
+
+	return !http_receive_is_deferred (http_receive)
+		|| http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+
+}
+
+// a deferred request is of who answers it, not of its loop, whose state changes meanwhile
+static bool http_response_is_of_loop (const HttpReceive *http_receive) {
+
+	return http_receive->connection
+		&& !http_receive_is_deferred (http_receive)
+		&& http_connection_is_loop_owned (http_receive->connection);
+
+}
+
 // how the bytes of a request leave: a thread that handles the request waits for a full socket
 // until the deadline of the response; the thread of an event loop never waits,
 // its connection keeps what the socket does not take and writes it later;
@@ -1300,8 +1320,6 @@ static u8 http_response_transport_send (
 	size_t *sent, int *error
 ) {
 
-	HttpConnection *connection = http_receive->connection;
-
 	// the head of a response of HTTP/2 never comes here: these are bytes of its body
 	if (http_receive->http2) {
 		return http2_stream_send_data (
@@ -1309,8 +1327,8 @@ static u8 http_response_transport_send (
 		);
 	}
 
-	return (connection && http_connection_is_loop_owned (connection)) ?
-		http_connection_send (connection, parts, n_parts, sent, error) :
+	return http_response_is_of_loop (http_receive) ?
+		http_connection_send (http_receive->connection, parts, n_parts, sent, error) :
 		socket_send_vector_until_cancelled (
 			http_receive->cr->connection->socket, parts, n_parts, 0,
 			http_response_send_deadline (http_receive), http_response_send_cancelled (http_receive), sent, error
@@ -1325,6 +1343,8 @@ static u8 http_response_transport_send (
 static u8 http_response_send_vector (
 	const HttpReceive *http_receive, struct iovec *parts, int n_parts
 ) {
+
+	if (!http_response_output_take (http_receive)) return 1;
 
 	http_response_mark_responded (http_receive);
 
@@ -1348,7 +1368,7 @@ static u8 http_response_send_vector (
 
 // the response to a HEAD request is sent without its body,
 // it is handled by its own handler or by the GET handler of its path
-static bool http_response_is_head (const HttpReceive *http_receive) {
+bool http_response_is_head (const HttpReceive *http_receive) {
 
 	return http_receive->head
 		|| (http_receive->request && (http_receive->request->method == REQUEST_METHOD_HEAD));
@@ -1467,7 +1487,7 @@ u8 http_response_send_fields (
 
 	u8 retval = 1;
 
-	if (http_receive->http2) {
+	if (http_receive->http2 && http_response_output_take (http_receive)) {
 		http_response_mark_responded (http_receive);
 
 		const Http2ResponseHead head = { (unsigned int) status, fields };
@@ -1493,7 +1513,7 @@ u8 http_response_send_trailers (
 
 	u8 retval = 1;
 
-	if (http_receive->http2) {
+	if (http_receive->http2 && http_response_output_take (http_receive)) {
 		int error = 0;
 		retval = http2_stream_send_trailers (
 			http_receive->http2, trailers, http_response_send_deadline (http_receive), &error
@@ -1554,12 +1574,15 @@ static const http_header http_response_not_modified_headers[] = {
 static const size_t http_response_n_not_modified_headers = 4;
 
 // what a message sends of the headers of its response: all of them, all but the length of the body
-// that was compressed, only the ones that a 304 keeps, or all but the ones that describe a body that it never has
+// that was compressed, only the ones that a 304 keeps, all but the ones that describe a body that it never has,
+// all but the length of a body with the Transfer-Encoding of its handler, or all but that Transfer-Encoding
 #define HTTP_RESPONSE_FILTER_MAP(XX)		\
 	XX(0,	NONE)							\
 	XX(1,	COMPRESSED)						\
 	XX(2,	NOT_MODIFIED)					\
-	XX(3,	NO_CONTENT)
+	XX(3,	NO_CONTENT)						\
+	XX(4,	ENCODED)						\
+	XX(5,	IDENTITY)
 
 typedef enum HttpResponseFilter {
 
@@ -1661,14 +1684,20 @@ static bool http_response_filter_keeps (
 	bool keeps = true;
 
 	switch (filter) {
-		case HTTP_RESPONSE_FILTER_COMPRESSED:
+		case HTTP_RESPONSE_FILTER_ENCODED:
 			keeps = (type != HTTP_HEADER_CONTENT_LENGTH);
+			break;
+
+		case HTTP_RESPONSE_FILTER_IDENTITY:
+			keeps = (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
 
 		case HTTP_RESPONSE_FILTER_NOT_MODIFIED:
 			keeps = http_response_not_modified_keeps_header (type, name, name_length);
 			break;
 
+		// a body with a Transfer-Encoding is never compressed: the one of its header, if any, was already left out
+		case HTTP_RESPONSE_FILTER_COMPRESSED:
 		case HTTP_RESPONSE_FILTER_NO_CONTENT:
 			keeps = (type != HTTP_HEADER_CONTENT_LENGTH) && (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
@@ -2064,14 +2093,16 @@ static bool http_response_header_line_is (
 
 }
 
-// copies the lines of the header (without its empty line) into the arena,
-// the line of the length of the body is not copied, without content the one of its encoding is not either,
-// and without its entity tag the one of it is not
+// copies the lines of the header (without its empty line) into the arena, without the ones that the filter leaves out
+// (the length of the body, its encoding or both), and without its entity tag the one of it is not copied either
 // returns NULL on error
 static char *http_response_header_copy_without_body (
 	Arena *arena, const char *header, const size_t header_length,
-	const bool no_content, const bool no_etag, size_t *copy_length
+	const HttpResponseFilter filter, const bool no_etag, size_t *copy_length
 ) {
+
+	const bool no_length = (filter != HTTP_RESPONSE_FILTER_IDENTITY);
+	const bool no_encoding = (filter != HTTP_RESPONSE_FILTER_ENCODED);
 
 	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
 	if (copy) {
@@ -2082,8 +2113,8 @@ static char *http_response_header_copy_without_body (
 			const size_t with_end = ((size_t) (last - line) > line_length) ?
 				line_length + http_response_header_end_length : line_length;
 
-			const bool skipped = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
-				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING))
+			const bool skipped = (no_length && http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH))
+				|| (no_encoding && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING))
 				|| (no_etag && http_response_header_line_is (line, line_length, HTTP_HEADER_ETAG));
 
 			// the status line is always copied
@@ -2181,6 +2212,8 @@ static bool http_response_is_compressible (
 
 }
 
+// a body with the Transfer-Encoding of its handler is sent as it is: a compressed one gets a Content-Length, and
+// a response with both is ambiguous for who reads it (RFC 9112 section 6.3)
 static bool http_response_should_compress (
 	const HttpReceive *http_receive, const HttpResponseMessage *message
 ) {
@@ -2189,6 +2222,7 @@ static bool http_response_should_compress (
 
 	return http_compression_available ()
 		&& message->body && message->body_length
+		&& !http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
 		&& (message->body_length >= http_receive->http_cerver->compression_min_size)
 		&& (status >= HTTP_STATUS_OK)
 		&& (status != HTTP_STATUS_NO_CONTENT)
@@ -2509,6 +2543,8 @@ static u8 http_response_message_send_stream (
 	const bool with_body, const size_t body_length
 ) {
 
+	if (!http_response_output_take (http_receive)) return 1;
+
 	http_response_mark_responded (http_receive);
 
 	// the lists that are joined were already limited
@@ -2654,8 +2690,7 @@ static char *http_response_message_filter_bytes (
 	return (filter == HTTP_RESPONSE_FILTER_NOT_MODIFIED) ?
 		http_response_not_modified_header (arena, message->header, message->header_length, no_etag, header_length) :
 		http_response_header_copy_without_body (
-			arena, message->header, message->header_length,
-			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, no_etag, header_length
+			arena, message->header, message->header_length, filter, no_etag, header_length
 		);
 
 }
@@ -2789,6 +2824,8 @@ static u8 http_response_send_raw_stream (
 	const void *data, const size_t body_len
 ) {
 
+	if (!http_response_output_take (http_receive)) return 1;
+
 	http_response_mark_responded (http_receive);
 
 	// the lists that are joined were already limited
@@ -2896,13 +2933,15 @@ static void http_response_message_init (
 
 }
 
-// a body that is sent with the header and without its length is delimited by the close of the connection
+// a body that is sent with the header and without its length is delimited by the close of the connection;
+// the one that cerver compressed lost the length of its handler, and gets its own with the headers that are added
 static bool http_response_message_ends_with_close (
 	const HttpReceive *http_receive, const HttpResponseMessage *message,
 	const unsigned int options
 ) {
 
 	return !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM))
+		&& !message->compressed
 		&& !http_response_message_is_framed (http_receive, message, true);
 
 }
@@ -3021,6 +3060,31 @@ static void http_response_message_no_content (const HttpReceive *http_receive, H
 
 }
 
+// a response with the Transfer-Encoding of its handler never has a Content-Length too (RFC 9112 section 6.2). The bytes
+// of the handler are sent as they are: a client of HTTP/1.1 reads them with their encoding, and their connection is closed
+// after them, cerver does not know if they have their end. A client of HTTP/1.0 does not know any encoding (section 6.1),
+// and cerver delimits the files and the streams by itself: they are sent without the one of the handler
+// HTTP/2 never sends that header, its fields leave it out
+static void http_response_message_encoded (
+	const HttpReceive *http_receive, HttpResponseMessage *message, const unsigned int options
+) {
+
+	if (
+		http_receive->request && !http_receive->http2
+		&& (message->filter == HTTP_RESPONSE_FILTER_NONE)
+		&& http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
+	) {
+		const bool encoded = (http_receive->message.version == HTTP_PROTOCOL_VERSION_1_1)
+			&& !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM));
+
+		(void) http_response_message_filter (
+			http_request_get_arena (http_receive->request), message,
+			encoded ? HTTP_RESPONSE_FILTER_ENCODED : HTTP_RESPONSE_FILTER_IDENTITY
+		);
+	}
+
+}
+
 u8 http_response_send_message (
 	const HttpReceive *http_receive, const http_status status,
 	const HttpHeaders *headers,
@@ -3062,6 +3126,8 @@ u8 http_response_send_message (
 		);
 
 		http_response_message_no_content (http_receive, &message);
+
+		http_response_message_encoded (http_receive, &message, options);
 
 		bool answered = false;
 		if (
@@ -3250,6 +3316,8 @@ static u8 http_response_send_file_pipe (
 	const HttpReceive *http_receive, const int file_fd,
 	off_t *offset, const size_t remaining, size_t *total_sent
 ) {
+
+	if (!http_response_output_take (http_receive)) return 1;
 
 	size_t sent = 0;
 	int error = 0;
@@ -3538,11 +3606,13 @@ static u8 http_response_send_file_contents (
 	const bool no_body = http_response_status_has_no_body (response->status);
 	if (no_body && file->range.length) http_response_body_ignored (response->status);
 
-	// a HEAD request only receives the header, like the ones that are answered with a status without a body
+	// a HEAD request only receives the header, the same one of a GET, like the ones that are answered with a status
+	// without a body
 	if (no_body || http_response_is_head (http_receive)) {
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
-			response->header, response->header_len, NULL, 0, 0
+			response->header, response->header_len, NULL, 0,
+			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		);
 	}
 
@@ -3867,13 +3937,14 @@ static u8 http_response_handle_video_internal (
 
 		http_response_compile_header_with_cerver (response, http_receive->http_cerver);
 
-		// an empty video has no bytes to pipe, and a HEAD request only receives the header
-		const bool piped = bytes_range->chunk_size && !http_response_is_head (http_receive);
+		// an empty video has no bytes to pipe, and a HEAD request only receives the header, the same one of a GET
+		const bool head = http_response_is_head (http_receive);
+		const bool piped = bytes_range->chunk_size && !head;
 
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
 			response->header, response->header_len, NULL, 0,
-			piped ? HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY : 0
+			(piped || head) ? HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY : 0
 		);
 
 		if (!retval && piped) retval = http_response_handle_video_pipe (http_receive, video_fd, bytes_range);

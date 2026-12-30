@@ -16,6 +16,10 @@ coverage:
 
 ignore:
   - "test/**"
+  # llhttp, its parser is generated (thirdparty.md)
+  - "src/cerver/http/parser/api.c"
+  - "src/cerver/http/parser/http.c"
+  - "src/cerver/http/parser/llhttp.c"
 
 parsers:
   gcov:

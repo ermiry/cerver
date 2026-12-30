@@ -339,6 +339,9 @@ CERVER_EXPORT unsigned int thpool_get_num_threads_working (
 /**
  * @brief Returns how many jobs are waiting in the queue.
  *
+ * It also counts the ones that the threads gave back, that do not take a place of the queue, so it can be more than
+ * thpool_get_queue_size (): thpool_is_full () says if a new job has a place.
+ *
  * @param[in] thpool the thpool
  * @return the jobs, 0 for a NULL thpool
  */

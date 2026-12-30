@@ -49,6 +49,8 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/works.h"
+#include "cerver/http/events/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/registry.h"
@@ -473,6 +475,9 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 
 #define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
+// what the requests that the last works completed have to end
+#define CERVER_DRAIN_LAST_TIMEOUT					1
+
 // the deadline of a drain in the clock of the event loops, a timeout of 0 has none
 static u64 cerver_drain_deadline (const time_t timeout) {
 
@@ -539,12 +544,27 @@ static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 		drained = false;
 	}
 
+	// the requests whose handlers deferred their responses, that no thread of a pool has
+	if (!http_cerver_deferred_drain (cerver_http_data (cerver), deadline)) {
+		drained = false;
+	}
+
 	// the event loops end when the thpool gave them back their connections
 	if (cerver->event_loops && !event_loop_group_finish (cerver->event_loops, deadline)) {
 		drained = false;
 	}
 
 	if (cerver_drain_wait_threads (cerver, deadline)) {
+		drained = false;
+	}
+
+	// the ones that a connection of HTTP/2 with a thread of its own deferred after they were counted
+	if (!http_cerver_deferred_drain (cerver_http_data (cerver), deadline)) {
+		drained = false;
+	}
+
+	// the works after the responses, that every request can leave until it ends
+	if (!http_cerver_after_drain (cerver_http_data (cerver), deadline)) {
 		drained = false;
 	}
 
@@ -558,12 +578,15 @@ static void cerver_drain_report (Cerver *cerver) {
 	cerver_log_warning (
 		"Cerver %s was NOT drained in %u + %u secs - "
 		"%u thpool connections working - %u queued - %u connection threads - "
-		"%u event threads - %u handlers alive, the data they use will not be released",
+		"%u event threads - %u deferred requests - %u works after responses - %u handlers alive, "
+		"the data they use will not be released",
 		cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT,
 		cerver_drain_working (cerver),
 		cerver_drain_queued (cerver),
 		thread_group_alive (&cerver->connection_threads),
 		thread_group_alive (&cerver->event_threads),
+		http_cerver_deferred_waiting (cerver_http_data (cerver)),
+		http_cerver_after_pending (cerver_http_data (cerver)),
 		cerver_get_n_handlers_alive (cerver)
 	);
 
@@ -599,13 +622,22 @@ static bool cerver_drain_grace (Cerver *cerver) {
 
 }
 
+// the streams of live events end, their clients connect again to another cerver
+static void cerver_drain_events (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	if (http_cerver && http_cerver->events) http_events_registry_go_away (http_cerver->events);
+
+}
+
 // waits for the connections in progress using the drain policy and timeout,
 // if they do not finish, a short grace is given before reporting them
 // a cerver configured with threads shuts its clients down and waits for them,
 // also with the poll handler type, that does not create the thpool
 static inline bool cerver_drain_needed (const Cerver *cerver, const bool connection_threads) {
 
-	return cerver->thpool || (cerver->n_thpool_threads > 0) || connection_threads;
+	return cerver->thpool || (cerver->n_thpool_threads > 0) || connection_threads
+		|| http_cerver_after_pending (cerver_http_data (cerver));
 
 }
 
@@ -615,6 +647,9 @@ static bool cerver_drain (Cerver *cerver) {
 	bool in_time = true;
 
 	cerver->drained = true;
+
+	// also without requests in progress: from now on nothing is published
+	if (cerver->type == CERVER_TYPE_WEB) cerver_drain_events (cerver);
 
 	const bool connection_threads = thread_group_alive (&cerver->connection_threads) > 0;
 
@@ -658,6 +693,11 @@ static bool cerver_drain (Cerver *cerver) {
 			if (cerver->balancer) balancer_services_stop (cerver->balancer);
 
 			cerver->drained = cerver_drain_grace (cerver);
+
+			// the last works can complete a deferred request after the steps that waited for it
+			if (!cerver->drained && http_cerver_after_ended (cerver_http_data (cerver))) {
+				cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_LAST_TIMEOUT);
+			}
 		}
 
 		if (cerver->drained) {
@@ -718,7 +758,11 @@ static void cerver_clean_pools (const Cerver *cerver) {
 
 	HttpCerver *http_cerver = cerver_http_data (cerver);
 
-	if (http_cerver) http_cerver_pools_end (http_cerver);
+	if (http_cerver) {
+		http_cerver_pools_end (http_cerver);
+
+		http_cerver_after_end (http_cerver);
+	}
 
 }
 

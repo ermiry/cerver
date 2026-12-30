@@ -128,6 +128,9 @@ typedef struct RawTlsOptions {
 	// the one of early_data, 0 for the length of its string
 	size_t early_size;
 
+	// the receive buffer of the socket, set before its connect (), 0 for the one of the system
+	int receive_buffer;
+
 } RawTlsOptions;
 
 // the bytes of the largest secret of a cipher of TLS
@@ -202,5 +205,9 @@ extern void tls_tests_cervers (const TestCertificates *certificates);
 extern void tls_tests_listeners (const TestCertificates *certificates);
 
 extern void tls_tests_disconnect (const TestCertificates *certificates);
+
+extern void tls_tests_deferred (const TestCertificates *certificates);
+
+extern void tls_tests_events (const TestCertificates *certificates);
 
 #endif

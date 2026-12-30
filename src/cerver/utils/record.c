@@ -20,9 +20,6 @@
 // what the end of a line can need: the mark of a cut text, both ids and the line break
 #define LOG_RECORD_END_SIZE				256
 
-// an id of a request and its end, see HTTP_REQUEST_ID_SIZE
-#define LOG_CONTEXT_ID_SIZE				65
-
 static const char log_record_replacement[] = { "\\ufffd" };
 static const char log_record_line_end[] = { "}\n" };
 static const char log_record_truncated[] = { ",\"truncated\":true" };
@@ -83,6 +80,25 @@ void cerver_log_context_leave (void) {
 		log_context_request_id[0] = '\0';
 		log_context_trace_id[0] = '\0';
 	}
+
+}
+
+void cerver_log_context_replace (LogContext *previous, const char *request_id, const char *trace_id) {
+
+	(void) memcpy (previous->request_id, log_context_request_id, LOG_CONTEXT_ID_SIZE);
+	(void) memcpy (previous->trace_id, log_context_trace_id, LOG_CONTEXT_ID_SIZE);
+	previous->levels = log_context_levels;
+
+	log_context_levels = 1;
+	cerver_log_context_set (request_id, trace_id);
+
+}
+
+void cerver_log_context_restore (const LogContext *previous) {
+
+	(void) memcpy (log_context_request_id, previous->request_id, LOG_CONTEXT_ID_SIZE);
+	(void) memcpy (log_context_trace_id, previous->trace_id, LOG_CONTEXT_ID_SIZE);
+	log_context_levels = previous->levels;
 
 }
 

@@ -25,6 +25,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -62,6 +63,15 @@ extern "C" {
 
 // how long the connection reads what its client sent after its last frame, and the bytes that it discards at once
 #define HTTP2_CONNECTION_LINGER_MILLISECONDS	(1 << 7)
+
+// a client that still had a part of a response to read when the writes ended has more time, while it goes on: this one
+// after what it received last, to read it and to close its side, and at most all of these in an event loop
+#define HTTP2_CONNECTION_TAIL_MILLISECONDS		(1 << 12)
+#define HTTP2_CONNECTION_TAIL_LIMIT				(1 << 18)
+
+// what a client can send in each one of those times, before its connection ends: much more than what it can have on its
+// way, because the window of the connection is always the one of the protocol
+#define HTTP2_CONNECTION_LINGER_RECEIVE			(1 << 20)
 
 #define HTTP2_MILLISECONDS_PER_SECOND			1000.0
 
@@ -281,6 +291,19 @@ struct Http2Stream {
 	bool tunnel_blocked;
 	bool tunnel_aborted;
 
+	// it is answered with live events
+	bool events;
+	// they wait for a place in the queue, or for the window of the stream
+	bool events_blocked;
+
+	// the deferral of its response, the next one of the connection that waits, and its notice was asked for
+	HttpDeferred deferred;
+	struct Http2Stream *deferred_next;
+	bool deferred_told;
+
+	// without an event loop, nobody completed its request in time: it keeps its place until its thread ends
+	bool deferred_abandoned;
+
 };
 
 // how a connection without errors ends (RFC 9113 section 6.8)
@@ -343,13 +366,25 @@ struct Http2Connection {
 	i64 receive_window;
 	u32 receive_pending;
 
+	// the bytes of DATA that it sent and that its client did not say that it read, by an update of the window or by the
+	// answer to the PING of the drain, and the ones of them that were sent before that PING
+	u64 unread;
+	u64 unread_pinged;
+
 	Http2Stream **streams;
 	unsigned int n_counted;
 	unsigned int n_jobs;
 	u32 last_stream_id;
 
+	// the streams whose handlers deferred their responses, of a connection of an event loop: one that its client reset
+	// is not in the table anymore
+	Http2Stream *deferred;
+
 	// the one of the last GOAWAY that was sent, that never grows
 	u32 goaway_stream_id;
+
+	// a stream has live events that wait
+	bool events_blocked;
 
 	// the streams that have a WebSocket (RFC 8441)
 	Http2Stream *tunnels;
@@ -439,6 +474,17 @@ struct Http2Connection {
 
 	double last_activity;
 
+	// the end of the connection, since its writes ended: its client had something to receive, what it had left the last
+	// time that it was looked at, the last wait after it has everything, and what it sent in the wait
+	double linger_started;
+	bool tail;
+	int tail_queued;
+	bool tail_received;
+	size_t linger_received;
+
+	// the bytes that its client had not acknowledged when its idle time ended, 0 before that
+	int idle_queued;
+
 	// the requests that its streams handled
 	unsigned int n_requests;
 
@@ -492,6 +538,10 @@ struct Http2Connection {
 	// only of the loop: when the output has to be written, and the end of the linger
 	double output_deadline;
 	double linger_deadline;
+
+	// it is in the list of its loop of the ones that wait for their client to receive the end, with the links of idle
+	bool lingers;
+
 	bool writes_ended;
 	bool writes_more;
 
@@ -602,6 +652,20 @@ CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
 // a connection is idle since its last request ended, or since its client sent something after it
 CERVER_HIDDEN double http2_connection_idle_start (const Http2Connection *connection);
 
+// the idle time ended, with the mutex of the connection or in its loop: returns true, and the time starts again, while
+// its client still receives what the socket has of its last responses
+CERVER_HIDDEN bool http2_connection_idle_receives (Http2Connection *connection, const double now);
+
+// the wait after the last frame of a connection: it starts before its writes end, whose FIN is not a part of a response
+// returns the time when the wait ends, if the client does not close its side before
+CERVER_HIDDEN double http2_connection_linger_start (Http2Connection *connection);
+
+// that time came: returns the next one while the client goes on with what it had to receive, 0 when the wait is over
+CERVER_HIDDEN double http2_connection_linger_next (Http2Connection *connection);
+
+// counts what the client sent in the wait, returns false when it is too much
+CERVER_HIDDEN bool http2_connection_linger_takes (Http2Connection *connection, const size_t received);
+
 // the small responses do not wait for the client to acknowledge the ones before them
 CERVER_HIDDEN void http2_connection_send_now (const Http2Connection *connection);
 
@@ -619,9 +683,22 @@ CERVER_HIDDEN void http2_stream_given (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
 
-// returns true when the request was only authenticated and waits for its body: its job ended, it can already be
-// with another thread, and the stream must not be used
-CERVER_HIDDEN bool http2_stream_handle (Http2Stream *stream);
+// what a thread did with the request of a stream
+typedef enum Http2Handled {
+
+	// it ended
+	HTTP2_HANDLED_ENDED		= 0,
+	// it was only authenticated and waits for its body: its job ended, it can already be with another thread, and the
+	// stream must not be used
+	HTTP2_HANDLED_WAITS		= 1,
+	// its response was deferred: who completes it ends it, with http2_stream_handle_end ()
+	HTTP2_HANDLED_DEFERRED	= 2
+
+} Http2Handled;
+
+CERVER_HIDDEN Http2Handled http2_stream_handle (Http2Stream *stream);
+
+CERVER_HIDDEN void http2_stream_handle_end (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_failed (Http2Stream *stream);
 
@@ -679,6 +756,9 @@ CERVER_HIDDEN bool http2_loop_refuse_head (Http2Stream *stream);
 // a stream of a connection of a loop leaves the table: nothing of it waits in the queues of the connection anymore
 // called with the mutex of the connection
 CERVER_HIDDEN void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream);
+
+// the stream is answered with live events, that never end: it takes turns with the other ones of its urgency
+CERVER_HIDDEN void http2_stream_events_start (Http2Stream *stream);
 
 // the data of a stream is not kept anymore: its window goes back to its client, when the limit of the connection lets it
 // called with the mutex of the connection
