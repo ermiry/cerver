@@ -1057,8 +1057,10 @@ static Http2Error http2_connection_count_control (Http2Connection *connection) {
 
 }
 
-// the client can give back the window of the DATA that it gets, in small pieces too
+// the client can give back the window of the DATA that it gets, in small pieces too, and until then it did not read it
 void http2_connection_updates_sent (Http2Connection *connection, const u32 length) {
+
+	connection->unread += length;
 
 	// an empty one takes no window, there is nothing to give back
 	if (length) {
@@ -2538,6 +2540,14 @@ static void http2_connection_on_settings (
 
 }
 
+// its client read these bytes of DATA: it can also give more than the ones that it received, to make its window bigger
+// called with the mutex of the connection
+static void http2_connection_read (Http2Connection *connection, const u64 bytes) {
+
+	connection->unread -= (bytes < connection->unread) ? bytes : connection->unread;
+
+}
+
 static void http2_connection_on_ping (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
 ) {
@@ -2552,6 +2562,7 @@ static void http2_connection_on_ping (
 		&& !memcmp (payload, http2_drain_ping, HTTP2_FRAME_PING_SIZE)
 	) {
 		connection->drain_acknowledged = true;
+		http2_connection_read (connection, connection->unread_pinged);
 	}
 
 	// the acknowledgement of a PING that the cerver did not send
@@ -2570,6 +2581,7 @@ static void http2_connection_on_window_update (
 
 	if (!frame->stream_id) {
 		actions->error = http2_window_increase (&connection->send_window, increment);
+		http2_connection_read (connection, increment);
 	}
 
 	else if (frame->stream_id > connection->last_stream_id) actions->error = HTTP2_ERROR_PROTOCOL_ERROR;
@@ -4781,6 +4793,10 @@ static void http2_connection_drain_announce (Http2Connection *connection, const 
 
 	const Http2Frame ping = { HTTP2_FRAME_PING_SIZE, HTTP2_FRAME_TYPE_PING, 0, 0 };
 
+	(void) pthread_mutex_lock (&connection->mutex);
+	connection->unread_pinged = connection->unread;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
 	if (!http2_connection_send_goaway (connection, HTTP2_STREAM_ID_MAX, HTTP2_ERROR_NO_ERROR)) {
 		(void) http2_connection_send (connection, &ping, http2_drain_ping);
 	}
@@ -5051,23 +5067,130 @@ void http2_connection_count_error (Http2Connection *connection) {
 
 }
 
-// the last frame of the connection tells its client why it ends: what its client already sent is read first,
-// because a close () with unread data answers with a RST that can destroy that frame
-static void http2_connection_linger (Http2Connection *connection) {
+// the most that the wait takes: with a thread it is the one of a send, because nothing can take the thread from it, and
+// also in a cerver that stops without a limit for its drain
+static double http2_connection_linger_limit (const Http2Connection *connection) {
+
+	const bool sends = !connection->loop
+		|| (cerver_is_stopping (connection->cerver) && !connection->cerver->drain_timeout);
+
+	const u32 limit = sends ? http2_connection_send_timeout (connection) : connection->server->tail_limit;
+
+	return connection->linger_started + ((double) limit / HTTP2_MILLISECONDS_PER_SECOND);
+
+}
+
+static double http2_connection_linger_deadline (const Http2Connection *connection, const double now) {
+
+	const double limit = http2_connection_linger_limit (connection);
+	const double deadline = now + ((double) HTTP2_CONNECTION_TAIL_MILLISECONDS / HTTP2_MILLISECONDS_PER_SECOND);
+
+	return (deadline < limit) ? deadline : limit;
+
+}
+
+// returns true when the client can still have a part of its responses to read, in the socket or in its own one: one
+// that sent nothing for a while is not reading, and the last frames of the connection alone are not waited for
+static bool http2_connection_tail_starts (Http2Connection *connection, const int queued) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const u64 unread = connection->unread;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	const double silence = (connection->linger_started - connection->last_activity) * HTTP2_MILLISECONDS_PER_SECOND;
+
+	return (unread >= SOCKET_RECEIVES_MIN_SIZE)
+		&& ((queued >= SOCKET_RECEIVES_MIN_SIZE) || (silence < HTTP2_CONNECTION_TAIL_MILLISECONDS));
+
+}
+
+double http2_connection_linger_start (Http2Connection *connection) {
+
+	const int queued = socket_get_queued (connection->socket->sock_fd);
+
+	connection->linger_started = http2_time ();
+	connection->linger_received = 0;
+	connection->tail = http2_connection_tail_starts (connection, queued);
+	connection->tail_queued = queued;
+	connection->tail_received = (queued < SOCKET_RECEIVES_MIN_SIZE);
+
+	return connection->tail ?
+		http2_connection_linger_deadline (connection, connection->linger_started) :
+		connection->linger_started + ((double) HTTP2_CONNECTION_LINGER_MILLISECONDS / HTTP2_MILLISECONDS_PER_SECOND);
+
+}
+
+// what the client acknowledged can still be in its socket: when nothing is left it has a last wait to read it
+static bool http2_connection_tail_goes_on (Http2Connection *connection) {
 
 	const int sock_fd = connection->socket->sock_fd;
-	const double deadline = http2_time () + ((double) HTTP2_CONNECTION_LINGER_MILLISECONDS / HTTP2_MILLISECONDS_PER_SECOND);
 
-	socket_end_writes (connection->socket);
+	bool goes_on = socket_still_receives (sock_fd, &connection->tail_queued);
+	if (!goes_on && !connection->tail_received && !socket_get_queued (sock_fd)) {
+		connection->tail_received = true;
+		goes_on = true;
+	}
+
+	return goes_on;
+
+}
+
+double http2_connection_linger_next (Http2Connection *connection) {
+
+	const double now = http2_time ();
+
+	const bool goes_on = connection->tail
+		&& (now < http2_connection_linger_limit (connection)) && http2_connection_tail_goes_on (connection);
+
+	connection->linger_received = 0;
+
+	return goes_on ? http2_connection_linger_deadline (connection, now) : 0;
+
+}
+
+bool http2_connection_linger_takes (Http2Connection *connection, const size_t received) {
+
+	connection->linger_received += received;
+
+	return connection->linger_received < HTTP2_CONNECTION_LINGER_RECEIVE;
+
+}
+
+// what the client sent is read, returns false when it closed its side or it sends too much
+static bool http2_connection_linger_read (Http2Connection *connection) {
 
 	char discarded[HTTP2_CONNECTION_LINGER_SIZE];
 
+	const ssize_t received = recv (connection->socket->sock_fd, discarded, sizeof (discarded), MSG_DONTWAIT);
+
+	return (received > 0) && http2_connection_linger_takes (connection, (size_t) received);
+
+}
+
+// the last frame of the connection tells its client why it ends, and a slow one still receives its last response: what
+// its client sends is read meanwhile, because a close () with unread data, or before that data, answers with a RST that
+// can destroy them. The drain of the cerver ends the wait of a slow client
+static void http2_connection_linger (Http2Connection *connection) {
+
+	const int sock_fd = connection->socket->sock_fd;
+
+	double deadline = http2_connection_linger_start (connection);
+
+	socket_end_writes (connection->socket);
+
 	bool open = (sock_fd > -1);
-	while (open && (http2_time () < deadline)) {
+	while (open) {
+		if (http2_time () >= deadline) {
+			deadline = http2_connection_linger_next (connection);
+			open = (deadline > 0);
+		}
+
+		if (connection->tail && http_cerver_drain_is_expired (connection->http_cerver)) open = false;
+
 		struct pollfd fds = { sock_fd, POLLIN, 0 };
 
-		if (poll (&fds, 1, HTTP2_CONNECTION_LINGER_MILLISECONDS) > 0) {
-			open = (recv (sock_fd, discarded, sizeof (discarded), MSG_DONTWAIT) > 0);
+		if (open && (poll (&fds, 1, HTTP2_CONNECTION_LINGER_MILLISECONDS) > 0)) {
+			open = http2_connection_linger_read (connection);
 		}
 	}
 

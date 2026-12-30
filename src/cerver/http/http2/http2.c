@@ -9,6 +9,7 @@
 #include "cerver/events/internal.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/http2/connection.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
@@ -121,7 +122,11 @@ static u8 http2_server_create (HttpCerver *http_cerver) {
 
 	if (!http_cerver->http2) {
 		Http2Server *server = (Http2Server *) calloc (1, sizeof (Http2Server));
-		if (server) http2_settings_init (&server->settings);
+		if (server) {
+			http2_settings_init (&server->settings);
+			server->tail_limit = HTTP2_CONNECTION_TAIL_LIMIT;
+		}
+
 		else retval = 1;
 
 		http_cerver->http2 = server;
