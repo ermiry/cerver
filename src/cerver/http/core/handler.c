@@ -905,7 +905,14 @@ static void http_receive_handle_endpoint (
 
 	const HttpMiddlewares *middlewares = &endpoint->resolved.middlewares;
 
+	// the files of a request that a before middleware stops are removed with it, its handler never got them:
+	// they are only kept when the middleware asked for them with http_request_multi_part_keep_files ()
+	const bool keep_files = request->keep_files;
+	request->keep_files = false;
+
 	if (http_middlewares_run_before (middlewares, http_receive, request)) {
+		request->keep_files = request->keep_files || keep_files;
+
 		endpoint->handler (http_receive, request);
 	}
 

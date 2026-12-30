@@ -240,7 +240,8 @@ Admin *admin_get_with_session_id (
 
 }
 
-// a broadcast to the admins has their mutex while it sends, so the lock of the game cerver is not held to wait for it
+// the notice of the teardown has the mutex of the admins while it sends, so the lock of the game cerver is not held to
+// wait for it
 static void admin_cerver_lock (AdminCerver *admin_cerver) {
 
 	game_cerver_lock (admin_cerver->cerver);
@@ -458,6 +459,76 @@ void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Connection *conn
 
 }
 
+u8 admin_target_send_packet (AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet) {
+
+	u8 retval = 1;
+
+	packet_set_network_values (packet, NULL, target->client, target->connection, NULL);
+
+	size_t sent = 0;
+	if (!packet_send (packet, 0, &sent, false)) {
+		admin_cerver_packet_send_update_stats (admin_cerver->stats, packet->packet_type, sent);
+
+		retval = 0;
+	}
+
+	else {
+		cerver_log_error ("Failed to send packet to admin!");
+	}
+
+	return retval;
+
+}
+
+u8 admin_target_send_packet_split (AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet) {
+
+	u8 retval = 1;
+
+	size_t sent = 0;
+	if (!packet_send_to_split (packet, &sent, NULL, target->client, target->connection, NULL)) {
+		admin_cerver_packet_send_update_stats (admin_cerver->stats, packet->packet_type, sent);
+
+		retval = 0;
+	}
+
+	else {
+		cerver_log_error ("admin_send_packet_split () - Failed to send packet!");
+	}
+
+	return retval;
+
+}
+
+u8 admin_target_send_packet_pieces (
+	AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet,
+	void **pieces, size_t *sizes, u32 n_pieces
+) {
+
+	u8 retval = 1;
+
+	packet_set_network_values (packet, NULL, target->client, target->connection, NULL);
+
+	size_t sent = 0;
+	if (!packet_send_pieces (packet, pieces, sizes, n_pieces, 0, &sent)) {
+		admin_cerver_packet_send_update_stats (admin_cerver->stats, packet->packet_type, sent);
+
+		retval = 0;
+	}
+
+	else {
+		cerver_log_error ("admin_send_packet_in_pieces () - Failed to send packet!");
+	}
+
+	return retval;
+
+}
+
+AdminTarget admin_target_get (const Admin *admin) {
+
+	return (AdminTarget) { admin->client, (Connection *) dlist_start (admin->client->connections)->data };
+
+}
+
 // sends a packet to the first connection of the specified admin
 // returns 0 on success, 1 on error
 u8 admin_send_packet (Admin *admin, Packet *packet) {
@@ -465,34 +536,8 @@ u8 admin_send_packet (Admin *admin, Packet *packet) {
 	u8 retval = 1;
 
 	if (admin && packet) {
-		// printf (
-		//     "admin client: %ld -- sock fd: %d\n",
-		//     admin->client->id,
-		//     ((Connection *) dlist_start (admin->client->connections))->socket->sock_fd
-		// );
-
-		packet_set_network_values (
-			packet,
-			NULL,
-			admin->client,
-			(Connection *) dlist_start (admin->client->connections)->data,
-			NULL
-		);
-
-		size_t sent = 0;
-		if (!packet_send (packet, 0, &sent, false)) {
-			// printf ("admin_send_packet () - Sent to admin: %ld\n", sent);
-
-			admin_cerver_packet_send_update_stats (
-				admin->admin_cerver->stats, packet->packet_type, sent
-			);
-
-			retval = 0;
-		}
-
-		else {
-			cerver_log_error ("Failed to send packet to admin!");
-		}
+		const AdminTarget target = admin_target_get (admin);
+		retval = admin_target_send_packet (admin->admin_cerver, &target, packet);
 	}
 
 	return retval;
@@ -529,31 +574,8 @@ u8 admin_send_packet_split (Admin *admin, Packet *packet) {
 	u8 retval = 1;
 
 	if (admin && packet) {
-		size_t sent = 0;
-		if (!packet_send_to_split (
-			packet, &sent,
-			NULL,
-			admin->client,
-			(Connection *) dlist_start (admin->client->connections)->data,
-			NULL
-		)) {
-			// (void) printf (
-			// 	"admin_send_packet_split () - Sent to admin: %ld\n",
-			// 	sent
-			// );
-
-			admin_cerver_packet_send_update_stats (
-				admin->admin_cerver->stats, packet->packet_type, sent
-			);
-
-			retval = 0;
-		}
-
-		else {
-			cerver_log_error (
-				"admin_send_packet_split () - Failed to send packet!"
-			);
-		}
+		const AdminTarget target = admin_target_get (admin);
+		retval = admin_target_send_packet_split (admin->admin_cerver, &target, packet);
 	}
 
 	return retval;
@@ -570,35 +592,8 @@ u8 admin_send_packet_pieces (
 	u8 retval = 1;
 
 	if (admin && packet) {
-		packet_set_network_values (
-			packet,
-			NULL,
-			admin->client,
-			(Connection *) dlist_start (admin->client->connections)->data,
-			NULL
-		);
-
-		size_t sent = 0;
-		if (!packet_send_pieces (
-			packet,
-			pieces, sizes, n_pieces,
-			0, &sent
-		)) {
-			// (void) printf (
-			// 	"admin_send_packet_pieces () - Sent to admin: %lu\n",
-			// 	sent
-			// );
-
-			admin_cerver_packet_send_update_stats (
-				admin->admin_cerver->stats, packet->packet_type, sent
-			);
-
-			retval = 0;
-		}
-
-		else {
-			cerver_log_error ("admin_send_packet_in_pieces () - Failed to send packet!");
-		}
+		const AdminTarget target = admin_target_get (admin);
+		retval = admin_target_send_packet_pieces (admin->admin_cerver, &target, packet, pieces, sizes, n_pieces);
 	}
 
 	return retval;

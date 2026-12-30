@@ -57,6 +57,9 @@
 // - the thread of the send queue of a connection that ended is not started
 // - the data of a client is deleted without the lock of another one, and after its connections
 // - a packet that is sent with the send queue of its connection, that ended, is deleted
+// - a broadcast to an admin that does not read does not hold the ones that authenticate
+// - the broadcasts of many threads are not mixed, all the admins get them in the same order and others can leave
+// - the teardown waits for a broadcast, and for the data of the admins that left during it
 
 #define QUEUE_ADDRESS				"127.0.0.1"
 #define QUEUE_PORT_BASE				8460
@@ -76,6 +79,11 @@
 #define QUEUE_STOP_BOTH_SECONDS		14
 #define QUEUE_BROADCAST_SIZE		(1 << 23)
 #define QUEUE_BROADCAST_SECONDS		6
+#define QUEUE_BROADCASTERS			3
+#define QUEUE_BROADCASTS			64
+#define QUEUE_BROADCAST_READERS		2
+#define QUEUE_BROADCAST_PIECES		4
+#define QUEUE_BROADCAST_PIECE		(1 << 14)
 #define QUEUE_HELD_PACKETS			4
 #define QUEUE_UNREAD_SEND_TIMEOUT	40
 #define QUEUE_FULL_LOOKS			20
@@ -135,6 +143,7 @@ static unsigned int queue_not_new = 0;
 static unsigned int queue_late = 0;
 static unsigned int queue_answers = 0;
 static unsigned int queue_added = 0;
+static unsigned int queue_left = 0;
 
 static Packet *queue_kept[QUEUE_KEPT];
 
@@ -145,7 +154,7 @@ static void queue_reset (void) {
 
 	unsigned int *counters[] = {
 		&queue_entered, &queue_gate, &queue_handled, &queue_deleted, &queue_recycled,
-		&queue_not_new, &queue_late, &queue_answers, &queue_added
+		&queue_not_new, &queue_late, &queue_answers, &queue_added, &queue_left
 	};
 
 	for (size_t i = 0; i < (sizeof (counters) / sizeof (counters[0])); i++) {
@@ -1328,6 +1337,20 @@ static void *queue_broadcast_thread (void *cerver_ptr) {
 
 }
 
+// another connection of the first admin, that asks for it with the token of its session
+static int queue_admin_connect_token (const QueueCerver *queue) {
+
+	const int fd = queue_connect (queue);
+
+	u8 encoded[SESSION_TOKEN_MAX_ENCODED_SIZE];
+	size_t length = 0;
+	test_check_unsigned_eq (session_token_encode (QUEUE_TOKEN, encoded, &length), 0, NULL);
+	queue_send_data (fd, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_ADMIN_TOKEN, PACKET_FLAG_SERIALIZED, encoded, length);
+
+	return fd;
+
+}
+
 // the lobbies do not wait for a broadcast to an admin that does not read, while another connection of it authenticates
 static void test_references_admin_broadcast (void) {
 
@@ -1341,11 +1364,7 @@ static void test_references_admin_broadcast (void) {
 	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
 	(void) sleep (QUEUE_STOP_SECONDS);
 
-	const int other = queue_connect (&queue);
-	u8 encoded[SESSION_TOKEN_MAX_ENCODED_SIZE];
-	size_t length = 0;
-	test_check_unsigned_eq (session_token_encode (QUEUE_TOKEN, encoded, &length), 0, NULL);
-	queue_send_data (other, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_ADMIN_TOKEN, PACKET_FLAG_SERIALIZED, encoded, length);
+	const int other = queue_admin_connect_token (&queue);
 	(void) sleep (QUEUE_STOP_SECONDS);
 
 	const double start = test_wait_now ();
@@ -1361,6 +1380,312 @@ static void test_references_admin_broadcast (void) {
 	queue_thread_join (thread, "the broadcast did not return");
 	(void) close (other);
 
+	queue_cerver_stop (&queue);
+
+}
+
+// a client authenticates while a broadcast waits for an admin that does not read,
+// with the token also after another connection of the admin, that the same thread authenticates
+static void queue_admin_broadcast_client (const bool token) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	queue_event_register (queue.cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION, queue_event);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT * test_time_scale ());
+	queue_cerver_run (&queue);
+
+	const int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	const int other = token ? queue_admin_connect_token (&queue) : -1;
+	if (token) (void) sleep (QUEUE_STOP_SECONDS);
+
+	const int client = queue_connect (&queue);
+	queue_send_credentials (client, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	test_check_unsigned_eq (
+		test_wait_counter (
+			&queue_events[CERVER_EVENT_CLIENT_CONNECTED], 1, QUEUE_ADMIN_SECONDS * test_time_scale ()
+		), 1, "a client waited for a broadcast to the admins"
+	);
+	if (token) queue_expect (&queue_events[CERVER_EVENT_ADMIN_NEW_CONNECTION], 1, "the token was not valid");
+
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "the broadcast did not wait for the admin");
+
+	// the broadcast ends with its connection
+	(void) close (fd);
+	queue_thread_join (thread, "the broadcast did not return");
+	(void) close (client);
+	if (token) (void) close (other);
+
+	queue_cerver_stop (&queue);
+
+}
+
+static void test_references_broadcast_client (void) { queue_admin_broadcast_client (false); }
+
+static void test_references_broadcast_token (void) { queue_admin_broadcast_client (true); }
+
+// an admin that did not get its packet yet ends while the broadcast waits for the one before it
+static void test_references_broadcast_left (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	admin_cerver_set_max_admins (queue.cerver->admin, 0);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT * test_time_scale ());
+	queue_cerver_run (&queue);
+
+	const int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	const int other = queue_connect (&queue);
+	queue_send_credentials (other, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 2, "the admin did not authenticate");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	(void) close (other);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_DROPPED], 1, "the admin was not dropped");
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "the broadcast did not wait for the admin");
+
+	(void) close (fd);
+	queue_thread_join (thread, "the broadcast did not return");
+
+	queue_cerver_stop (&queue);
+
+}
+
+// it takes longer than what is left of the teardown
+static void queue_left_delete (void *data_ptr) {
+
+	(void) data_ptr;
+
+	(void) sleep (2 * QUEUE_STOP_SECONDS);
+	test_counter_add (&queue_left);
+
+}
+
+static void *queue_late_close_thread (void *fd_ptr) {
+
+	(void) sleep (QUEUE_STOP_SECONDS);
+	(void) close (*(const int *) fd_ptr);
+
+	return NULL;
+
+}
+
+// the teardown waits for a broadcast that has the last reference to an admin that left, for the delete of its data
+// and for the next broadcast, that waits for its turn
+static void test_references_broadcast_stop (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	admin_cerver_set_max_admins (queue.cerver->admin, 0);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT * test_time_scale ());
+	queue_cerver_run (&queue);
+
+	int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	const int other = queue_connect (&queue);
+	queue_send_credentials (other, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 2, "the admin did not authenticate");
+
+	const Admin *admin = (const Admin *) dlist_start (queue.cerver->admin->admins)->next->data;
+	client_set_data (admin->client, &queue_left, queue_left_delete);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	(void) close (other);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_DROPPED], 1, "the admin was not dropped");
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	// this one waits for its turn
+	pthread_t next;
+	test_check_int_eq (pthread_create (&next, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	queue_cerver_shutdown (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "the broadcast did not wait for the admin");
+	test_check_unsigned_eq (queue_read (&queue_left), 0, "the broadcast had no reference to the admin that left");
+
+	pthread_t closer;
+	test_check_int_eq (pthread_create (&closer, NULL, queue_late_close_thread, &fd), 0, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_left), 1, "the data of an admin was deleted after the teardown");
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_answers, 2, QUEUE_STOP_SECONDS), 2, "a broadcast was left after the teardown"
+	);
+
+	queue_thread_join (closer, "the connection was not closed");
+	queue_thread_join (thread, "the broadcast did not return");
+	queue_thread_join (next, "the broadcast that waited did not return");
+
+}
+
+typedef struct QueueBroadcaster {
+
+	AdminCerver *admin_cerver;
+	unsigned int idx;
+
+} QueueBroadcaster;
+
+// each thread sends its own byte, in the three ways, starting with a different one
+static void *queue_broadcaster_thread (void *broadcaster_ptr) {
+
+	const QueueBroadcaster *broadcaster = (const QueueBroadcaster *) broadcaster_ptr;
+
+	char *data = (char *) malloc (QUEUE_BROADCAST_PIECES * QUEUE_BROADCAST_PIECE);
+	test_check_ptr (data);
+	(void) memset (data, 'a' + (int) broadcaster->idx, QUEUE_BROADCAST_PIECES * QUEUE_BROADCAST_PIECE);
+
+	void *pieces[QUEUE_BROADCAST_PIECES];
+	size_t sizes[QUEUE_BROADCAST_PIECES];
+	for (unsigned int idx = 0; idx < QUEUE_BROADCAST_PIECES; idx++) {
+		pieces[idx] = data + (idx * QUEUE_BROADCAST_PIECE);
+		sizes[idx] = QUEUE_BROADCAST_PIECE;
+	}
+
+	Packet *packet = packet_generate_request (
+		PACKET_TYPE_APP, broadcaster->idx, data, QUEUE_BROADCAST_PIECES * QUEUE_BROADCAST_PIECE
+	);
+	test_check_ptr (packet);
+
+	// an admin that leaves meanwhile makes them return an error
+	for (unsigned int idx = 0; idx < QUEUE_BROADCASTS; idx++) {
+		switch ((idx + broadcaster->idx) % 3) {
+			case 0: (void) admin_cerver_broadcast_to_admins (broadcaster->admin_cerver, packet); break;
+			case 1: (void) admin_cerver_broadcast_to_admins_split (broadcaster->admin_cerver, packet); break;
+			default: (void) admin_cerver_broadcast_to_admins_pieces (
+				broadcaster->admin_cerver, packet, pieces, sizes, QUEUE_BROADCAST_PIECES
+			); break;
+		}
+	}
+
+	packet_delete (packet);
+	free (data);
+
+	test_counter_add (&queue_answers);
+
+	return NULL;
+
+}
+
+typedef struct QueueBroadcastReader {
+
+	int fd;
+	u32 order[QUEUE_BROADCASTERS * QUEUE_BROADCASTS];
+
+} QueueBroadcastReader;
+
+// every packet has the bytes of one broadcast, and all of them arrive
+static void *queue_broadcast_reader_thread (void *reader_ptr) {
+
+	QueueBroadcastReader *reader = (QueueBroadcastReader *) reader_ptr;
+	const int fd = reader->fd;
+
+	const size_t size = QUEUE_BROADCAST_PIECES * QUEUE_BROADCAST_PIECE;
+	char *data = (char *) malloc (size);
+	test_check_ptr (data);
+
+	unsigned int received = 0;
+	while (received < (QUEUE_BROADCASTERS * QUEUE_BROADCASTS)) {
+		u8 bytes[PACKET_HEADER_SIZE];
+		test_check_int_eq ((int) recv (fd, bytes, PACKET_HEADER_SIZE, MSG_WAITALL), PACKET_HEADER_SIZE, NULL);
+
+		PacketHeader header;
+		test_check_int_eq (
+			(int) packet_header_decode (bytes, &header), (int) PACKET_HEADER_RESULT_NONE,
+			"two broadcasts were mixed"
+		);
+
+		const size_t data_size = header.packet_size - PACKET_HEADER_SIZE;
+		test_check (data_size <= size, "two broadcasts were mixed");
+		if (data_size) test_check_int_eq ((int) recv (fd, data, data_size, MSG_WAITALL), (int) data_size, NULL);
+
+		// the first one is the answer of the authentication
+		if (header.packet_type == PACKET_TYPE_APP) {
+			test_check (data_size == size, "two broadcasts were mixed");
+			for (size_t idx = 0; idx < size; idx++) {
+				test_check (data[idx] == (char) ('a' + header.request_type), "two broadcasts were mixed");
+			}
+
+			reader->order[received] = header.request_type;
+			received += 1;
+		}
+	}
+
+	free (data);
+
+	return NULL;
+
+}
+
+// many threads broadcast at once to two admins that read, while others that do not read come and leave
+static void test_references_broadcast_threads (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	admin_cerver_set_max_admins (queue.cerver->admin, 0);
+	queue_cerver_run (&queue);
+
+	QueueBroadcastReader readers[QUEUE_BROADCAST_READERS];
+	(void) memset (readers, 0, sizeof (readers));
+	readers[0].fd = queue_admin_login (&queue);
+	readers[1].fd = queue_connect (&queue);
+	queue_send_credentials (readers[1].fd, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 2, "the admin did not authenticate");
+
+	pthread_t reads[QUEUE_BROADCAST_READERS];
+	for (unsigned int idx = 0; idx < QUEUE_BROADCAST_READERS; idx++) {
+		test_check_int_eq (pthread_create (&reads[idx], NULL, queue_broadcast_reader_thread, &readers[idx]), 0, NULL);
+	}
+
+	pthread_t threads[QUEUE_BROADCASTERS];
+	QueueBroadcaster broadcasters[QUEUE_BROADCASTERS];
+	for (unsigned int idx = 0; idx < QUEUE_BROADCASTERS; idx++) {
+		broadcasters[idx] = (QueueBroadcaster) { queue.cerver->admin, idx };
+		test_check_int_eq (
+			pthread_create (&threads[idx], NULL, queue_broadcaster_thread, &broadcasters[idx]), 0, NULL
+		);
+	}
+
+	// each one is taken out of the admins while a broadcast can be sending to it
+	unsigned int left = 0;
+	do {
+		const int other = queue_connect (&queue);
+		queue_send_credentials (other, AUTH_PACKET_TYPE_ADMIN_AUTH);
+		left += 1;
+		queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], left + 2, "the admin did not authenticate");
+		(void) close (other);
+		queue_expect (&queue_events[CERVER_EVENT_ADMIN_DROPPED], left, "the admin was not dropped");
+	} while (queue_read (&queue_answers) < QUEUE_BROADCASTERS);
+
+	for (unsigned int idx = 0; idx < QUEUE_BROADCASTERS; idx++) {
+		queue_thread_join (threads[idx], "a broadcast did not return");
+	}
+
+	for (unsigned int idx = 0; idx < QUEUE_BROADCAST_READERS; idx++) {
+		queue_thread_join (reads[idx], "the admin did not get all the broadcasts");
+	}
+
+	test_check_int_eq (
+		memcmp (readers[0].order, readers[1].order, sizeof (readers[0].order)), 0,
+		"two admins got the broadcasts in another order"
+	);
+
+	for (unsigned int idx = 0; idx < QUEUE_BROADCAST_READERS; idx++) (void) close (readers[idx].fd);
 	queue_cerver_stop (&queue);
 
 }
@@ -1762,6 +2087,11 @@ int main (void) {
 	test_run (test_references_self_request);
 	test_run (test_references_self_direct);
 	test_run (test_references_admin_broadcast);
+	test_run (test_references_broadcast_client);
+	test_run (test_references_broadcast_token);
+	test_run (test_references_broadcast_left);
+	test_run (test_references_broadcast_stop);
+	test_run (test_references_broadcast_threads);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);
 	test_run (test_references_send_queue);
