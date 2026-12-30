@@ -1,1 +1,2 @@
 test/fuzz/corpus/** -text
+test/http/gateway/corpus/** -text

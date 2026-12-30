@@ -1,0 +1,3 @@
+GET /api/a?b=/../%2e%2e//c&d=1 HTTP/1.1
+Host: a
+

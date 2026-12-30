@@ -1,0 +1,7 @@
+GET /api HTTP/1.1
+Host: a
+Content-Length: 33
+
+GET /hidden HTTP/1.1
+Host: a
+

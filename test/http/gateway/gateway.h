@@ -3,6 +3,10 @@
 
 extern void http_tests_gateway_path (void);
 
+extern void http_tests_gateway_headers (void);
+
+extern void http_tests_gateway_corpus (void);
+
 extern void http_tests_gateway_answers (void);
 
 #endif
