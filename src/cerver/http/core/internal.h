@@ -553,6 +553,16 @@ CERVER_PRIVATE bool http_cerver_admin_is_preflight (
 
 /**
  * @internal
+ * @brief Returns whether a handler is one of the admin routes or the metrics of cerver.
+ *
+ * @param[in] handler the handler of an endpoint
+ * @return true for one of them
+ * @since 2.3
+ */
+CERVER_HIDDEN bool http_cerver_admin_is_handler (const HttpHandler handler);
+
+/**
+ * @internal
  * @brief Checks if an origin is in the whitelist of the cerver.
  *
  * @param[in] http_cerver the HttpCerver

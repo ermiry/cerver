@@ -26,6 +26,9 @@
 // the position of the default pool in the pools of its cerver
 #define HTTP_POOL_DEFAULT_INDEX				0
 
+// the threads of the pool of the admin routes that the cerver creates
+#define HTTP_POOL_ADMIN_THREADS				1
+
 #pragma region pool
 
 static bool http_pool_name_is_valid (const char *name) {
@@ -391,9 +394,29 @@ static void http_cerver_pools_start_default (HttpCerver *http_cerver) {
 
 }
 
+// the admin routes and the metrics have a thread of their own, to be answered when the other ones are busy: that is
+// when they are needed; an application that created a pool with that name already gave them one
+// a cerver that can not have another pool handles them in its default one, like before
+static void http_cerver_pools_admin (HttpCerver *http_cerver) {
+
+	if (
+		http_cerver->enable_admin_routes
+		&& (http_cerver->n_pools < HTTP_CERVER_POOLS_SIZE)
+		&& !http_cerver_pool_get_with_name (http_cerver, HTTP_POOL_ADMIN_NAME)
+	) {
+		HttpPool *pool = http_cerver_pool_add (http_cerver, HTTP_POOL_ADMIN_NAME, HTTP_POOL_ADMIN_THREADS);
+
+		// its requests never expire in its queue, also when the cerver has a time for the other pools
+		if (pool) pool->queue_configured = true;
+	}
+
+}
+
 unsigned int http_cerver_pools_start (struct _HttpCerver *http_cerver) {
 
 	unsigned int errors = 0;
+
+	if (http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) http_cerver_pools_admin (http_cerver);
 
 	http_cerver->pools_started = true;
 

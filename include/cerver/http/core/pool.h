@@ -64,6 +64,19 @@ CERVER_EXPORT HttpPool *http_cerver_pool_create (
 );
 
 /**
+ * @brief The name of the pool of the admin routes and the metrics of an HTTP cerver
+ * (http_cerver_enable_admin_routes ()), with CERVER_HANDLER_TYPE_EVENTS: a pool of one thread that the cerver creates
+ * when it starts, so they are answered also when every thread of the other pools is busy and their queues are full.
+ * Its requests have no time in its queue (http_cerver_set_queue_timeout ()).
+ *
+ * An application that creates a pool with this name gives its own to them, with the threads and the settings that it
+ * chose; an admin route with a pool of its own (http_route_set_pool ()) keeps it.
+ *
+ * @since 2.3
+ */
+#define HTTP_POOL_ADMIN_NAME				"admin"
+
+/**
  * @brief Returns the pool of an HTTP cerver with a name.
  *
  * @param[in] http_cerver the HttpCerver

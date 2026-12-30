@@ -1926,6 +1926,11 @@ u8 http_tree_resolve_pool (
 		}
 	}
 
+	// the admin routes and the metrics that chose no pool have the one of the cerver for them, when it has one
+	else if (http_cerver_admin_is_handler (endpoint->handler)) {
+		resolved->pool = http_cerver_pool_get_with_name (tree->http_cerver, HTTP_POOL_ADMIN_NAME);
+	}
+
 	return errors;
 
 }
