@@ -176,6 +176,16 @@ u8 http_deferred_reset (Socket *socket) {
 
 }
 
+void http_deferred_connection_cut (Socket *socket) {
+
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	if (socket->sock_fd >= 0) http_receive_connection_cut (socket);
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+
+}
+
 void http_deferred_cut (const HttpDeferred *deferred, Socket *socket) {
 
 	const bool resets = __atomic_load_n (&deferred->open_ended, __ATOMIC_SEQ_CST);

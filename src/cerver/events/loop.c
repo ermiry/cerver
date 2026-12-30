@@ -22,6 +22,7 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/security/internal.h"
 #include "cerver/http/websockets/internal.h"
@@ -1478,6 +1479,15 @@ static void event_loop_cut_connections (EventLoop *loop) {
 
 }
 
+// the time of the drain ended: the requests whose handler deferred their response are not waited for anymore
+static void event_loop_deferred_stop (EventLoop *loop) {
+
+	for (HttpConnection *connection = loop->active; connection; connection = connection->active_next) {
+		http_connection_deferred_stop (connection);
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1490,6 +1500,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 		if (!__atomic_load_n (&loop->stopped, __ATOMIC_RELAXED)) event_loop_closing_limit (loop);
 
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+
+		if (http_cerver_drain_is_expired ((const HttpCerver *) loop->cerver->cerver_data)) event_loop_deferred_stop (loop);
 
 		if (event_loop_is_cutting (loop)) event_loop_cut_connections (loop);
 

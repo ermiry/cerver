@@ -276,6 +276,15 @@ CERVER_HIDDEN u8 http_deferred_reset (Socket *socket);
 
 /**
  * @internal
+ * @brief Works like http_receive_connection_cut () when the owner of the socket is another thread.
+ *
+ * @param[in,out] socket the socket of the connection
+ * @since 2.2
+ */
+CERVER_HIDDEN void http_deferred_connection_cut (Socket *socket);
+
+/**
+ * @internal
  * @brief Ends the connection in the middle of the response that a thread writes: it is reset when its client would
  * take the end of the connection as the one of the response.
  *
