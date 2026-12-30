@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2 (from 2.1.5)
+
+- **`HttpReceive` and `HttpCerver` have new fields:** everything that reads them has to be built again. No function
+  changed.
+- **A handler can defer its response** with `http_receive_defer ()` or `http_receive_defer_with ()`, and any thread
+  completes it with `http_receive_complete ()`. A handler that does not call them works as before.
+- **A deferred request has `HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT` (60 seconds) to be completed,** changed with
+  `http_cerver_set_deferred_timeout ()`. Then its client gets a 503, or its response is cut when it already started,
+  and `http_receive_is_client_gone ()` returns true. The memory of the request still waits for
+  `http_receive_complete ()`. The 503 has the time of any other response to leave
+  (`http_cerver_set_send_timeout_milliseconds ()`), or 1 second when the cerver stops, so without event loops the
+  thread of a client that does not read waits that long.
+- **A cerver that stops waits for its deferred requests** with the time of the drain. With a timeout of 0
+  (`cerver_set_drain_timeout ()`), one that is never completed is waited for forever: its deadline answers
+  its client, and its memory is still of the application.
+- **Only event loops leave the thread free** (`CERVER_HANDLER_TYPE_EVENTS`): with the other types the thread of the
+  handler waits until the request is completed.
+- **The metrics have new series:** `cerver_http_deferred`, `cerver_http_deferred_total` and
+  `cerver_http_deferred_abandoned_total`.
+
 ## 2.1.5 (from 2.1.4)
 
 An application does not need to be built again: nothing of the API changes.
