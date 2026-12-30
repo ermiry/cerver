@@ -240,14 +240,16 @@ static bool cerver_stop_delay_take (Cerver *cerver) {
 // never ends the delay, and the second one does, like a second request
 bool cerver_stop_delay_interrupted (Cerver *cerver) {
 
+	// its handler asked for the stop; when the thread of the delay can not get this one, the cerver stops now
+	const bool asked = cerver_is_leaving (cerver);
+
 	const bool first = !cerver->stop_delay_interrupted;
 	cerver->stop_delay_interrupted = true;
 
 	return first && (
-		cerver_stop_delay_take (cerver) || (
-			__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
-			&& cerver_is_leaving (cerver) && !cerver_is_stopping (cerver)
-		)
+		asked ? (
+			__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST) && !cerver_is_stopping (cerver)
+		) : cerver_stop_delay_take (cerver)
 	);
 
 }
