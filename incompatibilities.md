@@ -43,6 +43,17 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **In HTTP/1.1 who publishes also writes when a queue is full:** one event of a burst to 10,000 clients took 293 ms.
   Do not publish bursts from the thread of a loop.
 - **A cerver that stops closes its streams first,** and tells their clients again when to connect.
+- **A request can leave works for after its response** with `http_receive_after ()`. They run in threads of their own,
+  that start with the first work, or with the cerver when `http_cerver_set_after_pool ()` configures them. It is not a
+  durable queue: what is waiting is lost when the process ends without a teardown. `HttpCerver` and `HttpReceive` have
+  new fields for them: everything that reads them has to be built again.
+- **A request that opens a stream of live events starts its works then,** not when the stream closes, and it can not ask
+  for more. A stream also counts in `cerver_http_deferred` until it closes.
+- **A cerver that stops waits for those works last,** with what is left of the time of its drain and with any
+  `CerverDrainPolicy`. The ones that did not start by the last seconds of its grace are discarded and only release their
+  data, and the ones that run have up to 2 seconds more. With a timeout of 0 it waits for all of them.
+- **The metrics have the series of those works:** `cerver_http_after`, its totals (`cerver_http_after_total` and the
+  ones of the completed, discarded and rejected) and `cerver_http_after_wait_seconds`.
 
 ## 2.1.5 (from 2.1.4)
 
