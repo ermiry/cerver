@@ -111,6 +111,15 @@ static void network_test_ipv4_text (const u32 value) {
 	test_check_str_eq (ip, expected, NULL);
 	test_check (ip[INET_ADDRSTRLEN] == 'x', "the text of an IPv4 is longer than its size");
 
+	// the same address inside an IPv6 one
+	struct sockaddr_in6 mapped;
+	(void) memset (&mapped, 0, sizeof (struct sockaddr_in6));
+	mapped.sin6_family = AF_INET6;
+	(void) memset (&mapped.sin6_addr.s6_addr[NETWORK_IPV4_MAPPED_OFFSET - 2], UINT8_MAX, 2);
+	(void) memcpy (&mapped.sin6_addr.s6_addr[NETWORK_IPV4_MAPPED_OFFSET], &address.sin_addr, sizeof (struct in_addr));
+	test_check_unsigned_eq (sock_ip_to_string_actual ((const struct sockaddr *) &mapped, ip), 0, NULL);
+	test_check_str_eq (ip, expected, NULL);
+
 }
 
 // the text of an IPv4 is the one of inet_ntop (), with every value in each one of its numbers

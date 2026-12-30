@@ -53,6 +53,9 @@
 #define LOG_TEST_LINE_RETRIES			(1 << 12)
 #define LOG_TEST_ACCESS					"\"type\":\"access\""
 #define LOG_TEST_ACCESS_TEXT			LOG_TEST_ADDRESS " -> "
+
+#define LOG_TEST_IPV6_ANY_ADDRESS		"::"
+#define LOG_TEST_IPV6_ADDRESS			"::1"
 // 2^22 ns
 #define LOG_TEST_INTERVAL				4194304L
 #define LOG_TEST_RECEIVE_TIMEOUT		16
@@ -69,6 +72,10 @@ static CerverHandlerType log_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
 static LogFormat log_test_format = LOG_FORMAT_JSON;
 
 static bool log_test_quiet = false;
+
+// where the cerver listens, by default every IPv4, and where its client connects
+static const char *log_test_bind = NULL;
+static const char *log_test_client = LOG_TEST_ADDRESS;
 
 #pragma region clock
 
@@ -309,17 +316,14 @@ static int log_test_connect (const u16 port) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
 
+	struct sockaddr_storage address;
+	test_check_unsigned_eq (network_parse_address (log_test_client, port, &address), 0, NULL);
+
 	int fd = -1;
 	for (unsigned int i = 0; (i < LOG_TEST_CONNECT_RETRIES) && (fd < 0); i++) {
-		fd = socket (AF_INET, SOCK_STREAM, 0);
+		fd = socket (address.ss_family, SOCK_STREAM, 0);
 
-		struct sockaddr_in address;
-		(void) memset (&address, 0, sizeof (struct sockaddr_in));
-		address.sin_family = AF_INET;
-		address.sin_port = htons (port);
-		(void) inet_pton (AF_INET, LOG_TEST_ADDRESS, &address.sin_addr);
-
-		if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+		if (connect (fd, (const struct sockaddr *) &address, sock_address_size (&address))) {
 			(void) close (fd);
 			fd = -1;
 			(void) nanosleep (&interval, NULL);
@@ -396,7 +400,10 @@ static void log_test_read_file (char *contents) {
 static void log_test_wait_access (char *contents, const size_t expected) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
-	const char *access = (log_test_format == LOG_FORMAT_JSON) ? LOG_TEST_ACCESS : LOG_TEST_ACCESS_TEXT;
+
+	char text[LOG_TEST_FILE_SIZE] = { 0 };
+	(void) snprintf (text, LOG_TEST_FILE_SIZE, "%s -> ", log_test_client);
+	const char *access = (log_test_format == LOG_FORMAT_JSON) ? LOG_TEST_ACCESS : text;
 
 	size_t found = 0;
 	for (unsigned int i = 0; (i < LOG_TEST_LINE_RETRIES) && (found < expected); i++) {
@@ -423,6 +430,7 @@ static void log_test_run (
 
 	cerver_set_handler_type (cerver, log_test_handler_type);
 	cerver_set_reusable_address_flags (cerver, true);
+	if (log_test_bind) test_check_unsigned_eq (cerver_set_bind_address (cerver, log_test_bind), 0, NULL);
 	cerver_set_thpool_n_threads (cerver, 1);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
@@ -682,6 +690,33 @@ static void test_log_requests_text (void) {
 
 }
 
+// a cerver of IPv6 writes its IPv6 clients, and the IPv4 ones that its socket takes as ::ffff: like an IPv4
+static void test_log_requests_ipv6 (const char *client) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = LOG_FORMAT_TEXT;
+	log_test_bind = LOG_TEST_IPV6_ANY_ADDRESS;
+	log_test_client = client;
+	log_test_run (log_test_requests, 2, true, buffer);
+	log_test_client = LOG_TEST_ADDRESS;
+	log_test_bind = NULL;
+	log_test_format = LOG_FORMAT_JSON;
+
+	char expected[LOG_TEST_FILE_SIZE] = { 0 };
+	(void) snprintf (expected, LOG_TEST_FILE_SIZE, "%s -> [GET] /api/items/:id - ", client);
+	test_check_ptr (strstr (buffer, expected));
+
+	(void) snprintf (expected, LOG_TEST_FILE_SIZE, "10.0.0.9 via %s -> [GET] /api/private - ", client);
+	test_check_ptr (strstr (buffer, expected));
+
+	test_check_null_ptr (strstr (buffer, "::ffff:"));
+
+	free (buffer);
+
+}
+
 // a quiet log only has the error of the handler, without the line of any request
 static void test_log_requests_quiet (const LogFormat format) {
 
@@ -850,6 +885,8 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 
 	test_log_requests ();
 	test_log_requests_text ();
+	test_log_requests_ipv6 (LOG_TEST_IPV6_ADDRESS);
+	test_log_requests_ipv6 (LOG_TEST_ADDRESS);
 	test_log_requests_quiet (LOG_FORMAT_TEXT);
 	test_log_requests_quiet (LOG_FORMAT_JSON);
 	test_log_requests_without_ids ();
