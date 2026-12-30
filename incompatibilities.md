@@ -68,7 +68,8 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,**
   instead of 128 milliseconds: up to the send timeout with threads, and up to 256 seconds with
   `CERVER_HANDLER_TYPE_EVENTS`. It does not wait for a client that has not sent anything for 4 seconds and whose
-  system already received almost everything, or when the connection ends with an error.
+  system already received almost everything, or when the connection ends with an error: a slow client can lose the end
+  of its responses then. The 2.2b-2 and the 2.2b-3 waited for it, 4 seconds or more, and so did their stop.
 - **At the limit of connections, with `CERVER_HANDLER_TYPE_EVENTS`, an idle connection of HTTP/2 whose client received
   everything gives its place first.**
 - **An idle connection of HTTP/2 is kept for another idle timeout while its client still receives its last
@@ -82,12 +83,6 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   stays connected.
 - **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
   Before, `cerver_start ()` did not return until their send timeout.
-
-## 2.2b-4 (from 2.2b-3)
-
-- **A connection of HTTP/2 that ends with an error does not wait for its client,** also when it still has responses to
-  read: it closes after 128 milliseconds, like before the 2.2b-2. It could wait for 4 seconds or more, and the stop of
-  the cerver waited for it. A slow client can lose the end of those responses.
 
 ## 2.2b-3 (from 2.2b-2)
 
