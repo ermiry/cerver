@@ -254,6 +254,7 @@ int main (int argc, char **argv) {
 		cerver_set_handler_type (features_cerver, test_handler_type ());
 		cerver_set_io_threads (features_cerver, test_io_threads ());
 		cerver_set_reusable_address_flags (features_cerver, true);
+		cerver_set_stop_delay (features_cerver, test_stop_delay ());
 
 		features_configure ((HttpCerver *) features_cerver->cerver_data);
 
