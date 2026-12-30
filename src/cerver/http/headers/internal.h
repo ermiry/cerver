@@ -9,6 +9,8 @@
 
 #include <stddef.h>
 
+#include "cerver/config.h"
+
 #include "cerver/http/headers/types.h"
 
 /** @internal @brief The end of the line of a header. */
@@ -17,7 +19,7 @@ static const char http_headers_line_end[] = { "\r\n" };
 static const size_t http_headers_line_end_length = 2;
 
 /** @internal @brief Returns the type of a name that may not end with '\0', HTTP_HEADER_UNDEFINED for an unknown one. */
-extern http_header http_header_type_with_name (
+CERVER_PRIVATE http_header http_header_type_with_name (
 	const char *name, const size_t name_length
 );
 
