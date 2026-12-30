@@ -460,6 +460,9 @@ struct Http2Connection {
 
 	double last_activity;
 
+	// the bytes that its client had not acknowledged when its idle time ended, 0 before that
+	int idle_queued;
+
 	// the requests that its streams handled
 	unsigned int n_requests;
 
@@ -622,6 +625,10 @@ CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
 
 // a connection is idle since its last request ended, or since its client sent something after it
 CERVER_HIDDEN double http2_connection_idle_start (const Http2Connection *connection);
+
+// the idle time ended, with the mutex of the connection or in its loop: returns true, and the time starts again, while
+// its client still receives what the socket has of its last responses
+CERVER_HIDDEN bool http2_connection_idle_receives (Http2Connection *connection, const double now);
 
 // the small responses do not wait for the client to acknowledge the ones before them
 CERVER_HIDDEN void http2_connection_send_now (const Http2Connection *connection);

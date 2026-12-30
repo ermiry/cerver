@@ -623,6 +623,25 @@ static bool socket_send_file_limit (
 
 }
 
+int socket_get_queued (const int sock_fd) {
+
+	int queued = 0;
+
+	return ioctl (sock_fd, SIOCOUTQ, &queued) ? -1 : queued;
+
+}
+
+bool socket_still_receives (const int sock_fd, int *before) {
+
+	const int queued = socket_get_queued (sock_fd);
+
+	const bool receives = (queued > 0) && (!*before || ((*before - queued) >= SOCKET_RECEIVES_MIN_SIZE));
+	if (receives) *before = queued;
+
+	return receives;
+
+}
+
 // the bytes of the pending ones that fit in the send buffer of the socket,
 // half of its free space because the buffer also counts the overhead of the kernel,
 // and at least SOCKET_SEND_FILE_MIN_ROOM when the space is unknown or almost full
