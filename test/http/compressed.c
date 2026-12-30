@@ -603,6 +603,14 @@ static void compressed_test_encoded (const CerverHandlerType type) {
 		test_check_true (compressed_has (&response, COMPRESSED_KEEP));
 		compressed_check_kept (fd);
 
+		// without its encoding cerver can compress the body, and the one of the handler does not come back with it
+		if (http_compression_available ()) {
+			compressed_exchange (fd, "GET", paths[idx], "1.0", COMPRESSED_GZIP "Connection: keep-alive\r\n", &response);
+			compressed_check_body (&response);
+			test_check_false (response.chunked);
+			compressed_check_kept (fd);
+		}
+
 		(void) close (fd);
 	}
 
@@ -621,6 +629,13 @@ static void compressed_test_encoded (const CerverHandlerType type) {
 	const char *encoding = strstr (response.text, COMPRESSED_CHUNKED);
 	test_check_ptr (encoding);
 	test_check (!strstr (encoding + 1, COMPRESSED_CHUNKED), "the encoding of a stream was sent twice");
+	compressed_check_kept (fd);
+
+	compressed_exchange (fd, "GET", "compressed/stream", "1.1", NULL, &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_true (response.chunked);
+	test_check_unsigned_eq (response.lengths, 0, NULL);
+	test_check_true (response.body_size > COMPRESSED_BODY_SIZE);
 	compressed_check_kept (fd);
 
 	(void) close (fd);
