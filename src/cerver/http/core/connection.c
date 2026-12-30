@@ -1673,6 +1673,8 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 
 	event_loop_output_sent (connection->loop);
 
+	if (connection->watch.on_gone) event_loop_settle_add (connection->loop, connection);
+
 	// nothing is left to wait for: a response that is deferred ends when it is completed
 	connection->deferred_deadline = 0;
 
@@ -2757,6 +2759,8 @@ static void http_connection_deferred_ended (HttpConnection *connection) {
 
 	connection->deferred_deadline = 0;
 
+	(void) memset (&connection->watch, 0, sizeof (HttpConnectionWatch));
+
 	if (__atomic_exchange_n (&connection->deferred_counted, false, __ATOMIC_SEQ_CST)) {
 		event_loop_connection_deferred (connection->loop, false);
 	}
@@ -2826,6 +2830,50 @@ static CerverHttpStatus http_connection_abandoned_status (const HttpConnection *
 static bool http_connection_deferred_is_waiting (const HttpConnection *connection) {
 
 	return __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_DEFERRED_WAITING;
+
+}
+
+// what is asked for a request that is not deferred would stay for the next one of its connection
+bool http_connection_takes_gone (const HttpConnection *connection) {
+
+	const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
+
+	return event_loop_is_current (connection->loop) && !connection->receive.authentication_deferred
+		&& (deferred != HTTP_CONNECTION_DEFERRED_NONE) && (deferred != HTTP_CONNECTION_DEFERRED_COMPLETED);
+
+}
+
+void http_connection_on_gone (HttpConnection *connection, CerverHttpClientGone on_gone, void *data) {
+
+	connection->watch.on_gone = on_gone;
+	connection->watch.gone_data = data;
+
+	if (on_gone && http_connection_output_is_failed (connection)) {
+		event_loop_settle_add (connection->loop, connection);
+	}
+
+}
+
+// its request is of who completes it: one that was completed is told nothing, even if its loop has not ended it
+static bool http_connection_is_watched (const HttpConnection *connection) {
+
+	const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
+
+	return (connection->state == HTTP_CONNECTION_STATE_DISPATCHED)
+		&& (deferred != HTTP_CONNECTION_DEFERRED_NONE) && (deferred != HTTP_CONNECTION_DEFERRED_COMPLETED);
+
+}
+
+// its method is taken out before it runs: it can complete the request
+static void http_connection_watch_settle (HttpConnection *connection) {
+
+	const HttpConnectionWatch watch = connection->watch;
+
+	if (watch.on_gone && http_connection_is_watched (connection) && http_connection_output_is_failed (connection)) {
+		connection->watch.on_gone = NULL;
+
+		watch.on_gone (&connection->receive, watch.gone_data);
+	}
 
 }
 
@@ -5419,7 +5467,10 @@ void http_connection_carrier_abandon (HttpConnection *carrier) {
 
 void http_connection_carrier_settle (HttpConnection *carrier) {
 
-	if (!carrier->http2) return;
+	if (!carrier->http2) {
+		http_connection_watch_settle (carrier);
+		return;
+	}
 
 	http2_connection_settle (carrier->http2);
 

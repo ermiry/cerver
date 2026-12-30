@@ -892,6 +892,58 @@ static void loop_drained_handler (CerverHttpContext *context) {
 
 }
 
+// a stream without an end, that is only written when its loop tells that the piece before was sent
+#define LOOP_ENDLESS_PIECE					((size_t) 1 << 18)
+
+static unsigned int loop_endless_calls = 0;
+static unsigned int loop_endless_ended = 0;
+
+static bool loop_endless_piece (CerverHttpContext *context) {
+
+	static const char piece[LOOP_ENDLESS_PIECE] = { 0 };
+
+	return !cerver_http_response_stream_write (context, piece, LOOP_ENDLESS_PIECE);
+
+}
+
+static void loop_endless_drained (CerverHttpContext *context, void *data) {
+
+	(void) data;
+
+	test_counter_add (&loop_endless_calls);
+
+	(void) loop_endless_piece (context);
+
+}
+
+// its client is not there anymore: what is written fails, and the request is completed
+static void loop_endless_gone (CerverHttpContext *context, void *data) {
+
+	test_check_ptr_eq (data, &loop_endless_ended);
+
+	test_check_true (cerver_http_context_client_is_gone (context));
+	test_check_false (loop_endless_piece (context));
+
+	(void) cerver_http_context_complete (context);
+
+	test_counter_add (&loop_endless_ended);
+
+}
+
+static void loop_endless_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	test_check_true (loop_endless_piece (context));
+	test_check_unsigned_eq (cerver_http_response_stream_on_drained (context, loop_endless_drained, NULL), 0, NULL);
+
+	// only of a response that is deferred
+	test_check_unsigned_eq (cerver_http_context_on_client_gone (NULL, loop_endless_gone, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_context_on_client_gone (context, loop_endless_gone, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_context_defer (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_context_on_client_gone (context, loop_endless_gone, &loop_endless_ended), 0, NULL);
+
+}
+
 // defers its response, writes it and completes its request before it returns: the request ends when it does
 static void loop_deferred_early_handler (CerverHttpContext *context) {
 
@@ -1445,6 +1497,7 @@ static void loop_routes (CerverHttp *http_cerver) {
 
 	// the stream that is written piece by piece, each one when the one before it was sent
 	test_check_ptr (cerver_http_group_get (group, "drained", loop_drained_handler));
+	test_check_ptr (cerver_http_group_get (group, "endless", loop_endless_handler));
 	test_check_ptr (cerver_http_group_get (pool, "drained", loop_drained_handler));
 
 	// who can not defer a response: an after middleware, and a thread that is not the one of the handler
@@ -4132,6 +4185,51 @@ static void loop_drained_exchange (LoopClient *client, const char *request) {
 
 }
 
+// waits until the loop does not tell that more was sent: the client that does not read stopped the stream
+static void loop_endless_wait_stop (void) {
+
+	const struct timespec interval = { 0, 200 * TEST_WAIT_POLL_NANOSECONDS };
+
+	unsigned int before = 0;
+	unsigned int calls = test_wait_counter (&loop_endless_calls, 1, TEST_WAIT_SECONDS * test_time_scale ());
+	test_check_unsigned_gt (calls, 0);
+
+	while (calls != before) {
+		before = calls;
+		(void) nanosleep (&interval, NULL);
+		calls = __atomic_load_n (&loop_endless_calls, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+// the client of a deferred stream leaves with a piece that was not sent: who writes it is told once, so it completes
+// the request. Until the 3.0b-43 nobody could, and the connection was kept until the cerver ended
+static void test_loop_stream_drained_gone (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	__atomic_store_n (&loop_endless_calls, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&loop_endless_ended, 0, __ATOMIC_SEQ_CST);
+
+	LoopClient *client = loop_client_connect (server);
+	loop_client_send (client, "GET /loop/endless HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+	loop_endless_wait_stop ();
+
+	loop_client_reset (client);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&loop_endless_ended, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1,
+		"the stream of a client that left was not told"
+	);
+
+	loop_client_close (loop_client_connect (server));
+	test_check_unsigned_eq (__atomic_load_n (&loop_endless_ended, __ATOMIC_SEQ_CST), 1, "it was told more than once");
+
+	loop_server_stop (server);
+
+}
+
 // a handler of an event loop writes a stream piece by piece: its loop tells it when what it wrote was sent,
 // once for each piece that follows the first one and once more for its end. A handler of a pool of threads is
 // not told: it writes its pieces by itself. Their connection is kept
@@ -4995,6 +5093,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_uploads_directory);
 	test_run (test_loop_parts);
 	test_run (test_loop_stream_drained);
+	test_run (test_loop_stream_drained_gone);
 	test_run (test_loop_deferred_timeout);
 	test_run (test_loop_deferred_timeout_late);
 	test_run (test_loop_deferred_stop);

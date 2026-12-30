@@ -609,6 +609,20 @@ typedef struct HttpConnectionBody {
 
 /**
  * @internal
+ * @brief What who completes a deferred request asked to be told, only of the loop.
+ *
+ * @since 3.0b-43
+ */
+typedef struct HttpConnectionWatch {
+
+	/** @internal @brief Called when nothing else can be sent to the client, NULL without one. */
+	CerverHttpClientGone on_gone;
+	void *gone_data;
+
+} HttpConnectionWatch;
+
+/**
+ * @internal
  * @brief A connection of an event loop with the request that it is receiving.
  *
  * Its loop owns the connection and its socket: only the loop reads, sends and closes. The thread of a pool that
@@ -735,6 +749,9 @@ struct HttpConnection {
 	 */
 	bool settling;
 	struct HttpConnection *settling_next;
+
+	/** @internal @brief What the one that completes its deferred request asked to be told. @since 3.0b-43 */
+	HttpConnectionWatch watch;
 
 	/** @internal @brief The cerver receive that its receive and the WebSocket use, never deleted by itself. */
 	CerverReceive cerver_receive;
@@ -1242,6 +1259,28 @@ CERVER_HIDDEN bool http_connection_stream_is_taken (const HttpConnection *stream
  * @threadsafety The thread that runs the authentication handler of the request.
  */
 CERVER_HIDDEN u8 http_connection_defer_authentication (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Asks to be told, once, when nothing else can be sent to the client of a deferred request, see
+ * cerver_http_context_on_client_gone ().
+ *
+ * @param[in,out] connection the connection, in its loop, with its response deferred
+ * @param[in] on_gone the method, NULL to not be told
+ * @param[in] data passed to the method
+ * @since 3.0b-43
+ */
+CERVER_PRIVATE void http_connection_on_gone (HttpConnection *connection, CerverHttpClientGone on_gone, void *data);
+
+/**
+ * @internal
+ * @brief Whether the application can ask to be told of the client of the request of a connection: from its loop, with
+ * its response deferred.
+ *
+ * @param[in] connection the connection
+ * @since 3.0b-43
+ */
+CERVER_HIDDEN bool http_connection_takes_gone (const HttpConnection *connection);
 
 /**
  * @internal

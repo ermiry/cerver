@@ -285,6 +285,28 @@ static void loop_test_on_close (CerverHttpWebSocket *web_socket, u16 code, const
 
 }
 
+static unsigned int loop_test_gone_count = 0;
+
+static void loop_test_gone (CerverHttpContext *context, void *data) {
+
+	test_check_ptr_eq (data, &loop_test_gone_count);
+	test_check_true (cerver_http_context_client_is_gone (context));
+
+	loop_test_gone_count += 1;
+
+	(void) cerver_http_context_complete (context);
+
+}
+
+// GET /loop/gone: nothing is written, only its client ends it
+static void loop_test_gone_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_on_client_gone (context, loop_test_gone, &loop_test_gone_count), 1, NULL);
+	test_check_unsigned_eq (cerver_http_context_defer (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_context_on_client_gone (context, loop_test_gone, &loop_test_gone_count), 0, NULL);
+
+}
+
 static void loop_test_routes (CerverHttp *http_cerver) {
 
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "loop");
@@ -294,6 +316,7 @@ static void loop_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_post (group, "text", loop_test_text_handler));
 	test_check_ptr (cerver_http_group_get (group, "large", loop_test_large_handler));
 	test_check_ptr (cerver_http_group_get (group, "waits", loop_test_waits_handler));
+	test_check_ptr (cerver_http_group_get (group, "gone", loop_test_gone_handler));
 
 	CerverHttpEndpoint *deferred = cerver_http_group_get (group, "deferred", loop_test_deferred_handler);
 	test_check_ptr (deferred);
@@ -949,6 +972,31 @@ static void test_loop_tunnel_left (void) {
 
 }
 
+// the client of a deferred request resets its stream: who completes it is told once, and the other streams go on
+static void test_loop_client_gone (void) {
+
+	Http2TestClient client;
+	loop_test_start (loop_test_cerver_create (), &client, NULL, NULL, 0);
+
+	loop_test_gone_count = 0;
+
+	http2_client_request (&client, 1, "GET", "/loop/gone", NULL, 0, true);
+	loop_test_settle ();
+	test_check_unsigned_eq (loop_test_gone_count, 0, NULL);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+	loop_test_settle ();
+	test_check_unsigned_eq (loop_test_gone_count, 1, NULL);
+
+	http2_client_request (&client, 3, "GET", "/loop/text", NULL, 0, true);
+	loop_test_settle ();
+	loop_test_status_check (&client, 3, LOOP_TEST_STATUS_OK);
+	test_check_unsigned_eq (loop_test_gone_count, 1, NULL);
+
+	loop_test_end (&client);
+
+}
+
 static void test_loop_turns_count (void) {
 
 	CerverHttp *http_cerver = loop_test_cerver_create ();
@@ -1314,6 +1362,7 @@ void http2_tests_loop (void) {
 	test_run (test_loop_output_unread);
 	test_run (test_loop_failed_unread);
 	test_run (test_loop_output_deferred);
+	test_run (test_loop_client_gone);
 	test_run (test_loop_turns_count);
 	test_run (test_loop_turns_tunnel);
 	test_run (test_loop_tunnel_output);
