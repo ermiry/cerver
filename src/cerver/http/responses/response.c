@@ -5194,7 +5194,8 @@ u8 cerver_http_response_send_json_boolean (
 
 }
 
-u8 cerver_http_response_stream_begin (CerverHttpContext *context) {
+// a length starts a stream whose head says it, NULL any other
+static u8 http_response_writer_begin (HttpReceive *context, const u64 *length) {
 
 	u8 retval = 1;
 
@@ -5203,7 +5204,46 @@ u8 cerver_http_response_stream_begin (CerverHttpContext *context) {
 
 	if (writer) {
 		// the header of the stream is copied to the output of its connection
-		retval = http_response_stream_begin (context, writer);
+		retval = length ?
+			http_response_stream_begin_with_length (context, writer, *length) :
+			http_response_stream_begin (context, writer);
+
+		http_response_writer_release (context);
+	}
+
+	return retval;
+
+}
+
+u8 cerver_http_response_stream_begin (CerverHttpContext *context) {
+
+	return http_response_writer_begin (context, NULL);
+
+}
+
+u8 http_response_writer_begin_with_length (HttpReceive *context, const u64 length) {
+
+	return http_response_writer_begin (context, &length);
+
+}
+
+u8 http_response_writer_send_head (HttpReceive *context, const u64 *length) {
+
+	u8 retval = 1;
+
+	HttpResponse *writer = (context && !http_response_writer_is_answered (context)) ?
+		http_response_writer_get (context) : NULL;
+
+	if (writer) {
+		if (!length || !http_response_add_content_length_header (writer, (size_t) *length)) {
+			if (!writer->header) http_response_compile_header (writer);
+
+			retval = http_response_send_message (
+				context, writer->status, &writer->headers,
+				writer->header, writer->header_len, NULL, 0,
+				HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
+			);
+		}
 
 		http_response_writer_release (context);
 	}
