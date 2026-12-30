@@ -537,6 +537,7 @@ CERVER_EXPORT void http_route_set_decode_data_into_json (
  *
  * @param[in,out] route the route
  * @param[in] authentication_handler the method, it returns 0 on success and 1 on error
+ * @note A response that the method sends ends its connection, also when it returns 0.
  */
 CERVER_EXPORT void http_route_set_authentication_handler (
 	HttpRoute *route,
