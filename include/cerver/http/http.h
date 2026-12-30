@@ -25,6 +25,7 @@
 #include "cerver/http/core/stats.h"
 #include "cerver/http/core/uploads.h"
 #include "cerver/http/core/utils.h"
+#include "cerver/http/events.h"
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
