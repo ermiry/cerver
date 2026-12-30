@@ -30,6 +30,7 @@
 #include <cerver/http/headers/types.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/settings.h>
@@ -309,6 +310,22 @@ static void keepalive_keeping_handler (
 
 }
 
+// GET /keepalive/stream/:status, a response that is sent by pieces
+static void keepalive_stream_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *status = http_request_get_param (request, "status");
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, status ? (http_status) atoi (status->str) : HTTP_STATUS_OK);
+	(void) http_response_stream_begin (http_receive, response);
+	(void) http_response_stream_write (http_receive, keepalive_unframed_body, strlen (keepalive_unframed_body));
+	(void) http_response_stream_end (http_receive);
+	http_response_return (response);
+
+}
+
 // GET /keepalive/block, answers when the gate is opened
 static void keepalive_block_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -381,6 +398,7 @@ static void keepalive_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (group, "unframed", keepalive_unframed_handler));
 	test_check_ptr (http_group_get (group, "closing", keepalive_closing_handler));
 	test_check_ptr (http_group_get (group, "keeping", keepalive_keeping_handler));
+	test_check_ptr (http_group_get (group, "stream/:status", keepalive_stream_handler));
 	test_check_ptr (http_group_get (group, "block", keepalive_block_handler));
 
 	HttpEndpoint *private_endpoint = http_group_post (group, "private", keepalive_state_handler);
@@ -1078,6 +1096,40 @@ static void test_keepalive_old_clients (void) {
 
 	keepalive_client_send (&client, "GET /keepalive/ok HTTP/1.0\r\n\r\n");
 	keepalive_client_expect_close (&client, "HTTP/1.1 200", NULL);
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
+// HTTP/1.0 does not have chunks: a stream ends when its connection is closed, and its response says it
+// also to the client that asked to keep it. One that only has its header (HEAD, 204, 304) does not need the close
+static void test_keepalive_old_stream (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	char response[KEEPALIVE_RESPONSE_SIZE];
+
+	const char *without_body[] = { "HEAD /keepalive/stream/200", "GET /keepalive/stream/204", "GET /keepalive/stream/304" };
+	for (unsigned int idx = 0; idx < (sizeof (without_body) / sizeof (without_body[0])); idx++) {
+		char request[KEEPALIVE_REQUEST_SIZE] = { 0 };
+		(void) snprintf (request, sizeof (request), "%s HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", without_body[idx]);
+
+		keepalive_client_send (&client, request);
+		(void) keepalive_client_header (&client, response);
+		test_check (keepalive_has (response, keepalive_connection_keep), "a stream without a body did not say keep-alive");
+	}
+
+	keepalive_client_send (&client, "GET /keepalive/stream/200 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+	keepalive_client_expect (&client, "HTTP/1.1 200", keepalive_unframed_body, response);
+	test_check (keepalive_has (response, keepalive_connection_close), "the response did not say that it closes its connection");
+	test_check (!keepalive_has (response, keepalive_connection_keep), "the response said keep-alive");
 	keepalive_client_expect_closed (&client);
 
 	keepalive_client_end (&client);
@@ -2190,6 +2242,7 @@ static void keepalive_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_keepalive_pipelined);
 	test_run (test_keepalive_pieces);
 	test_run (test_keepalive_old_clients);
+	test_run (test_keepalive_old_stream);
 	test_run (test_keepalive_client_close);
 	test_run (test_keepalive_max_requests);
 	test_run (test_keepalive_idle_timeout);
