@@ -38,7 +38,10 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   stream takes two times `max_queue` (2^16 bytes by default): about 700 events of 200 bytes without a pause, measured
   with 500 clients and not guaranteed. They are the `cerver_events_closed_total{reason="slow"}` of the metrics, with the
   clients that take nothing in the send timeout. A larger `max_queue` or pauses avoid it. Behind a proxy that uses
-  HTTP/1.1 with the cerver it does not apply.
+  HTTP/1.1 with the cerver it does not apply. The burst takes up to 113 KB more for each client (1.4 GB with 10,000), so
+  with thousands of them pause between the events, or set a lower `max_queue`.
+- **In HTTP/1.1 who publishes also writes when a queue is full:** one event of a burst to 10,000 clients took 293 ms.
+  Do not publish bursts from the thread of a loop.
 - **A cerver that stops closes its streams first,** and tells their clients again when to connect.
 
 ## 2.1.5 (from 2.1.4)

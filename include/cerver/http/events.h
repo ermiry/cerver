@@ -253,6 +253,8 @@ CERVER_EXPORT void http_event_stream_release (HttpEventStream *stream);
 /**
  * @brief Sends an event to every stream of a channel. It never waits for a client: one whose queue has no place is
  * closed, and it asks for what it missed when it connects again.
+ * In HTTP/1.1 it also writes to the clients whose queue is full, so a burst to thousands of them can take long: do not
+ * publish it from the thread of a loop
  *
  * @param[in,out] http_cerver the cerver
  * @param[in] channel the name of the channel
@@ -294,9 +296,9 @@ CERVER_EXPORT unsigned int http_cerver_events_count (struct _HttpCerver *http_ce
  * @param[in] max_streams the most streams, they also count as connections of the cerver
  * (cerver_set_max_connections ()); 0 for #HTTP_EVENTS_DEFAULT_MAX_STREAMS
  * @param[in] max_queue the most bytes that wait for a client; 0 for #HTTP_EVENTS_DEFAULT_MAX_QUEUE. The events before
- * http_event_stream_ready () and the live ones that wait for that call have this limit each. In HTTP/2, a burst that finds
- * it full can leave as much again in the stream, if its client has its window open; a longer one closes the stream, also
- * when its client reads
+ * http_event_stream_ready () and the live ones that wait for that call have this limit each. In HTTP/2, a burst that
+ * finds it full can leave as much again in the stream, if its client has its window open; a longer one closes the
+ * stream, also when its client reads
  * @param[in] heartbeat the milliseconds without events before a comment; 0 for #HTTP_EVENTS_DEFAULT_HEARTBEAT
  * @param[in] max_age the milliseconds that a stream lives, up to a tenth less; 0 for #HTTP_EVENTS_DEFAULT_MAX_AGE
  * @since 2.2
