@@ -18,6 +18,8 @@ void http_tests_gateway (void) {
 
 	http_tests_gateway_answers ();
 
+	http_tests_gateway_exchange ();
+
 	(void) printf ("Done!\n");
 
 }
