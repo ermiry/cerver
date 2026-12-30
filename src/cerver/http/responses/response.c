@@ -23,6 +23,7 @@
 #include "cerver/version.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/core/internal.h"
 #include "cerver/core/start.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
@@ -2034,6 +2035,12 @@ static void http_response_extra_common (
 	// the handler answers before it read the body of its request to its end: what is left of the body in the
 	// connection of HTTP/1.1 is not a request, so the connection is closed after the response, that says it
 	if (http_receive->source.dispatched && !http_receive->source.ended) {
+		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
+	// a cerver that was asked to stop after the request arrived does not keep its connection, and its response says it
+	// (a stop that is asked after the header was written can not be told); a 1xx is not the response of the request
+	else if ((message->status >= HTTP_STATUS_OK) && cerver_is_stopping (http_receive->cr->cerver)) {
 		((HttpReceive *) http_receive)->keep_alive = false;
 	}
 
