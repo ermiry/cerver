@@ -37,6 +37,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/works.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/connection.h"
 #include "cerver/http/http2/frame.h"
@@ -4199,16 +4200,22 @@ static void http2_stream_handled (Http2Stream *stream, const bool opened, const 
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection
 	stream->receive = NULL;
+
+	// they run after the end of the stream, that is not sent yet
+	HttpAfterJob *after = http_receive_after_take (http_receive);
+
 	http_receive_delete (http_receive);
 
 	http2_stream_memory_release (stream);
 
 	// the stream of a WebSocket goes on after its request
-	if (tunneled) return;
+	if (!tunneled) {
+		if (opened) http2_stream_tunnel_failed (stream);
 
-	if (opened) http2_stream_tunnel_failed (stream);
+		else if (!abandoned || stream->ended) http2_stream_finish (stream);
+	}
 
-	else if (!abandoned || stream->ended) http2_stream_finish (stream);
+	http_after_submit (after);
 
 }
 
