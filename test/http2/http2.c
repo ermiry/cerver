@@ -21,6 +21,11 @@ int main (int argc, char **argv) {
 		return 0;
 	}
 
+	if (getenv ("EVENTS_ONLY")) {
+		http2_tests_events ();
+		return 0;
+	}
+
 	(void) printf ("Testing HTTP/2...\n");
 
 	http2_tests_huffman ();
@@ -50,6 +55,8 @@ int main (int argc, char **argv) {
 	http2_tests_values ();
 
 	http2_tests_deferred ();
+
+	http2_tests_events ();
 
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 

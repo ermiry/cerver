@@ -33,4 +33,6 @@ extern void http2_tests_values (void);
 
 extern void http2_tests_deferred (void);
 
+extern void http2_tests_events (void);
+
 #endif
