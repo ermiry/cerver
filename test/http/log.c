@@ -52,6 +52,7 @@
 #define LOG_TEST_CONNECT_RETRIES		(1 << 8)
 #define LOG_TEST_LINE_RETRIES			(1 << 12)
 #define LOG_TEST_ACCESS					"\"type\":\"access\""
+#define LOG_TEST_ACCESS_TEXT			LOG_TEST_ADDRESS " -> "
 // 2^22 ns
 #define LOG_TEST_INTERVAL				4194304L
 #define LOG_TEST_RECEIVE_TIMEOUT		16
@@ -64,6 +65,8 @@
 static unsigned int log_test_port = LOG_TEST_PORT_BASE;
 
 static CerverHandlerType log_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+static LogFormat log_test_format = LOG_FORMAT_JSON;
 
 #pragma region clock
 
@@ -391,6 +394,7 @@ static void log_test_read_file (char *contents) {
 static void log_test_wait_access (char *contents, const size_t expected) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+	const char *access = (log_test_format == LOG_FORMAT_JSON) ? LOG_TEST_ACCESS : LOG_TEST_ACCESS_TEXT;
 
 	size_t found = 0;
 	for (unsigned int i = 0; (i < LOG_TEST_LINE_RETRIES) && (found < expected); i++) {
@@ -399,7 +403,7 @@ static void log_test_wait_access (char *contents, const size_t expected) {
 		log_test_load (contents, false);
 
 		found = 0;
-		for (const char *line = contents; (line = strstr (line, LOG_TEST_ACCESS)); line++) found++;
+		for (const char *line = contents; (line = strstr (line, access)); line++) found++;
 	}
 
 	test_check (found >= expected, "the request was not logged");
@@ -444,7 +448,7 @@ static void log_test_run (
 	cerver_log_end ();
 	cerver_log_set_output_type (LOG_OUTPUT_TYPE_FILE);
 	test_check_unsigned_eq (cerver_log_set_path (LOG_TEST_PATH), 0, NULL);
-	cerver_log_set_format (LOG_FORMAT_JSON);
+	cerver_log_set_format (log_test_format);
 	cerver_log_init ();
 
 	pthread_t thread;
@@ -648,6 +652,32 @@ static void test_log_requests (void) {
 
 }
 
+// the line of each request in text, with the proxy that forwarded it
+static void test_log_requests_text (void) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = LOG_FORMAT_TEXT;
+	log_test_run (log_test_requests, sizeof (log_test_requests) / sizeof (const char *), true, buffer);
+	log_test_format = LOG_FORMAT_JSON;
+
+	test_check_null_ptr (strstr (buffer, "secret"));
+
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /api/items/:id - "));
+	test_check_ptr (strstr (buffer, "10.0.0.9 via " LOG_TEST_ADDRESS " -> [GET] /api/private - "));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /missing/"));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /index.html - "));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> Bad request - "));
+
+	// only one of them came from a proxy
+	const char *via = strstr (buffer, " via ");
+	test_check_null_ptr (strstr (via + 1, " via "));
+
+	free (buffer);
+
+}
+
 // without the settings of the ids, nothing has them
 static void test_log_requests_without_ids (void) {
 
@@ -795,6 +825,7 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 	log_test_handler_type = handler_type;
 
 	test_log_requests ();
+	test_log_requests_text ();
 	test_log_requests_without_ids ();
 	test_log_outside ();
 	test_log_clock ();

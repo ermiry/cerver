@@ -13,9 +13,6 @@
 
 #include "cerver/http/requests/method.h"
 
-/** @internal @brief The size of the address of the client and the one of the proxy that forwarded its request. */
-#define HTTP_ACCESS_CLIENT_SIZE			((2 * CONNECTION_IP_SIZE) + 8)
-
 #ifdef __cplusplus
 extern "C" {
 #endif
