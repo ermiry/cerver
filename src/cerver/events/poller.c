@@ -152,6 +152,7 @@ static uint32_t event_poller_interest_events (const unsigned int interest) {
 
 	if (interest & EVENT_INTEREST_READ) events |= EPOLLIN;
 	if (interest & EVENT_INTEREST_WRITE) events |= EPOLLOUT;
+	if (interest & EVENT_INTEREST_HANG_UP) events |= EPOLLRDHUP;
 	if (interest & EVENT_INTEREST_ONCE) events |= EPOLLONESHOT;
 
 	return events;

@@ -51,6 +51,13 @@ extern "C" {
  * given to another thread without a system call, and that thread arms it again when it gives it back.
  */
 #define EVENT_INTEREST_ONCE				(1u << 2)
+/**
+ * @internal
+ * @brief Report when the peer closed its writes, without reporting what it sent: as #EVENT_READY_READ.
+ *
+ * @since 2.2
+ */
+#define EVENT_INTEREST_HANG_UP			(1u << 3)
 
 /** @internal @brief The source can be read (or its peer closed, a read tells). */
 #define EVENT_READY_READ				(1u << 0)
