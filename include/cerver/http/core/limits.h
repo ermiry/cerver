@@ -221,6 +221,13 @@ CERVER_EXPORT void http_cerver_set_idle_timeout_milliseconds (
  * It applies also in a blocking socket with a longer SO_SNDTIMEO, so a client that stops reading costs that time in
  * total and not in each send; each piece of a stream has its own deadline.
  *
+ * A client that reads all the time can also be too slow: what cerver did not give to the system when the timeout ends
+ * is not sent, and the response is cut after its status, that was already sent. With the default,
+ * #CERVER_DEFAULT_SEND_TIMEOUT (32 seconds), it can happen to a big response with a known length, from the memory or
+ * from a file, and a slow client. A cerver that has them can set a longer timeout, or send the response by pieces with
+ * a stream. There is not an exact speed that avoids it, it depends on the size of the response and on the buffers of
+ * the system and of the client.
+ *
  * A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read, also after
  * its GOAWAY and in the stop of the cerver: while the client acknowledges at least 16 KB in each 4 seconds, and then up
  * to 4 seconds more for the end of its side. One that sent nothing in the last 4 seconds, and whose system already
