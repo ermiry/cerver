@@ -51,6 +51,11 @@ typedef int (*FaultsEpollControl) (int epoll_fd, int operation, int fd, struct e
 // what epoll_ctl () returns when it fails
 #define FAULTS_EPOLL_FAILED				(-1)
 
+typedef int (*FaultsPipe) (int *fds, int flags);
+
+// what pipe2 () returns when it fails
+#define FAULTS_PIPE_FAILED				(-1)
+
 typedef int (*FaultsThpoolAdd) (Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args);
 
 // what thpool_add_work_with_reject () returns when it does not take the work, and the time between two looks at the hold
@@ -528,6 +533,36 @@ FAULTS_LINKAGE int epoll_ctl (int epoll_fd, int operation, int fd, struct epoll_
 	if (fails) errno = ENOMEM;
 
 	else result = next (epoll_fd, operation, fd, event);
+
+	return result;
+
+}
+
+static FaultsPipe faults_pipe_next (void) {
+
+	static FaultsPipe next = NULL;
+
+	FaultsPipe found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "pipe2");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsPipe));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int pipe2 (int *fds, int flags) FAULTS_NO_THROW {
+
+	FaultsPipe next = faults_pipe_next ();
+
+	int result = FAULTS_PIPE_FAILED;
+
+	if (!next || faults_fails (FAULTS_FUNCTION_PIPE, FAULTS_ANY_SIZE)) errno = EMFILE;
+
+	else result = next (fds, flags);
 
 	return result;
 

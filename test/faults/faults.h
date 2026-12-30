@@ -21,7 +21,9 @@ typedef enum FaultsFunction {
 	// the work that a thpool does not take
 	FAULTS_FUNCTION_THPOOL = 6,
 
-	FAULTS_FUNCTION_COUNT = 7
+	FAULTS_FUNCTION_PIPE = 7,
+
+	FAULTS_FUNCTION_COUNT = 8
 
 } FaultsFunction;
 
