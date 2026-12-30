@@ -21,6 +21,7 @@
 #include <cerver/handler/handler.h>
 #include <cerver/network/socket.h>
 
+#include <cerver/http/core/after.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
@@ -75,6 +76,10 @@ typedef struct DeferredTlsClient {
 static unsigned int deferred_tls_completed = 0;
 static unsigned int deferred_tls_late = 0;
 
+// the works after the responses of the neighbors
+static unsigned int deferred_tls_asked = 0;
+static unsigned int deferred_tls_worked = 0;
+
 #pragma region handlers
 
 static unsigned int deferred_tls_id (const HttpRequest *request) {
@@ -85,10 +90,19 @@ static unsigned int deferred_tls_id (const HttpRequest *request) {
 
 }
 
+static void deferred_tls_work (void *data) {
+
+	test_counter_add ((unsigned int *) data);
+
+}
+
 static void deferred_tls_open (const HttpReceive *receive, const HttpRequest *request) {
 
 	char json[DEFERRED_TLS_TEXT_SIZE];
 	(void) snprintf (json, sizeof (json), "{\"text\": \"id=%u;\"}", deferred_tls_id (request));
+
+	test_check_unsigned_eq (http_receive_after (receive, deferred_tls_work, NULL, &deferred_tls_worked), 0, NULL);
+	test_counter_add (&deferred_tls_asked);
 
 	(void) http_response_json_custom_send (receive, HTTP_STATUS_OK, json);
 
@@ -371,6 +385,8 @@ static void deferred_tls_test (const TestCertificates *certificates, const Cerve
 
 	deferred_tls_completed = 0;
 	deferred_tls_late = 0;
+	deferred_tls_asked = 0;
+	deferred_tls_worked = 0;
 
 	Cerver *cerver = deferred_tls_cerver (certificates, type, port);
 
@@ -411,6 +427,9 @@ static void deferred_tls_test (const TestCertificates *certificates, const Cerve
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
 	test_check_int_eq (pthread_join (server, NULL), 0, NULL);
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	test_check_unsigned_ne (deferred_tls_asked, 0);
+	test_check_unsigned_eq (deferred_tls_worked, deferred_tls_asked, NULL);
 
 	// their threads count them after the cerver can already stop
 	const unsigned int expected = DEFERRED_TLS_CLIENTS * DEFERRED_TLS_ROUNDS;
