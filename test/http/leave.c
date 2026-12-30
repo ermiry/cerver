@@ -9,7 +9,9 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
@@ -67,6 +69,18 @@
 
 // the poll () of the thread of cerver_start () does not end by itself in the time of a test
 #define LEAVE_POLL_MILLISECONDS				(1 << 16)
+
+// the connections that wait in a listener when its cerver stops
+#define LEAVE_QUEUE							(1 << 3)
+
+#define LEAVE_PIPE_ENDS						2
+
+// the fds of a process that can not open another one, and a listen queue that would take long without them
+#define LEAVE_FILES							3
+#define LEAVE_QUEUE_LONG					(1 << 12)
+
+// more than the ones that the thpool runs and has in its queue
+#define LEAVE_FULL							(1 << 5)
 
 #define LEAVE_READY_ROUTE					"/ready"
 #define LEAVE_CLOSE_HEADER					"Connection: close"
@@ -747,6 +761,470 @@ static void leave_test_starting (const CerverHandlerType type) {
 
 }
 
+// the connections that wait in the listeners when the cerver stops
+
+typedef struct LeaveQueue {
+
+	int fds[LEAVE_QUEUE];
+
+} LeaveQueue;
+
+static bool leave_blocked = false;
+static bool leave_queued = false;
+
+// the thread that accepts is here while the connections arrive, so all of them wait when it returns
+static void leave_queue_hold (void) {
+
+	__atomic_store_n (&leave_blocked, true, __ATOMIC_SEQ_CST);
+
+	while (!__atomic_load_n (&leave_queued, __ATOMIC_SEQ_CST)) (void) usleep (LEAVE_LISTEN_INTERVAL);
+
+}
+
+static void leave_queue_shutdown_handler (int signal_number) {
+
+	(void) signal_number;
+
+	leave_queue_hold ();
+
+	(void) cerver_shutdown (leave_signal_cerver);
+
+}
+
+static void leave_queue_ignorer (int signal_number) {
+
+	(void) signal_number;
+
+	leave_queue_hold ();
+
+}
+
+// the requests are in their sockets before any of them is accepted
+static void leave_queue_send (LeaveQueue *queue, const u16 port) {
+
+	static const char request[] = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	for (unsigned int idx = 0; idx < LEAVE_QUEUE; idx++) {
+		queue->fds[idx] = leave_connect_try (port);
+		test_check_int_gt (queue->fds[idx], -1);
+		test_check_true (send (queue->fds[idx], request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
+	}
+
+}
+
+// returns how many of them got their response, that tells that the connection is closed
+static unsigned int leave_queue_read (const LeaveQueue *queue) {
+
+	unsigned int answered = 0;
+
+	for (unsigned int idx = 0; idx < LEAVE_QUEUE; idx++) {
+		char response[LEAVE_RESPONSE_SIZE];
+		if (leave_read (queue->fds[idx], response, sizeof (response)) == HTTP_STATUS_OK) {
+			test_check_true (strstr (response, LEAVE_CLOSE_HEADER) != NULL);
+			answered += 1;
+		}
+
+		(void) close (queue->fds[idx]);
+	}
+
+	return answered;
+
+}
+
+static void leave_queue_block (LeaveServer *server, void (*handler) (int), const int flags, struct sigaction *previous) {
+
+	leave_signal_cerver = server->cerver;
+	__atomic_store_n (&leave_blocked, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&leave_queued, false, __ATOMIC_SEQ_CST);
+
+	struct sigaction action;
+	(void) memset (&action, 0, sizeof (action));
+	action.sa_handler = handler;
+	action.sa_flags = flags;
+	test_check_int_eq (sigaction (SIGTERM, &action, previous), 0, NULL);
+
+	leave_signal_send (server, SIGTERM);
+
+	for (unsigned int look = 0; !__atomic_load_n (&leave_blocked, __ATOMIC_SEQ_CST) && (look < LEAVE_LISTEN_ATTEMPTS); look++) {
+		(void) usleep (LEAVE_LISTEN_INTERVAL);
+	}
+
+	test_check_true (__atomic_load_n (&leave_blocked, __ATOMIC_SEQ_CST));
+
+}
+
+static void leave_queue_release (void) { __atomic_store_n (&leave_queued, true, __ATOMIC_SEQ_CST); }
+
+static void leave_queue_prepare (LeaveServer *server, const bool listeners, const u32 timeout) {
+
+	leave_server_prepare (server, CERVER_HANDLER_TYPE_THREADS, 0);
+	cerver_set_stop_accept_timeout (server->cerver, timeout);
+	if (listeners) test_check_unsigned_eq (cerver_listener_add (server->cerver, NULL, leave_port++, NULL), 0, NULL);
+
+}
+
+static void leave_queue_start (LeaveServer *server) {
+
+	test_check_int_eq (pthread_create (&server->thread, NULL, leave_server_thread, server), 0, NULL);
+	(void) close (leave_connect (server->port));
+
+}
+
+// the connections that wait when the thread that accepts is told to stop are answered, without a timeout they are reset;
+// then the port is closed, and another cerver can take it
+static void leave_test_queue (
+	void (*handler) (int), const int flags, const bool listeners, const u32 timeout
+) {
+
+	LeaveServer server;
+	leave_queue_prepare (&server, listeners, timeout);
+	leave_queue_start (&server);
+
+	struct sigaction previous;
+	leave_queue_block (&server, handler, flags, &previous);
+
+	LeaveQueue queue;
+	leave_queue_send (&queue, server.port);
+	leave_queue_release ();
+
+	test_check_unsigned_eq (leave_queue_read (&queue), timeout ? LEAVE_QUEUE : 0, NULL);
+
+	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
+	test_check_int_eq (leave_connect_try (server.port), -1, "the port is open after the stop");
+
+	leave_server_delete (&server);
+
+	LeaveServer next;
+	leave_queue_prepare (&next, false, timeout);
+	next.port = server.port;
+	next.cerver->port = server.port;
+	leave_queue_start (&next);
+	leave_check_ready (&next);
+	test_check_unsigned_eq (cerver_shutdown (next.cerver), 0, NULL);
+	(void) leave_server_join (&next);
+	leave_server_delete (&next);
+
+}
+
+// a process without fds gets EMFILE from accept () also when no connection waits, the stop ends anyway
+static void leave_test_queue_files (const bool waits) {
+
+	LeaveServer server;
+	leave_queue_prepare (&server, false, LEAVE_SETTLE_MILLISECONDS);
+	server.cerver->connection_queue = LEAVE_QUEUE_LONG;
+	leave_queue_start (&server);
+
+	struct sigaction previous;
+	leave_queue_block (&server, leave_queue_shutdown_handler, 0, &previous);
+
+	LeaveQueue queue;
+	if (waits) leave_queue_send (&queue, server.port);
+
+	struct rlimit before;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+	struct rlimit limit = before;
+	limit.rlim_cur = LEAVE_FILES;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	leave_queue_release ();
+	const u64 elapsed = leave_server_join (&server);
+
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+	test_check_true (elapsed < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	if (waits) (void) leave_queue_read (&queue);
+	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
+	leave_server_delete (&server);
+
+}
+
+static void *leave_teardown_thread (void *cerver_ptr) {
+
+	Cerver *cerver = (Cerver *) cerver_ptr;
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	return NULL;
+
+}
+
+// the thpool has no place for the last connections in all the time of the stop: each one gets a response, not a reset
+// a teardown in another thread, right after the stop, waits for all of that
+static void leave_test_queue_full (const bool teardown) {
+
+	static const char request[] = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	LeaveServer server;
+	leave_queue_prepare (&server, false, LEAVE_SETTLE_MILLISECONDS);
+	cerver_set_drain_timeout (server.cerver, TEST_WAIT_SECONDS);
+	__atomic_store_n (&leave_gate, false, __ATOMIC_RELEASE);
+	leave_queue_start (&server);
+
+	int fds[LEAVE_FULL];
+	for (unsigned int idx = 0; idx < LEAVE_FULL; idx++) {
+		fds[idx] = leave_connect (server.port);
+		test_check_true (send (fds[idx], request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
+	}
+
+	leave_settle ();
+
+	pthread_t thread = 0;
+	if (teardown) test_check_int_eq (pthread_create (&thread, NULL, leave_teardown_thread, server.cerver), 0, NULL);
+	else test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+
+	(void) leave_server_join (&server);
+	__atomic_store_n (&leave_gate, true, __ATOMIC_RELEASE);
+
+	unsigned int held = 0;
+	unsigned int rejected = 0;
+	for (unsigned int idx = 0; idx < LEAVE_FULL; idx++) {
+		char response[LEAVE_RESPONSE_SIZE];
+		const int status = (int) leave_read (fds[idx], response, sizeof (response));
+		if (status == HTTP_STATUS_OK) held += 1;
+		if (status == HTTP_STATUS_SERVICE_UNAVAILABLE) rejected += 1;
+		(void) close (fds[idx]);
+	}
+
+	test_check_unsigned_eq (held + rejected, LEAVE_FULL, "a connection that waited was reset");
+	test_check_true (held && rejected);
+
+	if (teardown) test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	else leave_server_delete (&server);
+
+}
+
+// a teardown right after the stop, in another thread, waits for the thread that accepts what is left
+static void leave_test_queue_teardown (void) {
+
+	LeaveServer server;
+	leave_queue_prepare (&server, false, (u32) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+	cerver_set_drain_timeout (server.cerver, TEST_WAIT_SECONDS);
+	leave_queue_start (&server);
+
+	struct sigaction previous;
+	leave_queue_block (&server, leave_queue_ignorer, 0, &previous);
+
+	LeaveQueue queue;
+	leave_queue_send (&queue, server.port);
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, leave_teardown_thread, server.cerver), 0, NULL);
+	leave_settle ();
+	leave_queue_release ();
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	(void) leave_server_join (&server);
+
+	test_check_unsigned_eq (leave_queue_read (&queue), LEAVE_QUEUE, NULL);
+	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
+
+}
+
+// the only connection of the limit is held, so the others wait in the listener until it ends
+static void leave_queue_events_start (LeaveServer *server, const u32 timeout, int *held) {
+
+	leave_server_prepare (server, CERVER_HANDLER_TYPE_EVENTS, 0);
+	cerver_set_stop_accept_timeout (server->cerver, timeout);
+	cerver_set_drain_timeout (server->cerver, TEST_WAIT_SECONDS);
+	cerver_set_max_connections (server->cerver, 1);
+	leave_queue_start (server);
+
+	__atomic_store_n (&leave_held, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&leave_gate, false, __ATOMIC_RELEASE);
+
+	static const char request[] = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	*held = leave_connect (server->port);
+	test_check_true (send (*held, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
+	while (!__atomic_load_n (&leave_held, __ATOMIC_ACQUIRE)) (void) usleep (LEAVE_LISTEN_INTERVAL);
+
+}
+
+static void leave_test_queue_events (const bool accepts) {
+
+	LeaveServer server;
+	int held = -1;
+	leave_queue_events_start (&server, accepts ? (u32) test_milliseconds (LEAVE_PROMPT_MILLISECONDS) : 0, &held);
+
+	LeaveQueue queue;
+	leave_queue_send (&queue, server.port);
+
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	(void) leave_server_join (&server);
+	leave_settle ();
+	__atomic_store_n (&leave_gate, true, __ATOMIC_RELEASE);
+
+	// each one takes the place of the one before
+	test_check_unsigned_eq (leave_queue_read (&queue), accepts ? LEAVE_QUEUE : 0, NULL);
+
+	leave_server_delete (&server);
+	test_check_int_eq (leave_connect_try (server.port), -1, "the port is open after the teardown");
+	(void) close (held);
+
+}
+
+// another request to stop does not wait for the connections that are left
+static void leave_test_queue_cut (void) {
+
+	LeaveServer server;
+	int held = -1;
+	leave_queue_events_start (&server, LEAVE_DELAY_LONG_MILLISECONDS, &held);
+
+	LeaveQueue queue;
+	leave_queue_send (&queue, server.port);
+
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	(void) leave_server_join (&server);
+	leave_settle ();
+
+	const u64 start = leave_now ();
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	test_check_unsigned_eq (leave_queue_read (&queue), 0, "a connection was accepted after the second stop");
+	test_check_true ((leave_now () - start) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	__atomic_store_n (&leave_gate, true, __ATOMIC_RELEASE);
+	leave_server_delete (&server);
+	(void) close (held);
+
+}
+
+static bool leave_arrives = false;
+
+static void *leave_arrivals_thread (void *port_ptr) {
+
+	while (__atomic_load_n (&leave_arrives, __ATOMIC_ACQUIRE)) {
+		const int fd = leave_connect_try (*(const u16 *) port_ptr);
+		if (fd > -1) (void) close (fd);
+	}
+
+	return NULL;
+
+}
+
+// the connections do not stop coming, the cerver does
+static void leave_test_queue_arrivals (const CerverHandlerType type) {
+
+	LeaveServer server;
+	leave_server_start (&server, type, 0);
+
+	__atomic_store_n (&leave_arrives, true, __ATOMIC_RELEASE);
+	pthread_t threads[LEAVE_THREADS];
+	for (unsigned int idx = 0; idx < LEAVE_THREADS; idx++) {
+		test_check_int_eq (pthread_create (&threads[idx], NULL, leave_arrivals_thread, &server.port), 0, NULL);
+	}
+
+	leave_settle ();
+
+	const u64 start = leave_now ();
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	(void) leave_server_join (&server);
+	leave_server_delete (&server);
+	test_check_true ((leave_now () - start) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	__atomic_store_n (&leave_arrives, false, __ATOMIC_RELEASE);
+	for (unsigned int idx = 0; idx < LEAVE_THREADS; idx++) (void) pthread_join (threads[idx], NULL);
+
+}
+
+// without its stop pipe a cerver closes its port as soon as it stops
+static void leave_test_queue_pipe (void) {
+
+	LeaveServer server;
+	leave_server_prepare (&server, CERVER_HANDLER_TYPE_THREADS, 0);
+	for (unsigned int end = 0; end < LEAVE_PIPE_ENDS; end++) {
+		(void) close (server.cerver->stop_pipe[end]);
+		server.cerver->stop_pipe[end] = -1;
+	}
+
+	leave_queue_start (&server);
+	leave_settle ();
+
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	test_check_true (leave_server_join (&server) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	leave_server_delete (&server);
+
+}
+
+#if !defined (__SANITIZE_THREAD__)
+
+static void leave_exit_handler (int signal_number) {
+
+	(void) signal_number;
+
+	_exit (cerver_teardown (leave_signal_cerver) ? 1 : 0);
+
+}
+
+// what many applications do: the handler of the signal, in the thread that accepts, tears the cerver down and exits
+static void leave_test_queue_exit (const CerverHandlerType type) {
+
+	LeaveServer server;
+	leave_server_prepare (&server, type, 0);
+
+	const pid_t pid = fork ();
+	test_check_int_gt (pid, -1);
+
+	if (!pid) {
+		leave_signal_cerver = server.cerver;
+		(void) signal (SIGTERM, leave_exit_handler);
+		_exit (cerver_start (server.cerver) ? 2 : 3);
+	}
+
+	(void) close (leave_connect (server.port));
+	leave_settle ();
+
+	const u64 start = leave_now ();
+	test_check_int_eq (kill (pid, SIGTERM), 0, NULL);
+
+	int status = 0;
+	test_check_int_eq (waitpid (pid, &status, 0), pid, NULL);
+	test_check_true (WIFEXITED (status) && !WEXITSTATUS (status));
+	test_check_true ((leave_now () - start) < (u64) test_milliseconds (LEAVE_PROMPT_MILLISECONDS));
+
+	leave_server_delete (&server);
+
+}
+
+#endif
+
+static void leave_tests_queue (void) {
+
+	const u32 timeout = (u32) test_milliseconds (LEAVE_PROMPT_MILLISECONDS);
+
+	leave_test_queue (leave_queue_shutdown_handler, 0, false, timeout);
+	leave_test_queue (leave_queue_shutdown_handler, SA_RESTART, false, timeout);
+	leave_test_queue (leave_queue_ignorer, 0, false, timeout);
+	leave_test_queue (leave_queue_shutdown_handler, 0, false, 0);
+	leave_test_queue (leave_queue_shutdown_handler, 0, true, timeout);
+	leave_test_queue (leave_queue_ignorer, 0, true, timeout);
+	leave_test_queue (leave_queue_shutdown_handler, 0, true, 0);
+
+	leave_test_queue_files (false);
+	leave_test_queue_files (true);
+	leave_test_queue_full (false);
+	leave_test_queue_full (true);
+
+	leave_test_queue_teardown ();
+
+	leave_test_queue_events (true);
+	leave_test_queue_events (false);
+	leave_test_queue_cut ();
+
+	leave_test_queue_arrivals (CERVER_HANDLER_TYPE_THREADS);
+	leave_test_queue_arrivals (CERVER_HANDLER_TYPE_EVENTS);
+
+	leave_test_queue_pipe ();
+
+	// a teardown is not async signal safe, TSan reports it even when it works
+	#if !defined (__SANITIZE_THREAD__)
+	leave_test_queue_exit (CERVER_HANDLER_TYPE_THREADS);
+	leave_test_queue_exit (CERVER_HANDLER_TYPE_EVENTS);
+	#endif
+
+}
+
 static void leave_tests_model (const CerverHandlerType type) {
 
 	leave_test_delay (type);
@@ -775,6 +1253,8 @@ void http_tests_leave (void) {
 	leave_test_signal_listeners ();
 	leave_test_signal_poll ();
 	leave_test_signal_space ();
+
+	leave_tests_queue ();
 
 	(void) printf ("Done!\n");
 

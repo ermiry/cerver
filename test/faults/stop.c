@@ -59,7 +59,8 @@ static bool faults_stop_connects (void) {
 
 }
 
-// its thread waits in accept (), so the shutdown () of its socket ends cerver_start ()
+// its thread waits in accept (), so the shutdown () of its socket ends cerver_start (); it is of who stops the cerver,
+// that does not wait for the connections in the queue of the socket
 static Cerver *faults_stop_cerver (pthread_t *starter) {
 
 	Cerver *cerver = cerver_create_web (FAULTS_STOP_CERVER, FAULTS_STOP_PORT, FAULTS_STOP_QUEUE);
@@ -67,6 +68,7 @@ static Cerver *faults_stop_cerver (pthread_t *starter) {
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
 	cerver_set_thpool_n_threads (cerver, 2);
+	cerver_set_stop_accept_timeout (cerver, 0);
 
 	test_check_int_eq (pthread_create (starter, NULL, faults_stop_start, cerver), 0, NULL);
 
