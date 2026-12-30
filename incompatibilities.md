@@ -68,7 +68,7 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,**
   instead of 128 milliseconds: up to the send timeout with threads, and up to 256 seconds with
   `CERVER_HANDLER_TYPE_EVENTS`. It does not wait for a client that has not sent anything for 4 seconds and whose
-  system already received almost everything.
+  system already received almost everything, or when the connection ends with an error.
 - **At the limit of connections, with `CERVER_HANDLER_TYPE_EVENTS`, an idle connection of HTTP/2 whose client received
   everything gives its place first.**
 - **An idle connection of HTTP/2 is kept for another idle timeout while its client still receives its last
