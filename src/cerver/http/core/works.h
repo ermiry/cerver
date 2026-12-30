@@ -107,23 +107,10 @@ CERVER_HIDDEN unsigned int http_cerver_after_start (HttpCerver *http_cerver);
 
 /**
  * @internal
- * @brief In the grace of the drain (http_cerver_drain_is_expired ()), waits for the works and discards the ones that did
- * not start when only its last part is left; before the grace it does nothing.
- *
- * It goes before the steps that wait for the deferred requests, the one of the thpool too: a work that is discarded can
- * complete one of them.
- *
- * @param[in] http_cerver the HTTP cerver, it can be NULL
- * @param[in] deadline when the grace ends, in event_clock_milliseconds ()
- * @since 2.2
- */
-CERVER_HIDDEN void http_cerver_after_expire (const HttpCerver *http_cerver, const u64 deadline);
-
-/**
- * @internal
- * @brief Waits for the works, the last step of the drain: every request can leave them until it ends. In its grace it
- * works like http_cerver_after_expire () and then waits for the ones that run, EVENT_LOOP_GROUP_REJECT_GRACE at least;
- * after it no other work is taken.
+ * @brief Waits for the works, the last step of the drain: every request can leave them until it ends. In its grace
+ * (http_cerver_drain_is_expired ()) it discards the ones that did not start when its time ends: one of them can complete
+ * a deferred request, that the next part of the grace sees end. In the last part (Cerver.drain_expired) it then waits for
+ * the ones that run, EVENT_LOOP_GROUP_REJECT_GRACE at least; after it no other work is taken.
  *
  * @param[in] http_cerver the HTTP cerver, it can be NULL
  * @param[in] deadline when the wait ends, in event_clock_milliseconds (); #EVENT_LOOP_GROUP_NO_DEADLINE has no limit

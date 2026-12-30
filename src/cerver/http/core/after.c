@@ -415,10 +415,20 @@ static void http_after_pool_discard (HttpAfterPool *pool) {
 
 }
 
-void http_cerver_after_expire (const HttpCerver *http_cerver, const u64 deadline) {
+// the grace has two parts, and in the last one the sends to the clients that do not read are cancelled
+static bool http_after_is_last (const HttpCerver *http_cerver) {
 
-	if (http_cerver_drain_is_expired (http_cerver)) {
-		http_after_wait (http_cerver, event_loop_group_quiet_deadline (deadline));
+	return __atomic_load_n (&http_cerver->cerver->drain_expired, __ATOMIC_ACQUIRE);
+
+}
+
+// the works have all the first part of the grace: the other steps have the last one
+static void http_after_expire (const HttpCerver *http_cerver, const u64 deadline) {
+
+	if (!__atomic_load_n (&http_cerver->after->discarding, __ATOMIC_SEQ_CST)) {
+		http_after_wait (
+			http_cerver, http_after_is_last (http_cerver) ? event_loop_group_quiet_deadline (deadline) : deadline
+		);
 
 		if (http_cerver_after_pending (http_cerver)) http_after_pool_discard (http_cerver->after);
 	}
@@ -430,14 +440,16 @@ bool http_cerver_after_drain (const HttpCerver *http_cerver, const u64 deadline)
 	u64 end = deadline;
 
 	if (http_cerver && http_cerver->after && http_cerver_drain_is_expired (http_cerver)) {
-		http_cerver_after_expire (http_cerver, deadline);
+		http_after_expire (http_cerver, deadline);
 
-		// a request that ends after its cerver stopped does not leave works
-		__atomic_store_n (&http_cerver->after->discarding, true, __ATOMIC_SEQ_CST);
+		if (http_after_is_last (http_cerver)) {
+			// a request that ends after its cerver stopped does not leave works
+			__atomic_store_n (&http_cerver->after->discarding, true, __ATOMIC_SEQ_CST);
 
-		// the ones that run have their time to end, also when the other steps took all of it
-		const u64 least = event_clock_milliseconds () + EVENT_LOOP_GROUP_REJECT_GRACE;
-		if (end < least) end = least;
+			// the ones that run have their time to end, also when the other steps took all of it
+			const u64 least = event_clock_milliseconds () + EVENT_LOOP_GROUP_REJECT_GRACE;
+			if (end < least) end = least;
+		}
 	}
 
 	http_after_wait (http_cerver, end);
