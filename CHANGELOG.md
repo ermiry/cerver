@@ -1,8 +1,12 @@
-We recommend to update every server that receives files. The code of an application does not change, and it does not need to be built again.
+We recommend to update every server that receives files behind a middleware or has an admin cerver. The code of an application does not change, unless a middleware stops a request and uses its files after it. It does not need to be built again.
+
+## Fixed
+- The uploaded files of a request that a middleware stops are deleted when the request ends, unless the middleware kept them
+- A broadcast to the admins does not hold the connections that authenticate while it waits for one of them
 
 ## Changed
-- The header of a part of a `multipart/form-data` request can have up to 16 params, and so can the `Content-Type` of the request. A request that goes over it in any of them is answered with a 400
-- A cerver can be stopped from another thread: `cerver_teardown ()` waits until the calls to `cerver_shutdown ()` that already started return
+- `cerver_teardown ()` waits for the broadcasts to the admins that already started
 
-## To update from the 2.0.13
+## To update from the 2.0.14
+- A middleware that answers a request and wants its uploaded files calls `http_request_multi_part_keep_files ()` before it returns `HTTP_MIDDLEWARE_RESULT_STOP`
 - Every change is in `incompatibilities.md`
