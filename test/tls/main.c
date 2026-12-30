@@ -30,6 +30,14 @@ int main (int argc, char **argv) {
 	TestCertificates certificates;
 	test_certificates_create (&certificates);
 
+	// the deferred responses run alone to be repeated, their threads race with their loops
+	if (getenv ("DEFERRED_ONLY")) {
+		tls_tests_deferred (&certificates);
+		test_certificates_delete (&certificates);
+		cerver_end ();
+		return 0;
+	}
+
 	// it stays first: it creates a process, & the other tests can leave threads that are still ending
 	tls_tests_configuration (&certificates);
 
@@ -41,6 +49,7 @@ int main (int argc, char **argv) {
 	tls_tests_cervers (&certificates);
 	tls_tests_listeners (&certificates);
 	tls_tests_disconnect (&certificates);
+	tls_tests_deferred (&certificates);
 
 	test_certificates_delete (&certificates);
 

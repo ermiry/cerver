@@ -399,6 +399,32 @@ static void server_cut_handler (const HttpReceive *receive, const HttpRequest *r
 
 }
 
+// its handler already returned: the loop has the connection
+static void *server_cut_deferred (void *receive_ptr) {
+
+	const HttpReceive *receive = (const HttpReceive *) receive_ptr;
+
+	(void) usleep (1 << 16);
+
+	server_cut_handler (receive, receive->request);
+	(void) http_receive_complete (receive);
+
+	return NULL;
+
+}
+
+static void server_cut_deferred_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_cut_deferred, (void *) receive), 0, NULL);
+	(void) pthread_detach (thread);
+
+}
+
 static void server_socket_message (
 	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
 ) {
@@ -457,6 +483,7 @@ static void server_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (root, "tracked", server_tracked_handler);
 	(void) http_group_get (root, "held", server_held_handler);
 	(void) http_group_get (root, "cut", server_cut_handler);
+	(void) http_group_get (root, "cut/deferred", server_cut_deferred_handler);
 	(void) http_group_post (root, "echo", server_echo);
 	(void) http_group_post (root, "early", server_counted);
 	(void) http_group_get (root, "name", server_name);
@@ -2231,8 +2258,11 @@ static void test_server_close_notify (const TestCertificates *certificates) {
 
 }
 
+static const char *const server_cut_request = "GET /cut HTTP/1.0\r\n\r\n";
+static const char *const server_cut_deferred_request = "GET /cut/deferred HTTP/1.0\r\n\r\n";
+
 // a stream that was cut never ends with a close_notify, that would be the end of its body
-static void test_server_cut (const TestCertificates *certificates, const bool reset_fails) {
+static void test_server_cut (const TestCertificates *certificates, const char *request, const bool reset_fails) {
 
 	__atomic_store_n (&server_reset_fails, reset_fails, __ATOMIC_SEQ_CST);
 
@@ -2242,7 +2272,6 @@ static void test_server_cut (const TestCertificates *certificates, const bool re
 	RawTls *raw = raw_tls_connect (server->port, &options);
 	test_check_true (raw->connected);
 
-	static const char *request = "GET /cut HTTP/1.0\r\n\r\n";
 	test_check_int_eq (SSL_write (raw->ssl, request, (int) strlen (request)), (int) strlen (request), NULL);
 
 	char byte = 0;
@@ -3961,8 +3990,10 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_pieces (certificates);
 	test_server_pieces_record (certificates);
 	test_server_close_notify (certificates);
-	test_server_cut (certificates, false);
-	test_server_cut (certificates, true);
+	test_server_cut (certificates, server_cut_request, false);
+	test_server_cut (certificates, server_cut_request, true);
+	test_server_cut (certificates, server_cut_deferred_request, false);
+	test_server_cut (certificates, server_cut_deferred_request, true);
 	test_server_handshake_timeout (certificates);
 	test_server_burst (certificates);
 	test_server_handshake_waits (certificates);
