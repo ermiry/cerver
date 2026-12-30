@@ -1037,10 +1037,10 @@ CERVER_EXPORT void cerver_set_stop_delay (
  *
  * Another cerver_shutdown () after the one that stopped the cerver ends it at once; when the cerver stopped by
  * itself, by a signal or at the end of its stop delay, the first one that comes later does not. It works with
- * #CERVER_HANDLER_TYPE_THREADS and #CERVER_HANDLER_TYPE_EVENTS, the other cervers close their port as soon as they
+ * CERVER_HANDLER_TYPE_THREADS and CERVER_HANDLER_TYPE_EVENTS, the other cervers close their port as soon as they
  * stop.
  *
- * When the connections do not stop coming in all that time, #CERVER_HANDLER_TYPE_THREADS ignores the new ones and has
+ * When the connections do not stop coming in all that time, CERVER_HANDLER_TYPE_THREADS ignores the new ones and has
  * the same time again for the ones that wait: the port can be open for up to twice that time.
  *
  * @param[in,out] cerver the cerver, before cerver_start ()
