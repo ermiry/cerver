@@ -39,4 +39,6 @@ extern void http2_tests_after (void);
 
 extern void http2_tests_leave (void);
 
+extern void http2_tests_load (void);
+
 #endif
