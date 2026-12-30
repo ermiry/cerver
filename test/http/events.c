@@ -1088,7 +1088,8 @@ static void events_test_late (void) {
 // the seconds that a request takes when the place it waits for is the one of the ends of the streams of the other loop
 static double events_places_round (EventsServer *server, const unsigned int round) {
 
-	EventsClient clients[EVENTS_PLACES_CLIENTS];
+	// too large for the stack: valgrind takes a frame of more than 2 MB as another stack
+	static EventsClient clients[EVENTS_PLACES_CLIENTS];
 	unsigned int n_clients = 0;
 
 	unsigned int opened = 0;
