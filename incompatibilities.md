@@ -64,6 +64,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **Another `cerver_shutdown ()` ends that time,** and `cerver_teardown ()` waits for it when `cerver_start ()` runs in
   another thread. If that thread does not end in the time of the grace of the drain, the cerver is not released, like one
   that was not drained.
+- **When two threads call `cerver_teardown ()`, only one tears the cerver down** and the other one waits for it. A thread
+  that the cerver waits for, like the one of a handler, gets 0 at once, and the cerver is still being torn down. Only one
+  thread can call `balancer_teardown ()` at a time.
 
 ## 2.2.3 (from 2.2.2)
 
