@@ -1594,7 +1594,7 @@ static void test_keepalive_drain_idle (void) {
 }
 
 // a request that is being handled when the cerver stops is answered completely,
-// and its connection is closed after it
+// and its connection is closed after it: the response says it
 static void test_keepalive_drain_request (void) {
 
 	keepalive_gate_reset ();
@@ -1615,8 +1615,7 @@ static void test_keepalive_drain_request (void) {
 
 	keepalive_gate_open ();
 
-	char response[KEEPALIVE_RESPONSE_SIZE];
-	keepalive_client_expect (&client, "HTTP/1.1 200", NULL, response);
+	keepalive_client_expect_close (&client, "HTTP/1.1 200", NULL);
 	keepalive_client_expect_closed (&client);
 
 	keepalive_client_end (&client);
