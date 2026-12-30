@@ -261,6 +261,10 @@ struct HttpConnection {
 	EventTimer timer;
 	/** @internal @brief The deadline that applies now, in the milliseconds of the loop; its timer can be armed earlier. */
 	u64 deadline;
+	/** @internal @brief Something of what it waits for now was read: only a client that was not heard can wait for its loop. */
+	bool heard;
+	/** @internal @brief Its deadline passed with its bytes in the socket: its time starts when they are read. */
+	bool late;
 	/** @internal @brief The deadline of its request and of its headers, from the start of the request. */
 	u64 request_deadline;
 	/** @internal @brief The deadline of its headers. */
