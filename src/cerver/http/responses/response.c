@@ -61,6 +61,12 @@
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
 
+#ifdef __cplusplus
+	#define HTTP_RESPONSE_STATIC_ASSERT(condition, message)		static_assert (condition, message)
+#else
+	#define HTTP_RESPONSE_STATIC_ASSERT(condition, message)		_Static_assert (condition, message)
+#endif
+
 // the digits of the biggest size_t
 #define HTTP_RESPONSE_NUMBER_SIZE			20
 #define HTTP_RESPONSE_NUMBER_BASE			10
@@ -977,6 +983,23 @@ static const size_t http_response_header_end_length = 2;
 
 static const char http_response_status_start[] = { "HTTP/1.1 " };
 static const char http_response_server_line[] = { "\r\nServer: Cerver/" CERVER_VERSION "\r\n" };
+
+// its size is the one of the longest text of a status
+typedef union HttpResponseLongestReason {
+
+	#define XX(num, name, string) char reason_##name[sizeof (#string)];
+	HTTP_STATUS_MAP(XX)
+	#undef XX
+
+} HttpResponseLongestReason;
+
+HTTP_RESPONSE_STATIC_ASSERT (
+	(
+		sizeof (http_response_status_start) + HTTP_RESPONSE_NUMBER_SIZE
+		+ sizeof (HttpResponseLongestReason) + sizeof (http_response_server_line)
+	) <= HTTP_RESPONSE_MAIN_HEADER_SIZE,
+	"the main header of a response does not fit in its size"
+);
 
 // returns the end of what was written
 static char *http_response_bytes_write (
