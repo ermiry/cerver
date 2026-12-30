@@ -558,7 +558,8 @@ static const char *status_server_error = { "HTTP/1.1 500" };
 static const char *status_payload_too_large = { "HTTP/1.1 413" };
 static const char *status_request_timeout = { "HTTP/1.1 408" };
 static const char *status_service_unavailable = { "HTTP/1.1 503" };
-static const char *retry_after_header = { "Retry-After: " HTTP_RESPONSE_RETRY_AFTER_SECONDS };
+// the seconds change with each 503 of a request that the cerver can not run
+static const char *retry_after_header = { "Retry-After: " };
 static const char *content_length_header = { "Content-Length: " };
 static const char *headers_end = { "\r\n\r\n" };
 

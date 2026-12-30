@@ -4963,10 +4963,42 @@ u8 http_response_send_service_unavailable (const int sock_fd) {
 
 }
 
+// the 503 of a request that the cerver can not run, with each one of the seconds that its client is asked to wait
+#define HTTP_RESPONSE_UNAVAILABLE_RETRY(seconds)				\
+	"HTTP/1.1 503 Service Unavailable\r\n"						\
+	"Content-Type: application/json\r\n"						\
+	"Content-Length: 33\r\n"									\
+	"Retry-After: " seconds "\r\n"								\
+	HTTP_RESPONSE_CONNECTION_CLOSE_HEADER						\
+	"\r\n"														\
+	HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY
+
+static const char *const http_response_unavailable_retries[] = {
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("1"),
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("2"),
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("3")
+};
+
+#define HTTP_RESPONSE_UNAVAILABLE_RETRIES		\
+	(sizeof (http_response_unavailable_retries) / sizeof (http_response_unavailable_retries[0]))
+
+// the next one of them, atomic
+static unsigned int http_response_unavailable_turn = 0;
+
+// the clients of a cerver that has more requests than it can handle are asked to come back at different times, in
+// turns: all of them at once would fill it again
+static unsigned int http_response_unavailable_next (void) {
+
+	return __atomic_fetch_add (&http_response_unavailable_turn, 1, __ATOMIC_RELAXED) % HTTP_RESPONSE_UNAVAILABLE_RETRIES;
+
+}
+
 u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 
+	// every one of them has the size of the response of a second
 	struct iovec part = {
-		(void *) http_response_service_unavailable, sizeof (http_response_service_unavailable) - 1
+		(void *) http_response_unavailable_retries[http_response_unavailable_next ()],
+		sizeof (http_response_service_unavailable) - 1
 	};
 
 	// the response to a HEAD only has the headers

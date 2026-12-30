@@ -142,7 +142,8 @@ static const char *pools_status_not_found = { "HTTP/1.1 404" };
 static const char *pools_status_unavailable = { "HTTP/1.1 503" };
 
 static const char *pools_header_end = { "\r\n\r\n" };
-static const char *pools_retry_after = { "Retry-After: 1\r\n" };
+// the seconds change with each 503 of a request that the cerver can not run
+static const char *pools_retry_after = { "Retry-After: " };
 static const char *pools_valid_authorization = { "valid" };
 
 static const char *pools_ok_request = {
