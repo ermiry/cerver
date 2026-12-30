@@ -29,9 +29,6 @@
 // how often a thread that waits for a deferred request looks at its client, its deadline and its cerver
 #define HTTP_DEFERRED_WAIT_TICK					(1u << 8)
 
-// the milliseconds that the 503 of an abandoned request has to leave when its cerver stops
-#define HTTP_DEFERRED_STOP_MILLISECONDS			1000
-
 static const char http_deferred_unavailable[] = HTTP_RESPONSE_SERVICE_UNAVAILABLE;
 
 // the request whose handler runs in this thread

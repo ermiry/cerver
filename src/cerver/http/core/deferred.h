@@ -23,6 +23,14 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 
+/**
+ * @internal
+ * @brief The milliseconds that the 503 of an abandoned request has to leave when its cerver stops.
+ *
+ * @since 2.2
+ */
+#define HTTP_DEFERRED_STOP_MILLISECONDS			1000
+
 #ifdef __cplusplus
 extern "C" {
 #endif

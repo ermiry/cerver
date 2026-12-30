@@ -74,6 +74,10 @@
 #define DEFERRED_LATE_MILLISECONDS			(1 << 9)
 #define DEFERRED_SETTLE_MILLISECONDS		(1 << 8)
 #define DEFERRED_DRAIN_TIMEOUT				1
+// the seconds that a stop takes after its notice, less than the grace of the cerver
+#define DEFERRED_STOP_SECONDS				3
+// after the time that the 503 of a stop has
+#define DEFERRED_STOP_LATE_MILLISECONDS		1500
 
 // the response that a client does not read: its socket has no place for the one behind it
 #define DEFERRED_BEHIND_SIZE				(1 << 18)
@@ -88,6 +92,7 @@
 #define DEFERRED_LISTEN_ATTEMPTS			(1 << 9)
 #define DEFERRED_LISTEN_INTERVAL			(1 << 12)
 #define DEFERRED_MICROSECONDS				1000
+#define DEFERRED_NANOSECONDS				1e9
 
 #define DEFERRED_STATUS_OFFSET				9
 
@@ -1463,6 +1468,49 @@ static void deferred_test_stop (const CerverHandlerType type, const CerverDrainP
 
 }
 
+// the 503 of a stop has one second for a client that does not read, less than the grace of the cerver, also when its
+// request is completed before that time ends
+static void deferred_test_stop_behind (const CerverHandlerType type, const bool early) {
+
+	DeferredServer server;
+	(void) deferred_server_start (&server, type, 0);
+
+	const int fd = deferred_connect (server.port);
+	const int buffer = DEFERRED_FULL_BUFFER;
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
+
+	static const char requests[] = {
+		"GET /behind/1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /deferred/full/1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	};
+	test_check_int_eq ((int) send (fd, requests, strlen (requests), MSG_NOSIGNAL), (int) strlen (requests), NULL);
+	test_check_unsigned_eq (test_wait_counter (&deferred_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, deferred_stop_thread, &server), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&deferred_notices[HTTP_DEFERRED_ABANDON_STOP], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	// the time of the 503 and the grace are the ones of cerver, without the scale of the slow tests
+	if (!early) (void) usleep (DEFERRED_STOP_LATE_MILLISECONDS * DEFERRED_MICROSECONDS);
+	deferred_complete (deferred_waiting[1].receive);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	struct timespec end = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &end);
+	const double seconds = (double) (end.tv_sec - start.tv_sec)
+		+ ((double) (end.tv_nsec - start.tv_nsec) / DEFERRED_NANOSECONDS);
+	(void) printf ("\t\tthe stop took %.3f secs after its notice\n", seconds);
+	test_check_true (seconds < DEFERRED_STOP_SECONDS);
+
+	(void) close (fd);
+
+}
+
 #pragma endregion
 
 static void deferred_tests_model (const CerverHandlerType type) {
@@ -1498,6 +1546,8 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_RUN, false);
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_REJECT, true);
 	deferred_test_stop (type, CERVER_DRAIN_POLICY_REJECT, false);
+	deferred_test_stop_behind (type, true);
+	deferred_test_stop_behind (type, false);
 
 }
 

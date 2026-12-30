@@ -2894,6 +2894,7 @@ static void http_connection_deferred_completed (EventTask *task) {
 
 	HttpConnection *connection = (HttpConnection *) task->owner;
 
+	const u64 deadline = connection->deadline;
 	http_connection_deadline_clear (connection);
 
 	http_deferred_clear (&connection->deferred);
@@ -2909,11 +2910,14 @@ static void http_connection_deferred_completed (EventTask *task) {
 	else {
 		connection->unread = true;
 
-		// its client can still be reading the 503
+		// its client can still be reading the 503, that keeps its deadline
 		if (connection->deferred_answering) {
 			connection->deferred_answering = false;
+			connection->next = HTTP_CONNECTION_NEXT_CLOSE;
 
-			http_connection_settle (connection, HTTP_CONNECTION_NEXT_CLOSE);
+			http_connection_set_state (connection, HTTP_CONNECTION_STATE_WRITE);
+
+			(void) http_connection_wait (connection, EVENT_INTEREST_WRITE, deadline);
 		}
 
 		else http_connection_close (connection);
@@ -2938,6 +2942,22 @@ static void http_connection_deferred_answered (HttpConnection *connection) {
 
 }
 
+// a cerver that stops only waits for a moment, less than its grace
+static u64 http_connection_deferred_answer_deadline (const HttpConnection *connection) {
+
+	u64 timeout = http_connection_send_timeout (connection);
+
+	if (
+		(timeout > HTTP_DEFERRED_STOP_MILLISECONDS)
+		&& http_cerver_drain_is_expired (http_connection_deferred_cerver (connection))
+	) {
+		timeout = HTTP_DEFERRED_STOP_MILLISECONDS;
+	}
+
+	return connection->loop->now + timeout;
+
+}
+
 // a client that does not read the response before this one leaves no place for it: what is left waits for the socket
 static void http_connection_deferred_answer_wait (HttpConnection *connection) {
 
@@ -2950,7 +2970,7 @@ static void http_connection_deferred_answer_wait (HttpConnection *connection) {
 	else {
 		connection->deferred_answering = true;
 
-		http_connection_deadline_set (connection, connection->loop->now + http_connection_send_timeout (connection));
+		http_connection_deadline_set (connection, http_connection_deferred_answer_deadline (connection));
 	}
 
 }
@@ -3090,6 +3110,12 @@ void http_connection_deferred_stop (HttpConnection *connection) {
 	// the live events already end by themselves
 	if ((connection->state == HTTP_CONNECTION_STATE_DEFERRED) && !http_deferred_has_events (&connection->deferred)) {
 		http_connection_deferred_give_up (connection, HTTP_DEFERRED_ABANDON_STOP);
+
+		// the 503 of one that was abandoned before the stop
+		if (connection->deferred_answering) {
+			const u64 deadline = http_connection_deferred_answer_deadline (connection);
+			if (deadline < connection->deadline) http_connection_deadline_set (connection, deadline);
+		}
 	}
 
 }
