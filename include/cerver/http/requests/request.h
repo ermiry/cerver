@@ -867,8 +867,9 @@ CERVER_EXPORT void http_request_multi_parts_all_filenames_delete (
 /**
  * @brief Keeps the uploaded files of a request when it ends.
  *
- * They are only deleted when the cerver deletes the uploads when they are done
- * (http_cerver_set_uploads_delete_when_done ()).
+ * Without it they are deleted when the cerver deletes the uploads when they are done
+ * (http_cerver_set_uploads_delete_when_done ()), and when a before middleware stops their request: its handler
+ * never got them, and the middleware that wants them calls this before it returns HTTP_MIDDLEWARE_RESULT_STOP.
  *
  * @param[in,out] http_request the request, NULL is ignored
  */
