@@ -19,6 +19,7 @@
 #include "cerver/connection/end.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
+#include "cerver/core/internal.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/internal.h"
@@ -2680,6 +2681,20 @@ static void http2_loop_check_drain (Http2Connection *connection) {
 
 }
 
+// a connection that came while its cerver was leaving (cerver_set_stop_delay ()) is told like the ones that the
+// loop had: it ends after the requests that it has
+static void http2_loop_check_leave (Http2Connection *connection) {
+
+	if (
+		(connection->loop_state == HTTP2_LOOP_STATE_OPEN)
+		&& !connection->closing && (connection->drain == HTTP2_DRAIN_NONE)
+		&& cerver_is_leaving (connection->cerver)
+	) {
+		http2_loop_drain (connection);
+	}
+
+}
+
 // a connection that takes no more streams ends once the ones that it had were answered
 static void http2_loop_check_closed (Http2Connection *connection) {
 
@@ -2727,6 +2742,7 @@ static void http2_loop_update (Http2Connection *connection) {
 	if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) {
 		http2_loop_check (connection);
 		http2_loop_check_drain (connection);
+		http2_loop_check_leave (connection);
 	}
 
 	http2_loop_pump (connection);
@@ -3091,6 +3107,19 @@ static void http2_loop_stop_connection (Http2Connection *connection) {
 		http2_loop_write_last (connection);
 		http2_loop_end (connection, false);
 		http2_loop_update (connection);
+	}
+
+}
+
+void http2_loop_leave (EventLoop *loop) {
+
+	Http2Connection *connection = loop->http2_connections;
+	while (connection) {
+		Http2Connection *next = connection->loop_next;
+
+		http2_loop_update (connection);
+
+		connection = next;
 	}
 
 }

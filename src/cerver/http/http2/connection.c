@@ -4935,7 +4935,9 @@ static bool http2_connection_tick (Http2Connection *connection) {
 	(void) pthread_mutex_lock (&connection->mutex);
 
 	const bool idle = http2_connection_is_idle (connection);
-	const bool stopping = cerver_is_stopping (connection->cerver);
+	// a connection that came while its cerver was leaving (cerver_set_stop_delay ()) is told after its settings
+	const bool stopping = cerver_is_stopping (connection->cerver)
+		|| (cerver_is_leaving (connection->cerver) && connection->settings_received);
 	const u32 expired = http2_connection_expired_stream (connection, now);
 	Http2Stream *waited = http2_connection_expired_waiting (connection, now);
 

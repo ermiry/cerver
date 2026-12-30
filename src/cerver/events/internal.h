@@ -969,6 +969,14 @@ typedef struct EventLoop {
 	 * @since 2.1b-32
 	 */
 	bool stopped;
+	/**
+	 * @internal
+	 * @brief The thread of the loop told its connections that the cerver is leaving (cerver_set_stop_delay ()); only
+	 * its thread uses it.
+	 *
+	 * @since 2.3
+	 */
+	bool left;
 	/** @internal @brief Pending connections are answered with 503 instead of being completed; atomic. */
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */

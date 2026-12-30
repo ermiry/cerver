@@ -1489,7 +1489,21 @@ static void event_loop_deferred_stop (EventLoop *loop) {
 
 }
 
+// a cerver that leaves (cerver_set_stop_delay ()) still takes connections and requests: its loop only tells the
+// connections of HTTP/2 that it has, once; the ones that come later are told by their own
+static void event_loop_leave_check (EventLoop *loop) {
+
+	if (!loop->left && cerver_is_leaving (loop->cerver)) {
+		loop->left = true;
+
+		http2_loop_leave (loop);
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
+
+	event_loop_leave_check (loop);
 
 	if (event_loop_is_stopping (loop)) {
 		event_loop_accept_end (loop);

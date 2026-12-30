@@ -191,6 +191,16 @@ CERVER_HIDDEN void http2_loop_stop (struct EventLoop *loop);
 
 /**
  * @internal
+ * @brief Tells the connections of HTTP/2 of a loop whose cerver is leaving (cerver_set_stop_delay ()) to end after
+ * the requests that they have, with their GOAWAY; the loop still accepts connections.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.3
+ */
+CERVER_HIDDEN void http2_loop_leave (struct EventLoop *loop);
+
+/**
+ * @internal
  * @brief Ends the connection of HTTP/2 that has been idle the longest, to give its place to a new one.
  *
  * @param[in,out] loop the loop
