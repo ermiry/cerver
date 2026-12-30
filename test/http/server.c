@@ -610,7 +610,10 @@ static void server_test_sleep (const long nanoseconds) {
 // waits until the /block requests are working
 static void server_test_gate_wait_for (const unsigned int waiting) {
 
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
 	while (server_test_gate_waiting () < waiting) {
+		test_check (test_wait_now () < deadline, "a /block request was never handled");
+
 		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
 	}
 
