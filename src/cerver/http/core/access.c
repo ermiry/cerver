@@ -258,8 +258,10 @@ static void http_access_completed (
 		);
 	}
 
-	else if (file) http_access_file_text (http_receive, process_time);
-	else http_access_route_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) {
+		if (file) http_access_file_text (http_receive, process_time);
+		else http_access_route_text (http_receive, process_time);
+	}
 
 	if (!file) http_access_route_stats (http_receive, process_time);
 
@@ -288,7 +290,7 @@ static void http_access_unhandled (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_unhandled);
-	else http_access_unhandled_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_unhandled_text (http_receive, process_time);
 
 	CERVER_STATS_ADD (http_receive->http_cerver->n_unhandled_requests, 1);
 
@@ -329,7 +331,7 @@ static void http_access_rejected (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_rejected);
-	else http_access_rejected_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_rejected_text (http_receive, process_time);
 
 }
 
@@ -387,7 +389,7 @@ static void http_access_incomplete (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_incomplete);
-	else http_access_incomplete_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_incomplete_text (http_receive, process_time);
 
 	http_access_count_incomplete (http_receive);
 

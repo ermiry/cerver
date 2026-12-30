@@ -68,6 +68,8 @@ static CerverHandlerType log_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 static LogFormat log_test_format = LOG_FORMAT_JSON;
 
+static bool log_test_quiet = false;
+
 #pragma region clock
 
 #ifdef __cplusplus
@@ -449,6 +451,7 @@ static void log_test_run (
 	cerver_log_set_output_type (LOG_OUTPUT_TYPE_FILE);
 	test_check_unsigned_eq (cerver_log_set_path (LOG_TEST_PATH), 0, NULL);
 	cerver_log_set_format (log_test_format);
+	cerver_log_set_quiet (log_test_quiet);
 	cerver_log_init ();
 
 	pthread_t thread;
@@ -457,8 +460,8 @@ static void log_test_run (
 	for (size_t i = 0; i < n_requests; i++) {
 		log_test_request (port, requests[i]);
 
-		// one that waits is logged when another request completes it
-		if (!__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) log_test_wait_access (contents, i + 1);
+		// one that waits is logged when another request completes it, and none of them when the log is quiet
+		if (!log_test_quiet && !__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) log_test_wait_access (contents, i + 1);
 	}
 
 	log_test_run_outside (cerver);
@@ -478,6 +481,7 @@ static void log_test_run (
 
 	cerver_log_end ();
 	cerver_log_set_format (LOG_FORMAT_TEXT);
+	cerver_log_set_quiet (false);
 	cerver_log_set_output_type (LOG_OUTPUT_TYPE_STD);
 	cerver_log_init ();
 
@@ -678,6 +682,26 @@ static void test_log_requests_text (void) {
 
 }
 
+// a quiet log only has the error of the handler, without the line of any request
+static void test_log_requests_quiet (const LogFormat format) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = format;
+	log_test_quiet = true;
+	log_test_run (log_test_requests, sizeof (log_test_requests) / sizeof (const char *), true, buffer);
+	log_test_quiet = false;
+	log_test_format = LOG_FORMAT_JSON;
+
+	test_check_ptr (strstr (buffer, "the handler failed"));
+	test_check_null_ptr (strstr (buffer, LOG_TEST_ACCESS));
+	test_check_null_ptr (strstr (buffer, LOG_TEST_ACCESS_TEXT));
+
+	free (buffer);
+
+}
+
 // without the settings of the ids, nothing has them
 static void test_log_requests_without_ids (void) {
 
@@ -826,6 +850,8 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 
 	test_log_requests ();
 	test_log_requests_text ();
+	test_log_requests_quiet (LOG_FORMAT_TEXT);
+	test_log_requests_quiet (LOG_FORMAT_JSON);
 	test_log_requests_without_ids ();
 	test_log_outside ();
 	test_log_clock ();
