@@ -4,6 +4,9 @@ RUNNER=${RUNNER:-}
 
 if [ -n "$RUNNER" ]; then
 	export TEST_TIME_SCALE=${TEST_TIME_SCALE:-4}
+
+	# valgrind does not let a program pass its soft limit of open files, and the deferred responses need more than 1024
+	[ "$(ulimit -Sn)" = "unlimited" ] || [ "$(ulimit -Sn)" -ge 4096 ] || ulimit -Sn 4096
 fi
 
 # without it, a test that has an error of UBSan prints it and passes
