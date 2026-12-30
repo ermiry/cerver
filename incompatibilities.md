@@ -53,6 +53,35 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   data, and the ones that run have up to 2 seconds more. With a timeout of 0 it waits for all of them.
 - **The metrics have the series of those works:** `cerver_http_after`, its totals (`cerver_http_after_total` and the
   ones of the completed, discarded and rejected) and `cerver_http_after_wait_seconds`.
+- **`Socket` has new fields at its end, so it changes its size:** build again what uses `sizeof (Socket)`, or has a
+  `Socket` inside a struct of its own.
+- **In HTTP/1.1, a response that cerver compresses keeps its connection.** Before, every body that cerver compressed
+  was sent with `Connection: close`, also in a connection that was kept. A client that opened a connection for each
+  compressed response now reuses it: one that reads until the connection ends has to use the `Content-Length`.
+- **A body with the `Transfer-Encoding` of its handler is not compressed anymore:** it is sent as its handler wrote it,
+  and in HTTP/1.1 its connection is closed after it, as before.
+- **In HTTP/1.1, a response that an authentication handler sends ends its connection, also when the handler accepts the
+  request,** and it says it with `Connection: close`; a request with a body ends it after that body. Before, the
+  connection of a rejection was closed without saying it, and the one of a handler that answered and accepted was kept.
+  The response that the `on_response ()` of `http_auth_request ()` sends does the same. In HTTP/2 the connection goes
+  on.
+- **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,**
+  instead of 128 milliseconds: up to the send timeout with threads, and up to 256 seconds with
+  `CERVER_HANDLER_TYPE_EVENTS`. It does not wait for a client that has not sent anything for 4 seconds and whose
+  system already received almost everything.
+- **At the limit of connections, with `CERVER_HANDLER_TYPE_EVENTS`, an idle connection of HTTP/2 whose client received
+  everything gives its place first.**
+- **An idle connection of HTTP/2 is kept for another idle timeout while its client still receives its last
+  responses.**
+- **A send of the main poll waits at most one second for a client:** with `CERVER_HANDLER_TYPE_POLL`, and while a
+  connection waits to authenticate with any handler type, a client that asks and does not read loses its connection
+  after that time, and not after the send timeout (32 seconds by default). Meanwhile no other client was answered. A
+  file only needs that the client takes some of it in each second. A slow client can be cut by a big packet: change
+  the limit with `cerver_set_poll_send_timeout_milliseconds ()`, 0 is the behavior of before.
+- **When another thread is sending to that client,** the send of the poll fails after the same time, and the client
+  stays connected.
+- **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
+  Before, `cerver_start ()` did not return until their send timeout.
 
 ## 2.1.5 (from 2.1.4)
 
