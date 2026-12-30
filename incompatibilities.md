@@ -3,6 +3,13 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2.3 (from 2.2.2)
+
+- **With event loops, the messages of a WebSocket with compression that are already decompressed and wait for its
+  methods have a limit for each connection,** so a cerver uses less memory. The methods get every message, in the same
+  order as before, but fewer of them can wait at the same time. Without event loops, or without compression, nothing
+  changes. It is recommended to update a cerver that uses both.
+
 ## 2.2.2 (from 2.2.1)
 
 - **An event loop that is very late does not close a new connection whose first data it has not read yet,** in its

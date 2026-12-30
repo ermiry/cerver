@@ -58,6 +58,20 @@
 #define SERVER_TEST_LARGE_MESSAGE			300000
 
 #define SERVER_TEST_TEXT_SIZE				(1 << 7)
+
+// the messages that are inflated from one write, and the most bytes that a job takes of them
+#define SERVER_TEST_INFLATED_SIZE			(1 << 19)
+#define SERVER_TEST_INFLATED_MESSAGES		64
+#define SERVER_TEST_INFLATED_FRAMES			(1 << 16)
+#define SERVER_TEST_INFLATED_BATCH			(1 << 21)
+
+// a message that is inflated in fragments, each block of it has its own byte; and the most bytes of it that wait
+#define SERVER_TEST_FRAGMENTS_BLOCK			(1 << 16)
+#define SERVER_TEST_FRAGMENTS_PIECE			(1 << 22)
+#define SERVER_TEST_FRAGMENTS_SIZE			(1 << 25)
+#define SERVER_TEST_FRAGMENTS_LONG_SIZE		(1 << 28)
+#define SERVER_TEST_FRAGMENTS_MAX_MESSAGE	(1 << 30)
+#define SERVER_TEST_FRAGMENTS_PENDING		(1 << 17)
 #define SERVER_TEST_CODE_SIZE				(1 << 6)
 
 // the messages that a client sends together with its close, and the bytes of all of them
@@ -879,6 +893,87 @@ static void server_test_plain_handler (
 
 // a group that sets every setting that a group has, a subgroup that changes three of them
 // and an endpoint of the subgroup that changes two more
+// the inflated messages: each one starts with its number, and has the same size
+static unsigned int server_test_inflated_disordered = 0;
+static size_t server_test_inflated_batch = 0;
+
+static void server_test_inflated_on_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) type;
+
+	u32 number = 0;
+	if (size == SERVER_TEST_INFLATED_SIZE) (void) memcpy (&number, data, sizeof (u32));
+
+	// the methods of a connection never run at the same time
+	test_counter_add (&counters.messages);
+	if (number != __atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST)) test_counter_add (&server_test_inflated_disordered);
+
+	if (web_socket->running.size > server_test_inflated_batch) server_test_inflated_batch = web_socket->running.size;
+
+}
+
+static const HttpWebSocketHandlers server_test_inflated_handlers = {
+	NULL, server_test_on_open, server_test_inflated_on_message, NULL,
+	NULL, NULL, server_test_on_close, server_test_on_error, NULL
+};
+
+// the inflated fragments of one message: they are in order, and the bytes that wait to be inflated are only some
+static unsigned int server_test_fragments_received = 0;
+static unsigned int server_test_fragments_last = 0;
+static unsigned int server_test_fragments_disordered = 0;
+static size_t server_test_fragments_pending = 0;
+
+static u8 server_test_fragments_byte (const size_t offset) {
+
+	return (u8) (offset / SERVER_TEST_FRAGMENTS_BLOCK);
+
+}
+
+static void server_test_inflated_on_fragment (
+	HttpWebSocket *web_socket,
+	HttpWebSocketOpcode type, const void *data, size_t size,
+	bool first, bool last
+) {
+
+	(void) type;
+	(void) first;
+
+	const u8 *bytes = (const u8 *) data;
+	const size_t offset = __atomic_load_n (&server_test_fragments_received, __ATOMIC_SEQ_CST);
+	if (size && (
+		(bytes[0] != server_test_fragments_byte (offset))
+		|| (bytes[size - 1] != server_test_fragments_byte (offset + size - 1))
+	)) {
+		test_counter_add (&server_test_fragments_disordered);
+	}
+
+	const size_t pending = web_socket->deflate->pending_size;
+	if (pending > server_test_fragments_pending) server_test_fragments_pending = pending;
+
+	(void) __atomic_add_fetch (&server_test_fragments_received, (unsigned int) size, __ATOMIC_SEQ_CST);
+	if (last) test_counter_add (&server_test_fragments_last);
+
+}
+
+static const HttpWebSocketHandlers server_test_fragments_handlers = {
+	NULL, server_test_on_open, NULL, server_test_inflated_on_fragment,
+	NULL, NULL, server_test_on_close, server_test_on_error, NULL
+};
+
+static void server_test_fragments_route (HttpGroup *ws, const char *name, const bool loop_callbacks) {
+
+	HttpWebSocketSettings *settings = http_endpoint_get_web_socket_settings (
+		http_group_web_socket_add (ws, name, &server_test_fragments_handlers)
+	);
+
+	http_web_socket_settings_enable_compression (settings, true);
+	http_web_socket_settings_set_max_message (settings, SERVER_TEST_FRAGMENTS_MAX_MESSAGE);
+	http_web_socket_settings_set_loop_callbacks (settings, loop_callbacks);
+
+}
+
 static void server_test_settings_routes (HttpGroup *ws) {
 
 	HttpGroup *settings = http_group_create (ws, "settings");
@@ -1005,6 +1100,16 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpEndpoint *compressed = http_group_web_socket_add (ws, "compressed", NULL);
 	http_web_socket_settings_enable_compression (http_endpoint_get_web_socket_settings (compressed), true);
+
+	HttpEndpoint *inflated = http_group_web_socket_add (ws, "inflated", &server_test_inflated_handlers);
+	http_web_socket_settings_enable_compression (http_endpoint_get_web_socket_settings (inflated), true);
+
+	HttpEndpoint *inflated_loop = http_group_web_socket_add (ws, "inflated-loop", &server_test_inflated_handlers);
+	http_web_socket_settings_enable_compression (http_endpoint_get_web_socket_settings (inflated_loop), true);
+	http_web_socket_settings_set_loop_callbacks (http_endpoint_get_web_socket_settings (inflated_loop), true);
+
+	server_test_fragments_route (ws, "fragments", false);
+	server_test_fragments_route (ws, "fragments-loop", true);
 
 	HttpEndpoint *small = http_group_web_socket_add (ws, "small", NULL);
 	http_web_socket_settings_set_max_message (http_endpoint_get_web_socket_settings (small), SERVER_TEST_SMALL_MESSAGE);
@@ -3981,6 +4086,177 @@ static void test_server_compression (void) {
 
 }
 
+static HttpWebSocketDeflate *server_test_deflate_client (void) {
+
+	HttpWebSocketDeflateOptions options;
+	http_web_socket_deflate_options_init (&options);
+	options.enabled = true;
+
+	HttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+
+	HttpWebSocketDeflate *deflate = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options);
+	test_check_ptr (deflate);
+
+	return deflate;
+
+}
+
+// many compressed messages and a close in the same write: every message has its method, in order and before the close,
+// and the messages that a job takes are only some of them
+static void server_test_inflated (const char *path) {
+
+	server_test_inflated_disordered = 0;
+	server_test_inflated_batch = 0;
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_connect (server->port);
+	char response[RAW_RESPONSE_SIZE];
+	test_check_int_eq (raw_upgrade (fd, path, "Sec-WebSocket-Extensions: permessage-deflate\r\n", response), 101, NULL);
+
+	HttpWebSocketDeflate *deflate = server_test_deflate_client ();
+
+	u8 *message = (u8 *) calloc (1, SERVER_TEST_INFLATED_SIZE);
+	u8 *frames = (u8 *) malloc (SERVER_TEST_INFLATED_FRAMES);
+	test_check_ptr (message);
+	test_check_ptr (frames);
+
+	size_t used = 0;
+	for (u32 number = 1; number <= SERVER_TEST_INFLATED_MESSAGES; number++) {
+		(void) memcpy (message, &number, sizeof (u32));
+
+		const u8 *compressed = NULL;
+		size_t compressed_size = 0;
+		test_check_unsigned_eq (http_web_socket_deflate_compress (
+			deflate, message, SERVER_TEST_INFLATED_SIZE, true, &compressed, &compressed_size
+		), 0, NULL);
+
+		test_check ((used + compressed_size + RAW_RESPONSE_SIZE) < SERVER_TEST_INFLATED_FRAMES, "the frames do not fit");
+		used += raw_frame (frames + used, true, true, HTTP_WEB_SOCKET_OPCODE_BINARY, compressed, compressed_size, true);
+	}
+
+	const u8 code[] = { 0x03, 0xe8 };
+	used += raw_frame (frames + used, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true);
+	raw_send (fd, frames, used);
+
+	server_test_wait_closed (1);
+	test_check_unsigned_eq (counters.messages, SERVER_TEST_INFLATED_MESSAGES, "a message was lost");
+	test_check_unsigned_eq (server_test_inflated_disordered, 0, "the messages are not in order");
+	test_check_unsigned_eq (counters.last_code, 1000, NULL);
+	test_check_unsigned_eq (counters.errors, 0, NULL);
+	test_check (server_test_inflated_batch < SERVER_TEST_INFLATED_BATCH, "a job took too many messages");
+
+	http_web_socket_deflate_delete (deflate);
+	free (message);
+	free (frames);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// a compressed message of the size: in one frame, or a frame for each piece and none of them the last one
+static void server_test_fragments_send (const int fd, const size_t size, const bool pieces, const bool fin) {
+
+	HttpWebSocketDeflate *deflate = server_test_deflate_client ();
+
+	const size_t piece = pieces ? SERVER_TEST_FRAGMENTS_PIECE : size;
+	u8 *message = (u8 *) malloc (piece);
+	u8 *frame = (u8 *) malloc (SERVER_TEST_INFLATED_FRAMES);
+	test_check_ptr (message);
+	test_check_ptr (frame);
+
+	for (size_t sent = 0; sent < size; sent += piece) {
+		for (size_t offset = 0; offset < piece; offset += SERVER_TEST_FRAGMENTS_BLOCK) {
+			(void) memset (message + offset, server_test_fragments_byte (sent + offset), SERVER_TEST_FRAGMENTS_BLOCK);
+		}
+
+		const u8 *compressed = NULL;
+		size_t compressed_size = 0;
+		test_check_unsigned_eq (http_web_socket_deflate_compress (
+			deflate, message, piece, (sent + piece) == size, &compressed, &compressed_size
+		), 0, NULL);
+		test_check ((compressed_size + RAW_RESPONSE_SIZE) < SERVER_TEST_INFLATED_FRAMES, "the frame does not fit");
+
+		const HttpWebSocketOpcode opcode = sent ? HTTP_WEB_SOCKET_OPCODE_CONTINUATION : HTTP_WEB_SOCKET_OPCODE_BINARY;
+		raw_send (fd, frame, raw_frame (frame, fin, !sent, opcode, compressed, compressed_size, true));
+	}
+
+	http_web_socket_deflate_delete (deflate);
+	free (message);
+	free (frame);
+
+}
+
+// every fragment has its method when the client sends nothing else, also without the last frame of the message
+static void server_test_fragments (const char *path, const size_t size, const bool pieces, const bool fin) {
+
+	server_test_fragments_received = 0;
+	server_test_fragments_last = 0;
+	server_test_fragments_disordered = 0;
+	server_test_fragments_pending = 0;
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_connect (server->port);
+	char response[RAW_RESPONSE_SIZE];
+	test_check_int_eq (raw_upgrade (fd, path, "Sec-WebSocket-Extensions: permessage-deflate\r\n", response), 101, NULL);
+
+	server_test_fragments_send (fd, size, pieces, fin);
+
+	const unsigned int received = test_wait_counter (
+		&server_test_fragments_received, (unsigned int) size, TEST_WAIT_SECONDS * test_time_scale ()
+	);
+	test_check_unsigned_eq (received, size, "a fragment waits for the next bytes");
+
+	u8 frame[RAW_RESPONSE_SIZE];
+	if (!fin) {
+		test_check_unsigned_eq (server_test_fragments_last, 0, NULL);
+		raw_send (fd, frame, raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "", 0, true));
+	}
+
+	const u8 code[] = { 0x03, 0xe8 };
+	raw_send (fd, frame, raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true));
+
+	server_test_wait_closed (1);
+	test_check_unsigned_eq (server_test_fragments_received, size, NULL);
+	test_check_unsigned_eq (server_test_fragments_last, 1, NULL);
+	test_check_unsigned_eq (server_test_fragments_disordered, 0, "the fragments are not in order");
+	test_check_unsigned_eq (counters.last_code, 1000, NULL);
+	test_check_unsigned_eq (counters.errors, 0, NULL);
+	test_check (server_test_fragments_pending < SERVER_TEST_FRAGMENTS_PENDING, "too many bytes wait to be inflated");
+
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_inflated_fragments (void) {
+
+	if (http_web_socket_deflate_available ()) {
+		const char *paths[] = { "/ws/fragments", "/ws/fragments-loop" };
+		for (unsigned int idx = 0; idx < (sizeof (paths) / sizeof (paths[0])); idx++) {
+			server_test_fragments (paths[idx], SERVER_TEST_FRAGMENTS_SIZE, false, true);
+			server_test_fragments (paths[idx], SERVER_TEST_FRAGMENTS_SIZE, false, false);
+			server_test_fragments (paths[idx], SERVER_TEST_FRAGMENTS_LONG_SIZE, true, false);
+		}
+	}
+
+}
+
+static void test_server_inflated (void) {
+
+	if (http_web_socket_deflate_available ()) {
+		server_test_inflated ("/ws/inflated");
+		server_test_inflated ("/ws/inflated-loop");
+	}
+
+}
+
 // the metrics and the admin stats of the connections
 static void server_test_connection_stats (HttpWebSocket *web_socket, void *args) {
 
@@ -4176,6 +4452,8 @@ void web_socket_tests_server (void) {
 	test_run (test_server_settings);
 	test_run (test_server_control);
 	test_run (test_server_compression);
+	test_run (test_server_inflated);
+	test_run (test_server_inflated_fragments);
 	test_run (test_server_metrics);
 
 	(void) alarm (0);

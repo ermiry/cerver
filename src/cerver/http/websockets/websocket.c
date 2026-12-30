@@ -262,6 +262,7 @@ static void http_web_socket_delete (HttpWebSocket *web_socket) {
 	http_web_socket_queue_delete (web_socket);
 	http_web_socket_batch_delete (&web_socket->batch);
 	http_web_socket_batch_delete (&web_socket->running);
+	free (web_socket->held);
 
 	free (web_socket->buffer);
 	free (web_socket->pending);
@@ -904,10 +905,11 @@ void http_web_socket_set_close (
 
 }
 
-// the result of a method of the application, it stops the receiver when the connection was aborted
+// the result of a method of the application, it stops the receiver when the connection was aborted,
+// or when the messages of the loop have to run before the next ones are parsed
 static int http_web_socket_handled (const HttpWebSocket *web_socket) {
 
-	return http_web_socket_is_aborted (web_socket) ? 1 : 0;
+	return (http_web_socket_is_aborted (web_socket) || http_web_socket_batch_is_full (web_socket)) ? 1 : 0;
 
 }
 
@@ -1146,6 +1148,52 @@ static void http_web_socket_peer_failed (HttpWebSocket *web_socket) {
 
 }
 
+// the parser stopped at a full batch: the bytes that are left wait for its job, they can be the ones of held
+static void http_web_socket_hold (HttpWebSocket *web_socket, const u8 *data, const size_t size) {
+
+	web_socket->holds = true;
+
+	if (size > web_socket->held_capacity) {
+		u8 *held = (u8 *) realloc (web_socket->held, size);
+		if (held) {
+			web_socket->held = held;
+			web_socket->held_capacity = size;
+		}
+
+		else {
+			web_socket->holds = false;
+			http_web_socket_fail (web_socket, HTTP_WEB_SOCKET_ERROR_MEMORY);
+		}
+	}
+
+	if (web_socket->holds) {
+		if (size) (void) memmove (web_socket->held, data, size);
+		web_socket->held_size = size;
+	}
+
+}
+
+bool http_web_socket_receive_held (HttpWebSocket *web_socket) {
+
+	static u8 empty[1] = { 0 };
+
+	web_socket->holds = false;
+
+	const bool finished = http_web_socket_receive_bytes (
+		web_socket, web_socket->held_size ? web_socket->held : empty, web_socket->held_size
+	);
+
+	if (!web_socket->holds) {
+		free (web_socket->held);
+		web_socket->held = NULL;
+		web_socket->held_size = 0;
+		web_socket->held_capacity = 0;
+	}
+
+	return finished;
+
+}
+
 // parses the bytes that were received
 // returns true when the connection ends
 bool http_web_socket_receive_bytes (
@@ -1169,7 +1217,16 @@ bool http_web_socket_receive_bytes (
 			switch (result) {
 				case HTTP_WEB_SOCKET_RECEIVE_RESULT_CLOSED: finished = http_web_socket_peer_closed (web_socket); parsing = false; break;
 				case HTTP_WEB_SOCKET_RECEIVE_RESULT_FAILED: http_web_socket_peer_failed (web_socket); finished = true; break;
-				case HTTP_WEB_SOCKET_RECEIVE_RESULT_STOPPED: parsing = (offset < size); break;
+
+				case HTTP_WEB_SOCKET_RECEIVE_RESULT_STOPPED:
+					if (!http_web_socket_is_aborted (web_socket) && http_web_socket_batch_is_full (web_socket)) {
+						http_web_socket_hold (web_socket, data + offset, size - offset);
+						parsing = false;
+					}
+
+					else parsing = (offset < size);
+					break;
+
 				default: parsing = false; break;
 			}
 		}

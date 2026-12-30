@@ -35,6 +35,9 @@
 #define HTTP_WEB_SOCKET_BATCH_EVENTS				(1 << 4)
 #define HTTP_WEB_SOCKET_BATCH_GROWTH				2
 
+// the bytes of the inflated messages that a job takes, with the message that reaches them
+#define HTTP_WEB_SOCKET_BATCH_FULL					(1 << 20)
+
 // what the methods of a connection can take of a step of the loop when they run in it (2^20 ns)
 #define HTTP_WEB_SOCKET_LOOP_TURN_NANOSECONDS		(1L << 20)
 #define HTTP_WEB_SOCKET_LOOP_SECOND_NANOSECONDS		1000000000L
@@ -141,6 +144,12 @@ static bool http_web_socket_batch_reserve_data (HttpWebSocketBatch *batch, const
 	}
 
 	return reserved;
+
+}
+
+bool http_web_socket_batch_is_full (const HttpWebSocket *web_socket) {
+
+	return web_socket->receiver.deflate && (web_socket->batch.size >= HTTP_WEB_SOCKET_BATCH_FULL);
 
 }
 
@@ -700,8 +709,22 @@ static void http_web_socket_loop_peer_ended (HttpWebSocket *web_socket, const bo
 
 }
 
+// what a full batch left is only read while no job has it, and a peer that is drained has nothing else parsed
+static bool http_web_socket_loop_holds (const HttpWebSocket *web_socket) {
+
+	return !web_socket->draining && web_socket->holds;
+
+}
+
+// the bytes that a full batch left are parsed before the next ones are read
+static void http_web_socket_loop_read_held (HttpWebSocket *web_socket) {
+
+	if (http_web_socket_receive_held (web_socket)) http_web_socket_loop_end (web_socket);
+
+}
+
 // a recv () in the buffer of the loop, what it parses goes to the next job
-static void http_web_socket_loop_read (HttpWebSocket *web_socket) {
+static void http_web_socket_loop_read_transport (HttpWebSocket *web_socket) {
 
 	EventLoop *loop = web_socket->loop;
 
@@ -722,19 +745,35 @@ static void http_web_socket_loop_read (HttpWebSocket *web_socket) {
 
 }
 
-// the loop reads the connection now: no job has it, and it reads its frames or drains its peer
-static bool http_web_socket_loop_reads (const HttpWebSocket *web_socket) {
+static void http_web_socket_loop_read (HttpWebSocket *web_socket) {
 
-	return !web_socket->finished && !http_web_socket_loop_is_aborted (web_socket)
-		&& ((web_socket->reading && !web_socket->job) || web_socket->draining);
+	if (http_web_socket_loop_holds (web_socket)) http_web_socket_loop_read_held (web_socket);
+	else http_web_socket_loop_read_transport (web_socket);
 
 }
 
-// what its TLS already has (records that one read brought, decrypted bytes that did not fit) is read now:
-// its poller does not report it again; each read takes at least a record
+// the loop reads the connection now: no job has it, and it reads its frames or drains its peer
+static bool http_web_socket_loop_reads (const HttpWebSocket *web_socket) {
+
+	return !web_socket->finished && !http_web_socket_loop_is_aborted (web_socket) && (
+		(web_socket->reading && !web_socket->job && !http_web_socket_batch_is_full (web_socket))
+		|| web_socket->draining
+	);
+
+}
+
+// something is read without its poller: what a full batch left, or what its transport already has
+static bool http_web_socket_loop_pending (const HttpWebSocket *web_socket) {
+
+	return http_web_socket_loop_holds (web_socket) || web_socket->transport->pending (web_socket);
+
+}
+
+// what a full batch left, and what its TLS already has (records that one read brought, decrypted bytes that did not
+// fit) are read now: its poller does not report them again; each read takes at least a record
 static void http_web_socket_loop_read_pending (HttpWebSocket *web_socket) {
 
-	while (http_web_socket_loop_reads (web_socket) && web_socket->transport->pending (web_socket)) {
+	while (http_web_socket_loop_reads (web_socket) && http_web_socket_loop_pending (web_socket)) {
 		http_web_socket_loop_read (web_socket);
 	}
 
@@ -837,7 +876,7 @@ static void http_web_socket_loop_update (HttpWebSocket *web_socket) {
 
 		if (!web_socket->released) {
 			// the methods ran in the loop, and the end of the stream waited for them
-			if (http_web_socket_loop_reads (web_socket) && web_socket->transport->pending (web_socket)) {
+			if (http_web_socket_loop_reads (web_socket) && http_web_socket_loop_pending (web_socket)) {
 				http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_INPUT);
 			}
 
@@ -1265,11 +1304,12 @@ static bool http_web_socket_park_linger_look (const HttpWebSocket *web_socket, c
 
 }
 
-// what its TLS already has is read without waiting: its socket does not show it, and the poller of the pool would
-// leave it there while the connection waits in its park
+// what a full batch left and what its TLS already has are read without waiting: its socket does not show them, and
+// the poller of the pool would leave them there while the connection waits in its park
 static bool http_web_socket_park_linger (const HttpWebSocket *web_socket, const EventIdle *idle) {
 
-	return web_socket->transport->pending (web_socket) || http_web_socket_park_linger_look (web_socket, idle);
+	return web_socket->holds || web_socket->transport->pending (web_socket)
+		|| http_web_socket_park_linger_look (web_socket, idle);
 
 }
 
@@ -1308,7 +1348,7 @@ static void http_web_socket_job_end (HttpWebSocket *web_socket) {
 		http_web_socket_park_run (web_socket);
 	}
 
-	if (!http_web_socket_park_allowed (web_socket) || !http_web_socket_park (web_socket)) {
+	if (web_socket->holds || !http_web_socket_park_allowed (web_socket) || !http_web_socket_park (web_socket)) {
 		http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_JOB_DONE);
 	}
 
@@ -1316,7 +1356,7 @@ static void http_web_socket_job_end (HttpWebSocket *web_socket) {
 
 // what the thread reads goes to the events of the connection, the ones that its loop does not touch while a job
 // has it; an end is left for its loop
-static void http_web_socket_park_read (HttpWebSocket *web_socket) {
+static void http_web_socket_park_read_transport (HttpWebSocket *web_socket) {
 
 	const ssize_t received = web_socket->transport->read (
 		web_socket, http_web_socket_park_buffer, HTTP_WEB_SOCKET_PARK_BUFFER_SIZE
@@ -1332,6 +1372,16 @@ static void http_web_socket_park_read (HttpWebSocket *web_socket) {
 	else if (received == 0) web_socket->read_end = HTTP_WEB_SOCKET_READ_END_PEER;
 
 	else if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) web_socket->read_end = HTTP_WEB_SOCKET_READ_END_FAILED;
+
+}
+
+static void http_web_socket_park_read (HttpWebSocket *web_socket) {
+
+	if (!web_socket->holds) http_web_socket_park_read_transport (web_socket);
+
+	else if (http_web_socket_receive_held (web_socket)) {
+		web_socket->read_end = HTTP_WEB_SOCKET_READ_END_FRAMES;
+	}
 
 }
 
