@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 #include <cerver/threads/thpool.h>
@@ -609,15 +610,28 @@ void faults_set_listener_shutdown (void (*work) (void)) {
 
 }
 
-static void faults_listener_shutdown (const int fd) {
+static bool faults_socket_listens (const int fd) {
 
 	int listens = 0;
 	socklen_t length = sizeof (listens);
 
-	if (
-		__atomic_load_n (&faults_listener_work, __ATOMIC_SEQ_CST)
-		&& !getsockopt (fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &length) && listens
-	) {
+	return !getsockopt (fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &length) && listens;
+
+}
+
+// the level of the options of the family of the socket
+static int faults_socket_family (const int fd) {
+
+	int family = 0;
+	socklen_t length = sizeof (family);
+
+	return (!getsockopt (fd, SOL_SOCKET, SO_DOMAIN, &family, &length) && (family == AF_INET6)) ? IPPROTO_IPV6 : IPPROTO_IP;
+
+}
+
+static void faults_listener_shutdown (const int fd) {
+
+	if (__atomic_load_n (&faults_listener_work, __ATOMIC_SEQ_CST) && faults_socket_listens (fd)) {
 		void (*work) (void) = __atomic_exchange_n (&faults_listener_work, NULL, __ATOMIC_SEQ_CST);
 		if (work) work ();
 	}
@@ -643,11 +657,30 @@ static FaultsShutdown faults_shutdown_next (void) {
 
 typedef int (*FaultsSetsockopt) (int fd, int level, int name, const void *value, socklen_t length);
 
+// what setsockopt () returns when it fails
+#define FAULTS_SETSOCKOPT_FAILED		(-1)
+
 static void (*faults_filter_work) (void) = NULL;
 
 void faults_set_listener_filter (void (*work) (void)) {
 
 	__atomic_store_n (&faults_filter_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static void (*faults_hops_work) (void) = NULL;
+
+void faults_set_listener_hops (void (*work) (void)) {
+
+	__atomic_store_n (&faults_hops_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static bool faults_filter_refused = false;
+
+void faults_set_filter_refused (const bool refused) {
+
+	__atomic_store_n (&faults_filter_refused, refused, __ATOMIC_SEQ_CST);
 
 }
 
@@ -677,9 +710,22 @@ FAULTS_LINKAGE int setsockopt (
 	if ((level == SOL_SOCKET) && (name == SO_ATTACH_FILTER)) {
 		void (*work) (void) = __atomic_exchange_n (&faults_filter_work, NULL, __ATOMIC_SEQ_CST);
 		if (work) work ();
+
+		if (__atomic_load_n (&faults_filter_refused, __ATOMIC_SEQ_CST)) {
+			errno = EPERM;
+			return FAULTS_SETSOCKOPT_FAILED;
+		}
 	}
 
-	return next ? next (fd, level, name, value, length) : FAULTS_SHUTDOWN_FAILED;
+	const int result = next ? next (fd, level, name, value, length) : FAULTS_SETSOCKOPT_FAILED;
+
+	const bool hops = (level == IPPROTO_IP) ? (name == IP_MINTTL) : (level == IPPROTO_IPV6) && (name == IPV6_MINHOPCOUNT);
+	if (hops && (faults_socket_family (fd) == level) && faults_socket_listens (fd)) {
+		void (*work) (void) = __atomic_exchange_n (&faults_hops_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+	}
+
+	return result;
 
 }
 

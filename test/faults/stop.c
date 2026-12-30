@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include <errno.h>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <linux/filter.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/poll.h>
@@ -37,6 +39,8 @@
 #define FAULTS_STOP_LIMIT_SECONDS	(CERVER_DRAIN_GRACE_TIMEOUT + (4 * test_time_scale ()))
 // more than the calls that are told apart (CERVER_SHUTDOWN_CALLS)
 #define FAULTS_STOP_THREADS			80
+// the hops that no packet of the machine has left
+#define FAULTS_STOP_HOPS			255
 // the milliseconds until a connection that the kernel ignored tries again, and more
 #define FAULTS_STOP_AGAIN			(8000 * test_time_scale ())
 
@@ -247,7 +251,11 @@ static void faults_stop_many (void) {
 static int faults_stop_waits = -1;
 static int faults_stop_late = -1;
 
-static int faults_stop_connect (void) {
+// the clients connect with IPv6
+static bool faults_stop_ipv6 = false;
+
+// connects without waiting, to the cerver in the local address of the family of the clients
+static void faults_stop_connect_start (const int fd) {
 
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_in));
@@ -255,8 +263,27 @@ static int faults_stop_connect (void) {
 	address.sin_port = htons (FAULTS_STOP_PORT);
 	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
 
-	const int fd = socket (AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-	(void) connect (fd, (const struct sockaddr *) &address, sizeof (address));
+	struct sockaddr_in6 address6;
+	(void) memset (&address6, 0, sizeof (struct sockaddr_in6));
+	address6.sin6_family = AF_INET6;
+	address6.sin6_port = htons (FAULTS_STOP_PORT);
+	address6.sin6_addr = in6addr_loopback;
+
+	if (faults_stop_ipv6) (void) connect (fd, (const struct sockaddr *) &address6, sizeof (address6));
+	else (void) connect (fd, (const struct sockaddr *) &address, sizeof (address));
+
+}
+
+static int faults_stop_socket (void) {
+
+	return socket (faults_stop_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+
+}
+
+static int faults_stop_connect (void) {
+
+	const int fd = faults_stop_socket ();
+	faults_stop_connect_start (fd);
 
 	return fd;
 
@@ -281,6 +308,42 @@ static void faults_stop_connect_late (void) {
 
 }
 
+static int faults_stop_half = -1;
+
+static void faults_stop_half_hops (const int hops) {
+
+	const int level = faults_stop_ipv6 ? IPPROTO_IPV6 : IPPROTO_IP;
+	const int name = faults_stop_ipv6 ? IPV6_MINHOPCOUNT : IP_MINTTL;
+	test_check_int_eq (setsockopt (faults_stop_half, level, name, &hops, sizeof (hops)), 0, NULL);
+
+}
+
+// its handshake starts before the cerver ignores the new connections: it does not see the answer (SYN-ACK) yet
+static void faults_stop_connect_half (void) {
+
+	faults_stop_half = faults_stop_socket ();
+	faults_stop_half_hops (FAULTS_STOP_HOPS);
+	faults_stop_connect_start (faults_stop_half);
+
+}
+
+// it ends when the cerver already ignores them, with the answer that the kernel sends again
+static void faults_stop_connect_ends (void) {
+
+	static const char request[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	faults_stop_half_hops (0);
+
+	struct pollfd client;
+	client.fd = faults_stop_half;
+	client.events = POLLOUT;
+	client.revents = 0;
+	test_check_int_eq (poll (&client, 1, (int) FAULTS_STOP_AGAIN), 1, NULL);
+
+	test_check_true (send (faults_stop_half, request, sizeof (request) - 1, MSG_NOSIGNAL) > 0);
+
+}
+
 static void faults_stop_wait (const int fd) {
 
 	struct pollfd client;
@@ -293,14 +356,58 @@ static void faults_stop_wait (const int fd) {
 
 }
 
-// a connection that arrives before the last look at a listener gets its response, and one that arrives after it is
-// refused, so its client knows that nothing was handled: the kernel never accepts it to reset it later
-static void faults_stop_arrives (const CerverHandlerType type, const bool listeners) {
+static void faults_stop_response (const int fd, const char *message) {
+
+	static const char expected[] = "HTTP/1.1 ";
+
+	char response[sizeof (expected)] = { 0 };
+	faults_stop_wait (fd);
+	test_check_true (recv (fd, response, sizeof (response) - 1, 0) == (ssize_t) (sizeof (response) - 1));
+	test_check_str_eq (response, expected, message);
+	(void) close (fd);
+
+}
+
+// without the filter, a handshake that ends after the listener ignores the new connections is a whole connection: what
+// its client sends arrives, and it gets its response
+static void faults_stop_handshake (const CerverHandlerType type, const bool listeners, const bool ipv6) {
 
 	Cerver *cerver = cerver_create_web (FAULTS_STOP_CERVER, FAULTS_STOP_PORT, FAULTS_STOP_QUEUE);
 	test_check_ptr (cerver);
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_handler_type (cerver, type);
+	cerver->use_ipv6 = ipv6;
+	cerver_set_thpool_n_threads (cerver, 2);
+	cerver_set_stop_accept_timeout (cerver, FAULTS_STOP_AGAIN);
+	if (listeners) test_check_unsigned_eq (cerver_listener_add (cerver, NULL, FAULTS_STOP_OTHER_PORT, NULL), 0, NULL);
+
+	pthread_t starter;
+	test_check_int_eq (pthread_create (&starter, NULL, faults_stop_start, cerver), 0, NULL);
+	while (!faults_stop_connects ()) (void) usleep (FAULTS_STOP_INTERVAL);
+	(void) usleep (FAULTS_STOP_PAUSE);
+
+	faults_set_listener_filter (faults_stop_connect_half);
+	faults_set_listener_hops (faults_stop_connect_ends);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	test_check_int_eq (pthread_join (starter, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+	faults_set_listener_filter (NULL);
+	faults_set_listener_hops (NULL);
+
+	faults_stop_response (faults_stop_half, "a handshake that was going on did not get its response");
+
+}
+
+// a connection that arrives before the last look at a listener gets its response, and one that arrives after it is
+// refused, so its client knows that nothing was handled: the kernel never accepts it to reset it later
+static void faults_stop_arrives (const CerverHandlerType type, const bool listeners, const bool ipv6) {
+
+	Cerver *cerver = cerver_create_web (FAULTS_STOP_CERVER, FAULTS_STOP_PORT, FAULTS_STOP_QUEUE);
+	test_check_ptr (cerver);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_handler_type (cerver, type);
+	cerver->use_ipv6 = ipv6;
 	cerver_set_thpool_n_threads (cerver, 2);
 	if (listeners) test_check_unsigned_eq (cerver_listener_add (cerver, NULL, FAULTS_STOP_OTHER_PORT, NULL), 0, NULL);
 
@@ -330,13 +437,53 @@ static void faults_stop_arrives (const CerverHandlerType type, const bool listen
 	test_check_int_eq (error, ECONNREFUSED, "a connection that arrived last was reset");
 	(void) close (late);
 
-	static const char expected[] = "HTTP/1.1 ";
-	char response[sizeof (expected)] = { 0 };
-	const int waits = __atomic_load_n (&faults_stop_waits, __ATOMIC_SEQ_CST);
-	faults_stop_wait (waits);
-	test_check_true (recv (waits, response, sizeof (response) - 1, 0) == (ssize_t) (sizeof (response) - 1));
-	test_check_str_eq (response, expected, "a connection that waited did not get its response");
-	(void) close (waits);
+	faults_stop_response (
+		__atomic_load_n (&faults_stop_waits, __ATOMIC_SEQ_CST), "a connection that waited did not get its response"
+	);
+
+}
+
+static bool faults_stop_has_ipv6 (void) {
+
+	struct sockaddr_in6 address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in6));
+	address.sin6_family = AF_INET6;
+	address.sin6_addr = in6addr_loopback;
+
+	const int fd = socket (AF_INET6, SOCK_STREAM, 0);
+	const bool has = (fd > -1) && !bind (fd, (const struct sockaddr *) &address, sizeof (address));
+	if (fd > -1) (void) close (fd);
+
+	return has;
+
+}
+
+// a listener of IPv6 takes the clients of the two families
+static void faults_stop_dual (void) {
+
+	for (unsigned int family = 0; family < 2; family++) {
+		faults_stop_ipv6 = (family != 0);
+
+		faults_stop_arrives (CERVER_HANDLER_TYPE_EVENTS, false, true);
+		faults_stop_handshake (CERVER_HANDLER_TYPE_EVENTS, false, true);
+	}
+
+	faults_stop_ipv6 = false;
+
+}
+
+// tells which of the two ways the first turn has in this system
+static void faults_stop_filter_print (void) {
+
+	struct sock_filter code[] = { BPF_STMT (BPF_RET | BPF_K, UINT32_MAX) };
+	const struct sock_fprog filter = { 1, code };
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check_int_gt (fd, -1);
+	const int error = setsockopt (fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (filter)) ? errno : 0;
+	(void) close (fd);
+
+	(void) printf ("\tfilter of a TCP socket: errno %d\n", error);
 
 }
 
@@ -351,10 +498,26 @@ void faults_tests_stop (void) {
 
 	faults_stop_many ();
 
-	// the thread sleeps in accept (), it waits for its listeners in a poll (), and an event loop
-	faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, false);
-	faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, true);
-	faults_stop_arrives (CERVER_HANDLER_TYPE_EVENTS, false);
+	faults_stop_filter_print ();
+
+	// with the filter of the listener where the system allows it, and without it
+	for (unsigned int refused = 0; refused < 2; refused++) {
+		faults_set_filter_refused (refused != 0);
+
+		// the thread sleeps in accept (), it waits for its listeners in a poll (), and an event loop
+		faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, false, false);
+		faults_stop_arrives (CERVER_HANDLER_TYPE_THREADS, true, false);
+		faults_stop_arrives (CERVER_HANDLER_TYPE_EVENTS, false, false);
+	}
+
+	faults_stop_handshake (CERVER_HANDLER_TYPE_THREADS, false, false);
+	faults_stop_handshake (CERVER_HANDLER_TYPE_THREADS, true, false);
+	faults_stop_handshake (CERVER_HANDLER_TYPE_EVENTS, false, false);
+
+	if (faults_stop_has_ipv6 ()) faults_stop_dual ();
+	else (void) printf ("\tthe machine has no IPv6\n");
+
+	faults_set_filter_refused (false);
 
 	(void) printf ("Done!\n");
 

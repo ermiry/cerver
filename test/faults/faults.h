@@ -58,6 +58,12 @@ extern void faults_set_listener_shutdown (void (*work) (void));
 // what runs before the next filter of a socket (SO_ATTACH_FILTER), in any thread, once. NULL for nothing
 extern void faults_set_listener_filter (void (*work) (void));
 
+// whether the filters of the sockets fail with EPERM, as where the system does not allow them
+extern void faults_set_filter_refused (const bool refused);
+
+// what runs after the next listener that asks for the most hops (IP_MINTTL or IPV6_MINHOPCOUNT), in any thread, once. NULL for nothing
+extern void faults_set_listener_hops (void (*work) (void));
+
 // the function does not fail, even if it was armed and not called
 extern void faults_disarm (const FaultsFunction function);
 
