@@ -539,12 +539,22 @@ static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 		drained = false;
 	}
 
+	// the requests whose handlers deferred their responses, that no thread of a pool has
+	if (!http_cerver_deferred_drain (cerver_http_data (cerver), deadline)) {
+		drained = false;
+	}
+
 	// the event loops end when the thpool gave them back their connections
 	if (cerver->event_loops && !event_loop_group_finish (cerver->event_loops, deadline)) {
 		drained = false;
 	}
 
 	if (cerver_drain_wait_threads (cerver, deadline)) {
+		drained = false;
+	}
+
+	// the ones that a connection of HTTP/2 with a thread of its own deferred after they were counted
+	if (!http_cerver_deferred_drain (cerver_http_data (cerver), deadline)) {
 		drained = false;
 	}
 
@@ -558,12 +568,13 @@ static void cerver_drain_report (Cerver *cerver) {
 	cerver_log_warning (
 		"Cerver %s was NOT drained in %u + %u secs - "
 		"%u thpool connections working - %u queued - %u connection threads - "
-		"%u event threads - %u handlers alive, the data they use will not be released",
+		"%u event threads - %u deferred requests - %u handlers alive, the data they use will not be released",
 		cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT,
 		cerver_drain_working (cerver),
 		cerver_drain_queued (cerver),
 		thread_group_alive (&cerver->connection_threads),
 		thread_group_alive (&cerver->event_threads),
+		http_cerver_deferred_waiting (cerver_http_data (cerver)),
 		cerver_get_n_handlers_alive (cerver)
 	);
 
