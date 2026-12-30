@@ -30,6 +30,7 @@
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -1290,6 +1291,25 @@ static void http_response_send_failed (
 
 }
 
+// the first write of a deferred response takes it: cerver answers one that nobody started when its time ends, and
+// from then on nothing of the application leaves
+// returns true when the caller can write
+static bool http_response_output_take (const HttpReceive *http_receive) {
+
+	return !http_receive_is_deferred (http_receive)
+		|| http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+
+}
+
+// a deferred request is of who answers it, not of its loop, whose state changes meanwhile
+static bool http_response_is_of_loop (const HttpReceive *http_receive) {
+
+	return http_receive->connection
+		&& !http_receive_is_deferred (http_receive)
+		&& http_connection_is_loop_owned (http_receive->connection);
+
+}
+
 // how the bytes of a request leave: a thread that handles the request waits for a full socket
 // until the deadline of the response; the thread of an event loop never waits,
 // its connection keeps what the socket does not take and writes it later;
@@ -1300,8 +1320,6 @@ static u8 http_response_transport_send (
 	size_t *sent, int *error
 ) {
 
-	HttpConnection *connection = http_receive->connection;
-
 	// the head of a response of HTTP/2 never comes here: these are bytes of its body
 	if (http_receive->http2) {
 		return http2_stream_send_data (
@@ -1309,8 +1327,8 @@ static u8 http_response_transport_send (
 		);
 	}
 
-	return (connection && http_connection_is_loop_owned (connection)) ?
-		http_connection_send (connection, parts, n_parts, sent, error) :
+	return http_response_is_of_loop (http_receive) ?
+		http_connection_send (http_receive->connection, parts, n_parts, sent, error) :
 		socket_send_vector_until_cancelled (
 			http_receive->cr->connection->socket, parts, n_parts, 0,
 			http_response_send_deadline (http_receive), http_response_send_cancelled (http_receive), sent, error
@@ -1325,6 +1343,8 @@ static u8 http_response_transport_send (
 static u8 http_response_send_vector (
 	const HttpReceive *http_receive, struct iovec *parts, int n_parts
 ) {
+
+	if (!http_response_output_take (http_receive)) return 1;
 
 	http_response_mark_responded (http_receive);
 
@@ -1467,7 +1487,7 @@ u8 http_response_send_fields (
 
 	u8 retval = 1;
 
-	if (http_receive->http2) {
+	if (http_receive->http2 && http_response_output_take (http_receive)) {
 		http_response_mark_responded (http_receive);
 
 		const Http2ResponseHead head = { (unsigned int) status, fields };
@@ -1493,7 +1513,7 @@ u8 http_response_send_trailers (
 
 	u8 retval = 1;
 
-	if (http_receive->http2) {
+	if (http_receive->http2 && http_response_output_take (http_receive)) {
 		int error = 0;
 		retval = http2_stream_send_trailers (
 			http_receive->http2, trailers, http_response_send_deadline (http_receive), &error
@@ -2509,6 +2529,8 @@ static u8 http_response_message_send_stream (
 	const bool with_body, const size_t body_length
 ) {
 
+	if (!http_response_output_take (http_receive)) return 1;
+
 	http_response_mark_responded (http_receive);
 
 	// the lists that are joined were already limited
@@ -2788,6 +2810,8 @@ static u8 http_response_send_raw_stream (
 	const void *header, const size_t header_len,
 	const void *data, const size_t body_len
 ) {
+
+	if (!http_response_output_take (http_receive)) return 1;
 
 	http_response_mark_responded (http_receive);
 
@@ -3250,6 +3274,8 @@ static u8 http_response_send_file_pipe (
 	const HttpReceive *http_receive, const int file_fd,
 	off_t *offset, const size_t remaining, size_t *total_sent
 ) {
+
+	if (!http_response_output_take (http_receive)) return 1;
 
 	size_t sent = 0;
 	int error = 0;

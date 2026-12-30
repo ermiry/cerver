@@ -7,6 +7,7 @@
 
 #include "cerver/core/cerver.h"
 
+#include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -77,6 +78,9 @@ u8 http_response_stream_begin (
 
 				receive->stream.chunked = !receive->stream.without_body && http_stream_is_chunked (receive);
 				receive->stream.state = HTTP_STREAM_STATE_STARTED;
+
+				// before its first byte: the one that ends the connection of a deferred request can be another thread
+				http_receive_deferred_open_ended (receive, true);
 
 				retval = http_response_send_message (
 					receive, response->status,
@@ -229,6 +233,8 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 
 	if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
 		receive->stream.state = HTTP_STREAM_STATE_ENDED;
+
+		http_receive_deferred_open_ended (receive, false);
 
 		retval = 0;
 
