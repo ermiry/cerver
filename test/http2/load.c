@@ -41,6 +41,11 @@
 #define LOAD_SETTLE_MILLISECONDS			(1 << 8)
 #define LOAD_MICROSECONDS					1000
 
+// the requests whose body still arrives when their time ends, and the pieces of each one
+#define LOAD_PIECES_ROUNDS					(1 << 4)
+#define LOAD_PIECES							(1 << 4)
+#define LOAD_PIECE_SIZE						(1 << 6)
+
 #define LOAD_RETRY_MINIMUM					1
 #define LOAD_RETRY_MAXIMUM					3
 
@@ -207,6 +212,68 @@ static void load_test_expired (const bool pool, const bool waits) {
 
 }
 
+// the loop still receives the body of a request that is read by pieces while a thread answers that its time ended
+static void load_test_expired_pieces (void) {
+
+	LoadServer server;
+	load_server_prepare (&server);
+
+	const u32 timeout = (u32) test_milliseconds (LOAD_TIMEOUT_MILLISECONDS);
+	http_cerver_set_queue_timeout (server.http_cerver, timeout);
+
+	HttpGroup *root = http_cerver_group_create (server.http_cerver, "pieces");
+	http_endpoint_set_body_streaming (http_group_post (root, "", load_fast), true);
+
+	load_server_run (&server);
+
+	const char piece[LOAD_PIECE_SIZE] = { 0 };
+
+	for (unsigned int round = 0; round < LOAD_PIECES_ROUNDS; round++) {
+		const u32 slow = 1;
+		const u32 pieces = 3;
+
+		// each round has its connection: the stream of the 503 is reset after it, when the test already has its response
+		Http2TestClient client;
+		http2_client_connect (&client, server.port);
+
+		__atomic_store_n (&load_gate, false, __ATOMIC_RELEASE);
+
+		http2_client_request (&client, slow, "GET", "/slow", NULL, 0, true);
+		test_check_unsigned_eq (
+			test_wait_counter (&load_slow_started, round + 1, TEST_WAIT_SECONDS * test_time_scale ()), round + 1, NULL
+		);
+
+		http2_client_request (&client, pieces, "POST", "/pieces", NULL, 0, false);
+
+		(void) usleep ((useconds_t) ((timeout << 1) * LOAD_MICROSECONDS));
+
+		__atomic_store_n (&load_gate, true, __ATOMIC_RELEASE);
+
+		for (unsigned int idx = 0; idx < LOAD_PIECES; idx++) {
+			http2_client_send_data (&client, pieces, piece, sizeof (piece), false);
+		}
+
+		Http2TestResponse responses[2];
+		http2_client_response_init (&responses[0], slow);
+		http2_client_response_init (&responses[1], pieces);
+
+		test_check (http2_client_collect (&client, responses, 2, HTTP2_TEST_CLIENT_TIMEOUT), "the responses did not arrive");
+
+		test_check_unsigned_eq (responses[0].status, HTTP_STATUS_OK, NULL);
+		test_check_unsigned_eq (responses[1].status, HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+
+		http2_client_response_end (&responses[0]);
+		http2_client_response_end (&responses[1]);
+
+		http2_client_close (&client);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&load_fast_handled, __ATOMIC_ACQUIRE), 0, NULL);
+
+	load_server_stop (&server);
+
+}
+
 #pragma endregion
 
 void http2_tests_load (void) {
@@ -217,6 +284,8 @@ void http2_tests_load (void) {
 	load_test_expired (true, false);
 	load_test_expired (false, true);
 	load_test_expired (false, false);
+
+	load_test_expired_pieces ();
 
 	(void) printf ("Done!\n");
 
