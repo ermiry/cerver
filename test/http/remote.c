@@ -196,6 +196,19 @@ static unsigned int remote_answered_response (
 
 }
 
+// the same one, that writes a response and accepts its request
+static unsigned int remote_answered_accepted (
+	const HttpReceive *receive, const HttpRequest *request, const HttpAuthResponse *response, void *data
+) {
+
+	(void) remote_answered (receive, request, response, data);
+
+	(void) http_response_json_error_send (receive, HTTP_STATUS_FORBIDDEN, "Not here!");
+
+	return 0;
+
+}
+
 // where the authentication of a path asks: the service at once or slowly, with a timeout shorter than the slow
 // answer, or a port where nothing listens
 static void remote_destination (const HttpRequest *request, char *url, const size_t size, unsigned int *timeout) {
@@ -263,6 +276,13 @@ static unsigned int remote_authenticate_answered (const HttpReceive *receive, co
 
 }
 
+// an authentication that has its own response and accepts
+static unsigned int remote_authenticate_welcomed (const HttpReceive *receive, const HttpRequest *request) {
+
+	return remote_ask (receive, request, remote_answered_accepted);
+
+}
+
 // an authentication that is still in its thread when its cerver is asked to stop
 static unsigned int remote_authenticate_late (const HttpReceive *receive, const HttpRequest *request) {
 
@@ -298,6 +318,14 @@ static void remote_secret (const HttpReceive *receive, const HttpRequest *reques
 
 	(void) request;
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "secret");
+
+}
+
+// a handler of a request that its authentication already answered
+static void remote_silent (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) receive;
+	(void) request;
 
 }
 
@@ -446,6 +474,12 @@ static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType
 	http_group_set_authentication_handler (answered, remote_authenticate_answered);
 	(void) http_group_get (answered, "fast", remote_secret);
 	(void) http_group_post (answered, "fast", remote_secret);
+
+	HttpGroup *welcomed = http_cerver_group_create (http_cerver, "welcomed");
+	http_group_set_auth (welcomed, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (welcomed, remote_authenticate_welcomed);
+	(void) http_group_get (welcomed, "fast", remote_silent);
+	(void) http_group_post (welcomed, "fast", remote_silent);
 
 	HttpGroup *late = http_cerver_group_create (http_cerver, "late");
 	http_group_set_auth (late, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -688,6 +722,26 @@ static void remote_check_rejected_answered (const u16 port, const char *method, 
 
 }
 
+// a response of an authentication that accepts its request ends the connection too: the request behind it is not handled
+static void remote_check_accepted_answered (const u16 port, const char *method, const char *body) {
+
+	char response[REMOTE_RESPONSE_SIZE];
+
+	const int fd = remote_connect (port);
+
+	remote_send (fd, method, "/welcomed/fast", remote_good_token, body);
+	remote_send (fd, method, "/welcomed/fast", remote_good_token, body);
+
+	test_check_unsigned_eq (remote_read_response (fd, response), 403, NULL);
+	test_check (strstr (response, REMOTE_CONNECTION_CLOSE) != NULL, "a connection that is closed did not say it");
+
+	char byte = 0;
+	test_check_int_eq ((int) recv (fd, &byte, sizeof (byte), 0), 0, NULL);
+
+	(void) close (fd);
+
+}
+
 // the thread that authenticates by itself keeps its connection to the service: the requests of its clients,
 // each one in a connection of its own, do not open one to the service each
 static void remote_check_service_kept (const u16 port) {
@@ -774,6 +828,8 @@ static void remote_check_model (const CerverHandlerType type) {
 		remote_check_kept (server.port);
 		remote_check_rejected_answered (server.port, "GET", NULL);
 		remote_check_rejected_answered (server.port, "POST", remote_body);
+		remote_check_accepted_answered (server.port, "GET", NULL);
+		remote_check_accepted_answered (server.port, "POST", remote_body);
 		remote_check_waits_without_thread (server.port);
 	}
 
