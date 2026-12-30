@@ -2940,7 +2940,13 @@ static bool http_response_message_ends_with_close (
 	const unsigned int options
 ) {
 
-	return !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM))
+	// a stream without chunks (HTTP/1.0 does not have them) ends with the close too, the ones of HTTP/2 have their own end
+	if (options & HTTP_RESPONSE_SEND_OPTION_STREAM) {
+		return !http_receive->http2 && !http_receive->stream.chunked
+			&& !http_response_message_is_framed (http_receive, message, false);
+	}
+
+	return !(options & HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY)
 		&& !message->compressed
 		&& !http_response_message_is_framed (http_receive, message, true);
 
