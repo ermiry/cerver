@@ -197,6 +197,13 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_LIMITER					(1 << 15)
 
 /**
+ * @brief The time of the requests was set.
+ *
+ * @since 2.3
+ */
+#define HTTP_ROUTE_SETTING_TIMEOUT					(1 << 16)
+
+/**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
  * the description of each one.
  *
@@ -336,6 +343,13 @@ struct _HttpRouteSettings {
 	 * @since 2.1b-40
 	 */
 	bool limiter_exempt;
+
+	/**
+	 * @brief The milliseconds that a request has from its last byte until its response starts, 0 for no time.
+	 *
+	 * @since 2.3
+	 */
+	u32 timeout;
 
 };
 
@@ -571,6 +585,26 @@ CERVER_EXPORT void http_endpoint_set_max_body_size (
  */
 CERVER_EXPORT void http_endpoint_set_body_streaming (
 	HttpEndpoint *endpoint, const bool streaming
+);
+
+/**
+ * @brief Sets the time of the requests of an endpoint: the milliseconds from the last byte of a request until its
+ * response starts, with what it waits for a thread.
+ *
+ * A request whose time ended while it waited for a thread is answered with 503 (with Retry-After), and its handler
+ * does not run. The handler knows the time that it has left with http_receive_get_time_left (), to give only that
+ * time to what it asks (a database, another service).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] milliseconds the milliseconds, 0 for no time: the default
+ * @warning A handler that runs is never interrupted: one that takes more than the time still answers, late. The
+ * time only stops the requests that have not started, and tells the handler how much it has.
+ * @note With CERVER_HANDLER_TYPE_THREADS a request does not wait for a thread after its last byte: its time is only
+ * what http_receive_get_time_left () returns.
+ * @since 2.3
+ */
+CERVER_EXPORT void http_endpoint_set_timeout (
+	HttpEndpoint *endpoint, const u32 milliseconds
 );
 
 /**
@@ -965,6 +999,17 @@ CERVER_EXPORT void http_group_set_custom_data (
  */
 CERVER_EXPORT void http_group_set_max_body_size (
 	HttpGroup *group, const size_t max_body_size
+);
+
+/**
+ * @brief Sets the time of the requests that the endpoints of a group inherit, like http_endpoint_set_timeout ().
+ *
+ * @param[in,out] group the group
+ * @param[in] milliseconds the milliseconds, 0 for no time
+ * @since 2.3
+ */
+CERVER_EXPORT void http_group_set_timeout (
+	HttpGroup *group, const u32 milliseconds
 );
 
 /**

@@ -571,6 +571,21 @@ struct _HttpReceive {
 	 */
 	bool after_allowed;
 
+	/**
+	 * @brief When the request was complete, in the milliseconds of the monotonic clock; 0 when it was not taken: a
+	 * request without a time, that did not wait for a thread. Only cerver reads it.
+	 *
+	 * @since 2.3
+	 */
+	u64 completed;
+	/**
+	 * @brief When the time of the request ends (http_endpoint_set_timeout ()), in the milliseconds of the monotonic
+	 * clock; 0 without a time. Use http_receive_get_time_left ().
+	 *
+	 * @since 2.3
+	 */
+	u64 deadline;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */
@@ -775,6 +790,27 @@ CERVER_EXPORT HttpStage http_receive_get_stage (
  * HTTP_CLIENT_STATE_RESET when its connection failed (a RST) and for a NULL receive; a gone client never comes back
  */
 CERVER_EXPORT HttpClientState http_receive_get_client_state (
+	const HttpReceive *http_receive
+);
+
+/**
+ * @brief What http_receive_get_time_left () returns for a request without a time.
+ *
+ * @since 2.3
+ */
+#define HTTP_NO_DEADLINE					UINT64_MAX
+
+/**
+ * @brief Returns the milliseconds that a request has left of the time of its endpoint (http_endpoint_set_timeout ()),
+ * to give only that time to what its handler asks.
+ *
+ * @param[in] http_receive the receive
+ * @return the milliseconds, 0 once the time ended, #HTTP_NO_DEADLINE for a request without a time and for a NULL
+ * receive
+ * @threadsafety Safe from any thread while the request lives.
+ * @since 2.3
+ */
+CERVER_EXPORT u64 http_receive_get_time_left (
 	const HttpReceive *http_receive
 );
 

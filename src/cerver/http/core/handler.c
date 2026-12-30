@@ -38,6 +38,8 @@
 
 #include "cerver/crypto/memory.h"
 
+#include "cerver/events/internal.h"
+
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/deferred.h"
@@ -299,6 +301,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->after = NULL;
 	http_receive->after_allowed = false;
+
+	http_receive->completed = 0;
+	http_receive->deadline = 0;
 
 }
 
@@ -989,6 +994,32 @@ HttpClientState http_receive_get_client_state (const HttpReceive *http_receive) 
 	}
 
 	return state;
+
+}
+
+// the time of a request starts once, when it is complete: a request that goes twice to its pool keeps it
+void http_receive_time_start (HttpReceive *http_receive, const u64 now) {
+
+	if (!http_receive->completed) {
+		const u32 timeout = http_receive->endpoint ? http_receive->endpoint->resolved.timeout : 0;
+
+		http_receive->completed = now;
+		http_receive->deadline = timeout ? (now + timeout) : 0;
+	}
+
+}
+
+u64 http_receive_get_time_left (const HttpReceive *http_receive) {
+
+	u64 left = HTTP_NO_DEADLINE;
+
+	if (http_receive && http_receive->deadline) {
+		const u64 now = event_clock_milliseconds ();
+
+		left = (now < http_receive->deadline) ? (http_receive->deadline - now) : 0;
+	}
+
+	return left;
 
 }
 
@@ -3033,6 +3064,11 @@ static void http_receive_dispatch_answered (HttpReceive *http_receive) {
 static void http_receive_dispatch_handle (HttpReceive *http_receive) {
 
 	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
+
+	// the request of a loop has its time since it was complete; one of a thread only looks at the clock with a time
+	if (!http_receive->completed && http_receive->endpoint && http_receive->endpoint->resolved.timeout) {
+		http_receive_time_start (http_receive, event_clock_milliseconds ());
+	}
 
 	// without a loop that has the deferred requests of the receive, this thread waits for them
 	const bool waits = !http_receive->deferred;

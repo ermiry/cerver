@@ -1821,6 +1821,17 @@ CERVER_HIDDEN void http_receive_web_socket_upgrade (
  */
 CERVER_HIDDEN bool http_tree_is_complete (const struct _HttpTree *tree);
 
+/**
+ * @internal
+ * @brief Starts the time of a request that is complete, with the time of its endpoint (http_endpoint_set_timeout ());
+ * nothing is done in a request that already has it.
+ *
+ * @param[in,out] http_receive the receive, with its endpoint
+ * @param[in] now the milliseconds of the monotonic clock
+ * @since 2.3
+ */
+CERVER_HIDDEN void http_receive_time_start (HttpReceive *http_receive, const u64 now);
+
 #ifdef __cplusplus
 }
 #endif

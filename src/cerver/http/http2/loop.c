@@ -2204,6 +2204,9 @@ static void http2_loop_dispatch (Http2Connection *connection, Http2Stream *strea
 
 	http2_loop_pool_select (stream);
 
+	// the time of a request counts what it waits for its turn in its connection and for its thread
+	http_receive_time_start (stream->receive, connection->loop->now);
+
 	stream->ready_at = http2_time ();
 
 	(void) pthread_mutex_lock (&connection->mutex);

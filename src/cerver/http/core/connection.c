@@ -1130,6 +1130,9 @@ static void http_connection_submit (
 
 	http_connection_pool_select (connection);
 
+	// the time of a request counts what it waits for its thread
+	if (job == HTTP_CONNECTION_JOB_DISPATCH) http_receive_time_start (&connection->receive, loop->now);
+
 	if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) {
 		http_connection_unavailable (connection);
 	}
