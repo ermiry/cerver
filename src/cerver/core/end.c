@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -73,6 +75,13 @@
 
 // the nanoseconds between two looks at the thread that accepts
 #define CERVER_ACCEPT_THREAD_POLL					1000000
+
+// the filter of a listener that takes no more connections: the byte of the flags of TCP, and a whole packet
+#define CERVER_STOP_TCP_FLAGS_OFFSET				13
+#define CERVER_STOP_FILTER_ACCEPT					UINT32_MAX
+
+// the milliseconds that a handshake that had started has to end
+#define CERVER_STOP_SETTLE_MILLISECONDS				1
 
 static const char CERVER_STOP_PIPE_BYTE = 1;
 
@@ -190,6 +199,32 @@ bool cerver_stop_listener_is_empty (const i32 sock) {
 
 }
 
+// the kernel drops the first packet (SYN) of the new connections, that send it again later, so they do not arrive
+// between the last look at the listener and its shutdown (), that would reset them
+// only a handshake that had started and takes longer than the wait can still end there
+// a backlog of 0 is not the same: the kernel can answer them with SYN cookies
+// a listener that was shut down reports POLLHUP alone
+bool cerver_stop_listener_settle (const i32 sock) {
+
+	struct sock_filter code[] = {
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, CERVER_STOP_TCP_FLAGS_OFFSET),
+		BPF_STMT (BPF_ALU | BPF_AND | BPF_K, TH_SYN | TH_ACK),
+		BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TH_SYN, 0, 1),
+		BPF_STMT (BPF_RET | BPF_K, 0),
+		BPF_STMT (BPF_RET | BPF_K, CERVER_STOP_FILTER_ACCEPT)
+	};
+
+	const struct sock_fprog filter = { sizeof (code) / sizeof (struct sock_filter), code };
+	(void) setsockopt (sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog));
+
+	struct pollfd listener = CERVER_ZERO_INITIALIZER;
+	listener.fd = sock;
+	listener.events = POLLIN;
+
+	return (poll (&listener, 1, CERVER_STOP_SETTLE_MILLISECONDS) > 0) && (listener.revents & POLLIN);
+
+}
+
 // the threads that accept end the listeners when no connection waits in them, and the stop pipe wakes them up;
 // only the shutdown () of an empty listener ends the wait of the one that is in accept (), with nothing to reset
 // a signal handler that runs in that same thread can not know if its accept () starts again (SA_RESTART):
@@ -204,7 +239,7 @@ static void cerver_stop_accept_wake (const Cerver *cerver) {
 
 		if (
 			!pthread_equal (cerver->accept_thread_id, pthread_self ())
-			&& cerver_stop_listener_is_empty (cerver->sock)
+			&& !cerver_stop_listener_settle (cerver->sock)
 		) {
 			cerver_stop_listeners (cerver);
 		}
@@ -218,7 +253,7 @@ static void cerver_stop_accept_wake (const Cerver *cerver) {
 // a request before cerver_start () cancels the start
 // it is called from signal handlers, so it keeps the errno of the thread that it interrupted,
 // the shutdown () of an UDP socket that is not connected fails with ENOTCONN,
-// and it only uses atomics, shutdown () and write (), never a lock
+// and it only uses atomics, setsockopt (), poll (), shutdown () and write (), never a lock
 void cerver_stop_request (Cerver *cerver) {
 
 	const int saved_errno = errno;

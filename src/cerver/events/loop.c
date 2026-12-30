@@ -1414,6 +1414,22 @@ static void event_loop_accept_last_pass (EventLoop *loop) {
 
 }
 
+// a connection that arrives after the last pass would be reset by the close of its listener
+// returns true when more of them can wait
+static bool event_loop_accept_settle (const EventLoop *loop) {
+
+	bool more = false;
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		const EventListener *listener = &loop->listeners[id];
+
+		if ((listener->fd > -1) && cerver_stop_listener_settle (listener->fd)) more = true;
+	}
+
+	return more;
+
+}
+
 // the loop stopped: the close of a listener resets the connections that wait in it, so it accepts them first,
 // a pass in each step and for a limited time (cerver_set_stop_accept_timeout ())
 // returns true when it does not accept anymore
@@ -1431,6 +1447,9 @@ static bool event_loop_accept_last (EventLoop *loop) {
 	const bool accepts = (loop->now - loop->accept_stop) < cerver_stop_accept_time (loop->cerver);
 
 	if (accepts && !loop->accept_resume) event_loop_accept_last_pass (loop);
+
+	// after each pass that left none: the ones that were connecting have their time again after the one that ended it
+	if (accepts && !loop->accept_more && !loop->accept_resume) loop->accept_more = event_loop_accept_settle (loop);
 
 	const bool ended = !accepts || (!loop->accept_more && !loop->accept_resume);
 	if (ended) event_loop_accept_end (loop);

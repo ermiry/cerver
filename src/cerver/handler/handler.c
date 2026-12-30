@@ -12,9 +12,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <linux/filter.h>
-#include <netinet/tcp.h>
-
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
@@ -79,10 +76,6 @@
 
 // the fd that is kept open to accept and close connections when the process runs out of fds
 static const char *const HANDLER_RESERVE_FD_PATH = "/dev/null";
-
-// the filter of a listener that takes no more connections: the byte of the flags of TCP, and a whole packet
-#define HANDLER_TCP_FLAGS_OFFSET					13
-#define HANDLER_FILTER_ACCEPT						UINT32_MAX
 
 // how long accept () waits after the process ran out of fds (2^24 ns)
 static const long HANDLER_ACCEPT_BACKOFF = 16777216L;
@@ -4987,24 +4980,17 @@ static bool cerver_threads_stop_accept_pass (
 
 }
 
-// connections that never stop coming would keep the listeners with a full queue: the kernel drops the first packet (SYN)
-// of the new ones, that send it again later and find the port closed, and what is left can be accepted
-// a backlog of 0 is not the same: the kernel can answer them with SYN cookies
-static void cerver_threads_stop_arrivals (const struct pollfd *listeners, const u32 n_listeners) {
+// a connection that arrives after the last pass would be reset by the close of its listener
+// returns true when more of them can wait
+static bool cerver_threads_stop_settle (const struct pollfd *listeners, const u32 n_listeners) {
 
-	struct sock_filter code[] = {
-		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, HANDLER_TCP_FLAGS_OFFSET),
-		BPF_STMT (BPF_ALU | BPF_AND | BPF_K, TH_SYN | TH_ACK),
-		BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TH_SYN, 0, 1),
-		BPF_STMT (BPF_RET | BPF_K, 0),
-		BPF_STMT (BPF_RET | BPF_K, HANDLER_FILTER_ACCEPT)
-	};
-
-	const struct sock_fprog filter = { sizeof (code) / sizeof (struct sock_filter), code };
+	bool more = false;
 
 	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
-		(void) setsockopt (listeners[id].fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog));
+		if (cerver_stop_listener_settle (listeners[id].fd)) more = true;
 	}
+
+	return more;
 
 }
 
@@ -5022,12 +5008,16 @@ static void cerver_threads_stop_accept (
 		more = cerver_threads_stop_accept_pass (cerver, listeners, n_listeners, left);
 	}
 
-	if (more) {
-		cerver_threads_stop_arrivals (listeners, n_listeners);
+	// connections that never stop coming would keep the listeners with a full queue
+	if (cerver_threads_stop_settle (listeners, n_listeners)) more = true;
 
+	if (more) {
 		const u64 last = cerver_threads_now ();
 		while (more && cerver_threads_stop_accept_left (cerver, last)) {
 			more = cerver_threads_stop_accept_pass (cerver, listeners, n_listeners, 0);
+
+			// the ones that were connecting have their time again after the one that ended it
+			if (!more) more = cerver_threads_stop_settle (listeners, n_listeners);
 		}
 	}
 

@@ -1032,8 +1032,10 @@ CERVER_EXPORT void cerver_set_stop_delay (
  *
  * It ends as soon as no connection waits, so a cerver without them closes its port at once. The connections are
  * answered like the ones that were in progress, in the time of the drain (cerver_set_drain_timeout ()), that also
- * limits this one, and they are closed after their response. A connection can still arrive between the last look and
- * the close of the port: only a balancer that takes the cerver out before (cerver_set_stop_delay ()) avoids it.
+ * limits this one, and they are closed after their response. Before the port is closed the kernel ignores the new
+ * connections, for about a millisecond: they try again a second later, and they find it closed or the next process that
+ * already opened it. A connection whose handshake takes longer than that can still be reset: only a balancer that takes
+ * the cerver out before (cerver_set_stop_delay ()) avoids it.
  *
  * Another cerver_shutdown () after the one that stopped the cerver ends it at once; when the cerver stopped by
  * itself, by a signal or at the end of its stop delay, the first one that comes later does not. It works with

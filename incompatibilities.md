@@ -59,6 +59,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   When the connections do not stop coming in all that time, a cerver with threads makes the kernel ignore the new ones,
   that try again a second later, and it has the same time again to accept the ones that wait: they get a 503 when the
   thpool has no place for them. So its port can be open for up to twice that time, 500 milliseconds by default.
+  Before the port closes the kernel ignores the new connections, for about a millisecond: a client that connects then
+  tries again a second later, instead of a reset, and finds the port closed or the next process that already opened it.
+  With event loops, the connections that still wait when that time ends are reset.
   It helps clients that are close: with the delay of a network, a connection that did not end its handshake when the
   port closes can still be reset. A stop delay behind a balancer (`cerver_set_stop_delay ()`) avoids it.
 - **Another `cerver_shutdown ()` ends that time,** and `cerver_teardown ()` waits for it when `cerver_start ()` runs in

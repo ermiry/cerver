@@ -175,6 +175,21 @@ CERVER_HIDDEN void cerver_stop_accept_end (Cerver *cerver);
 CERVER_HIDDEN bool cerver_stop_listener_is_empty (const i32 sock);
 
 /**
+ * @internal
+ * @brief The listener takes no more connections: the kernel ignores the new ones, that try again a second later. It
+ * waits up to a millisecond for the ones that were connecting.
+ *
+ * It is safe in a signal handler. When no connection waits after it, a shutdown () of the listener can only reset one
+ * whose handshake had started and took longer than that. The wait ends with the first connection: the caller accepts it
+ * and calls this again.
+ *
+ * @param[in] sock the socket of the listener
+ * @return true if a connection waits in the listener
+ * @since 2.3
+ */
+CERVER_HIDDEN bool cerver_stop_listener_settle (const i32 sock);
+
+/**
  * @brief Ends a wait of thpool_wait_space () like its timeout, or the next one when there is none. A signal handler can
  * call it.
  *
