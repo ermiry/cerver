@@ -2669,7 +2669,7 @@ static Http2Error http2_connection_frame_order (const Http2Connection *connectio
 }
 
 // returns 0 to go on, 1 to stop the parser: the connection has an error
-static int http2_connection_on_frame (
+static int http2_connection_on_frame_whole (
 	Http2FrameParser *parser, const Http2Frame *frame, const u8 *payload
 ) {
 
@@ -2699,6 +2699,26 @@ static int http2_connection_on_frame (
 	if (actions.error != HTTP2_ERROR_NO_ERROR) connection->error = actions.error;
 
 	return (actions.error != HTTP2_ERROR_NO_ERROR) ? 1 : 0;
+
+}
+
+// a stream whose header block starts with a byte of the early data of its connection is one of it: each frame is
+// known by where it starts in what its client sent, and the frames that continue a block keep what its first one was
+static int http2_connection_on_frame (
+	Http2FrameParser *parser, const Http2Frame *frame, const u8 *payload
+) {
+
+	const Http2Connection *connection = (const Http2Connection *) parser->data;
+
+	TlsConnection *tls = connection->socket ? connection->socket->tls : NULL;
+
+	tls_connection_early_begin (tls, !connection->block_expected);
+
+	const int stopped = http2_connection_on_frame_whole (parser, frame, payload);
+
+	tls_connection_early_parsed (tls, HTTP2_FRAME_HEADER_SIZE + (size_t) frame->length);
+
+	return stopped;
 
 }
 
@@ -4668,15 +4688,11 @@ void http2_connection_received (Http2Connection *connection, const char *bytes, 
 
 	size_t parsed = 0;
 
-	// a stream whose header block has a byte of the early data of its connection is one of it: the mark of the
-	// connection is only left between two frames, and never between the frames of one block
-	TlsConnection *tls = connection->socket ? connection->socket->tls : NULL;
-	tls_connection_early_begin (
-		tls, !connection->parser.header_read && !connection->block_expected
-	);
-
 	if (connection->preface_read < HTTP2_CLIENT_PREFACE_SIZE) {
 		parsed = http2_connection_preface (connection, bytes, length);
+
+		// the frames count their own bytes, as each one is handled
+		tls_connection_early_parsed (connection->socket ? connection->socket->tls : NULL, parsed);
 	}
 
 	if ((connection->error == HTTP2_ERROR_NO_ERROR) && (parsed < length)) {
@@ -4687,9 +4703,6 @@ void http2_connection_received (Http2Connection *connection, const char *bytes, 
 			connection->error = connection->parser.error;
 		}
 	}
-
-	// every byte of a connection of HTTP/2 is parsed as it is received
-	tls_connection_early_parsed (tls, length);
 
 	connection->last_activity = http2_time ();
 
