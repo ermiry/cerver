@@ -128,6 +128,62 @@ CERVER_HIDDEN void cerver_stop_delay_pipe_close (Cerver *cerver);
 
 /**
  * @internal
+ * @brief The caller ends the listeners by itself when the cerver stops, after it accepted what waits in them
+ * (cerver_set_stop_accept_timeout ()): cerver_stop_request () does not shut them down.
+ *
+ * A stop that was requested before this call could have shut them down already.
+ *
+ * @param[in,out] cerver the cerver
+ * @return false when the cerver closes its port as soon as it stops
+ */
+CERVER_HIDDEN bool cerver_stop_accept_start (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Tells how long what waits in the listeners of a cerver that stops can still be accepted.
+ *
+ * @param[in] cerver the cerver
+ * @return the milliseconds since the stop, 0 when the port is closed at once: the ones of
+ * cerver_set_stop_accept_timeout (), but no more than its drain, or none if another request to stop ended them
+ */
+CERVER_HIDDEN u64 cerver_stop_accept_time (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The times of cerver_stop_accept_time () that a thread that accepts can take: the one of the connections that
+ * still arrive, and the one of what is left when they do not stop coming.
+ */
+#define CERVER_STOP_ACCEPT_TIMES			2
+
+/**
+ * @internal
+ * @brief Shuts the listeners of the cerver down, and leaves them to cerver_stop_request () again.
+ *
+ * It is safe in a signal handler.
+ *
+ * @param[in,out] cerver the cerver
+ */
+CERVER_HIDDEN void cerver_stop_accept_end (Cerver *cerver);
+
+/**
+ * @brief Tells if no connection waits in a listener, without waiting for one.
+ *
+ * @param[in] sock the socket of the listener
+ *
+ * @return true if none waits, also when it can not tell
+ */
+CERVER_HIDDEN bool cerver_stop_listener_is_empty (const i32 sock);
+
+/**
+ * @brief Ends a wait of thpool_wait_space () like its timeout, or the next one when there is none. A signal handler can
+ * call it.
+ *
+ * @param[in] thpool the thpool that has the wait
+ */
+CERVER_HIDDEN void thpool_wait_space_end (const struct Thpool *thpool);
+
+/**
+ * @internal
  * @brief Creates the stop pipe of a new cerver, both ends close on exec and do not block.
  *
  * @param[out] cerver the cerver

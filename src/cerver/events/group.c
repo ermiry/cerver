@@ -529,6 +529,9 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 
 	cerver_event_trigger (CERVER_EVENT_STARTED, cerver, NULL, NULL);
 
+	// each loop ends its own listeners
+	(void) cerver_stop_accept_start (cerver);
+
 	if (!event_loop_group_threads_start (group) && !event_loop_group_idles_start (group)) {
 		event_loop_group_log_ready (group);
 
@@ -537,8 +540,10 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 		retval = 0;
 	}
 
-	// the loops do not accept anymore, they keep their connections until the cerver is drained
+	// the loops accept what waits and nothing more, they keep their connections until the cerver is drained
 	event_loop_group_stop (group, false);
+
+	if (retval) cerver_stop_accept_end (cerver);
 
 	return retval;
 

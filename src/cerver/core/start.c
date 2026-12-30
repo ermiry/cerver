@@ -1564,6 +1564,9 @@ u8 cerver_start (Cerver *cerver) {
 
 		if (!retval) cerver_start_stopped_log (cerver);
 
+		// a teardown in another thread can release the cerver from now on
+		__atomic_store_n (&cerver->accept_thread_running, false, __ATOMIC_SEQ_CST);
+
 		errno = error;
 	}
 

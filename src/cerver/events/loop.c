@@ -1132,12 +1132,26 @@ static void event_loop_accept_check (EventLoop *loop) {
 
 }
 
+// the sockets of the first loop are closed later, by the cerver
+static void event_loop_listeners_shutdown (const EventLoop *loop) {
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		const EventListener *listener = &loop->listeners[id];
+
+		if (!listener->owned && (listener->fd > -1)) (void) shutdown (listener->fd, SHUT_RDWR);
+	}
+
+}
+
 // a loop that stops does not accept anymore
 static void event_loop_accept_end (EventLoop *loop) {
 
 	event_loop_listeners_remove (loop);
 
 	loop->accept_resume = 0;
+	loop->accept_more = false;
+
+	event_loop_listeners_shutdown (loop);
 
 	event_loop_listeners_close (loop);
 
@@ -1335,27 +1349,27 @@ static bool event_loop_accept_next (
 }
 
 // accepts the connections that wait in a listener, some at a time: the loop also has to handle the ones that it has
-// returns true when the loop has to stop accepting for a while: without a place for a new one,
+// pause tells that the loop has to stop accepting for a while: without a place for a new one,
 // the new connections wait in the listen backlog
-static bool event_loop_accept_listener (EventLoop *loop, const EventListener *listener) {
+// returns true when its batch ended before the connections that wait
+static bool event_loop_accept_listener (EventLoop *loop, const EventListener *listener, bool *pause) {
 
-	bool again = !event_loop_is_stopping (loop);
-	bool pause = false;
+	bool again = true;
 
 	for (unsigned int count = 0; again && (count < EVENT_LOOP_ACCEPT_BATCH); count++) {
 		const bool at_limit = event_loop_is_at_limit (loop);
 
 		if (event_loop_accept_has_place (loop, at_limit)) {
-			again = event_loop_accept_next (loop, listener, at_limit, &pause);
+			again = event_loop_accept_next (loop, listener, at_limit, pause);
 		}
 
 		else {
-			pause = true;
+			*pause = true;
 			again = false;
 		}
 	}
 
-	return pause;
+	return again;
 
 }
 
@@ -1373,11 +1387,55 @@ static void event_loop_accept (EventLoop *loop) {
 		if (listener->ready) {
 			listener->ready = false;
 
-			pause |= event_loop_accept_listener (loop, listener);
+			// a loop that stops accepts in event_loop_accept_last ()
+			if (!event_loop_is_stopping (loop)) (void) event_loop_accept_listener (loop, listener, &pause);
 		}
 	}
 
 	if (pause) event_loop_accept_pause (loop);
+
+}
+
+// a batch of each listener, also of the ones that were not reported
+static void event_loop_accept_last_pass (EventLoop *loop) {
+
+	bool pause = false;
+	bool more = false;
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		const EventListener *listener = &loop->listeners[id];
+
+		if ((listener->fd > -1) && event_loop_accept_listener (loop, listener, &pause)) more = true;
+	}
+
+	loop->accept_more = more;
+
+	if (pause) event_loop_accept_pause (loop);
+
+}
+
+// the loop stopped: the close of a listener resets the connections that wait in it, so it accepts them first,
+// a pass in each step and for a limited time (cerver_set_stop_accept_timeout ())
+// returns true when it does not accept anymore
+static bool event_loop_accept_last (EventLoop *loop) {
+
+	if (!loop->accept_stopping) {
+		loop->accept_stopping = true;
+		loop->accept_stop = loop->now;
+
+		event_loop_listeners_remove (loop);
+
+		loop->accept_resume = 0;
+	}
+
+	const bool accepts = (loop->now - loop->accept_stop) < cerver_stop_accept_time (loop->cerver);
+
+	if (accepts && !loop->accept_resume) event_loop_accept_last_pass (loop);
+
+	const bool ended = !accepts || (!loop->accept_more && !loop->accept_resume);
+	if (ended) event_loop_accept_end (loop);
+
+	return ended;
 
 }
 
@@ -1506,7 +1564,7 @@ static void event_loop_stop_check (EventLoop *loop) {
 	event_loop_leave_check (loop);
 
 	if (event_loop_is_stopping (loop)) {
-		event_loop_accept_end (loop);
+		const bool accept_ended = event_loop_accept_last (loop);
 
 		event_loop_idle_end (loop);
 
@@ -1520,7 +1578,7 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 		if (event_loop_is_cutting (loop)) event_loop_cut_connections (loop);
 
-		__atomic_store_n (&loop->stopped, true, __ATOMIC_RELEASE);
+		if (accept_ended) __atomic_store_n (&loop->stopped, true, __ATOMIC_RELEASE);
 	}
 
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE) && event_loop_parked (loop)) {
@@ -1637,7 +1695,7 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 	int wait = 0;
 
-	if (event_loop_completed_wait (loop) && !event_loop_parked_has_place (loop)) {
+	if (event_loop_completed_wait (loop) && !event_loop_parked_has_place (loop) && !loop->accept_more) {
 		wait = event_loop_wait_shortest (timeout, event_wheel_next (&loop->wheel, loop->now));
 		wait = event_loop_wait_shortest (wait, event_loop_accept_wait (loop));
 		wait = event_loop_wait_shortest (wait, event_loop_web_sockets_wait (loop));

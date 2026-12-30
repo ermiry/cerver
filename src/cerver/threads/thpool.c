@@ -10,6 +10,8 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include "cerver/core/internal.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -1072,6 +1074,18 @@ static int thpool_wait_space_check (Thpool *thpool, const bool wait) {
 	(void) pthread_mutex_unlock (thpool->mutex);
 
 	return retval;
+
+}
+
+// ends a wait of thpool_wait_space () like its timeout, a signal handler can call it
+// without a wait it ends the next one
+void thpool_wait_space_end (const Thpool *thpool) {
+
+	const uint64_t value = 1;
+
+	// a full counter already ends the wait
+	const ssize_t written = write (thpool->space_fd, &value, sizeof (uint64_t));
+	(void) written;
 
 }
 

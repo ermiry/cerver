@@ -9,7 +9,11 @@
 #include <pthread.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#include <linux/filter.h>
+#include <netinet/tcp.h>
 
 #include "cerver/types/types.h"
 
@@ -76,6 +80,10 @@
 // the fd that is kept open to accept and close connections when the process runs out of fds
 static const char *const HANDLER_RESERVE_FD_PATH = "/dev/null";
 
+// the filter of a listener that takes no more connections: the byte of the flags of TCP, and a whole packet
+#define HANDLER_TCP_FLAGS_OFFSET					13
+#define HANDLER_FILTER_ACCEPT						UINT32_MAX
+
 // how long accept () waits after the process ran out of fds (2^24 ns)
 static const long HANDLER_ACCEPT_BACKOFF = 16777216L;
 
@@ -83,6 +91,9 @@ static const u32 HANDLER_POLL_FDS_GROWTH_FACTOR = 2;
 
 // waits until a listener has something to report
 static const int HANDLER_LISTENERS_POLL_TIMEOUT = -1;
+
+#define HANDLER_MILLISECONDS_PER_SECOND				1000
+#define HANDLER_NANOSECONDS_PER_MILLISECOND			1000000
 
 // how long handler_stop () waits for the thread before waking it again (2^24 ns)
 static const long HANDLER_STOP_WAKE_NANOSECONDS = 16777216L;
@@ -3947,6 +3958,8 @@ static void cerver_accept_wait_space (Cerver *cerver) {
 		(cerver->overload_policy == CERVER_OVERLOAD_POLICY_WAIT)
 		&& cerver_accept_uses_thpool (cerver)
 	) {
+		__atomic_store_n (&cerver->accept_thread_space, true, __ATOMIC_SEQ_CST);
+
 		int result = 1;
 		while (cerver_is_running (cerver) && result) {
 			result = thpool_wait_space (cerver->thpool, CERVER_OVERLOAD_WAIT_TIMEOUT);
@@ -3961,6 +3974,8 @@ static void cerver_accept_wait_space (Cerver *cerver) {
 				cerver_stop_request (cerver);
 			}
 		}
+
+		__atomic_store_n (&cerver->accept_thread_space, false, __ATOMIC_SEQ_CST);
 	}
 
 }
@@ -4118,36 +4133,65 @@ static void cerver_accept_configure_fd (const Cerver *cerver, const i32 new_fd) 
 
 }
 
+// accepts the next connection of a listener
+// returns 0 when it got one, the error of accept () when it did not
+static int cerver_accept_next (
+	Cerver *cerver, const i32 sock, const u32 listener_id
+) {
+
+	int error = 0;
+
+	struct sockaddr_storage client_address;
+	(void) memset (&client_address, 0, sizeof (struct sockaddr_storage));
+	socklen_t socklen = sizeof (struct sockaddr_storage);
+
+	// accept the new connection
+	i32 new_fd = accept (sock, (struct sockaddr *) &client_address, &socklen);
+	if (new_fd > -1) {
+		#ifdef HANDLER_DEBUG
+		cerver_log_debug ("Accepted fd: %d", new_fd);
+		#endif
+
+		cerver_listener_accepted_add (cerver, listener_id);
+
+		cerver_accept_configure_fd (cerver, new_fd);
+
+		cerver_register_new_connection (cerver, listener_id, new_fd, &client_address);
+	}
+
+	else {
+		error = errno;
+
+		cerver_accept_failed (cerver, sock, error);
+	}
+
+	return error;
+
+}
+
 // accepts a new connection from one of the listeners of the cerver
-static void cerver_accept (
+// returns the result of cerver_accept_next (), 0 when the cerver stopped
+static int cerver_accept (
 	Cerver *cerver, const i32 sock, const u32 listener_id
 ) {
 
 	cerver_accept_wait_space (cerver);
 
-	if (cerver_is_running (cerver)) {
-		struct sockaddr_storage client_address;
-		(void) memset (&client_address, 0, sizeof (struct sockaddr_storage));
-		socklen_t socklen = sizeof (struct sockaddr_storage);
+	return cerver_is_running (cerver) ? cerver_accept_next (cerver, sock, listener_id) : 0;
 
-		// accept the new connection
-		i32 new_fd = accept (sock, (struct sockaddr *) &client_address, &socklen);
-		if (new_fd > -1) {
-			#ifdef HANDLER_DEBUG
-			cerver_log_debug ("Accepted fd: %d", new_fd);
-			#endif
+}
 
-			cerver_listener_accepted_add (cerver, listener_id);
+static bool cerver_accept_is_empty (const int error) {
 
-			cerver_accept_configure_fd (cerver, new_fd);
+	return (error == EAGAIN) || (error == EWOULDBLOCK);
 
-			cerver_register_new_connection (cerver, listener_id, new_fd, &client_address);
-		}
+}
 
-		else {
-			cerver_accept_failed (cerver, sock, errno);
-		}
-	}
+// another connection can wait behind one that was accepted, that went away or that was rejected without fds
+static bool cerver_accept_has_more (const int error) {
+
+	return !error || (error == ECONNABORTED) || (error == EPROTO)
+		|| (error == EMFILE) || (error == ENFILE);
 
 }
 
@@ -4575,7 +4619,7 @@ static inline void cerver_poll_handle_actual_accept (
 ) {
 
 	if (revents & POLLIN) {
-		cerver_accept (cerver, sock_fd, listener_id);
+		(void) cerver_accept (cerver, sock_fd, listener_id);
 	}
 
 }
@@ -4875,18 +4919,140 @@ static void cerver_threads_accept (
 ) {
 
 	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
-		if (listeners[id].revents) cerver_accept (cerver, listeners[id].fd, id);
+		if (listeners[id].revents) (void) cerver_accept (cerver, listeners[id].fd, id);
 	}
 
 }
 
+static u64 cerver_threads_now (void) {
+
+	struct timespec now = CERVER_ZERO_INITIALIZER;
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((u64) now.tv_sec * HANDLER_MILLISECONDS_PER_SECOND)
+		+ ((u64) now.tv_nsec / HANDLER_NANOSECONDS_PER_MILLISECOND);
+
+}
+
+// the thread that accepts ends the listeners of the cerver, the teardown waits for it
+// returns false when the cerver closes its port as soon as it stops
+static bool cerver_threads_stop_accept_start (Cerver *cerver) {
+
+	// the teardown reads them after the stop, that can already see the listeners in this thread
+	cerver->accept_thread_id = pthread_self ();
+	__atomic_store_n (&cerver->accept_thread_running, true, __ATOMIC_SEQ_CST);
+
+	const bool accepts = cerver_stop_accept_start (cerver);
+	if (!accepts) __atomic_store_n (&cerver->accept_thread_running, false, __ATOMIC_SEQ_CST);
+
+	return accepts;
+
+}
+
+// the milliseconds that the cerver still accepts after its stop, 0 when they ended
+static int cerver_threads_stop_accept_left (const Cerver *cerver, const u64 start) {
+
+	const u64 time = cerver_stop_accept_time (cerver);
+	const u64 elapsed = cerver_threads_now () - start;
+
+	return (elapsed < time) ? (int) (time - elapsed) : 0;
+
+}
+
+// the wait can end before its time without a place: a stop ends the one that was going on
+static void cerver_threads_stop_accept_space (Cerver *cerver, const int milliseconds) {
+
+	if ((cerver->overload_policy == CERVER_OVERLOAD_POLICY_WAIT) && cerver_accept_uses_thpool (cerver)) {
+		const u64 deadline = cerver_threads_now () + (u64) milliseconds;
+
+		u64 now = deadline - (u64) milliseconds;
+		while (
+			(now < deadline) && cerver_stop_accept_time (cerver)
+			&& thpool_wait_space (cerver->thpool, (int) (deadline - now))
+		) {
+			now = cerver_threads_now ();
+		}
+	}
+
+}
+
+// one connection of each listener, that waits for a place in the thpool like before the stop, but only for that time
+// a process without fds gets EMFILE from accept () also when no connection waits, so it looks for one first
+// returns true when more of them can wait
+static bool cerver_threads_stop_accept_pass (
+	Cerver *cerver, const struct pollfd *listeners, const u32 n_listeners, const int wait
+) {
+
+	bool more = false;
+
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		if (cerver_stop_listener_is_empty (listeners[id].fd)) continue;
+
+		cerver_threads_stop_accept_space (cerver, wait);
+
+		if (cerver_accept_has_more (cerver_accept_next (cerver, listeners[id].fd, id))) more = true;
+	}
+
+	return more;
+
+}
+
+// connections that never stop coming would keep the listeners with a full queue: the kernel drops the first packet (SYN)
+// of the new ones, that send it again later and find the port closed, and what is left can be accepted
+// a backlog of 0 is not the same: the kernel can answer them with SYN cookies
+static void cerver_threads_stop_arrivals (const struct pollfd *listeners, const u32 n_listeners) {
+
+	struct sock_filter code[] = {
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, HANDLER_TCP_FLAGS_OFFSET),
+		BPF_STMT (BPF_ALU | BPF_AND | BPF_K, TH_SYN | TH_ACK),
+		BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TH_SYN, 0, 1),
+		BPF_STMT (BPF_RET | BPF_K, 0),
+		BPF_STMT (BPF_RET | BPF_K, HANDLER_FILTER_ACCEPT)
+	};
+
+	const struct sock_fprog filter = { sizeof (code) / sizeof (struct sock_filter), code };
+
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		(void) setsockopt (listeners[id].fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog));
+	}
+
+}
+
+// the cerver stopped: what already waits in its listeners is accepted before they are shut down, for a limited time.
+// What is left then has that time again, without new arrivals: it gets a 503 when the thpool has no place for it
+static void cerver_threads_stop_accept (
+	Cerver *cerver, const struct pollfd *listeners, const u32 n_listeners
+) {
+
+	bool more = true;
+	int left = 0;
+
+	const u64 start = cerver_threads_now ();
+	while (more && (left = cerver_threads_stop_accept_left (cerver, start))) {
+		more = cerver_threads_stop_accept_pass (cerver, listeners, n_listeners, left);
+	}
+
+	if (more) {
+		cerver_threads_stop_arrivals (listeners, n_listeners);
+
+		const u64 last = cerver_threads_now ();
+		while (more && cerver_threads_stop_accept_left (cerver, last)) {
+			more = cerver_threads_stop_accept_pass (cerver, listeners, n_listeners, 0);
+		}
+	}
+
+	cerver_stop_accept_end (cerver);
+
+}
+
+// the stop pipe goes after the listeners
 static void cerver_threads_poll (
 	Cerver *cerver, struct pollfd *listeners, const u32 n_listeners
 ) {
 
 	while (cerver_is_running (cerver)) {
-		// the shutdown () of the listeners wakes it up, as it does with a single accept ()
-		if (poll (listeners, n_listeners, HANDLER_LISTENERS_POLL_TIMEOUT) >= 0) {
+		// the stop pipe wakes it up, or the shutdown () of the listeners
+		if (poll (listeners, n_listeners + 1, HANDLER_LISTENERS_POLL_TIMEOUT) >= 0) {
 			cerver_threads_accept (cerver, listeners, n_listeners);
 		}
 
@@ -4904,14 +5070,21 @@ static u8 cerver_threads_listeners (Cerver *cerver) {
 
 	const u32 n_listeners = cerver_get_n_listeners (cerver);
 
-	struct pollfd *listeners = (struct pollfd *) calloc (n_listeners, sizeof (struct pollfd));
+	struct pollfd *listeners = (struct pollfd *) calloc (n_listeners + 1, sizeof (struct pollfd));
 	if (listeners && sock_set_blocking (cerver->sock, false)) {
 		for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
 			listeners[id].fd = cerver_listener_get_sock (cerver, id);
 			listeners[id].events = POLLIN;
 		}
 
+		listeners[n_listeners].fd = cerver->stop_pipe[CERVER_STOP_PIPE_READ];
+		listeners[n_listeners].events = POLLIN;
+
+		const bool stop_accepts = cerver_threads_stop_accept_start (cerver);
+
 		cerver_threads_poll (cerver, listeners, n_listeners);
+
+		if (stop_accepts) cerver_threads_stop_accept (cerver, listeners, n_listeners);
 
 		retval = 0;
 	}
@@ -4929,11 +5102,49 @@ static u8 cerver_threads_listeners (Cerver *cerver) {
 
 }
 
+// no connection waits: the thread sleeps in accept (), that a signal with SA_RESTART does not end, until the next one
+static void cerver_threads_single_wait (Cerver *cerver) {
+
+	(void) sock_set_blocking (cerver->sock, true);
+	__atomic_store_n (&cerver->accept_thread_waits, true, __ATOMIC_SEQ_CST);
+
+	if (cerver_is_running (cerver)) (void) cerver_accept_next (cerver, cerver->sock, CERVER_LISTENER_MAIN);
+
+	__atomic_store_n (&cerver->accept_thread_waits, false, __ATOMIC_SEQ_CST);
+	(void) sock_set_blocking (cerver->sock, false);
+
+}
+
+static void cerver_threads_single_accept (Cerver *cerver) {
+
+	while (cerver_is_running (cerver)) {
+		if (cerver_accept_is_empty (cerver_accept (cerver, cerver->sock, CERVER_LISTENER_MAIN))) {
+			cerver_threads_single_wait (cerver);
+		}
+	}
+
+	struct pollfd listener = CERVER_ZERO_INITIALIZER;
+	listener.fd = cerver->sock;
+	cerver_threads_stop_accept (cerver, &listener, 1);
+
+}
+
 // a single listener waits in its accept ()
 static u8 cerver_threads_single (Cerver *cerver) {
 
-	while (cerver_is_running (cerver)) {
-		cerver_accept (cerver, cerver->sock, CERVER_LISTENER_MAIN);
+	if (cerver_threads_stop_accept_start (cerver) && sock_set_blocking (cerver->sock, false)) {
+		cerver_threads_single_accept (cerver);
+	}
+
+	else {
+		// a stop that saw the listener in this thread did not shut it down
+		if (__atomic_exchange_n (&cerver->stop_accepts, false, __ATOMIC_SEQ_CST) && !cerver_is_running (cerver)) {
+			cerver_stop_accept_end (cerver);
+		}
+
+		while (cerver_is_running (cerver)) {
+			(void) cerver_accept (cerver, cerver->sock, CERVER_LISTENER_MAIN);
+		}
 	}
 
 	return 0;

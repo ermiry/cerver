@@ -829,6 +829,28 @@ typedef struct EventLoop {
 	 * @since 2.1b-19
 	 */
 	u64 accept_resume;
+	/**
+	 * @internal
+	 * @brief When the loop saw that the cerver stopped, in the milliseconds of its clock, while it accepts what waits in
+	 * its #listeners (cerver_set_stop_accept_timeout ()).
+	 *
+	 * @since 2.3
+	 */
+	u64 accept_stop;
+	/**
+	 * @internal
+	 * @brief The loop saw that the cerver stopped, #accept_stop is set.
+	 *
+	 * @since 2.3
+	 */
+	bool accept_stopping;
+	/**
+	 * @internal
+	 * @brief The loop stopped and it can still accept more connections, it does not wait in its poller.
+	 *
+	 * @since 2.3
+	 */
+	bool accept_more;
 
 	/** @internal @brief The buffer of the reads. */
 	char *buffer;

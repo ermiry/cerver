@@ -106,6 +106,14 @@ Cerver *cerver_new (void) {
 		cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE] = -1;
 		cerver->stop_delay_thread_id = 0;
 
+		cerver->stop_accept_timeout = CERVER_DEFAULT_STOP_ACCEPT_TIMEOUT;
+		cerver->stop_accepts = false;
+		cerver->stop_asked = false;
+		cerver->accept_thread_running = false;
+		cerver->accept_thread_id = 0;
+		cerver->accept_thread_waits = false;
+		cerver->accept_thread_space = false;
+
 		cerver->clients = NULL;
 		cerver->client_sock_fd_map = NULL;
 
@@ -606,6 +614,14 @@ void cerver_set_stop_delay (
 ) {
 
 	if (cerver) cerver->stop_delay = milliseconds;
+
+}
+
+void cerver_set_stop_accept_timeout (
+	Cerver *cerver, const u32 milliseconds
+) {
+
+	if (cerver) cerver->stop_accept_timeout = milliseconds;
 
 }
 
