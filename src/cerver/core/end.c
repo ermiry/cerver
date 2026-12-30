@@ -67,7 +67,7 @@
 
 #pragma region end
 
-#define CERVER_STOP_DELAY_WAIT_FOREVER		-1
+#define CERVER_STOP_DELAY_WAIT_FOREVER		(-1)
 
 #define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
@@ -1373,7 +1373,7 @@ static u8 cerver_teardown_run (Cerver *cerver, bool *drained) {
 	u8 retval = 1;
 
 	// the lobbies end before the cerver, and they would wait for this thread
-	if (game_thread_is_of_cerver (cerver)) {
+	if (cerver && game_thread_is_of_cerver (cerver)) {
 		cerver_log_error (
 			"Cerver %s can not be torn down by a thread of its lobbies or with the lock of its game cerver!",
 			cerver->info->name
