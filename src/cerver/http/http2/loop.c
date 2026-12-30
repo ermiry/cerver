@@ -923,15 +923,21 @@ static void http2_loop_finished (Http2Stream *stream, const bool complete) {
 
 #pragma region tunnels
 
+// called with the mutex of the connection
+static size_t http2_loop_output_space (const Http2Stream *stream, const size_t size) {
+
+	const Http2Settings *settings = &stream->connection->settings;
+	const size_t max_stream = (settings->max_stream_output < size) ? settings->max_stream_output : size;
+
+	return http2_queue_space (http2_loop_bytes_used (stream), &stream->queued, max_stream, settings->max_output);
+
+}
+
 // the bytes that a WebSocket can leave in its stream now
 // called with the mutex of the connection
 static size_t http2_loop_tunnel_space (const Http2Stream *stream) {
 
-	const Http2Settings *settings = &stream->connection->settings;
-	const size_t max_stream = (settings->max_stream_output < HTTP2_LOOP_TUNNEL_SIZE) ?
-		settings->max_stream_output : HTTP2_LOOP_TUNNEL_SIZE;
-
-	return http2_queue_space (http2_loop_bytes_used (stream), &stream->queued, max_stream, settings->max_output);
+	return http2_loop_output_space (stream, HTTP2_LOOP_TUNNEL_SIZE);
 
 }
 
@@ -1230,10 +1236,10 @@ static void http2_loop_tunnels_abort (Http2Connection *connection) {
 // what the events of a stream can leave in its queue now: only what its client takes, so the ones of a client that
 // does not read stay in their own queue and take no place of the other streams
 // called with the mutex of the connection
-static size_t http2_loop_events_space (const Http2Stream *stream) {
+static size_t http2_loop_events_space (const Http2Stream *stream, const size_t size) {
 
 	const i64 window = stream->send_window - (i64) http2_bytes_count (&stream->queued);
-	const size_t space = http2_loop_tunnel_space (stream);
+	const size_t space = http2_loop_output_space (stream, size);
 
 	return (window <= 0) ? 0 : (((i64) space > window) ? (size_t) window : space);
 
@@ -1250,7 +1256,7 @@ static void http2_loop_events_wake (Http2Connection *connection) {
 		Http2Stream *stream = connection->streams[index];
 
 		if (stream && stream->events_blocked) {
-			if (http2_loop_events_space (stream)) {
+			if (http2_loop_events_space (stream, HTTP2_LOOP_TUNNEL_SIZE)) {
 				stream->events_blocked = false;
 				http_events_loop_notify (stream->deferred.events);
 			}
@@ -1261,12 +1267,21 @@ static void http2_loop_events_wake (Http2Connection *connection) {
 
 }
 
+// a burst that is faster than the loop has more place: its client has its window open, so it is not slow
+static size_t http2_loop_events_size (const HttpEventStream *events) {
+
+	const size_t max_queue = events->registry->max_queue;
+
+	return (events->burst && (max_queue > HTTP2_LOOP_TUNNEL_SIZE)) ? max_queue : HTTP2_LOOP_TUNNEL_SIZE;
+
+}
+
 // called with the mutex of the connection; returns the bytes that were queued
 static size_t http2_loop_events_queue (
-	Http2Stream *stream, const struct iovec *parts, const int n_parts, bool *failed
+	Http2Stream *stream, const size_t size, const struct iovec *parts, const int n_parts, bool *failed
 ) {
 
-	size_t space = http2_loop_events_space (stream);
+	size_t space = http2_loop_events_space (stream, size);
 	size_t written = 0;
 
 	for (int index = 0; space && !*failed && (index < n_parts); index++) {
@@ -1297,7 +1312,7 @@ static ssize_t http2_loop_events_write (
 
 	if (http2_loop_is_gone (stream) || stream->ended) failed = true;
 	else {
-		written = http2_loop_events_queue (stream, parts, n_parts, &failed);
+		written = http2_loop_events_queue (stream, http2_loop_events_size (events), parts, n_parts, &failed);
 
 		if (written) {
 			http2_loop_sending_update (connection, stream);

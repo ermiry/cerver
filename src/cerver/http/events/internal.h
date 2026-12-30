@@ -227,6 +227,8 @@ struct HttpEventStream {
 	size_t sent;
 	/** @internal @brief What the held events added over the limit of #queue. */
 	size_t allowance;
+	/** @internal @brief Its queue is full and who publishes writes: HTTP/2 takes up to the size of another queue. */
+	bool burst;
 	/** @internal @brief The bytes that the transport kept after the last flush. */
 	size_t kept;
 	/** @internal @brief Something waits for the transport. */

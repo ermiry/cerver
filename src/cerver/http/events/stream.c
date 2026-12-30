@@ -389,7 +389,11 @@ bool http_event_stream_take (HttpEventStream *stream, HttpEventMessage *message)
 
 	if (!stream->reason) {
 		// a burst can be faster than the loop: the client is slow only if it does not take what waits
-		if (stream->ready && !http_event_stream_fits (stream, message)) http_events_flush (stream);
+		if (stream->ready && !http_event_stream_fits (stream, message)) {
+			stream->burst = true;
+			http_events_flush (stream);
+			stream->burst = false;
+		}
 
 		if (!stream->reason && !http_event_stream_fits (stream, message)) {
 			(void) http_event_stream_end_locked (stream, HTTP_EVENTS_CLOSE_SLOW);

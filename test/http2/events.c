@@ -51,6 +51,10 @@
 #define EVENTS_LARGE_SIZE					(1 << 13)
 #define EVENTS_LARGE_TOTAL					(1 << 6)
 
+// small events that take more than the queue of a stream, and less than the window of its client
+#define EVENTS_BURST						((1 << 11) - (1 << 8))
+#define EVENTS_BURST_ROUNDS					(1 << 4)
+
 #define EVENTS_WAIT							10000
 #define EVENTS_LEFT_SECONDS					4
 #define EVENTS_PATH_SIZE					(1 << 6)
@@ -412,6 +416,54 @@ static void events_test_basic (void) {
 
 }
 
+// a burst that is faster than the loop does not close a client that reads, only the one that does not
+static void events_test_burst (void) {
+
+	EventsServer server;
+	events_server_start (&server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server.port);
+	client.auto_window = false;
+
+	EventsText *text = (EventsText *) calloc (1, sizeof (EventsText));
+	events_request (&client, text, 1, 0);
+
+	// the first burst fits in its window, that it never opens again
+	Http2TestClient stuck;
+	http2_client_connect (&stuck, server.port);
+	http2_client_request (&stuck, 1, "GET", "/live/0", NULL, 0, true);
+	events_wait_live (2);
+
+	for (unsigned int round = 0; round < EVENTS_BURST_ROUNDS; round++) {
+		for (unsigned int number = 1; number <= EVENTS_BURST; number++) events_publish (&server, number, NULL, 0);
+
+		for (unsigned int number = 1; number <= EVENTS_BURST; number++) {
+			bool taken = false;
+			unsigned int found = events_take (text, &taken);
+			while (!taken) {
+				test_check_true (events_read (&client, text, 1, true, HTTP2_TEST_CLIENT_TIMEOUT));
+				test_check_false (text->reset);
+				found = events_take (text, &taken);
+			}
+
+			test_check_unsigned_eq (found, number, NULL);
+		}
+	}
+
+	events_wait_closed (&server, HTTP_EVENTS_CLOSE_SLOW, 1);
+	events_wait_count (&server, 1);
+
+	free (text);
+	http2_client_close (&client);
+	http2_client_close (&stuck);
+
+	events_wait_closed (&server, HTTP_EVENTS_CLOSE_CLIENT, 1);
+
+	events_server_stop (&server);
+
+}
+
 // a stream whose window is closed is slow, and the other one of the same connection gets everything
 static void events_test_blocked (void) {
 
@@ -633,6 +685,7 @@ void http2_tests_events (void) {
 	(void) printf ("Testing HTTP/2 live events...\n");
 
 	events_test_basic ();
+	events_test_burst ();
 	events_test_blocked ();
 	events_test_left ();
 	events_test_none_lost ();
