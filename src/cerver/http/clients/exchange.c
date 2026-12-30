@@ -529,6 +529,7 @@ static void http_client_connection_free (HttpClientConnection *connection) {
 	tls_connection_delete (connection->tls);
 
 	cerver_http_client_request_release (connection->sending);
+	free (connection->output);
 
 	free (connection);
 
@@ -741,11 +742,29 @@ static void http_client_request_release (CerverHttpClientRequest *request) {
 
 }
 
+// the response of a request that is redirected ended: it goes on in another turn of its loop, with the methods of the
+// protocol of where it goes
+static void http_client_request_follow (CerverHttpClientRequest *request) {
+
+	request->state = HTTP_CLIENT_STATE_GIVEN;
+
+	if (request->source.stopped) http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_STOPPED, 0);
+	else if (http_client_redirect_follow (request)) http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_MEMORY, 0);
+	else http_client_request_ask (request, HTTP_CLIENT_ASK_FOLLOW);
+
+}
+
 static void http_client_request_finish (CerverHttpClientRequest *request) {
 
-	http_client_request_complete (request);
+	if (request->next) {
+		http_client_request_follow (request);
+	}
 
-	http_client_request_release (request);
+	else {
+		http_client_request_complete (request);
+
+		http_client_request_release (request);
+	}
 
 }
 
@@ -766,7 +785,7 @@ static HttpClientConnection *http_client_request_detach (CerverHttpClientRequest
 
 }
 
-static void http_client_request_error (
+void http_client_request_error (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
 ) {
 
@@ -1043,12 +1062,17 @@ static bool http_client_response_goes_on (CerverHttpClientRequest *request, cons
 
 bool http_client_response_headed (CerverHttpClientRequest *request) {
 
-	return http_client_response_goes_on (request, true)
+	bool goes_on = http_client_response_goes_on (request, true) && http_client_redirect_take (request);
+
+	// nobody is told of a redirection that is followed
+	if (goes_on && !request->next) goes_on = http_client_encoding_begin (request)
 		&& (!request->on_head || http_client_response_goes_on (request, request->on_head (&request->response, request->data)));
+
+	return goes_on;
 
 }
 
-bool http_client_response_piece (
+bool http_client_response_plain (
 	CerverHttpClientRequest *request, const char *piece, const size_t length
 ) {
 
@@ -1063,6 +1087,20 @@ bool http_client_response_piece (
 			request, request->on_body (&request->response, piece, length, request->data)
 		);
 	}
+
+	return taken;
+
+}
+
+bool http_client_response_piece (
+	CerverHttpClientRequest *request, const char *piece, const size_t length
+) {
+
+	bool taken = false;
+
+	if (request->next) taken = http_client_redirect_skip (request, length);
+	else if (request->response.gzip) taken = http_client_encoding_piece (request, piece, length);
+	else taken = http_client_response_plain (request, piece, length);
 
 	return taken;
 
@@ -1103,11 +1141,11 @@ static HttpClientFeed http_client_response_feed_body (
 				break;
 
 			case CERVER_HTTP_PARSER_RESULT_COMPLETE:
-				response->complete = true;
+				response->complete = http_client_encoding_end (request);
 				// what follows a response was not asked for: its connection is not kept
 				response->exceeded = (offset < length);
 
-				feed = HTTP_CLIENT_FEED_COMPLETE;
+				feed = response->complete ? HTTP_CLIENT_FEED_COMPLETE : HTTP_CLIENT_FEED_FAILED;
 				reading = false;
 				break;
 
@@ -1362,6 +1400,12 @@ static void http_client_exchange_done (CerverHttpClientRequest *request) {
 			&& !request->response.exceeded && !request->response.ended
 			&& (request->sent == request->output_length) && http_client_parts_are_done (&request->parts)
 			&& !(connection->source.handle.operations & EVENT_OPERATION_SEND);
+
+		// a request that is redirected writes other bytes: the backend can still read these ones
+		if (request->next && connection->sending) {
+			connection->output = request->output;
+			request->output = NULL;
+		}
 
 		http_client_connection_release (connection, reusable);
 	}
@@ -1625,9 +1669,10 @@ static void http_client_exchange_ended (CerverHttpClientRequest *request, const 
 		whole && response->head_complete
 		&& (cerver_http_parser_finish (&response->parser) == CERVER_HTTP_PARSER_RESULT_COMPLETE)
 	) {
-		response->complete = true;
+		response->complete = http_client_encoding_end (request);
 
-		http_client_exchange_done (request);
+		if (response->complete) http_client_exchange_done (request);
+		else http_client_exchange_fail (request, response->error, 0);
 	}
 
 	else {
@@ -2773,12 +2818,8 @@ static void http_client_exchange_limited (CerverHttpClientRequest *request) {
 
 }
 
-// the loop of a request took it: it goes out in a connection that was kept for its destination, or in a new one
-static void http_client_exchange_start (CerverHttpClientRequest *request) {
-
-	event_loop_source_attach (&request->source);
-
-	http_client_exchange_deadline (request);
+// a request goes out in a connection that was kept for its destination, or in a new one
+static void http_client_exchange_route (CerverHttpClientRequest *request) {
 
 	// the connections of a destination whose server chooses always have a place of it, also the ones of HTTP/1.1:
 	// any of them can turn out to be one of HTTP/2
@@ -2793,6 +2834,17 @@ static void http_client_exchange_start (CerverHttpClientRequest *request) {
 	else if (request->negotiated || request->client->max_connections) http_client_exchange_limited (request);
 	else if (http_client_exchange_take (request)) http_client_exchange_begin (request);
 	else http_client_exchange_connect (request);
+
+}
+
+// the loop of a request took it
+static void http_client_exchange_start (CerverHttpClientRequest *request) {
+
+	event_loop_source_attach (&request->source);
+
+	http_client_exchange_deadline (request);
+
+	http_client_exchange_route (request);
 
 }
 
@@ -3483,6 +3535,8 @@ static void http_client_request_asked (CerverHttpClientRequest *request, const u
 	const bool cancelled = asks & HTTP_CLIENT_ASK_CANCEL;
 
 	if ((asks & HTTP_CLIENT_ASK_START) && !cancelled) http_client_exchange_start (request);
+
+	if ((asks & HTTP_CLIENT_ASK_FOLLOW) && !cancelled && !request->completed) http_client_exchange_route (request);
 
 	if (asks & HTTP_CLIENT_ASK_RESOLVED) {
 		http_client_resolve_share (request);

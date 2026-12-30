@@ -97,7 +97,9 @@ extern "C" {
 	XX(11,	REFUSED,		Refused,		The server did not process the request)									\
 	XX(12,	TLS,			TLS,			The handshake or the session of TLS failed)								\
 	XX(13,	CERTIFICATE,	Certificate,	The certificate of the server did not verify)							\
-	XX(14,	CANCELLED,		Cancelled,		The request was cancelled)
+	XX(14,	CANCELLED,		Cancelled,		The request was cancelled)												\
+	XX(15,	REDIRECTS,		Redirects,		The request was redirected more times than the limit of the client)		\
+	XX(16,	ENCODING,		Encoding,		The compressed body of the response is not valid)
 
 /**
  * @brief The error of a request of a client, one `CERVER_HTTP_CLIENT_ERROR_<name>` for each row of
@@ -407,6 +409,54 @@ CERVER_EXPORT void cerver_http_client_set_max_idle_connections (
  */
 CERVER_EXPORT void cerver_http_client_set_max_response_size (
 	CerverHttpClient *client, const size_t size
+);
+
+/**
+ * @brief Sets whether a client asks its servers for bodies that are compressed with gzip and decompresses them; by
+ * default it does not.
+ *
+ * Its requests go with an `Accept-Encoding: gzip`, but the ones that were given a header of that name or a `Range`.
+ * The body of a response whose `Content-Encoding` is gzip is then decompressed as it arrives, and the memory of the
+ * response, its limit (cerver_http_client_set_max_response_size ()) and the handler of its pieces only see its
+ * content. One that is not valid, or that is cut, fails with CERVER_HTTP_CLIENT_ERROR_ENCODING.
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] gzip true to ask for them
+ * @note The headers of the response are the ones that its server sent: a `Content-Encoding` and a `Content-Length` of
+ * a body that was decompressed are the ones of its compressed bytes.
+ * @warning A few compressed bytes can have a content that is a thousand times bigger. A response in pieces has no
+ * limit: its handler counts what it takes and returns false when it is too much, and what arrives in a pause is
+ * bounded by its compressed bytes.
+ * @since 3.0b-42
+ */
+CERVER_EXPORT void cerver_http_client_set_gzip (
+	CerverHttpClient *client, const bool gzip
+);
+
+/**
+ * @brief Sets the redirections that a request of a client follows at most: the responses 301, 302, 303, 307 and 308
+ * with a `Location`. By default it follows none, and its caller gets each one as any other response.
+ *
+ * Only the last response is given: the body of the ones that were followed is thrown away, and their heads are not
+ * given to the handler of the head. A request that is redirected more times fails with
+ * CERVER_HTTP_CLIENT_ERROR_REDIRECTS. The time of a request is the one of all of them together.
+ *
+ * - A 303, and a 301 or a 302 of a POST, are followed with a GET without the body and the headers that describe it; a
+ *   HEAD stays one. Any other request keeps its method and its body.
+ * - A request that goes to other server, other port or other scheme does not take its `Authorization`,
+ *   `Proxy-Authorization` and `Cookie` headers there.
+ * - **What is not followed is given as a response:** one of `https://` that would go on in clear text, a place that is
+ *   not a valid url of http or https or that has a user in it, and one that needs a body that was written in pieces
+ *   again. When a body in pieces is not needed anymore, what is written of it fails and its handler is not called.
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] redirects the redirections of each request, 0 to follow none
+ * @warning A server chooses where the request goes next, also inside of the network of the application: a client that
+ * takes urls from its users should not follow them without looking at each one.
+ * @since 3.0b-42
+ */
+CERVER_EXPORT void cerver_http_client_set_max_redirects (
+	CerverHttpClient *client, const unsigned int redirects
 );
 
 /**

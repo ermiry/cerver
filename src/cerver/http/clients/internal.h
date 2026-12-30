@@ -518,6 +518,30 @@ typedef struct HttpClientParts {
 
 /**
  * @internal
+ * @brief The bytes of a Host header: its host, its brackets, its port and its end.
+ *
+ * @since 3.0b-42
+ */
+#define HTTP_CLIENT_HOST_HEADER_SIZE			(HTTP_CLIENT_HOST_SIZE + 16)
+
+/**
+ * @internal
+ * @brief A header that was added to a request, its bytes are the ones of the request.
+ *
+ * @since 3.0b-42
+ */
+typedef struct HttpClientHeader {
+
+	const char *name;
+	size_t name_length;
+
+	const char *value;
+	size_t value_length;
+
+} HttpClientHeader;
+
+/**
+ * @internal
  * @brief What other threads ask the loop of a request to do, as bits (http_client_request_ask ()).
  *
  * @since 3.0b-41
@@ -535,7 +559,9 @@ typedef enum HttpClientAsk {
 	/** @internal @brief Its body is not the one that its head said. */
 	HTTP_CLIENT_ASK_BROKEN		= 1 << 4,
 	/** @internal @brief It is cancelled. */
-	HTTP_CLIENT_ASK_CANCEL		= 1 << 5
+	HTTP_CLIENT_ASK_CANCEL		= 1 << 5,
+	/** @internal @brief It goes on where its response said. @since 3.0b-42 */
+	HTTP_CLIENT_ASK_FOLLOW		= 1 << 6
 
 } HttpClientAsk;
 
@@ -720,6 +746,13 @@ struct _CerverHttpClientResponse {
 	bool exceeded;
 	/** @internal @brief Its server ended the connection. */
 	bool ended;
+
+	/** @internal @brief Decompresses the body, NULL for one that is taken as it is. @since 3.0b-42 */
+	struct CerverGzipInflate *gzip;
+	/** @internal @brief Bytes of the body were given to #gzip. @since 3.0b-42 */
+	bool gzip_started;
+	/** @internal @brief The last member of #gzip is complete. @since 3.0b-42 */
+	bool gzip_ended;
 
 };
 
@@ -947,6 +980,21 @@ struct _CerverHttpClientRequest {
 	 */
 	unsigned int n_refusals;
 
+	/** @internal @brief It asked for a body with gzip. @since 3.0b-42 */
+	bool gzip;
+	/**
+	 * @internal
+	 * @brief Where it goes when its response ends, that is a redirection whose body is thrown away; NULL otherwise.
+	 * It is a request that is never sent, only its url and its method are used.
+	 *
+	 * @since 3.0b-42
+	 */
+	struct _CerverHttpClientRequest *next;
+	/** @internal @brief The bytes of the body of the redirection that were thrown away. @since 3.0b-42 */
+	size_t skipped;
+	/** @internal @brief The redirections that it followed. @since 3.0b-42 */
+	unsigned int n_redirects;
+
 	/** @internal @brief Its response. */
 	struct _CerverHttpClientResponse response;
 
@@ -1018,6 +1066,8 @@ struct HttpClientConnection {
 	 * @since 3.0b-41
 	 */
 	struct _CerverHttpClientRequest *sending;
+	/** @internal @brief The bytes of that send, when its request goes on with other ones. @since 3.0b-42 */
+	char *output;
 
 	/** @internal @brief The next connection that its pool keeps. */
 	HttpClientConnection *next;
@@ -1195,6 +1245,10 @@ struct _CerverHttpClient {
 	 * @since 3.0b-41
 	 */
 	bool unclean_close;
+	/** @internal @brief Its requests ask for bodies with gzip, that are decompressed. @since 3.0b-42 */
+	bool gzip;
+	/** @internal @brief The redirections that each request follows, 0 for none. @since 3.0b-42 */
+	unsigned int max_redirects;
 
 };
 
@@ -1260,6 +1314,110 @@ CERVER_PRIVATE unsigned int http_client_response_read (
  * @param[in] request the request, that no loop uses
  */
 CERVER_HIDDEN void http_client_request_free (struct _CerverHttpClientRequest *request);
+
+/** @internal @brief Releases what a response has, it does not clean it. @since 3.0b-42 */
+CERVER_HIDDEN void http_client_response_end (struct _CerverHttpClientResponse *response);
+
+/** @internal @brief Sets why a request fails, before it is ended. @since 3.0b-42 */
+CERVER_HIDDEN void http_client_request_error (
+	struct _CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
+);
+
+/** @internal @brief Writes the host of a request as in its Host header (#HTTP_CLIENT_HOST_HEADER_SIZE). @since 3.0b-42 */
+CERVER_HIDDEN void http_client_request_host_header (const struct _CerverHttpClientRequest *request, char *host);
+
+/**
+ * @internal
+ * @brief The next line of the headers that were added to a request, whose bytes were checked then.
+ *
+ * @param[in] request the request
+ * @param[in,out] offset where it starts, moved to the next one
+ * @param[out] header its name and its value
+ * @return whether there was one
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_request_header_next (
+	const struct _CerverHttpClientRequest *request, size_t *offset, HttpClientHeader *header
+);
+
+/**
+ * @internal
+ * @brief Chooses the protocol of a request for its url, writes its bytes and starts its response: what is done before
+ * its loop sends it, each time that its url is another one.
+ *
+ * @param[in,out] request the request, without output
+ * @retval 0 it can be sent
+ * @retval 1 without memory
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN u8 http_client_request_prepare (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Looks at whether the head of a response is a redirection that its request follows, and where to
+ * (_CerverHttpClientRequest#next).
+ *
+ * @param[in,out] request the request, with the head of its response
+ * @return false when it was already redirected as many times as its client allows, with its error set
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_redirect_take (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Throws away bytes of the body of a redirection that is followed.
+ *
+ * @param[in,out] request the request
+ * @param[in] length the bytes
+ * @return false when there were more than the limit of a response, with its error set
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_redirect_skip (struct _CerverHttpClientRequest *request, const size_t length);
+
+/**
+ * @internal
+ * @brief Makes a request the one that its redirection says, without a connection and with a new response.
+ *
+ * @param[in,out] request the request, that left its connection
+ * @retval 0 it can be sent
+ * @retval 1 without memory
+ * @since 3.0b-42
+ */
+CERVER_PRIVATE u8 http_client_redirect_follow (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Gets ready to decompress the body of a response, when its request asked for it and its head says so.
+ *
+ * @param[in,out] request the request, with the head of its response
+ * @return false without memory, with its error set
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_encoding_begin (struct _CerverHttpClientRequest *request);
+
+/**
+ * @internal
+ * @brief Decompresses bytes of a body and gives its content (http_client_response_plain ()).
+ *
+ * @param[in,out] request the request, whose response has a decompressor
+ * @param[in] piece the compressed bytes
+ * @param[in] length how many
+ * @return false when the request can not go on, with its error set
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_encoding_piece (
+	struct _CerverHttpClientRequest *request, const char *piece, const size_t length
+);
+
+/**
+ * @internal
+ * @brief The body of a response ended: a compressed one has to be complete.
+ *
+ * @param[in,out] request the request
+ * @return false when it is not, with its error set
+ * @since 3.0b-42
+ */
+CERVER_HIDDEN bool http_client_encoding_end (struct _CerverHttpClientRequest *request);
 
 /**
  * @internal
@@ -1332,6 +1490,21 @@ CERVER_HIDDEN bool http_client_response_headed (struct _CerverHttpClientRequest 
  *
  * @return false when the request ends with it, with the error in the response
  * @since 3.0b-41
+ */
+CERVER_HIDDEN bool http_client_response_plain (
+	struct _CerverHttpClientRequest *request, const char *piece, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Takes bytes of the body of a response as they arrived: they are thrown away in a redirection that is followed,
+ * decompressed when they have to be, and given (http_client_response_plain ()).
+ *
+ * @param[in,out] request the request
+ * @param[in] piece the bytes
+ * @param[in] length how many, not 0
+ * @return false when the request can not go on, with its error set
+ * @since 3.0b-42
  */
 CERVER_HIDDEN bool http_client_response_piece (
 	struct _CerverHttpClientRequest *request, const char *piece, const size_t length

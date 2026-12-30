@@ -650,6 +650,10 @@ static void http_client_stream_complete (CerverHttpClientRequest *request) {
 		http_client_stream_malformed (request);
 	}
 
+	else if (!http_client_encoding_end (request)) {
+		http_client_stream_reject (request, HTTP2_ERROR_CANCEL, request->response.error);
+	}
+
 	else {
 		HttpClientSession *session = stream->session;
 

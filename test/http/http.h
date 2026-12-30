@@ -104,4 +104,6 @@ extern void http_tests_client_secure (void);
 
 extern void http_tests_client_parts (void);
 
+extern void http_tests_client_follow (void);
+
 #endif

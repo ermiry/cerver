@@ -3,6 +3,15 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-42 (from 3.0b-41)
+
+The HTTP client follows redirections and decompresses gzip. Both are off by default, and a client that does not turn
+them on works as before.
+
+- **`CerverHttpClientError` has `REDIRECTS` (15) and `ENCODING` (16)** at the end of its table:
+  `CERVER_HTTP_CLIENT_ERROR_MAX` is 17.
+- **New:** `cerver_http_client_set_max_redirects ()` and `cerver_http_client_set_gzip ()`.
+
 ## 3.0b-41 (from 3.0b-40)
 
 The HTTP client speaks TLS, and its bodies go in pieces in both ways. A request to `http://` that uses none of it works

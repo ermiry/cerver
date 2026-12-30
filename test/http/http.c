@@ -744,6 +744,9 @@ static void http_tests_main (void) {
 // the requests of the HTTP client that go in pieces run alone, for each backend of its event loop
 #define CLIENT_PARTS_ONLY_VARIABLE			"CLIENT_PARTS_ONLY"
 
+// the redirections and the gzip of the HTTP client run alone, for each backend of its event loop
+#define CLIENT_FOLLOW_ONLY_VARIABLE			"CLIENT_FOLLOW_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -768,6 +771,12 @@ int main (void) {
 		return 0;
 	}
 
+	if (getenv (CLIENT_FOLLOW_ONLY_VARIABLE)) {
+		http_tests_client_follow ();
+
+		return 0;
+	}
+
 	if (getenv (CLIENT_ONLY_VARIABLE)) {
 		http_tests_client ();
 
@@ -778,6 +787,8 @@ int main (void) {
 		http_tests_client_secure ();
 
 		http_tests_client_parts ();
+
+		http_tests_client_follow ();
 
 		return 0;
 	}
@@ -941,6 +952,8 @@ int main (void) {
 	http_tests_client_secure ();
 
 	http_tests_client_parts ();
+
+	http_tests_client_follow ();
 
 	(void) printf ("\nDone with HTTP tests!\n\n");
 

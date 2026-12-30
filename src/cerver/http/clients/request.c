@@ -17,6 +17,8 @@
 
 #include "cerver/events/internal.h"
 
+#include "cerver/compression/gzip.h"
+
 #include "cerver/http/clients/client.h"
 #include "cerver/http/clients/internal.h"
 #include "cerver/http/core/context.h"
@@ -41,9 +43,6 @@
 #define HTTP_CLIENT_IPV6_HOST_FORMAT			"[%s]"
 #define HTTP_CLIENT_IPV6_HOST_PORT_FORMAT		"[%s]:%u"
 
-// the Host header takes its host, its brackets, its port and its end
-#define HTTP_CLIENT_HOST_HEADER_SIZE			(HTTP_CLIENT_HOST_SIZE + 16)
-
 #define HTTP_CLIENT_REQUEST_START_FORMAT		"%s %s HTTP/1.1\r\nHost: %s\r\n"
 #define HTTP_CLIENT_HEADER_FORMAT				"%s: %s\r\n"
 #define HTTP_CLIENT_CONTENT_TYPE_FORMAT			"Content-Type: %s\r\n"
@@ -60,6 +59,10 @@
 #define HTTP_CLIENT_CONTENT_TYPE_NAME			"content-type"
 #define HTTP_CLIENT_CONTENT_LENGTH_NAME			"content-length"
 #define HTTP_CLIENT_LENGTH_FORMAT				"%zu"
+
+#define HTTP_CLIENT_ACCEPT_ENCODING_NAME		"Accept-Encoding"
+#define HTTP_CLIENT_ACCEPT_ENCODING_VALUE		"gzip"
+#define HTTP_CLIENT_RANGE_NAME					"Range"
 
 // the longest Content-Type and Content-Length lines without their values, and the digits of a length
 #define HTTP_CLIENT_CONTENT_LINES_SIZE			64
@@ -87,17 +90,6 @@ static const char *http_client_reserved_headers[] = {
 };
 
 #define HTTP_CLIENT_RESERVED_HEADERS			(sizeof (http_client_reserved_headers) / sizeof (const char *))
-
-// a header that a request was given
-typedef struct HttpClientHeader {
-
-	const char *name;
-	size_t name_length;
-
-	const char *value;
-	size_t value_length;
-
-} HttpClientHeader;
 
 static bool http_client_is_blank (const char character) {
 
@@ -398,7 +390,9 @@ static u8 http_client_request_url (CerverHttpClientRequest *request, const char 
 
 #pragma region request
 
-static void http_client_response_end (CerverHttpClientResponse *response) {
+void http_client_response_end (CerverHttpClientResponse *response) {
+
+	cerver_gzip_inflate_delete (response->gzip);
 
 	free (response->head);
 	free (response->body);
@@ -417,6 +411,8 @@ void http_client_request_free (CerverHttpClientRequest *request) {
 		free (request->output);
 
 		http_client_parts_end (&request->parts);
+
+		cerver_http_client_request_release (request->next);
 
 		(void) pthread_cond_destroy (&request->condition);
 		(void) pthread_mutex_destroy (&request->mutex);
@@ -663,7 +659,7 @@ void cerver_http_client_request_set_timeout (
 
 #pragma region output
 
-static void http_client_request_host_header (const CerverHttpClientRequest *request, char *host) {
+void http_client_request_host_header (const CerverHttpClientRequest *request, char *host) {
 
 	const bool with_port = request->port != http_client_request_default_port (request);
 
@@ -799,7 +795,7 @@ static u8 http_client_request_write (CerverHttpClientRequest *request) {
 #pragma region send
 
 // the next line of the headers of a request, whose bytes were checked when it was added
-static bool http_client_request_header_next (
+bool http_client_request_header_next (
 	const CerverHttpClientRequest *request, size_t *offset, HttpClientHeader *header
 ) {
 
@@ -972,7 +968,7 @@ static CerverHttpClientHttp2 http_client_request_fix_http2 (CerverHttpClient *cl
 
 }
 
-static u8 http_client_request_start (CerverHttpClientRequest *request) {
+u8 http_client_request_prepare (CerverHttpClientRequest *request) {
 
 	u8 retval = 1;
 
@@ -992,10 +988,58 @@ static u8 http_client_request_start (CerverHttpClientRequest *request) {
 	if (ready && ((multiplexed && !request->negotiated) || !http_client_request_write (request))) {
 		http_client_response_start (request);
 
-		if (multiplexed) {
-			request->response.protocol = CERVER_HTTP_CLIENT_PROTOCOL_HTTP2;
-			request->source.methods = &http_client_multiplex_request_methods;
-		}
+		request->response.protocol = multiplexed ? CERVER_HTTP_CLIENT_PROTOCOL_HTTP2 : CERVER_HTTP_CLIENT_PROTOCOL_HTTP1;
+		request->source.methods = multiplexed ? &http_client_multiplex_request_methods : &http_client_request_methods;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+static bool http_client_request_has_header (const CerverHttpClientRequest *request, const char *name) {
+
+	bool found = false;
+
+	size_t offset = 0;
+	HttpClientHeader header = { NULL, 0, NULL, 0 };
+
+	while (!found && http_client_request_header_next (request, &offset, &header)) {
+		found = (header.name_length == strlen (name)) && !strncasecmp (header.name, name, header.name_length);
+	}
+
+	return found;
+
+}
+
+// asks for a body with gzip, unless the request already says what it takes: a part of a compressed body can not be
+// decompressed
+static u8 http_client_request_ask_gzip (CerverHttpClientRequest *request) {
+
+	u8 retval = 0;
+
+	const bool asks = request->client->gzip && !request->gzip
+		&& !http_client_request_has_header (request, HTTP_CLIENT_ACCEPT_ENCODING_NAME)
+		&& !http_client_request_has_header (request, HTTP_CLIENT_RANGE_NAME);
+
+	if (asks) {
+		retval = http_client_request_header_append (request, HTTP_CLIENT_ACCEPT_ENCODING_NAME, HTTP_CLIENT_ACCEPT_ENCODING_VALUE);
+
+		request->gzip = !retval;
+	}
+
+	return retval;
+
+}
+
+static u8 http_client_request_start (CerverHttpClientRequest *request) {
+
+	u8 retval = 1;
+
+	if (!http_client_request_ask_gzip (request) && !http_client_request_prepare (request)) {
+		// one in clear text can be redirected to https: its loop never makes the TLS of its client
+		if (request->client->max_redirects) (void) http_client_tls_context (request->client);
 
 		retval = http_client_request_give (request);
 	}
