@@ -3418,6 +3418,35 @@ static void test_stream_poll_unread (void) {
 
 }
 
+// the same before it authenticates: the other ones can authenticate
+static void stream_hold_unread (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+	cerver_set_send_timeout (cerver, STREAM_UNREAD_SEND_TIMEOUT);
+	cerver_set_poll_send_timeout_milliseconds (cerver, STREAM_POLL_SEND_TIMEOUT);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int slow = stream_connect (port);
+	stream_flood (slow);
+
+	const int fd = stream_connect (port);
+	stream_authenticate (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	(void) close (slow);
+	(void) close (fd);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_hold_unread_poll (void) { stream_hold_unread (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_hold_unread_threads (void) { stream_hold_unread (CERVER_HANDLER_TYPE_THREADS); }
+
 static void stream_receive_broadcast (const int fd, char *data) {
 
 	u8 bytes[PACKET_HEADER_SIZE];
@@ -3677,6 +3706,8 @@ static const StreamTest stream_tests[] = {
 	{ "poll-unread", test_stream_poll_unread },
 	{ "poll-busy", test_stream_poll_busy },
 	{ "poll-turns", test_stream_poll_turns },
+	{ "hold-unread-poll", test_stream_hold_unread_poll },
+	{ "hold-unread-threads", test_stream_hold_unread_threads },
 	{ "disconnect-accepted", test_stream_disconnect_accepted },
 	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
 	{ "disconnect-race", test_stream_disconnect_race },
