@@ -761,6 +761,7 @@ static void http_tests_main (void) {
 
 // the deferred responses run alone to be repeated, their threads race with their loops
 #define DEFERRED_ONLY_VARIABLE				"DEFERRED_ONLY"
+#define EVENTS_ONLY_VARIABLE				"EVENTS_ONLY"
 
 int main (void) {
 
@@ -788,6 +789,11 @@ int main (void) {
 
 	if (getenv (DEFERRED_ONLY_VARIABLE)) {
 		http_tests_deferred ();
+		return 0;
+	}
+
+	if (getenv (EVENTS_ONLY_VARIABLE)) {
+		http_tests_events ();
 		return 0;
 	}
 
@@ -869,6 +875,9 @@ int main (void) {
 	http_tests_files ();
 
 	http_tests_deferred ();
+
+	// the streams of live events, that the cerver sends to the clients of a channel
+	http_tests_events ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
