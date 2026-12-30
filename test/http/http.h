@@ -86,6 +86,8 @@ extern void http_tests_metric (void);
 
 extern void http_tests_files (void);
 
+extern void http_tests_deferred (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_features (void);

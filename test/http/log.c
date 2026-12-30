@@ -179,6 +179,57 @@ static void log_test_clock_handler (
 
 }
 
+// the request that waits for another one, and its socket
+static const HttpReceive *log_test_held = NULL;
+static int log_test_held_fd = -1;
+
+static void log_test_after (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) http_receive;
+	(void) request;
+
+	cerver_log_warning ("after its response");
+
+}
+
+static void log_test_hold_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+
+	__atomic_store_n (&log_test_held, http_receive, __ATOMIC_RELEASE);
+
+}
+
+// completes the request of another client inside of its own request
+static void log_test_release_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const HttpReceive *held = __atomic_exchange_n (&log_test_held, NULL, __ATOMIC_ACQ_REL);
+
+	(void) http_response_send (oki_doki, held);
+	test_check_unsigned_eq (http_receive_complete (held), 0, NULL);
+
+	cerver_log_warning ("released the other one");
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// it is completed before its handler returns
+static void log_test_early_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+
+	(void) http_response_send (oki_doki, http_receive);
+	test_check_unsigned_eq (http_receive_complete (http_receive), 0, NULL);
+
+}
+
 static bool log_test_outside_done = false;
 
 // a job that is not a request, in the thread that handled the last one
@@ -282,6 +333,16 @@ static void log_test_request (const u16 port, const char *request) {
 	const int fd = log_test_connect (port);
 	test_check (send (fd, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request), "send () failed");
 
+	// it is not answered until another request completes it
+	if (strstr (request, "/api/hold")) {
+		const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+		while (!__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+
+		log_test_held_fd = fd;
+
+		return;
+	}
+
 	// until the cerver closes the connection
 	char response[LOG_TEST_RESPONSE_SIZE];
 	while (recv (fd, response, LOG_TEST_RESPONSE_SIZE, 0) > 0);
@@ -368,6 +429,9 @@ static void log_test_run (
 	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
 	test_check_ptr (http_group_get (api, "items/:id", log_test_handler));
 	test_check_ptr (http_group_get (api, "clock", log_test_clock_handler));
+	test_check_unsigned_eq (http_endpoint_add_after (http_group_get (api, "hold", log_test_hold_handler), log_test_after), 0, NULL);
+	test_check_unsigned_eq (http_endpoint_add_after (http_group_get (api, "early", log_test_early_handler), log_test_after), 0, NULL);
+	test_check_ptr (http_group_get (api, "release", log_test_release_handler));
 	HttpEndpoint *private_endpoint = http_group_get (api, "private", log_test_handler);
 	http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_endpoint_set_authentication_handler (private_endpoint, log_test_authentication);
@@ -388,10 +452,17 @@ static void log_test_run (
 
 	for (size_t i = 0; i < n_requests; i++) {
 		log_test_request (port, requests[i]);
-		log_test_wait_access (contents, i + 1);
+
+		// one that waits is logged when another request completes it
+		if (!__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) log_test_wait_access (contents, i + 1);
 	}
 
 	log_test_run_outside (cerver);
+
+	if (log_test_held_fd > -1) {
+		(void) close (log_test_held_fd);
+		log_test_held_fd = -1;
+	}
 
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
 
@@ -668,6 +739,57 @@ static void test_log_clock (void) {
 
 }
 
+static void log_test_check_message (const char **contents, const char *message, const char *request_id) {
+
+	json_t *line = log_test_next (contents, "message", message);
+	test_check_ptr (line);
+	log_test_check_field (line, "request_id", request_id);
+	json_decref (line);
+
+}
+
+// the lines of a request that waits have its ids, also when the handler of another request completes it
+static void test_log_deferred (void) {
+
+	static const char *const requests[] = {
+		"GET /api/hold HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: held\r\n\r\n",
+		"GET /api/release HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: release\r\n\r\n",
+		"GET /api/early HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: early\r\n\r\n"
+	};
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	// without event loops a request that waits keeps the only thread
+	const bool events = (log_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
+	log_test_run (requests + (events ? 0 : 2), events ? 3 : 1, true, buffer);
+
+	const char *contents = buffer;
+
+	if (events) {
+		log_test_check_message (&contents, "after its response", "held");
+
+		const LogTestAccess held = { "GET", "/api/hold", 200, NULL, NULL, "held", NULL };
+		log_test_check_access (&contents, &held);
+
+		// the thread goes back to its own request
+		log_test_check_message (&contents, "released the other one", "release");
+
+		const LogTestAccess release = { "GET", "/api/release", 200, NULL, NULL, "release", NULL };
+		log_test_check_access (&contents, &release);
+	}
+
+	log_test_check_message (&contents, "after its response", "early");
+
+	const LogTestAccess early = { "GET", "/api/early", 200, NULL, NULL, "early", NULL };
+	log_test_check_access (&contents, &early);
+
+	log_test_check_message (&contents, "outside of a request", NULL);
+
+	free (buffer);
+
+}
+
 static void log_tests_model (const CerverHandlerType handler_type) {
 
 	log_test_handler_type = handler_type;
@@ -676,6 +798,7 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 	test_log_requests_without_ids ();
 	test_log_outside ();
 	test_log_clock ();
+	test_log_deferred ();
 
 	// without libcurl nothing is asked
 	#ifdef CERVER_CURL

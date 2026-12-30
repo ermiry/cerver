@@ -759,6 +759,9 @@ static void http_tests_main (void) {
 // the remote authentication runs alone to be repeated, its requests wait in the loop
 #define REMOTE_ONLY_VARIABLE				"REMOTE_ONLY"
 
+// the deferred responses run alone to be repeated, their threads race with their loops
+#define DEFERRED_ONLY_VARIABLE				"DEFERRED_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -780,6 +783,11 @@ int main (void) {
 
 	if (getenv (REMOTE_ONLY_VARIABLE)) {
 		http_tests_remote ();
+		return 0;
+	}
+
+	if (getenv (DEFERRED_ONLY_VARIABLE)) {
+		http_tests_deferred ();
 		return 0;
 	}
 
@@ -859,6 +867,8 @@ int main (void) {
 
 	// the ranges, the cache and the compressed files of the static paths
 	http_tests_files ();
+
+	http_tests_deferred ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
