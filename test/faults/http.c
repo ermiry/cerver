@@ -26,12 +26,15 @@
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/metrics.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/pool.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+
+#include "cerver/http/core/internal.h"
 
 #include "../test.h"
 #include "../websockets/raw.h"
@@ -819,6 +822,30 @@ static void faults_http_delay (void) {
 
 }
 
+// a cerver without memory for the pool of its admin routes starts, and its default pool answers them
+static void faults_http_admin_pool (void) {
+
+	for (unsigned int fails = 0; fails < 2; fails++) {
+		Cerver *cerver = faults_http_delay_cerver (0);
+		HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+		http_cerver_enable_admin_routes (http_cerver, true);
+
+		// the default pool was created with the cerver, the one of the admin routes is the first of cerver_start ()
+		FaultsHttpDelay start = {
+			cerver, FAULTS_FUNCTION_CALLOC, sizeof (HttpPool), fails ? 0U : (unsigned int) HTTP_CERVER_POOLS_SIZE,
+			false, 0, false
+		};
+
+		const int status = faults_http_delay_run (
+			&start, "GET /cerver/metrics HTTP/1.1\r\nHost: faults\r\nConnection: close\r\n\r\n"
+		);
+
+		test_check_int_eq (status, HTTP_STATUS_OK, NULL);
+		test_check_bool_eq (start.failed, fails != 0, NULL);
+	}
+
+}
+
 void faults_tests_http (void) {
 
 	(void) printf ("Testing FAULTS http...\n");
@@ -838,6 +865,8 @@ void faults_tests_http (void) {
 	faults_http_tree ();
 
 	faults_http_delay ();
+
+	faults_http_admin_pool ();
 
 	faults_http_after_start ();
 
