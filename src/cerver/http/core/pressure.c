@@ -915,8 +915,6 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	Thpool *thpool = http_receive ? http_pressure_pool (http_receive) : NULL;
 	if (!thpool || !http_receive->http_cerver) return false;
 
-	http_pressure_cut_of_thread = NULL;
-
 	watch->owner = http_receive;
 	watch->http_cerver = http_receive->http_cerver;
 	watch->thpool = thpool;
@@ -969,8 +967,9 @@ void http_pressure_watch (
 		return;
 	}
 
-	// the waits of the response before are not the ones of this one
+	// the waits of the response before are not the ones of this one, and it did not end as that one did
 	http_pressure_stream_of_thread.owner = NULL;
+	http_pressure_cut_of_thread = NULL;
 
 	// a watch is never in the list between two waits
 	watch->owner = NULL;
