@@ -3659,6 +3659,34 @@ static void loop_directory_split_exchange (LoopClient *client) {
 
 }
 
+// the file of a request is open while the rest of its body does not come
+static void loop_directory_open_exchange (LoopClient *client) {
+
+	loop_directory_reset ();
+
+	const size_t half = (size_t) (strstr (loop_files_body, loop_files_content) - loop_files_body) + 1;
+
+	loop_client_send (client, loop_directory_head);
+	loop_client_send_bytes (client, loop_files_body, half);
+
+	unsigned int inherited = 0;
+	unsigned int files = test_descriptors (loop_directory_name, &inherited);
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+	while (!files && (test_wait_now () < deadline)) {
+		loop_pause ();
+
+		files = test_descriptors (loop_directory_name, &inherited);
+	}
+
+	test_check_unsigned_eq (files, 1, "the file of the request is not open");
+	test_check_unsigned_eq (inherited, 0, "the file of an upload is inherited by other programs");
+
+	loop_client_send (client, loop_files_body + half);
+
+	loop_directory_expect (client);
+
+}
+
 static void test_loop_uploads_directory (void) {
 
 	(void) mkdir (LOOP_UPLOADS_PATH, LOOP_UPLOADS_MODE);
@@ -3669,6 +3697,8 @@ static void test_loop_uploads_directory (void) {
 
 	loop_directory_joined_exchange (client);
 	loop_directory_split_exchange (client);
+
+	loop_directory_open_exchange (client);
 
 	loop_client_thread (client, loop_thread_request, loop_events_thread);
 

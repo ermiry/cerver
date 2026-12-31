@@ -636,6 +636,10 @@ static void test_files_send_stalled (Client *client, Connection *connection) {
 	// the cerver is already receiving the file when the other client asks
 	(void) sleep (FILES_STALLED_START_SECONDS * test_time_scale ());
 
+	unsigned int inherited = 0;
+	test_check_unsigned_eq (test_descriptors (FILES_CERVER_UPLOADS_PATH, &inherited), 1, "the file is not open");
+	test_check_unsigned_eq (inherited, 0, "a file that is received is inherited by other programs");
+
 	test_check_unsigned_eq (client_file_get (client, connection, FILES_MISSING_NAME), 0, NULL);
 
 	test_check_unsigned_eq (
