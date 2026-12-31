@@ -55,6 +55,12 @@
 #define DEFERRED_TLS_PAUSE					(1 << 15)
 #define DEFERRED_TLS_DRAIN_TIMEOUT			1
 
+// a loop looks at its timers every 256 milliseconds: the handlers end in the ones that follow the time of their
+// endpoint, this many apart
+#define DEFERRED_TLS_TICK					(1 << 8)
+#define DEFERRED_TLS_STEP					17
+#define DEFERRED_TLS_MICROSECONDS			1000
+
 // the response that a client does not read: its socket has no place for the one behind it
 #define DEFERRED_TLS_BEHIND_SIZE			(1 << 18)
 #define DEFERRED_TLS_BEHIND_BUFFER			(1 << 20)
@@ -159,6 +165,24 @@ static void deferred_tls_writer (const HttpReceive *receive, const HttpRequest *
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, deferred_tls_write, job), 0, NULL);
 	(void) pthread_detach (thread);
+
+}
+
+static HttpEndpoint *deferred_tls_timed_endpoint = NULL;
+
+// a handler that ends around the time of its endpoint: its thread or the loop writes in the session
+static void deferred_tls_timed (const HttpReceive *receive, const HttpRequest *request) {
+
+	const unsigned int id = deferred_tls_id (request);
+
+	(void) usleep ((useconds_t) (
+		test_milliseconds (DEFERRED_TLS_TIMEOUT) + ((id * DEFERRED_TLS_STEP) % DEFERRED_TLS_TICK)
+	) * DEFERRED_TLS_MICROSECONDS);
+
+	char json[DEFERRED_TLS_TEXT_SIZE];
+	(void) snprintf (json, sizeof (json), "{\"text\": \"id=%u;\"}", id);
+
+	(void) http_response_json_custom_send (receive, HTTP_STATUS_OK, json);
 
 }
 
@@ -326,6 +350,60 @@ static void *deferred_tls_client (void *client_ptr) {
 
 }
 
+static unsigned int deferred_tls_answered = 0;
+static unsigned int deferred_tls_handled = 0;
+
+static void *deferred_tls_timed_client (void *client_ptr) {
+
+	const DeferredTlsClient *client = (const DeferredTlsClient *) client_ptr;
+
+	for (unsigned int round = 0; round < DEFERRED_TLS_ROUNDS; round++) {
+		const unsigned int status = deferred_tls_exchange (
+			client, "timed", (client->id * DEFERRED_TLS_ROUNDS) + round
+		);
+
+		if (status == HTTP_STATUS_SERVICE_UNAVAILABLE) test_counter_add (&deferred_tls_answered);
+
+		else {
+			test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
+			test_counter_add (&deferred_tls_handled);
+		}
+	}
+
+	return NULL;
+
+}
+
+// each client gets one response, of its handler or of the time of its endpoint, in its session
+static void deferred_tls_test_timed (const TestCertificates *certificates, const u16 port) {
+
+	deferred_tls_answered = 0;
+	deferred_tls_handled = 0;
+
+	pthread_t threads[DEFERRED_TLS_THREADS];
+	DeferredTlsClient clients[DEFERRED_TLS_THREADS];
+	for (unsigned int idx = 0; idx < DEFERRED_TLS_THREADS; idx++) {
+		const DeferredTlsClient client = { certificates, port, idx + 1, NULL };
+		clients[idx] = client;
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, deferred_tls_timed_client, &clients[idx]), 0, NULL);
+	}
+
+	for (unsigned int idx = 0; idx < DEFERRED_TLS_THREADS; idx++) (void) pthread_join (threads[idx], NULL);
+
+	(void) printf ("\ttime against handler: %u and %u\n", deferred_tls_answered, deferred_tls_handled);
+	test_check_unsigned_ne (deferred_tls_answered, 0);
+	test_check_unsigned_ne (deferred_tls_handled, 0);
+
+	HttpRouteStats stats;
+	http_route_stats_snapshot (deferred_tls_timed_endpoint->stats, &stats);
+
+	// a handler that is late keeps its thread: the time of the next request can end while it waits for one
+	test_check_unsigned_ne ((unsigned int) stats.n_timed_out, 0);
+	test_check_unsigned_eq ((unsigned int) (stats.n_timed_out + stats.n_unavailable), deferred_tls_answered, NULL);
+
+}
+
 static void *deferred_tls_neighbor (void *client_ptr) {
 
 	const DeferredTlsClient *client = (const DeferredTlsClient *) client_ptr;
@@ -377,6 +455,11 @@ static Cerver *deferred_tls_cerver (const TestCertificates *certificates, const 
 	(void) http_group_get (root, "hold/:id", deferred_tls_hold);
 	(void) http_group_get (root, "behind/:id", deferred_tls_behind);
 
+	deferred_tls_timed_endpoint = http_group_get (root, "timed/:id", deferred_tls_timed);
+	test_check_ptr (deferred_tls_timed_endpoint);
+	http_endpoint_set_timeout (deferred_tls_timed_endpoint, (u32) test_milliseconds (DEFERRED_TLS_TIMEOUT));
+	http_endpoint_set_timeout_answer (deferred_tls_timed_endpoint, true);
+
 	return cerver;
 
 }
@@ -402,6 +485,8 @@ static void deferred_tls_test (const TestCertificates *certificates, const Cerve
 	test_check_unsigned_eq (http_receive_complete (deferred_tls_receive), 1, NULL);
 
 	deferred_tls_test_behind (certificates, port);
+
+	if (type == CERVER_HANDLER_TYPE_EVENTS) deferred_tls_test_timed (certificates, port);
 
 	bool running = true;
 	pthread_t threads[DEFERRED_TLS_CLIENTS + DEFERRED_TLS_NEIGHBORS];
