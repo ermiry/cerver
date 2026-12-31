@@ -1882,30 +1882,6 @@ static void test_server_dropped_blocks (void) {
 
 }
 
-// a client says once that it is leaving: the GOAWAY frames that follow ask for work and carry nothing
-static void test_server_goaway_flood (void) {
-
-	Http2Settings settings;
-	cerver_http_http2_settings_init (&settings);
-	settings.max_control_frames = SERVER_TEST_CONTROL_FRAMES;
-
-	ServerTest *server = server_test_start (&settings);
-
-	Http2TestClient client;
-	http2_client_connect (&client, server->port);
-
-	u8 goaway[HTTP2_FRAME_GOAWAY_MIN_SIZE];
-	http2_frame_word_write (goaway, 0);
-	http2_frame_word_write (goaway + HTTP2_FRAME_WORD_SIZE, HTTP2_ERROR_NO_ERROR);
-
-	for (unsigned int index = 0; index < (SERVER_TEST_CONTROL_FRAMES * 2); index++) {
-		http2_client_send_frame (&client, HTTP2_FRAME_TYPE_GOAWAY, 0, 0, goaway, HTTP2_FRAME_GOAWAY_MIN_SIZE);
-	}
-
-	server_test_dropped_stop (server, &client);
-
-}
-
 // a frame of settings with the window of the streams some times, the last one with a value
 static void server_test_settings_windows (Http2TestClient *client, const unsigned int count, const u32 first, const u32 last) {
 
@@ -7828,6 +7804,42 @@ static void test_server_refused_frames (void) {
 
 }
 
+// a client says once that it is leaving: the GOAWAY frames that follow ask for work and carry nothing
+static void test_server_goaway_flood (void) {
+
+	Http2Settings settings;
+	cerver_http_http2_settings_init (&settings);
+	settings.max_control_frames = SERVER_TEST_CONTROL_FRAMES;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	// without an open stream, the first one would end the connection
+	server_test_held_request (&client, 1, "/http2/held");
+
+	u8 goaway[HTTP2_FRAME_GOAWAY_MIN_SIZE];
+	http2_frame_word_write (goaway, 0);
+	http2_frame_word_write (goaway + HTTP2_FRAME_WORD_SIZE, HTTP2_ERROR_NO_ERROR);
+
+	for (unsigned int index = 0; index < (SERVER_TEST_CONTROL_FRAMES * 2); index++) {
+		http2_client_send_frame (&client, HTTP2_FRAME_TYPE_GOAWAY, 0, 0, goaway, HTTP2_FRAME_GOAWAY_MIN_SIZE);
+	}
+
+	http2_client_expect_goaway (&client, HTTP2_ERROR_ENHANCE_YOUR_CALM);
+
+	const Http2Stats stats = server_test_stats (server);
+	test_check_true (stats.n_abuse_connections == 1);
+
+	server_test_held_release (__atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST));
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // a client that said that it is leaving opens no more streams: the ones that it opens are refused, and the ones
 // that it had get their responses
 static void test_server_client_leaves (void) {
@@ -8309,6 +8321,7 @@ static void test_server_stop_mixed (void) {
 #define SERVER_TAIL_LEFT_SENDS				(3 << 16)
 
 #define SERVER_TAIL_CONNECTIONS				4
+#define SERVER_IDLE_CONNECTIONS				10
 
 // the slow clients of the test of many of them, and the requests of a short route beside them
 #define SERVER_TAIL_CLIENTS					(1 << 6)
@@ -8705,6 +8718,75 @@ static void test_server_tail_many (void) {
 
 }
 
+// the idle connections of HTTP/2 never keep a new client out
+static void test_server_idle_full (void) {
+
+	server_test_io_threads = 1;
+	server_test_max_connections = SERVER_IDLE_CONNECTIONS;
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient clients[SERVER_IDLE_CONNECTIONS];
+	Http2TestResponse response;
+	for (unsigned int index = 0; index < SERVER_IDLE_CONNECTIONS; index++) {
+		http2_client_connect (&clients[index], server->port);
+		http2_client_get (&clients[index], 1, "/http2/ok", &response);
+		server_test_check_ok (&response);
+		http2_client_response_end (&response);
+	}
+
+	test_check_true (server_test_stats (server).n_active_connections == SERVER_IDLE_CONNECTIONS);
+
+	const double start = test_wait_now ();
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_get (&other, 1, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check (
+		server_tail_elapsed (start) < test_milliseconds (SERVER_TAIL_PLACE_MOST), "a new client waited for the idle ones"
+	);
+
+	// only the one that had been idle the longest gave its place
+	test_check_true (http2_client_wait_end (&clients[0], HTTP2_TEST_CLIENT_TIMEOUT));
+	http2_client_get (&clients[1], 3, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_IDLE_CONNECTIONS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+// a client that said that it is leaving has its connection ended with its last stream
+static void test_server_idle_leaves (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	http2_client_connect (&client, server->port);
+	http2_client_get (&client, 1, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	u8 goaway[HTTP2_FRAME_GOAWAY_MIN_SIZE];
+	http2_frame_word_write (goaway, 0);
+	http2_frame_word_write (goaway + HTTP2_FRAME_WORD_SIZE, HTTP2_ERROR_NO_ERROR);
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_GOAWAY, 0, 0, goaway, HTTP2_FRAME_GOAWAY_MIN_SIZE);
+
+	test_check_true (http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	const Http2Stats stats = server_test_stats (server);
+	test_check_true (stats.n_connection_errors == 0);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 static void server_tests_tail (void) {
 
 	test_run (test_server_tail_stop);
@@ -8716,6 +8798,8 @@ static void server_tests_tail (void) {
 	test_run (test_server_tail_read);
 	test_run (test_server_tail_full);
 	test_run (test_server_tail_many);
+	test_run (test_server_idle_full);
+	test_run (test_server_idle_leaves);
 
 }
 
