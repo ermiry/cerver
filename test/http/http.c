@@ -829,6 +829,9 @@ static void http_tests_main (void) {
 // the limits of a cerver with more requests than it can handle run alone to be repeated, they depend on their times
 #define LOAD_ONLY_VARIABLE					"LOAD_ONLY"
 
+// the responses cache runs alone to be repeated, its requests race with its invalidations
+#define CACHE_ONLY_VARIABLE					"CACHE_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -876,6 +879,11 @@ int main (void) {
 
 	if (getenv (LOAD_ONLY_VARIABLE)) {
 		http_tests_load ();
+		return 0;
+	}
+
+	if (getenv (CACHE_ONLY_VARIABLE)) {
+		http_tests_cache_key ();
 		return 0;
 	}
 
@@ -974,6 +982,9 @@ int main (void) {
 
 	// the requests whose time ends while their handlers run
 	http_tests_answer ();
+
+	// the keys of the responses cache
+	http_tests_cache_key ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
