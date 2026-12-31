@@ -22,6 +22,9 @@
 
 #define H2_ANSWERS_WAIT						(1 << 14)
 
+// what the client of a long response gives back each time
+#define H2_ANSWERS_PART						(1 << 15)
+
 static u16 h2_answers_port = H2_ANSWERS_PORT_BASE;
 
 static AnswerServer *h2_answers_start (Http2TestClient *client, const unsigned int request_timeout) {
@@ -110,6 +113,8 @@ static void h2_answers_test_low (void) {
 
 	Http2TestClient client;
 	AnswerServer *server = h2_answers_start (&client, 0);
+
+	client.window_part = H2_ANSWERS_PART;
 
 	answer_reset (ANSWER_MODE_LOW);
 

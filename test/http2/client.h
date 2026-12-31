@@ -117,6 +117,14 @@ typedef struct Http2TestClient {
 
 	// the DATA of the responses is given back to the server right away
 	bool auto_window;
+	// or once it is this much, so its frames do not get as small as the first one that was cut
+	u32 window_part;
+	u32 window_owed;
+	// the milliseconds that the client takes for each part
+	unsigned int window_wait;
+	// after this much of a response, 0 for never, only this is given back of each part
+	size_t window_limit;
+	u32 window_crumb;
 
 	// the settings were exchanged: the later SETTINGS of the server are handled by the client
 	bool started;

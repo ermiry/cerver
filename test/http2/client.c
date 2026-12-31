@@ -800,12 +800,26 @@ static void http2_client_on_continuation (Http2TestClient *client, Http2TestResp
 
 }
 
-// the data of a response is given back right away when the client does it
-static void http2_client_give_back (Http2TestClient *client, const u32 stream_id, const u32 length) {
+// the data of a response is given back when the client does it, in parts that belong to one response at a time
+static void http2_client_give_back (
+	Http2TestClient *client, const u32 stream_id, const size_t received, const u32 length
+) {
 
-	if (client->auto_window && length) {
-		http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, length);
-		http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, stream_id, length);
+	const bool limited = client->window_limit && (received >= client->window_limit);
+
+	if (client->auto_window) client->window_owed += length;
+
+	if (client->auto_window && length && (limited || (client->window_owed >= client->window_part))) {
+		const u32 given = limited ? client->window_crumb : client->window_owed;
+
+		client->window_owed = 0;
+
+		if (client->window_wait) (void) usleep ((useconds_t) client->window_wait * 1000);
+
+		if (given) {
+			http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, given);
+			http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, stream_id, given);
+		}
 	}
 
 }
@@ -833,7 +847,7 @@ static void http2_client_on_data (Http2TestClient *client, Http2TestResponse *re
 
 	if (frame->header.flags & HTTP2_FRAME_FLAG_END_STREAM) response->ended = true;
 
-	http2_client_give_back (client, frame->header.stream_id, frame->header.length);
+	http2_client_give_back (client, frame->header.stream_id, response->body_size, frame->header.length);
 
 }
 
