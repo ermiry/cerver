@@ -755,6 +755,15 @@ CERVER_PRIVATE bool http2_output_progress_sent (Http2OutputProgress *progress, c
 /** @internal @brief The milliseconds that a connection that ends waits for its client to answer its PING, before it takes no more streams. */
 #define HTTP2_CONNECTION_GOAWAY_TIMEOUT			(1 << 10)
 
+/** @internal @brief The milliseconds that a client has to read #SOCKET_RECEIVES_MIN_SIZE bytes of a connection that ends. */
+#define HTTP2_CONNECTION_TAIL_TIMEOUT			(1 << 12)
+
+/** @internal @brief The most milliseconds that a connection that ends waits for its client to read its last responses. */
+#define HTTP2_CONNECTION_TAIL_LIMIT				(1 << 18)
+
+/** @internal @brief The bytes that a client can still send in each wait of a connection that ends: they are read and dropped. */
+#define HTTP2_CONNECTION_TAIL_RECEIVE			(1 << 20)
+
 /**
  * @internal
  * @brief How far a connection that ends without an error is (RFC 9113 section 6.8): its client is told first,
@@ -933,6 +942,18 @@ typedef struct Http2Connection {
 	Http2Error error;
 	bool failed;
 
+	/** @internal @brief The bytes of #framed that its client read, as its windows and its answer to the PING tell, and the ones before that PING. */
+	u64 read;
+	u64 pinged;
+	/** @internal @brief The milliseconds of the loop when its client sent something for the last time. */
+	u64 heard;
+
+	/** @internal @brief The milliseconds of the loop when it started to wait for its client to read the end of its responses. */
+	u64 tail_started;
+	/** @internal @brief What its socket had in the last wait, and whether its client already acknowledged all of it. */
+	int tail_queued;
+	bool tail_received;
+
 } Http2Connection;
 
 /**
@@ -1065,6 +1086,30 @@ CERVER_HIDDEN bool http2_connection_output_expired (const Http2Connection *conne
  * @return true when one has something to send without a window
  */
 CERVER_HIDDEN bool http2_connection_output_blocked (const Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Starts the wait of a connection that ends, whose output already left, for a client that is still reading its
+ * last responses: a close before that can lose their end.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] sock_fd the socket of its carrier
+ * @param[in] limit the most milliseconds of the whole wait
+ * @return the milliseconds of the loop when http2_connection_tail_next () is called, 0 when its client has nothing to
+ * read or it is not reading
+ */
+CERVER_HIDDEN u64 http2_connection_tail_start (Http2Connection *connection, const int sock_fd, const u64 limit);
+
+/**
+ * @internal
+ * @brief A wait of http2_connection_tail_start () ended: it goes on while its client reads.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] sock_fd the socket of its carrier
+ * @param[in] limit the most milliseconds of the whole wait, that can be shorter than before
+ * @return the milliseconds of the loop when it is called again, 0 when the connection is not waited for anymore
+ */
+CERVER_HIDDEN u64 http2_connection_tail_next (Http2Connection *connection, const int sock_fd, const u64 limit);
 
 /**
  * @internal

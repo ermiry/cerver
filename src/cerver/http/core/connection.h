@@ -978,6 +978,8 @@ struct HttpConnection {
 	struct HttpConnection *idle_next;
 	/** @internal @brief The connection that became idle before it. */
 	struct HttpConnection *idle_previous;
+	/** @internal @brief It ends and waits for its client to read: it is in that list of its loop, with the links of the idle ones. */
+	bool tail;
 
 };
 

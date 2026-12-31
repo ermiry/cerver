@@ -634,6 +634,40 @@ void event_loop_idle_remove (EventLoop *loop, struct HttpConnection *connection)
 
 }
 
+// a connection that waits for a slow client is not idle, so it uses the links of the idle ones
+void event_loop_tail_add (EventLoop *loop, struct HttpConnection *connection) {
+
+	if (!connection->tail) {
+		connection->idle_next = NULL;
+		connection->idle_previous = loop->tail_tail;
+
+		if (loop->tail_tail) loop->tail_tail->idle_next = connection;
+		else loop->tail_head = connection;
+
+		loop->tail_tail = connection;
+
+		connection->tail = true;
+	}
+
+}
+
+void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection) {
+
+	if (connection->tail) {
+		if (connection->idle_previous) connection->idle_previous->idle_next = connection->idle_next;
+		else loop->tail_head = connection->idle_next;
+
+		if (connection->idle_next) connection->idle_next->idle_previous = connection->idle_previous;
+		else loop->tail_tail = connection->idle_previous;
+
+		connection->idle_next = NULL;
+		connection->idle_previous = NULL;
+
+		connection->tail = false;
+	}
+
+}
+
 // at the limit of connections of the cerver, the one that has been idle the longest gives its place to a new one
 static void event_loop_idle_evict (EventLoop *loop) {
 
