@@ -11933,6 +11933,10 @@ static void test_server_pressure_drip_paces_enough (void) {
 #define SERVER_TEST_PRESSURE_PAUSE_EVERY		0.25
 #define SERVER_TEST_PRESSURE_PAUSE_BYTES		12800
 
+// the milliseconds before the client of the stream opens its window for its first piece: its thread waits for it
+// for longer than a response is given to settle
+#define SERVER_TEST_PRESSURE_PAUSE_FIRST		800
+
 // a client takes the first piece of a stream after a moment, and the handler of the stream takes some seconds before
 // the next ones, while the other threads of the pool send to clients that take their responses slowly, more than
 // the least. A request waits when the stream goes on. The time that its handler took is not of its client: one that
@@ -11945,20 +11949,16 @@ static void server_test_pressure_pause (const bool takes) {
 	server_counters_reset ();
 	server_gate_reset ();
 
-	// its connection is there before the threads of the pool are taken: only its request waits for one
+	// the client whose request waits connects when the handler of the stream goes on, not before: a connection
+	// that is quiet for the seconds of the pause is ended
 	Http2TestClient client;
-	http2_client_open (&client, server->port);
-	http2_client_start (&client, NULL, NULL, 0);
-
-	// the cerver asks the connections that are quiet for some seconds whether they are there: its clients keep
-	// those frames, and answer them
-	client.keep_goaways = true;
-	client.answer_pings = true;
 
 	Http2TestResponse response;
 	http2_client_response_init (&response, 1);
 
-	// the stream starts without a window: its first piece waits for its client, that takes it a moment later
+	// the stream starts without a window: its first piece waits for its client, that takes it a moment later. The
+	// cerver asks the connections that are quiet for some seconds whether they are there: these clients keep those
+	// frames, and answer them
 	Http2TestClient taker;
 	server_events_open_closed (&taker, server->port);
 	taker.keep_goaways = true;
@@ -11968,7 +11968,7 @@ static void server_test_pressure_pause (const bool takes) {
 	Http2TestResponse stream;
 	http2_client_response_init (&stream, 1);
 
-	test_check_false (http2_client_collect (&taker, &stream, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_false (http2_client_collect (&taker, &stream, 1, SERVER_TEST_PRESSURE_PAUSE_FIRST));
 
 	http2_client_send_word (&taker, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_PAUSE_FIRST);
 	server_gate_wait_blocked (1);
@@ -12019,7 +12019,10 @@ static void server_test_pressure_pause (const bool takes) {
 				(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0, "a response ended without pressure"
 			);
 
+			http2_client_open (&client, server->port);
+			http2_client_start (&client, NULL, NULL, 0);
 			http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
 			server_gate_release ();
 
 			gone = true;
@@ -12037,8 +12040,10 @@ static void server_test_pressure_pause (const bool takes) {
 		}
 
 		(void) http2_client_collect (&taker, &stream, 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
-		(void) http2_client_collect (&client, &response, 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
+		if (gone) (void) http2_client_collect (&client, &response, 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
 	}
+
+	test_check_true (gone);
 
 	for (unsigned int index = 0; index < (SERVER_TEST_THREADS - 1); index++) test_check_false (taken[index].reset);
 
