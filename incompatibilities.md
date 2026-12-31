@@ -12,7 +12,8 @@ An application does not need to be built again: only functions are added, and no
   client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
   kept its thread until the send timeout.
 - **That client sees its connection reset in HTTP/1.x,** so the system keeps nothing of what it did not read, the
-  responses before it included; in HTTP/2 only its stream ends, with the others of its connection untouched.
+  responses before it included; in HTTP/2 only its stream ends, except without event loops when its thread was writing
+  in the socket that the streams share: then the connection ends, as with a send timeout.
 - **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
   four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads slowly
   from a large buffer of its own is seen as slow until it has emptied it.
