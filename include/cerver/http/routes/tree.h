@@ -71,6 +71,9 @@ extern "C" {
 struct _HttpCerver;
 struct _HttpReceive;
 
+struct HttpCache;
+struct HttpCacheKey;
+
 struct _HttpGroup;
 struct _HttpLimiter;
 struct _HttpTree;
@@ -202,6 +205,13 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
  * @since 2.3
  */
 #define HTTP_ROUTE_SETTING_TIMEOUT					(1 << 16)
+
+/**
+ * @brief The cache of the responses was set (http_endpoint_set_cache ()).
+ *
+ * @since 2.4
+ */
+#define HTTP_ROUTE_SETTING_CACHE					(1 << 17)
 
 /**
  * @brief Whether the cerver answers the requests whose time ended was set.
@@ -357,6 +367,27 @@ struct _HttpRouteSettings {
 	 * @since 2.3
 	 */
 	u32 timeout;
+
+	/**
+	 * @brief The cache that keeps the answers of the endpoint (http_endpoint_set_cache ()), NULL without one.
+	 *
+	 * @since 2.4
+	 */
+	struct HttpCache *cache;
+	/**
+	 * @brief The seconds that an answer is kept.
+	 *
+	 * @since 2.4
+	 */
+	u32 cache_seconds;
+	/**
+	 * @brief What separates the answer of a request from the one of another (HttpCacheScope).
+	 *
+	 * @since 2.4
+	 */
+	bool (*cache_scope) (
+		const struct _HttpReceive *http_receive, const struct _HttpRequest *request, struct HttpCacheKey *key
+	);
 
 	/**
 	 * @brief The cerver answers a request with 503 when its time ends, also while its handler runs.

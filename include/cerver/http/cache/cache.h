@@ -14,7 +14,9 @@
 #include "cerver/config.h"
 
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/http.h"
 #include "cerver/http/requests/request.h"
+#include "cerver/http/routes/tree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,6 +59,42 @@ extern "C" {
  * @since 2.4
  */
 #define HTTP_CACHE_KEY_SIZE						1024
+
+/**
+ * @brief The bytes of the name of a cache, with its ending NUL.
+ *
+ * @since 2.4
+ */
+#define HTTP_CACHE_NAME_SIZE					32
+
+/**
+ * @brief The most seconds that an answer can be kept. Each process has its own cache, and an invalidation in one is
+ * not seen by another: the life of an answer is what bounds how old it can be there.
+ *
+ * @since 2.4
+ */
+#define HTTP_CACHE_MAX_SECONDS					3600
+
+/**
+ * @brief The bytes of a tag, with its ending NUL.
+ *
+ * @since 2.4
+ */
+#define HTTP_CACHE_TAG_SIZE						64
+
+/**
+ * @brief The tags that the answer of a request can have.
+ *
+ * @since 2.4
+ */
+#define HTTP_CACHE_REQUEST_TAGS					8
+
+/**
+ * @brief The cache of the responses of some endpoints of a cerver, created with http_cerver_create_cache ().
+ *
+ * @since 2.4
+ */
+typedef struct HttpCache HttpCache;
 
 /**
  * @brief The key of a request in a cache, that its scope completes with http_cache_key_add ().
@@ -137,6 +175,99 @@ CERVER_EXPORT bool http_cache_scope_public (
 CERVER_EXPORT bool http_cache_scope_credentials (
 	const HttpReceive *http_receive, const HttpRequest *request, HttpCacheKey *key
 );
+
+/**
+ * @brief Creates a cache of responses in a cerver, before the cerver starts. The cerver releases it.
+ *
+ * It only keeps answers in a cerver with CERVER_HANDLER_TYPE_EVENTS; with another handler type every request runs
+ * its handler. Each process has its own: with two copies of a service, an invalidation in one is not seen by the
+ * other.
+ *
+ * @param[in,out] http_cerver the cerver
+ * @param[in] name the name of the cache, the label of its metrics, of less than #HTTP_CACHE_NAME_SIZE bytes
+ * @param[in] max_bytes the memory that its answers can take; when it is full the ones that were used last stay
+ * @return the cache; NULL with a NULL cerver, a name that is empty or too long, no bytes, or without memory
+ * @note An answer greater than a sixteenth of the memory is not kept.
+ * @since 2.4
+ */
+CERVER_EXPORT HttpCache *http_cerver_create_cache (
+	HttpCerver *http_cerver, const char *name, const size_t max_bytes
+);
+
+/**
+ * @brief Keeps the answers of an endpoint in a cache, each one for some seconds, by the key that its scope gives.
+ *
+ * Only a GET with a 200 is kept, when its response is a whole one (not a file, a stream or an upgrade), smaller
+ * than a sixteenth of the cache, without a Set-Cookie, a Vary, a Cache-Control with no-store, private or no-cache,
+ * or any header that belongs to its request. A HEAD gets the answer of its GET and never keeps one. A request with
+ * a body always runs its handler.
+ *
+ * The key of an answer has the endpoint, what its scope adds, and the scheme, the host, the path and the query of
+ * its request as they came: the same parameters in another order are another answer.
+ *
+ * A request that gets a kept answer does not run its handler; its authentication and its before and after
+ * middlewares do run. Date, X-Request-Id, Connection and the headers of CORS are the ones of each request.
+ *
+ * @param[in,out] endpoint the endpoint of a GET
+ * @param[in] cache the cache, of the cerver of the endpoint
+ * @param[in] seconds how long an answer is kept, from the moment that its handler started, up to
+ * #HTTP_CACHE_MAX_SECONDS
+ * @param[in] scope what separates the answer of a request from the one of another, see HttpCacheScope; a route that
+ * answers the same to everyone says it with http_cache_scope_public ()
+ * @return 0 on success; 1 with a NULL endpoint, cache or scope, an endpoint that is not of a GET, 0 seconds or more
+ * than #HTTP_CACHE_MAX_SECONDS: then nothing of the endpoint is kept
+ * @note The cerver does not start when the endpoint reads its body by pieces or is a WebSocket, or when its scope is
+ * http_cache_scope_public () and it has an authentication.
+ * @since 2.4
+ */
+CERVER_EXPORT u8 http_endpoint_set_cache (
+	HttpEndpoint *endpoint, HttpCache *cache, const u32 seconds, HttpCacheScope scope
+);
+
+/**
+ * @brief Adds a tag to the answer that the handler of a request is computing, to invalidate it later with
+ * http_cache_invalidate ().
+ *
+ * @param[in] http_receive the receive of the request, before it ends
+ * @param[in] tag the tag, of less than #HTTP_CACHE_TAG_SIZE bytes
+ * @note An answer with a tag that is NULL, empty or too long, or with more than #HTTP_CACHE_REQUEST_TAGS, is not
+ * kept. It does nothing in a request whose endpoint has no cache.
+ * @since 2.4
+ */
+CERVER_EXPORT void http_receive_add_cache_tag (const HttpReceive *http_receive, const char *tag);
+
+/**
+ * @brief Invalidates the answers of a cache that have a tag: after it returns, no request gets one of them that
+ * started to be computed before the call.
+ *
+ * Who changes the data calls it after the change was written. An answer that is being computed during the call is
+ * given to its own request and it is not kept.
+ *
+ * @param[in,out] cache the cache
+ * @param[in] tag the tag; one that is NULL, empty or too long invalidates every answer
+ * @note Only the cache of this process: another copy of the service keeps its answers until their time ends.
+ * @since 2.4
+ */
+CERVER_EXPORT void http_cache_invalidate (HttpCache *cache, const char *tag);
+
+/**
+ * @brief Invalidates every answer of a cache, also the ones without tags.
+ *
+ * @param[in,out] cache the cache
+ * @since 2.4
+ */
+CERVER_EXPORT void http_cache_invalidate_all (HttpCache *cache);
+
+/**
+ * @brief Sets whether the responses of the endpoints of a cache say where they came from (X-Cache: hit or miss)
+ * and how old a kept one is (Age). False by default.
+ *
+ * @param[in,out] cache the cache
+ * @param[in] enabled whether they say it
+ * @note They tell a client that someone with its same scope asked for the same thing before.
+ * @since 2.4
+ */
+CERVER_EXPORT void http_cache_set_header (HttpCache *cache, const bool enabled);
 
 /** @} */
 
