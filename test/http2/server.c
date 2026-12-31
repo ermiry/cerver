@@ -11402,6 +11402,67 @@ static void test_server_pressure (void) {
 
 }
 
+// the same in a pool of its own, the one of a group of routes: each of its threads waits for a client that never
+// opens the window of its stream, and a request for that pool waits. The threads of the default pool are free, and
+// they are not the ones that it needs: one of the streams ends, and the request is answered
+static void test_server_pressure_pool (void) {
+
+	// a pool of its own is of the event loops
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	test_check_ptr (http_cerver_pool_create (server->http_cerver, server_test_pool, SERVER_TEST_THREADS));
+
+	HttpGroup *group = http_cerver_group_create (server->http_cerver, server_test_pool);
+	test_check_ptr (group);
+	http_group_set_pool (group, server_test_pool);
+	test_check_ptr (http_group_get (group, "counted", server_test_counted_handler));
+	test_check_ptr (http_group_get (group, "json", server_test_json_handler));
+
+	server_test_run (server);
+	server_counters_reset ();
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		server_events_open_closed (&clients[index], server->port);
+		http2_client_request (&clients[index], 1, "GET", "/slow/counted", NULL, 0, true);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
+	);
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0, "a response ended without pressure"
+	);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_request (&client, 1, "GET", "/slow/json", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (
+		http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT),
+		"a request waited for the send timeout of the streams of its pool"
+	);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	test_check (http_cerver_get_send_pressure_cuts (server->http_cerver) >= 1, "no response ended to free a thread");
+	test_check (test_wait_counter (&server_large_failed, 1, TEST_WAIT_SECONDS) >= 1, "no response failed");
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
 #define SERVER_TEST_PRESSURE_CONNECTIONS		(SERVER_TEST_THREADS / 2)
 #define SERVER_TEST_PRESSURE_STEPS				80
 #define SERVER_TEST_PRESSURE_STEP				50
@@ -12676,6 +12737,7 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	(void) printf ("%s - %u I/O threads\n", cerver_handler_type_to_string (handler_type), io_threads);
 
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
 	test_run (test_server_pressure_closed);
 	test_run (test_server_pressure_first_wait);
@@ -12795,6 +12857,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_response_flow);
 	test_run (test_server_window_negative);
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
 	test_run (test_server_pressure_closed);
 	test_run (test_server_pressure_first_wait);
