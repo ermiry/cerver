@@ -2161,6 +2161,14 @@ static ServerTest *server_test_create (const Http2Settings *settings, TlsSetting
 
 }
 
+// the relief of the pools is off by default: a test that asks for no cuts would pass without it
+static void server_test_relieve (ServerTest *server) {
+
+	http_cerver_set_send_pressure_relief (server->http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (server->http_cerver));
+
+}
+
 static void server_test_run (ServerTest *server) {
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, server_test_thread, server), 0, NULL);
@@ -11360,6 +11368,7 @@ static void test_server_pressure (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11415,6 +11424,7 @@ static void test_server_pressure_far (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11473,6 +11483,7 @@ static void test_server_pressure_pool (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 
 	test_check_ptr (http_cerver_pool_create (server->http_cerver, server_test_pool, SERVER_TEST_THREADS));
 
@@ -11541,6 +11552,7 @@ static void test_server_pressure_closed (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11639,6 +11651,7 @@ static void test_server_pressure_first_wait (void) {
 	ServerTest *server = server_test_create (NULL, NULL);
 	cerver_set_thpool_n_threads (server->cerver, 1);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11722,6 +11735,7 @@ static void server_test_pressure_steady (const unsigned int waiting, const bool 
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_STEADY_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11844,6 +11858,7 @@ static void test_server_pressure_toggle (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -11962,6 +11977,7 @@ static void server_test_pressure_drip (
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -12144,6 +12160,7 @@ static void test_server_pressure_drip_mixed (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -12274,6 +12291,7 @@ static void test_server_pressure_window_reader (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -12440,6 +12458,7 @@ static void server_test_pressure_pause (const bool takes, const bool in_socket) 
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_STEADY_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 	server_gate_reset ();
@@ -12634,6 +12653,7 @@ static void test_server_pressure_shared (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_STEADY_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -12737,6 +12757,7 @@ static void test_server_pressure_healthy (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 

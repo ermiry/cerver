@@ -1442,6 +1442,9 @@ typedef struct ServerTestOptions {
 	// the bytes per second that a client has to take in a pool under pressure, 0 keeps the default
 	u64 send_min_rate;
 
+	// a pool whose threads wait for clients that do not read ends one of their responses, false keeps the default
+	bool send_relief;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -1475,7 +1478,8 @@ static ServerTestOptions server_test_options_default (void) {
 		false,
 		false,
 		0,
-		0, 0
+		0, 0,
+		false
 	};
 
 	return options;
@@ -2019,6 +2023,8 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
 
 	if (options->send_min_rate) http_cerver_set_send_pressure_min_rate (http_cerver, options->send_min_rate);
+
+	if (options->send_relief) http_cerver_set_send_pressure_relief (http_cerver, true);
 
 	if (options->max_body_size) http_cerver_set_max_body_size (http_cerver, options->max_body_size);
 
@@ -3760,12 +3766,24 @@ static int server_test_pressure_client (const u16 port, const char *address) {
 
 }
 
-static ServerTest *server_test_pressure_start (const u16 threads, const u32 send_timeout) {
+// the relief is off by default: a test that asks for no cuts would pass without it
+static ServerTest *server_test_pressure_start_relieved (const ServerTestOptions *options) {
+
+	ServerTest *server = server_test_start (options);
+
+	test_check_true (http_cerver_get_send_pressure_relief ((const HttpCerver *) server->cerver->cerver_data));
+
+	return server;
+
+}
+
+static ServerTest *server_test_pressure_start_with (const u16 threads, const u32 send_timeout, const bool relief) {
 
 	ServerTestOptions options = server_test_options_default ();
 	options.threads = threads;
 	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
 	options.send_timeout = send_timeout;
+	options.send_relief = relief;
 
 	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
 	test_check_ptr (big_response);
@@ -3775,7 +3793,13 @@ static ServerTest *server_test_pressure_start (const u16 threads, const u32 send
 	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
 
-	return server_test_start (&options);
+	return relief ? server_test_pressure_start_relieved (&options) : server_test_start (&options);
+
+}
+
+static ServerTest *server_test_pressure_start (const u16 threads, const u32 send_timeout) {
+
+	return server_test_pressure_start_with (threads, send_timeout, true);
 
 }
 
@@ -3847,14 +3871,14 @@ static void test_server_pressure_relief (void) {
 
 }
 
-// a cerver that does not relieve its pools is the one of before: the request waits for a send timeout
+// a cerver that was told nothing does not relieve its pools: the request waits for a send timeout, as in the 2.3
 static void test_server_pressure_off (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SHORT_TIMEOUT);
+	ServerTest *server = server_test_pressure_start_with (
+		SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SHORT_TIMEOUT, false
+	);
 
-	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
-	http_cerver_set_send_pressure_relief (http_cerver, false);
-	test_check_false (http_cerver_get_send_pressure_relief (http_cerver));
+	test_check_false (http_cerver_get_send_pressure_relief ((const HttpCerver *) server->cerver->cerver_data));
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -4670,6 +4694,7 @@ static void server_test_pressure_queued (const u32 timeout, const char *status, 
 	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
 	options.send_timeout = SERVER_TEST_PRESSURE_SEND_TIMEOUT;
 	options.queue_timeout = timeout;
+	options.send_relief = true;
 
 	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
 	test_check_ptr (big_response);
@@ -4679,7 +4704,7 @@ static void server_test_pressure_queued (const u32 timeout, const char *status, 
 	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
 
-	ServerTest *server = server_test_start (&options);
+	ServerTest *server = server_test_pressure_start_relieved (&options);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -5010,6 +5035,7 @@ static ServerTest *server_test_pressure_start_kept (const u16 threads, const u32
 	options.send_timeout = send_timeout;
 	options.keep_alive = true;
 	options.keep_alive_timeout = SERVER_TEST_PRESSURE_KEPT_TIMEOUT;
+	options.send_relief = true;
 
 	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
 	test_check_ptr (big_response);
@@ -5019,7 +5045,7 @@ static ServerTest *server_test_pressure_start_kept (const u16 threads, const u32
 	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
 
-	return server_test_start (&options);
+	return server_test_pressure_start_relieved (&options);
 
 }
 
@@ -8447,12 +8473,13 @@ static void server_test_pressure_kept_stream (const bool reads) {
 	options.send_timeout = SERVER_TEST_PRESSURE_SEND_TIMEOUT * test_time_scale ();
 	options.keep_alive = true;
 	options.send_min_rate = SERVER_TEST_KEPT_MIN_RATE / (u64) test_time_scale ();
+	options.send_relief = true;
 
 	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
 	test_check_ptr (big_response);
 	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
 
-	ServerTest *server = server_test_start (&options);
+	ServerTest *server = server_test_pressure_start_relieved (&options);
 
 	// the first response, slow, without a request that waits
 	const int client = server_test_pressure_connect (

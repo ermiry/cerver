@@ -1511,6 +1511,9 @@ static void cache_test_pressure (void) {
 	test_check_ptr (large);
 	http_cache_set_header (large, true);
 
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
+
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	(void) cache_route (root, "pressure", cache_pressure, large, CACHE_SECONDS, cache_scope);
 	(void) http_group_get (root, "plain", cache_boards);

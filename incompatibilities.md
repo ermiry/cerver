@@ -11,7 +11,15 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   connection ended is the only one that is not known to be late.
 - **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
   them has to be built again.
-- **A response whose client takes less than 8 KiB per second can end before its send timeout.** It only happens while
+- **A cerver can end the response of a client that does not read before its send timeout, and it is off by default.**
+  Without it nothing changes from the 2.3: with as many clients that do not read their responses as a pool has
+  threads, its other requests wait until a send timeout ends. Three things help, with the relief or without it: a pool
+  of its own for the large responses (`http_cerver_pool_create ()` and `http_group_set_pool ()`), more threads
+  (`cerver_set_thpool_n_threads ()`), and fewer of those responses at a time (`http_limiter_set_max_concurrent ()`).
+  `http_cerver_set_send_pressure_relief ()` turns the relief on, `http_cerver_set_send_pressure_min_rate ()` changes
+  its minimum, and `http_cerver_get_send_pressure_cuts ()` has the responses that ended by it. The next six entries
+  are only for a cerver that turns it on.
+- **With the relief, a response whose client takes less than 8 KiB per second can end.** It only happens while
   all the threads of a pool but one wait for their clients and a request waits for a thread: then the response whose
   client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
   kept its thread until the send timeout.
@@ -23,14 +31,13 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   after it reads again, and one that takes its response in bursts needs around twice the minimum, and one that reads
   less than around 50 KiB per second from a buffer of its own can be taken for one that does not read, while the pool
   is under pressure.
-- **This relief of the pools is on by default.** `http_cerver_set_send_pressure_relief ()` turns it off, and
-  `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
-  responses that ended by it.
+- **A client that reads faster than that can lose its response too.** In HTTP/2, one that only tells what it read
+  every few megabytes looks like one that does not read until it tells it, also at some hundreds of KiB per second.
+  One that started fast and then slowed down can be cut in both versions of HTTP, and one that stopped for some
+  seconds in HTTP/1.x. And in a machine without CPU left, one that reads near the minimum.
 - **The relief bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two
   seconds and a half, and one that is far away for around four and a half, or longer when it takes some of its
-  response before it stops, so a request that arrives behind many of them still waits. A pool of its own for the large
-  responses, more threads, and `http_limiter_set_max_concurrent ()` in their routes are the ways to keep the other
-  requests apart from them.
+  response before it stops, so a request that arrives behind many of them still waits.
 - **A client that reads and is far away is judged only after two round trips to it**, two seconds and a half at most:
   with a round trip of more than around 1.1 seconds it can still be taken for one that does not read.
 - **An endpoint can keep its answers** with `http_cerver_create_cache ()` and `http_endpoint_set_cache ()`. Without

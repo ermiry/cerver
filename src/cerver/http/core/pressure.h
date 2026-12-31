@@ -19,8 +19,8 @@
 extern "C" {
 #endif
 
-/** @internal @brief A cerver relieves its pools unless it is told not to. */
-#define HTTP_PRESSURE_DEFAULT_RELIEF				true
+/** @internal @brief A cerver only relieves its pools when it is told to. */
+#define HTTP_PRESSURE_DEFAULT_RELIEF				false
 
 /** @internal @brief The bytes per second that a client confirms, at least, to keep its thread in a pool under pressure. */
 #define HTTP_PRESSURE_MIN_RATE						8192

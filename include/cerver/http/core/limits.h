@@ -255,13 +255,14 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * @brief Sets whether the responses whose clients do not read end before their send timeout when their pool has no
  * threads left for other requests.
  *
- * A thread that sends a response waits for its client until the send timeout. Clients that ask for large responses
- * and do not read them keep those threads, and with as many of them as the pool has threads no other request is
- * handled until the timeout. With the relief, while a request keeps waiting for a thread and all the threads of the
- * pool but one wait for their clients, the response whose client takes the least ends as if its send timeout had
- * passed, when that is less than 8 KiB per second (see http_cerver_set_send_pressure_min_rate ()). One response ends
- * at a time, and never more of them than requests wait. In HTTP/1.x its connection is reset, so the system keeps
- * nothing of what its client did not read, the responses before it included; in HTTP/2 only its stream ends.
+ * A thread that sends a response waits for its client until the send timeout. Clients that ask for large responses and
+ * do not read them keep those threads, and with as many of them as the pool has threads no other request is handled
+ * until the timeout: this is what happens by default. With the relief, that is off until it is turned on here, while a
+ * request keeps waiting for a thread and all the threads of the pool but one wait for their clients, the response
+ * whose client takes the least ends as if its send timeout had passed, when that is less than 8 KiB per second (see
+ * http_cerver_set_send_pressure_min_rate ()). One response ends at a time, and never more of them than requests wait.
+ * In HTTP/1.x its connection is reset, so the system keeps nothing of what its client did not read, the responses
+ * before it included; in HTTP/2 only its stream ends.
  *
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
  * at any moment and since the response first waited for it, so one that takes its response in bursts needs around
@@ -325,15 +326,21 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * behind 64 in a pool of 4 threads. Without the relief each of those groups keeps the pool for a send timeout. And
  * a client that takes just over the minimum keeps its thread: the minimum can be raised.
  *
+ * The relief is off by default because it can also end the response of a client that does read. While the pool is
+ * under pressure, that can be one that takes its response slowly, also when it started fast; in HTTP/1.x one that
+ * stops for some seconds after a fast start; and in HTTP/2 one that only tells what it read every few megabytes, also
+ * at some hundreds of KiB per second: until it tells it, it looks like one that does not read. In a machine without
+ * CPU left it can be one that reads near the minimum too.
+ *
  * @param[in,out] http_cerver the HttpCerver
- * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
+ * @param[in] relief true to end them; false, the default, for responses that always wait until their send timeout
  * @note A proxy that keeps the responses for its clients (the default of nginx, up to 1 GiB of each one) never
  * waits: the clients behind it do not reach these threads.
  * @note Without event loops, the streams of a connection of HTTP/2 share its socket: a response that ends while its
  * thread writes in it ends the connection, and its other streams with it, as a send timeout does.
  * @note In a pool with a single thread, a response whose client takes less than the minimum for more than a second
  * ends when another request keeps waiting.
- * @note A process tells the relief of 32 HTTP cervers apart: the ones after them keep the defaults.
+ * @note A process tells the relief of 32 HTTP cervers apart: the ones after them keep the defaults, without it.
  * @note Whether a client has room is known since Linux 5.4. Before it, what the kernel of a client took counts as
  * taken, and a client that does not read keeps its thread for around four seconds.
  */
@@ -346,13 +353,13 @@ CERVER_EXPORT void http_cerver_set_send_pressure_relief (
  * left, see http_cerver_set_send_pressure_relief ().
  *
  * @param[in] http_cerver the HttpCerver
- * @return true when they do; false for a NULL HttpCerver
+ * @return true when they do; false when they do not, the default, and for a NULL HttpCerver
  */
 CERVER_EXPORT bool http_cerver_get_send_pressure_relief (const HttpCerver *http_cerver);
 
 /**
  * @brief Sets the bytes per second that a client has to take to keep its thread in a pool that has none left for
- * other requests, see http_cerver_set_send_pressure_relief ().
+ * other requests, see http_cerver_set_send_pressure_relief (). It does not turn the relief on.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] min_rate the bytes per second; the default is 8192, that 0 sets again
