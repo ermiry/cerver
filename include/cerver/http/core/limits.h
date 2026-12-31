@@ -210,6 +210,13 @@ CERVER_EXPORT void cerver_http_set_request_timeout_milliseconds (
  *
  * A request that had started is answered with 408, an empty connection is only closed.
  *
+ * A connection whose first bytes are already in its socket is not closed while its event loop has too much to read to
+ * get to it: it is read when its turn comes, and its timeouts start then. It is the same with the first bytes of the
+ * next request of a connection that was kept. Without bytes it is closed in time, also by a loop that is behind.
+ *
+ * A loop that never catches up keeps such connections until the limit of connections of the cerver
+ * (cerver_set_max_connections ()): a handler that takes long belongs in a pool.
+ *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] idle_timeout the milliseconds, 0 sets the default, #CERVER_HTTP_DEFAULT_IDLE_TIMEOUT_MILLISECONDS
  */
