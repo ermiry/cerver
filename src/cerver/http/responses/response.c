@@ -2980,13 +2980,15 @@ static void http_response_message_init (
 
 }
 
-// a body that is sent with the header and without its length is delimited by the close of the connection
+// a body that is sent with the header and without its length is delimited by the close of the connection. The one that
+// cerver compressed lost the length of its handler, and gets its own with the headers that are added
 static bool http_response_message_ends_with_close (
 	const HttpReceive *http_receive, const HttpResponseMessage *message,
 	const unsigned int options
 ) {
 
 	return !(options & (HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY | HTTP_RESPONSE_SEND_OPTION_STREAM))
+		&& !message->compressed
 		&& !http_response_message_is_framed (http_receive, message, true);
 
 }
