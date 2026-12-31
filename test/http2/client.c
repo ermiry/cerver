@@ -165,6 +165,16 @@ void http2_client_open (Http2TestClient *client, const u16 port) {
 
 }
 
+void http2_client_open_fd (Http2TestClient *client, const int fd) {
+
+	(void) memset (client, 0, sizeof (Http2TestClient));
+
+	client->fd = fd;
+
+	http2_client_init (client);
+
+}
+
 void http2_client_open_tls (Http2TestClient *client, RawTls *tls) {
 
 	(void) memset (client, 0, sizeof (Http2TestClient));

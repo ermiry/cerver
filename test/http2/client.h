@@ -158,6 +158,9 @@ typedef struct Http2TestClient {
 // connects to the cerver over TCP, nothing is sent
 extern void http2_client_open (Http2TestClient *client, const u16 port);
 
+// works over a connection that the test opened, with the options of its socket that it needs
+extern void http2_client_open_fd (Http2TestClient *client, const int fd);
+
 // works over a connection of TLS that was already negotiated
 extern void http2_client_open_tls (Http2TestClient *client, RawTls *tls);
 
