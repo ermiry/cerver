@@ -1039,6 +1039,7 @@ static void queue_admin_wait_handler (void *handler_data_ptr) {
 
 // the cervers that keep their memory, LeakSanitizer finds them here
 static Cerver *queue_admin_kept[3] = { NULL, NULL, NULL };
+static Cerver *queue_admin_self_kept[2] = { NULL, NULL };
 static Balancer *queue_admin_balancer = NULL;
 
 // two handlers of the admins hold the stop for the time of one, and then nothing that they can use is released
@@ -1077,6 +1078,63 @@ static void test_references_admin_wait (void) { queue_admin_wait (false); }
 
 static void test_references_admin_wait_direct (void) { queue_admin_wait (true); }
 
+// the handler of an admin tears down its own cerver, after cerver_start () returned
+static void queue_admin_self_teardown (const Packet *packet) {
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+
+	test_check_unsigned_eq (cerver_teardown (packet->cerver), 0, NULL);
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_admin_self_handler (void *handler_data_ptr) {
+
+	queue_admin_self_teardown (((const HandlerData *) handler_data_ptr)->packet);
+
+}
+
+// a direct handler gets the packet, in the thread that receives from the admins
+static void queue_admin_self_direct_handler (void *packet_ptr) {
+
+	queue_admin_self_teardown ((const Packet *) packet_ptr);
+
+}
+
+// what the handler uses when its method returns is not released
+static void queue_admin_self (const bool direct) {
+
+	QueueCerver queue;
+	queue_admin_create (
+		&queue, CERVER_TYPE_CUSTOM, direct ? queue_admin_self_direct_handler : queue_admin_self_handler, direct
+	);
+	queue_admin_self_kept[direct] = queue.cerver;
+
+	const int client = queue_login (&queue, 1);
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	queue_cerver_shutdown (&queue);
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()), 1,
+		"cerver_teardown () did not return"
+	);
+
+	test_check (!queue.cerver->drained, "the cerver was released with the handler of the admins that stopped it");
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the clients were deleted with a handler of the admins");
+
+	(void) close (client);
+	(void) close (fd);
+
+}
+
+static void test_references_admin_self (void) { queue_admin_self (false); }
+
+static void test_references_admin_self_direct (void) { queue_admin_self (true); }
+
 // a client and an admin that do not end: the stop has a limit for each one of them
 static void test_references_admin_wait_client (void) {
 
@@ -1113,6 +1171,9 @@ static void test_references_admin_wait_client (void) {
 
 	test_counter_add (&queue_gate);
 	queue_expect (&queue_handled, 2, NULL);
+
+	// its thread deletes the client after the handler returns, and the next test counts from 0
+	queue_expect (&queue_deleted, 1, "the client was not deleted");
 
 	(void) close (client);
 	(void) close (fd);
@@ -1565,6 +1626,8 @@ int main (void) {
 	test_run (test_references_admin_wait);
 	test_run (test_references_admin_wait_direct);
 	test_run (test_references_admin_wait_client);
+	test_run (test_references_admin_self);
+	test_run (test_references_admin_self_direct);
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);
