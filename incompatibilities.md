@@ -5,7 +5,40 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.4 (from 2.3)
 
-- **`HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads them has to be built again.
+- **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
+  them has to be built again.
+- **An endpoint can keep its answers** with `http_cerver_create_cache ()` and `http_endpoint_set_cache ()`. Without
+  them nothing changes: no answer is kept by default.
+- **A kept answer skips the handler of its endpoint,** so a permission that the handler checks is not checked for the
+  requests that get it. What separates the answer of a request from the one of another is the scope of the endpoint
+  (`HttpCacheScope`), that is mandatory: it has to add to the key everything that the handler reads to answer or to
+  allow the answer (the organization, the user, the role). The authentication and the before and after middlewares
+  of the endpoint do run for every request.
+- **`http_cache_scope_public ()` only sees the credentials that cerver knows** (an `Authorization`, a `Cookie`, a
+  certificate). An endpoint that tells its clients apart by anything else, like a key in a header of its own that a
+  middleware checks, needs a scope of its own: with the public one every client that the middleware lets through
+  gets the same answer.
+- **A cerver does not start** when an endpoint with a cache reads its body by pieces, is a WebSocket or has the cache
+  of another cerver; when its scope is `http_cache_scope_public ()` and it has an authentication or requires the
+  certificate of its clients; or when its scope is `http_cache_scope_credentials ()` and its authentication is a
+  custom one (`HTTP_ROUTE_AUTH_TYPE_CUSTOM`) or the certificate of its clients. `http_cerver_routes_compile ()` says
+  which route it is.
+- **Only a `GET` with a 200 is kept,** and only a whole response: never a file, a stream, live events, a response
+  that was deferred and abandoned, the second response of a handler, or one with a `Set-Cookie`, a `Vary`, a
+  `Cache-Control` with `no-store`, `private` or `no-cache`, a `Pragma` with `no-cache`, or a header that belongs to
+  one request. An answer is never kept longer than what its own response says: its `max-age`, its `s-maxage` and its
+  `Expires` shorten the seconds of the endpoint, and a response that is already stale is not kept.
+- **The requests that ask for the same answer at the same time do not wait for the first one:** with nothing kept,
+  each one runs its handler.
+- **`Age` and `X-Cache` are only sent with `http_cache_set_header ()`,** off by default.
+- **Only the endpoints of the routes tree (`HttpEndpoint`) can keep their answers,** not the routes of the first API
+  (`HttpRoute`), and only with event loops (`CERVER_HANDLER_TYPE_EVENTS`): with another handler type the cerver
+  starts, says it in its log, and every request runs its handler.
+- **Each process has its own cache:** with two copies of a service, what one invalidates is still served by the
+  other until its seconds end.
+- **The metrics have new series,** one of each for every cache: `cerver_http_cache_hits_total`,
+  `cerver_http_cache_misses_total`, `cerver_http_cache_stored_total`, `cerver_http_cache_evictions_total`,
+  `cerver_http_cache_bytes` and `cerver_http_cache_entries`.
 - **The client of a handler that takes too long can get a 503** with `http_endpoint_set_timeout_answer ()` and
   `http_group_set_timeout_answer ()`, off by default. Without them nothing changes. With them, when the time of the
   endpoint ends (`http_endpoint_set_timeout ()`) and nobody started the response, cerver answers. The handler is not
