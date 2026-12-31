@@ -256,6 +256,9 @@
 #define SERVER_TEST_STATUS_NOT_FOUND		404
 #define SERVER_TEST_STATUS_TOO_LARGE		413
 
+// the body of a handler that says another length, larger than the smallest one that is compressed
+#define SERVER_TEST_WRONG_SIZE				(1 << 12)
+
 // a small limit for the bodies of a connection that are kept in memory
 #define SERVER_TEST_BUFFERED_SIZE			(1 << 10)
 
@@ -561,6 +564,16 @@ static void server_test_body_handler (CerverHttpContext *context) {
 	else if (!strcmp (kind, "length")) {
 		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
 		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	// a body with the length of another one
+	else if (!strcmp (kind, "wrong")) {
+		char body[SERVER_TEST_WRONG_SIZE + 1];
+		(void) snprintf (body, sizeof (body), "%0*d", SERVER_TEST_WRONG_SIZE, 0);
+
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_TYPE, "text/plain");
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_send (context, body, SERVER_TEST_WRONG_SIZE);
 	}
 
 	else {
@@ -970,7 +983,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (pool);
 	cerver_http_endpoint_set_pool (pool, HTTP_POOL_DEFAULT_NAME);
 
-	test_check_ptr (cerver_http_group_get (group, "bodies/:status/:kind", server_test_body_handler));
+
+	CerverHttpEndpoint *bodies = cerver_http_group_get (group, "bodies/:status/:kind", server_test_body_handler);
+	test_check_ptr (bodies);
+	cerver_http_endpoint_set_compression (bodies, true);
 	test_check_ptr (cerver_http_group_get (group, "large", server_test_large_handler));
 	test_check_ptr (cerver_http_group_get (group, "empty", server_test_empty_handler));
 	test_check_ptr (cerver_http_group_get (group, "pieces", server_test_pieces_handler));
@@ -7563,6 +7579,59 @@ static unsigned int server_test_fields_count (
 
 }
 
+// the length that a handler sets: the one of the body that is sent wins, compressed or not, and a response without its
+// body keeps it
+static void test_server_own_length (void) {
+
+	static const struct { const char *method; const char *path; bool gzip; const char *length; } tests[] = {
+		{ "GET", "/http2/bodies/200/wrong", false, NULL },
+		{ "GET", "/http2/bodies/200/wrong", true, NULL },
+		{ "GET", "/http2/bodies/304/length", false, "4" },
+		{ "HEAD", "/http2/bodies/200/length", false, "4" },
+		{ "GET", "/http2/bodies/200/length", false, "0" }
+	};
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const Http2TestField asked[] = { { "accept-encoding", "gzip" } };
+
+	for (unsigned int idx = 0; idx < (sizeof (tests) / sizeof (tests[0])); idx++) {
+		const u32 stream = (idx * 2) + 1;
+		const bool gzip = tests[idx].gzip && cerver_http_compression_available ();
+
+		Http2TestResponse response;
+		http2_client_request (&client, stream, tests[idx].method, tests[idx].path, asked, gzip ? 1 : 0, true);
+		http2_client_response_init (&response, stream);
+		test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+		test_check_false (response.reset);
+		test_check_true (response.ended);
+		test_check_unsigned_eq (server_test_fields_count (&response, "content-encoding", "gzip"), gzip ? 1 : 0, NULL);
+
+		// without a length of the test, it is the one of the body that arrived
+		char length[SERVER_TEST_BODY_PATH_SIZE] = { 0 };
+		(void) snprintf (length, sizeof (length), "%zu", response.body_size);
+
+		test_check_unsigned_eq (server_test_fields_count (&response, "content-length", NULL), 1, NULL);
+		test_check_str_eq (
+			http2_client_response_field (&response, "content-length"),
+			tests[idx].length ? tests[idx].length : length, NULL
+		);
+
+		if (tests[idx].length) test_check_unsigned_eq (response.body_size, 0, NULL);
+		else test_check_true (gzip == (response.body_size < SERVER_TEST_WRONG_SIZE));
+
+		http2_client_response_end (&response);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the compressed body and its 304 say how they vary, with a weak entity tag instead of the one of the application
 static void test_server_own_headers (void) {
 
@@ -8305,6 +8374,7 @@ void http2_tests_server (void) {
 	test_run (test_server_buffered_hold);
 	test_run (test_server_form_limit);
 	test_run (test_server_long_header);
+	test_run (test_server_own_length);
 	test_run (test_server_own_headers);
 	test_run (test_server_form_hold);
 	test_run (test_server_buffered_release);
