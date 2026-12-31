@@ -152,7 +152,9 @@ CERVER_EXPORT void http_pool_set_wait_timeout (
  * @param[in,out] pool the pool
  * @param[in] milliseconds the milliseconds, 0 for no time
  * @note The time is checked when a thread takes the request: while every thread of the pool is busy, no request is
- * answered. Only with CERVER_HANDLER_TYPE_EVENTS, the other types have no queue of requests.
+ * answered. A request whose time ended still waits for a thread, so the relief of the pool
+ * (http_cerver_set_send_pressure_relief ()) ends a response for it as for any other one, and its 503 leaves then
+ * and not after a send timeout. Only with CERVER_HANDLER_TYPE_EVENTS, the other types have no queue of requests.
  * @since 2.3
  */
 CERVER_EXPORT void http_pool_set_queue_timeout (
