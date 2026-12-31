@@ -72,6 +72,11 @@ typedef struct HttpPressureWatch {
 	// of a stream: its client closed its window, so what it takes is counted for the stream and not for its connection
 	bool own;
 
+	// what its client had taken when what is counted last changed, that is added to what it takes since then, and
+	// all that it took so far
+	u64 counted;
+	u64 total;
+
 	// what its client had taken when its first wait started, and what it took since then, also while its thread
 	// sent: the bytes that its kernel confirmed, or the ones of its stream that left
 	bool measured;
@@ -642,6 +647,8 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->patience = 0;
 	watch->busy = false;
 	watch->own = false;
+	watch->counted = 0;
+	watch->total = 0;
 
 	watch->measured = false;
 	watch->first = 0;
@@ -723,36 +730,29 @@ bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own,
 
 	const bool starts = http_pressure_wait_starts (watch);
 
-	// what is counted changed: it is counted again from here. The others can be reading it
-	if (watch->own != own) {
-		(void) pthread_mutex_lock (&http_pressure_mutex);
-
-		watch->own = own;
-
-		watch->confirmed = 0;
-		watch->window_first = 0;
-		watch->previous_confirmed = 0;
-		watch->previous_time = 0;
-		watch->has_previous = false;
-
-		http_pressure_starts (watch, known, taken);
-
-		(void) pthread_mutex_unlock (&http_pressure_mutex);
-
-		return false;
-	}
-
 	if (!watch->started) {
 		http_pressure_starts (watch, known, taken);
 
 		return false;
 	}
 
+	// what is counted changed: what its client took so far stays, with its times, and the rest is counted from
+	// here. A client that changes it again and again does not start its response again. Only its thread reads these
+	if (watch->own != own) {
+		watch->own = own;
+
+		watch->counted = watch->total;
+		watch->measured = known;
+		watch->first = taken;
+	}
+
 	if (starts) return false;
 
 	const bool measured = watch->measured && known && (taken >= watch->first);
 
-	return http_pressure_part (watch, measured, measured ? (taken - watch->first) : 0);
+	if (measured) watch->total = watch->counted + (taken - watch->first);
+
+	return http_pressure_part (watch, measured, measured ? watch->total : 0);
 
 }
 
