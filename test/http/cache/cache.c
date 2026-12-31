@@ -578,6 +578,27 @@ void cache_wait_stored (HttpCache *cache, const u64 expected) {
 
 }
 
+u64 cache_hits (HttpCache *cache) {
+
+	HttpCacheStats stats;
+	(void) memset (&stats, 0, sizeof (HttpCacheStats));
+
+	http_cache_get_stats (cache, &stats);
+
+	return stats.hits;
+
+}
+
+void cache_wait_hits (HttpCache *cache, const u64 expected) {
+
+	for (unsigned int attempt = 0; (attempt < CACHE_STORED_ATTEMPTS) && (cache_hits (cache) < expected); attempt++) {
+		(void) usleep (CACHE_STORED_INTERVAL);
+	}
+
+	test_check_true (cache_hits (cache) >= expected);
+
+}
+
 unsigned int cache_count (void) {
 
 	return __atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST);
@@ -765,7 +786,6 @@ static void cache_test_files (void) {
 
 	CacheServer server;
 	CacheResponse response;
-	HttpCacheStats stats;
 
 	char uploads[] = "/tmp/cerver-cache-files-XXXXXX";
 	char more[CACHE_TARGET_SIZE * 2];
@@ -797,9 +817,8 @@ static void cache_test_files (void) {
 	test_check_true (cache_has (&response, "X-Cache: hit"));
 	test_check_unsigned_eq (cache_count (), 1, NULL);
 
-	(void) memset (&stats, 0, sizeof (HttpCacheStats));
-	http_cache_get_stats (server.cache, &stats);
-	const u64 hits = stats.hits;
+	cache_wait_hits (server.cache, 1);
+	test_check_unsigned_eq (cache_hits (server.cache), 1, NULL);
 
 	// the same request with a file and its length
 	(void) snprintf (
@@ -824,13 +843,15 @@ static void cache_test_files (void) {
 	test_check_unsigned_eq (__atomic_load_n (&cache_files, __ATOMIC_SEQ_CST), 2, "it did not get its file");
 
 	// none of them was answered from the cache
-	http_cache_get_stats (server.cache, &stats);
-	test_check_true (stats.hits == hits);
+	test_check_unsigned_eq (cache_hits (server.cache), 1, "a request with a file was answered from the cache");
 
 	// and the one without a body still is
 	cache_get (fd, "files", CACHE_FIRST_ADMIN, &response);
 	test_check_true (cache_has (&response, "X-Cache: hit"));
 	test_check_unsigned_eq (cache_count (), 3, NULL);
+
+	cache_wait_hits (server.cache, 2);
+	test_check_unsigned_eq (cache_hits (server.cache), 2, NULL);
 
 	(void) close (fd);
 
@@ -1488,17 +1509,6 @@ static size_t cache_pressure_take (const u16 port, bool *hit) {
 
 }
 
-static size_t cache_pressure_hits (HttpCache *cache) {
-
-	HttpCacheStats stats;
-	(void) memset (&stats, 0, sizeof (HttpCacheStats));
-
-	http_cache_get_stats (cache, &stats);
-
-	return stats.hits;
-
-}
-
 // every thread of a pool waits for a client that does not read an answer that came from the cache: it leaves as any
 // other response, so one of them ends for a request that waits; and what the cache keeps is whole after it, for a
 // client that reads it
@@ -1580,7 +1590,7 @@ static void cache_test_pressure (void) {
 	test_check_unsigned_eq (__atomic_load_n (&cache_pressure_runs, __ATOMIC_SEQ_CST), 1, NULL);
 
 	// the response that ended and the one that was read were hits of the cache
-	test_check_true (cache_pressure_hits (large) >= 2);
+	cache_wait_hits (large, 2);
 
 	// the answer leaves the cache while it is still sent to the clients that do not read: the one that sends each
 	// of them is the last one that has it, and its bytes are released when those clients leave

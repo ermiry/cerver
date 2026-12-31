@@ -131,6 +131,12 @@ extern void cache_wait_stored (HttpCache *cache, const u64 expected);
 // how many answers the cache kept
 extern u64 cache_stored (HttpCache *cache);
 
+// waits until that many answers came from the cache: one is counted after it was sent, so its client can have it before
+extern void cache_wait_hits (HttpCache *cache, const u64 expected);
+
+// how many answers came from the cache
+extern u64 cache_hits (HttpCache *cache);
+
 extern unsigned int cache_count (void);
 
 extern bool cache_has (const CacheResponse *response, const char *text);
