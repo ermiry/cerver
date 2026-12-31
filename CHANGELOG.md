@@ -1,12 +1,8 @@
-We recommend to update every server that receives files behind a middleware or has an admin cerver. The code of an application does not change, unless a middleware stops a request and uses its files after it. It does not need to be built again.
+We recommend to update every cerver that is a load balancer of the cerver protocol (`balancer_create ()`). The code of an application does not change, and it does not need to be built again. The HTTP cervers do not change.
 
 ## Fixed
-- The uploaded files of a request that a middleware stops are deleted when the request ends, unless the middleware kept them
-- A broadcast to the admins does not hold the connections that authenticate while it waits for one of them
+- Load balancer: the route id of a connection that ended is not given to another one for one hour
 
-## Changed
-- `cerver_teardown ()` waits for the broadcasts to the admins that already started
-
-## To update from the 2.0.14
-- A middleware that answers a request and wants its uploaded files calls `http_request_multi_part_keep_files ()` before it returns `HTTP_MIDDLEWARE_RESULT_STOP`
+## To update from the 2.0.15
+- A slot of the routes of a balancer rests for one hour after its last generation: a connection is not routed while every slot is taken or rests
 - Every change is in `incompatibilities.md`
