@@ -15,8 +15,9 @@ An application does not need to be built again: only functions are added, and no
   responses before it included; in HTTP/2 only its stream ends, except without event loops when its thread was writing
   in the socket that the streams share: then the connection ends, as with a send timeout.
 - **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
-  four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads slowly
-  from a large buffer of its own is seen as slow until it has emptied it.
+  four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads less
+  than around 50 KiB per second from a buffer of its own can be taken for one that does not read, while the pool is
+  under pressure.
 - **It is on by default.** `http_cerver_set_send_pressure_relief ()` turns it off, and
   `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
   responses that ended by it.

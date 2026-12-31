@@ -286,7 +286,7 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * A client that reads slowly from a buffer that is full is seen only when its kernel has room again, that with the
  * buffers of Linux by default is after it read around 100 KiB: under pressure, one that reads less than that in
  * two seconds, around 50 KiB per second, can be taken for one that does not read. A client that its network keeps
- * slow is seen as it takes, and so is one whose buffer is small.
+ * slow is seen as it takes.
  *
  * The waits of the streams of HTTP/2 are the same: for the socket, for the window of the client or the turn of the
  * stream, and for room in what an event loop sends. What the client takes is counted for its whole connection: a
