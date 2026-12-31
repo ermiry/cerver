@@ -11497,6 +11497,9 @@ static void test_server_pressure_first_wait (void) {
 #define SERVER_TEST_PRESSURE_STEADY_SECONDS		12.0
 #define SERVER_TEST_PRESSURE_STEADY_STEP		20
 
+// how long after the window of a stream the one of its connection opens, when they open apart
+#define SERVER_TEST_PRESSURE_STEADY_APART		0.1
+
 // a send timeout that the clients that take their responses slowly do not reach
 #define SERVER_TEST_PRESSURE_STEADY_TIMEOUT		60000
 
@@ -11504,7 +11507,9 @@ static void test_server_pressure_first_wait (void) {
 // it slowly: all that its windows have, once in a while, five times the least that is asked, so they have no room
 // most of the time, as when its response is first looked at. Other requests wait for a thread all that time, and
 // no response ends: what left of each one is counted as it leaves, and from that first look
-static void server_test_pressure_steady (const unsigned int waiting) {
+// With the windows apart, the one of the stream opens first and the one of the connection a moment later: what its
+// stream waits for changes each time, and nothing of what leaves between two of those changes is lost
+static void server_test_pressure_steady (const unsigned int waiting, const bool apart) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_STEADY_TIMEOUT);
@@ -11540,15 +11545,28 @@ static void server_test_pressure_steady (const unsigned int waiting) {
 	const double start = test_wait_now ();
 	double next = start + SERVER_TEST_PRESSURE_STEADY_FIRST;
 
+	// when the window of the connection follows the one of the stream, 0 with none that waits
+	double follows = 0;
+
 	bool answered = false;
 	while ((test_wait_now () - start) < SERVER_TEST_PRESSURE_STEADY_SECONDS) {
 		if (test_wait_now () >= next) {
 			for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
-				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_DEFAULT_SIZE);
+				if (!apart) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_DEFAULT_SIZE);
 				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, HTTP2_WINDOW_DEFAULT_SIZE);
 			}
 
+			if (apart) follows = next + SERVER_TEST_PRESSURE_STEADY_APART;
+
 			next += SERVER_TEST_PRESSURE_STEADY_EVERY;
+		}
+
+		if ((follows > 0) && (test_wait_now () >= follows)) {
+			for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_DEFAULT_SIZE);
+			}
+
+			follows = 0;
 		}
 
 		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
@@ -11582,7 +11600,13 @@ static void server_test_pressure_steady (const unsigned int waiting) {
 
 static void test_server_pressure_steady (void) {
 
-	server_test_pressure_steady (1);
+	server_test_pressure_steady (1, false);
+
+}
+
+static void test_server_pressure_steady_apart (void) {
+
+	server_test_pressure_steady (1, true);
 
 }
 
@@ -11590,7 +11614,7 @@ static void test_server_pressure_steady (void) {
 // ends either
 static void test_server_pressure_steady_heavy (void) {
 
-	server_test_pressure_steady (SERVER_TEST_THREADS * 2);
+	server_test_pressure_steady (SERVER_TEST_THREADS * 2, false);
 
 }
 
@@ -11753,6 +11777,7 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	test_run (test_server_pressure_first_wait);
 	test_run (test_server_pressure_steady);
 	test_run (test_server_pressure_steady_heavy);
+	test_run (test_server_pressure_steady_apart);
 	test_run (test_server_pressure_toggle);
 
 }
@@ -11858,6 +11883,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_pressure_first_wait);
 	test_run (test_server_pressure_steady);
 	test_run (test_server_pressure_steady_heavy);
+	test_run (test_server_pressure_steady_apart);
 	test_run (test_server_pressure_toggle);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
