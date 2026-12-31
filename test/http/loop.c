@@ -544,6 +544,7 @@ static const char *loop_missing_close_request = {
 static const char *loop_big_request = { "GET /loop/big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" };
 
 static const char *loop_file_request = { "GET /loop/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_video_request = { "GET /loop/video HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *loop_short_request = { "GET /loop/short HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
@@ -1165,6 +1166,12 @@ static void loop_file_handler (CerverHttpContext *context) {
 
 }
 
+static void loop_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, loop_file_path);
+
+}
+
 // the head of its response says the length of the file, that is cut before the loop sends it: the handler runs
 // in the loop, so no byte of the file left yet
 static void loop_short_handler (CerverHttpContext *context) {
@@ -1603,6 +1610,7 @@ static void loop_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (group, "gate", loop_gate_handler));
 	test_check_ptr (cerver_http_group_get (group, "big", loop_big_handler));
 	test_check_ptr (cerver_http_group_get (group, "file", loop_file_handler));
+	test_check_ptr (cerver_http_group_get (group, "video", loop_video_handler));
 	test_check_ptr (cerver_http_group_get (group, "short", loop_short_handler));
 	test_check_ptr (cerver_http_group_get (group, "processors", loop_processors_handler));
 
@@ -3848,6 +3856,8 @@ static void loop_files_closed_check (const char *request) {
 
 static void test_loop_files_closed (void) { loop_files_closed_check (loop_file_request); }
 
+static void test_loop_files_closed_video (void) { loop_files_closed_check (loop_video_request); }
+
 // a deferred response gives its head and its file in only one send
 static void test_loop_files_closed_deferred (void) { loop_files_closed_check (loop_pieces_file_request); }
 
@@ -5530,6 +5540,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_files);
 	test_run (test_loop_pipeline_files_limit);
 	test_run (test_loop_files_closed);
+	test_run (test_loop_files_closed_video);
 	test_run (test_loop_files_closed_deferred);
 	test_run (test_loop_uploads_directory);
 	test_run (test_loop_parts);

@@ -260,6 +260,10 @@ static const char *pools_large_file_request = {
 	"GET /pools/slow/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
 
+static const char *pools_large_video_request = {
+	"GET /pools/slow/video HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
 static const char *pools_large_stream_request = {
 	"GET /pools/slow/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
@@ -517,6 +521,12 @@ static void pools_large_file_handler (CerverHttpContext *context) {
 
 }
 
+static void pools_large_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, pools_large_name);
+
+}
+
 static void pools_large_stream_handler (CerverHttpContext *context) {
 
 	char *large = pools_large_create ();
@@ -566,6 +576,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "large", pools_large_handler));
 	test_check_ptr (cerver_http_group_get (slow, "small", pools_small_handler));
 	test_check_ptr (cerver_http_group_get (slow, "file", pools_large_file_handler));
+	test_check_ptr (cerver_http_group_get (slow, "video", pools_large_video_handler));
 	test_check_ptr (cerver_http_group_get (slow, "stream", pools_large_stream_handler));
 	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
@@ -2318,7 +2329,7 @@ static void pools_large_read_cut (const int fd) {
 
 // over the files that can stay open the next ones are opened each time that some of them is sent: no thread waits. One
 // that was replaced ends its response, and one that stays open does not know about it
-static void test_pools_readers_limit_files (void) {
+static void pools_readers_limit (const char *request) {
 
 	pools_large_file_create ();
 
@@ -2329,13 +2340,13 @@ static void test_pools_readers_limit_files (void) {
 	test_check_unsigned_gt (server->http_cerver->output.max_files, 0);
 	__atomic_store_n (&server->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
 
-	const int first = pools_large_ask (server, pools_large_file_request);
+	const int first = pools_large_ask (server, request);
 	pools_server_wait (server, pools_slow_completed, 1);
 	pools_server_wait (server, pools_held_files, 1);
 
-	const int second = pools_large_ask (server, pools_large_file_request);
+	const int second = pools_large_ask (server, request);
 	pools_server_wait (server, pools_slow_completed, 2);
-	const int third = pools_large_ask (server, pools_large_file_request);
+	const int third = pools_large_ask (server, request);
 	pools_server_wait (server, pools_slow_completed, 3);
 	test_check_unsigned_eq (pools_held_files (server), 1, NULL);
 
@@ -2356,6 +2367,10 @@ static void test_pools_readers_limit_files (void) {
 	(void) remove (pools_large_name);
 
 }
+
+static void test_pools_readers_limit_files (void) { pools_readers_limit (pools_large_file_request); }
+
+static void test_pools_readers_limit_video (void) { pools_readers_limit (pools_large_video_request); }
 
 // two cervers share the descriptors of their process: the files of one count in the limit of the other
 static void test_pools_readers_limit_cervers (void) {
@@ -2582,6 +2597,7 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_readers_stream);
 	test_run (test_pools_readers_limit);
 	test_run (test_pools_readers_limit_files);
+	test_run (test_pools_readers_limit_video);
 	test_run (test_pools_readers_limit_cervers);
 	test_run (test_pools_readers_pipeline);
 	test_run (test_pools_readers_pipeline_small);
