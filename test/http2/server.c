@@ -8322,6 +8322,7 @@ static void test_server_stop_mixed (void) {
 
 #define SERVER_TAIL_CONNECTIONS				4
 #define SERVER_IDLE_CONNECTIONS				10
+#define SERVER_IDLE_READS_CONNECTIONS		2
 
 // the slow clients of the test of many of them, and the requests of a short route beside them
 #define SERVER_TAIL_CLIENTS					(1 << 6)
@@ -8760,6 +8761,55 @@ static void test_server_idle_full (void) {
 
 }
 
+// the one that has been idle the longest does not give its place while its client still reads its response:
+// the next one of the list gives it
+static void test_server_idle_reads (void) {
+
+	server_test_io_threads = 1;
+	server_test_max_connections = SERVER_IDLE_READS_CONNECTIONS;
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient reader;
+	server_tail_request (&reader, server->port, SERVER_TAIL_SMALL_BUFFER);
+	server_tail_read_part (&reader, SERVER_TAIL_LEFT);
+
+	Http2TestClient idle;
+	Http2TestResponse response;
+	http2_client_connect (&idle, server->port);
+	http2_client_get (&idle, 1, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_get (&other, 1, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_true (http2_client_wait_end (&idle, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	// the rest of the response of the first one, with its end
+	size_t received = 0;
+	bool ended = false;
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&reader, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			received += frame.header.length;
+			ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (ended && received, "the end of the response was lost");
+
+	http2_client_close (&reader);
+	http2_client_close (&idle);
+	http2_client_close (&other);
+	server_test_stop (server);
+
+}
+
 // a client that said that it is leaving has its connection ended with its last stream
 static void test_server_idle_leaves (void) {
 
@@ -8777,7 +8827,7 @@ static void test_server_idle_leaves (void) {
 	http2_frame_word_write (goaway + HTTP2_FRAME_WORD_SIZE, HTTP2_ERROR_NO_ERROR);
 	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_GOAWAY, 0, 0, goaway, HTTP2_FRAME_GOAWAY_MIN_SIZE);
 
-	test_check_true (http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT));
+	http2_client_expect_goaway (&client, HTTP2_ERROR_NO_ERROR);
 
 	const Http2Stats stats = server_test_stats (server);
 	test_check_true (stats.n_connection_errors == 0);
@@ -8799,6 +8849,7 @@ static void server_tests_tail (void) {
 	test_run (test_server_tail_full);
 	test_run (test_server_tail_many);
 	test_run (test_server_idle_full);
+	test_run (test_server_idle_reads);
 	test_run (test_server_idle_leaves);
 
 }
