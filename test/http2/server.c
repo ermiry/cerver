@@ -34,6 +34,7 @@
 #include <cerver/http/http2/priority.h>
 #include "cerver/http/http2/internal.h"
 #include <cerver/http/http2/stream.h>
+#include <cerver/http/responses/compression.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
@@ -912,6 +913,20 @@ static void server_test_limits_routes (CerverHttp *http_cerver, CerverHttpGroup 
 
 #define SERVER_TEST_LONG_HEADER_SIZE		50000
 
+#define SERVER_TEST_OWN_SIZE				4096
+
+// a body that is compressed, with the Vary and the entity tag of the application
+static void server_test_own_handler (CerverHttpContext *context) {
+
+	char body[SERVER_TEST_OWN_SIZE];
+	(void) memset (body, 'o', sizeof (body));
+
+	(void) cerver_http_response_set_header (context, HTTP_HEADER_ETAG, "\"own-1\"");
+	(void) cerver_http_response_add_header_with_name (context, "Vary", "Cookie");
+	(void) cerver_http_response_send_text (context, body, sizeof (body));
+
+}
+
 // a response whose header is encoded in several frames; the bytes of an 'X' are not compressed
 static void server_test_long_header_handler (CerverHttpContext *context) {
 
@@ -940,6 +955,11 @@ static void server_test_routes (CerverHttp *http_cerver) {
 
 	test_check_ptr (cerver_http_group_get (group, "ok", server_test_ok_handler));
 	test_check_ptr (cerver_http_group_get (group, "headers/long", server_test_long_header_handler));
+
+	CerverHttpEndpoint *own = cerver_http_group_get (group, "headers/own", server_test_own_handler);
+	test_check_ptr (own);
+	cerver_http_endpoint_set_compression (own, true);
+	cerver_http_endpoint_set_etag (own, true);
 
 	// it takes the forms of the test of their limit
 	CerverHttpEndpoint *ok = cerver_http_group_post (group, "ok", server_test_ok_handler);
@@ -7321,6 +7341,58 @@ static void test_server_long_header (void) {
 
 }
 
+static unsigned int server_test_fields_count (
+	const Http2TestResponse *response, const char *name, const char *value
+) {
+
+	unsigned int count = 0;
+
+	for (unsigned int idx = 0; idx < response->n_fields; idx++) {
+		if (!strcmp (response->names[idx], name)) {
+			count += (!value || !strcmp (response->values[idx], value)) ? 1 : 0;
+		}
+	}
+
+	return count;
+
+}
+
+// the compressed body and its 304 say how they vary, with a weak entity tag instead of the one of the application
+static void test_server_own_headers (void) {
+
+	if (cerver_http_compression_available ()) {
+		ServerTest *server = server_test_start (NULL);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+
+		const Http2TestField asked[] = { { "accept-encoding", "gzip" }, { "if-none-match", "\"own-1\"" } };
+		const unsigned int statuses[] = { HTTP_STATUS_OK, HTTP_STATUS_NOT_MODIFIED };
+
+		for (unsigned int idx = 0; idx < 2; idx++) {
+			const u32 stream = (idx * 2) + 1;
+
+			Http2TestResponse response;
+			http2_client_request (&client, stream, "GET", "/http2/headers/own", asked, idx + 1, true);
+			http2_client_response_init (&response, stream);
+			test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+			test_check_unsigned_eq (response.status, statuses[idx], NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", NULL), 2, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", "Cookie"), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", "Accept-Encoding"), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "etag", NULL), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "etag", "W/\"own-1\""), 1, NULL);
+
+			http2_client_response_end (&response);
+		}
+
+		http2_client_close (&client);
+		server_test_stop (server);
+	}
+
+}
+
 static ServerTest *server_test_start_streams (void) {
 
 	Http2Settings settings;
@@ -8026,6 +8098,7 @@ void http2_tests_server (void) {
 	test_run (test_server_buffered_hold);
 	test_run (test_server_form_limit);
 	test_run (test_server_long_header);
+	test_run (test_server_own_headers);
 	test_run (test_server_form_hold);
 	test_run (test_server_buffered_release);
 	test_run (test_server_buffered_idle);
