@@ -62,7 +62,7 @@ struct _TlsConnection;
  */
 #define HTTP_CONNECTION_OUTPUT_COUNTED				(1 << 14)
 
-/** @internal @brief The files that the responses of a cerver keep open: the next ones are opened each time that some of them is sent. */
+/** @internal @brief The files that the responses of a process keep open, of all its cervers: the next ones are opened each time that some of them is sent. */
 #define HTTP_CONNECTION_OUTPUT_FILES				(1 << 10)
 
 /** @internal @brief The part of the descriptors of the process that those files are at most: one of each of these. */

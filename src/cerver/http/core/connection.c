@@ -583,6 +583,9 @@ static void http_connection_request_rest (HttpConnection *connection) {
 
 }
 
+// the files that the responses of all the cervers of the process keep open: they share its descriptors; atomic
+static size_t http_connection_output_open_files = 0;
+
 // what a part of the output keeps until its client reads it: the memory of a large one, and its file. The frames that a
 // carrier has on their way are not counted: they are of responses that are, and each connection has its own limit of them
 static void http_connection_output_hold (HttpConnectionOutput *output) {
@@ -598,6 +601,7 @@ static void http_connection_output_hold (HttpConnectionOutput *output) {
 		if (output->file >= 0) {
 			output->held_file = true;
 			(void) __atomic_add_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+			(void) __atomic_add_fetch (&http_connection_output_open_files, 1, __ATOMIC_SEQ_CST);
 
 			if (output->held_carrier) {
 				(void) __atomic_add_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
@@ -621,6 +625,7 @@ static void http_connection_output_unhold (const HttpConnectionOutput *output) {
 	if (output->held) {
 		if (output->held_file) {
 			(void) __atomic_sub_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+			(void) __atomic_sub_fetch (&http_connection_output_open_files, 1, __ATOMIC_SEQ_CST);
 
 			if (output->held_carrier) {
 				(void) __atomic_sub_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
@@ -1314,7 +1319,7 @@ static void http_connection_output_wait (HttpConnection *connection) {
 
 }
 
-// whether the responses of a cerver, or the ones of the streams of one connection, keep all the files that they can
+// whether the responses of the process, or the ones of the streams of one connection, keep all the files that they can
 static bool http_connection_output_files_are_full (const HttpConnection *connection) {
 
 	const HttpOutputHeld *held = connection->receive.http_cerver ? &connection->receive.http_cerver->output : NULL;
@@ -1322,7 +1327,7 @@ static bool http_connection_output_files_are_full (const HttpConnection *connect
 
 	return held && (
 		(
-			__atomic_load_n (&held->files, __ATOMIC_SEQ_CST)
+			__atomic_load_n (&http_connection_output_open_files, __ATOMIC_SEQ_CST)
 			>= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED)
 		) || (
 			carrier && (

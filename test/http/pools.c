@@ -2357,6 +2357,46 @@ static void test_pools_readers_limit_files (void) {
 
 }
 
+// two cervers share the descriptors of their process: the files of one count in the limit of the other
+static void test_pools_readers_limit_cervers (void) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+	PoolsServer *other = pools_server_start (&options);
+	__atomic_store_n (&other->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	const int first = pools_large_ask (server, pools_large_file_request);
+	pools_server_wait (server, pools_slow_completed, 1);
+	pools_server_wait (server, pools_held_files, 1);
+
+	const int second = pools_large_ask (other, pools_large_file_request);
+	pools_server_wait (other, pools_slow_completed, 1);
+	test_check_unsigned_eq (pools_held_files (other), 0, "the files of the other cerver are not counted");
+
+	pools_large_read (second);
+	pools_large_read (first);
+	pools_server_wait (server, pools_held_files, 0);
+
+	// with the ones of the other cerver closed, it keeps its own
+	const int third = pools_large_ask (other, pools_large_file_request);
+	pools_server_wait (other, pools_slow_completed, 2);
+	pools_server_wait (other, pools_held_files, 1);
+	pools_large_read (third);
+	pools_server_wait (other, pools_held_files, 0);
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (third);
+	pools_server_stop (other);
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
 // the requests that follow a large response in its connection wait for it: every response is whole and in its order
 static void test_pools_readers_pipeline (void) {
 
@@ -2542,6 +2582,7 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_readers_stream);
 	test_run (test_pools_readers_limit);
 	test_run (test_pools_readers_limit_files);
+	test_run (test_pools_readers_limit_cervers);
 	test_run (test_pools_readers_pipeline);
 	test_run (test_pools_readers_pipeline_small);
 	test_run (test_pools_readers_timeout);

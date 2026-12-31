@@ -62,7 +62,7 @@ typedef struct HttpOutputHeld {
 	size_t memory;
 	/** @internal @brief The files that the responses keep open; atomic, like #memory. */
 	size_t files;
-	/** @internal @brief The files over which the next ones do not stay open. */
+	/** @internal @brief The files of all the cervers of the process over which the next ones of this one do not stay open. */
 	size_t max_files;
 	/** @internal @brief The same for the ones of the streams of one connection. */
 	size_t max_carrier_files;
