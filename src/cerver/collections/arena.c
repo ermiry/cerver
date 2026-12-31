@@ -4,6 +4,9 @@
 #include <string.h>
 
 #include "cerver/collections/arena.h"
+#include "cerver/collections/internal.h"
+
+#include "cerver/crypto/memory.h"
 
 // the data of a chunk or a large allocation starts after its header,
 // aligned to ARENA_ALIGNMENT (malloc () already returns aligned memory)
@@ -20,6 +23,7 @@ typedef struct _ArenaChunk ArenaChunk;
 struct _ArenaLarge {
 
 	struct _ArenaLarge *next;
+	size_t size;
 
 };
 
@@ -96,6 +100,7 @@ static void *arena_alloc_large (Arena *arena, const size_t size) {
 	ArenaLarge *large = (ArenaLarge *) malloc (arena_align (sizeof (ArenaLarge)) + size);
 	if (large) {
 		large->next = arena->large;
+		large->size = size;
 		arena->large = large;
 
 		retval = arena_large_data (large);
@@ -236,6 +241,27 @@ void arena_reset (Arena *arena) {
 
 		arena->used = 0;
 		arena->n_allocations = 0;
+	}
+
+}
+
+// the chunks after the current one were not used since the last reset
+void arena_wipe (Arena *arena) {
+
+	if (arena) {
+		for (ArenaLarge *large = arena->large; large; large = large->next) {
+			cerver_crypto_cleanse (arena_large_data (large), large->size);
+		}
+
+		ArenaChunk *chunk = arena->chunks;
+		while (chunk != arena->current) {
+			cerver_crypto_cleanse (arena_chunk_data (chunk), chunk->used);
+			chunk = chunk->next;
+		}
+
+		cerver_crypto_cleanse (arena_chunk_data (chunk), chunk->used);
+
+		arena_reset (arena);
 	}
 
 }

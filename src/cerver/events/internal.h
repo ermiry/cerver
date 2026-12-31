@@ -373,11 +373,15 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
 
+/** @internal @brief The most arenas that a loop keeps for the next requests of its connections. */
+#define EVENT_LOOP_ARENAS_KEPT				64
+
 struct _Cerver;
 struct _HttpReceive;
 struct HttpConnection;
 struct EventLoopGroup;
 struct TlsBlocks;
+struct Arena;
 
 /** @internal @brief Gives the jobs of the connections to the threads that run them. */
 typedef struct EventDispatcher EventDispatcher;
@@ -592,6 +596,15 @@ typedef struct EventLoop {
 	unsigned int n_recycled;
 	/** @internal @brief The most connections that #recycled keeps, #EVENT_LOOP_RECYCLE_LIMIT. */
 	unsigned int recycle_limit;
+
+	/**
+	 * @internal
+	 * @brief The arenas without use, without the data of the requests that had them: a connection has one only while
+	 * it has a request.
+	 */
+	struct Arena *arenas[EVENT_LOOP_ARENAS_KEPT];
+	/** @internal @brief The arenas in #arenas, never more than #recycle_limit. */
+	unsigned int n_arenas;
 
 	/**
 	 * @internal
@@ -928,6 +941,24 @@ CERVER_HIDDEN struct HttpConnection *event_loop_connection_take (EventLoop *loop
  * @return the connection, NULL on error
  */
 CERVER_HIDDEN struct HttpConnection *event_loop_stream_take (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Takes an arena for the request of a connection, one of the ones that the loop keeps or a new one.
+ *
+ * @param[in,out] loop the loop, in its thread
+ * @return the arena, empty; NULL without memory
+ */
+CERVER_HIDDEN struct Arena *event_loop_arena_take (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Gives back the arena of a request that ended: its data is cleansed, because another connection can take it.
+ *
+ * @param[in,out] loop the loop, in its thread
+ * @param[in] arena the arena, not used by the caller anymore; it can be NULL
+ */
+CERVER_HIDDEN void event_loop_arena_give (EventLoop *loop, struct Arena *arena);
 
 /**
  * @internal

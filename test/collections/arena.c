@@ -8,6 +8,8 @@
 
 #include <cerver/collections/arena.h>
 
+#include "cerver/collections/internal.h"
+
 #include "../test.h"
 
 // bugs that this suite pinned:
@@ -21,6 +23,8 @@
 #define ARENA_TEST_LARGE_SIZE				4096
 #define ARENA_TEST_ROUNDS					8
 #define ARENA_TEST_PATTERN					0x5a
+#define ARENA_TEST_WIPE_CHUNK				256
+#define ARENA_TEST_WIPE_CHUNKS				3
 
 static bool arena_test_is_aligned (const void *ptr) {
 
@@ -128,6 +132,49 @@ static void test_arena_reset (void) {
 
 }
 
+// every byte that was used is zero after it: the ones of the first chunk, the ones of the chunks that followed it,
+// and the ones of a use before the last one
+static void test_arena_wipe (void) {
+
+	arena_wipe (NULL);
+
+	Arena *arena = arena_create (ARENA_TEST_WIPE_CHUNK);
+	test_check_ptr (arena);
+
+	char *chunks[ARENA_TEST_WIPE_CHUNKS];
+	for (unsigned int round = 0; round < 2; round++) {
+		// the second time uses only a part of the first chunk
+		const unsigned int n_chunks = round ? 1 : ARENA_TEST_WIPE_CHUNKS;
+		const size_t size = round ? ARENA_ALIGNMENT : ARENA_TEST_WIPE_CHUNK;
+
+		for (unsigned int idx = 0; idx < n_chunks; idx++) {
+			char *data = (char *) arena_alloc (arena, size);
+			test_check_ptr (data);
+			(void) memset (data, 'M', size);
+
+			if (!round) chunks[idx] = data;
+		}
+
+		void *large = arena_alloc (arena, ARENA_TEST_WIPE_CHUNK + 1);
+		test_check_ptr (large);
+		(void) memset (large, 'M', ARENA_TEST_WIPE_CHUNK + 1);
+
+		arena_wipe (arena);
+
+		test_check_unsigned_eq ((unsigned int) arena->used, 0, NULL);
+		test_check_null_ptr (arena->large);
+
+		for (unsigned int idx = 0; idx < ARENA_TEST_WIPE_CHUNKS; idx++) {
+			for (size_t byte = 0; byte < ARENA_TEST_WIPE_CHUNK; byte++) {
+				test_check_int_eq (chunks[idx][byte], 0, "a byte of the arena was not wiped");
+			}
+		}
+	}
+
+	arena_delete (arena);
+
+}
+
 static void test_arena_strings (void) {
 
 	Arena *arena = arena_create (ARENA_TEST_CHUNK_SIZE);
@@ -177,6 +224,7 @@ void collections_tests_arena (void) {
 	test_arena_small ();
 	test_arena_large ();
 	test_arena_reset ();
+	test_arena_wipe ();
 	test_arena_strings ();
 	test_arena_overflow ();
 

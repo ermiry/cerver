@@ -1,7 +1,7 @@
 /**
  * @file collections/internal.h
  * @internal
- * @brief The methods of the collections that only the library uses, never exported by libcerver.so.
+ * @brief The methods of the collections that only the library uses.
  */
 
 #ifndef _CERVER_COLLECTIONS_INTERNAL_H_
@@ -12,6 +12,7 @@
 
 #include "cerver/config.h"
 
+#include "cerver/collections/arena.h"
 #include "cerver/collections/avl.h"
 #include "cerver/collections/htab.h"
 
@@ -29,6 +30,15 @@ extern "C" {
  * @retval false it did not have it
  */
 CERVER_HIDDEN bool avl_remove_data (AVLTree *tree, void *data);
+
+/**
+ * @internal
+ * @brief Works as arena_reset (), but every byte that was allocated is overwritten with zeros first: for an arena
+ * that someone else uses next. An arena that is always reset with it has no data of its past uses.
+ *
+ * @param[in,out] arena the arena, it can be NULL
+ */
+CERVER_PRIVATE void arena_wipe (Arena *arena);
 
 /**
  * @internal

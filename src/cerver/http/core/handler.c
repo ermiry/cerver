@@ -19,6 +19,7 @@
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
+#include "cerver/collections/internal.h"
 #include "cerver/collections/pool.h"
 
 #include "cerver/version.h"
@@ -477,7 +478,7 @@ u8 http_receive_prepare (
 		if (!retval) http_receive_request_begin (http_receive);
 
 		// what a request that could not be created left in the arena
-		else arena_reset (resources->arena);
+		else arena_wipe (resources->arena);
 	}
 
 	return retval;
@@ -628,22 +629,49 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 
 }
 
+// ends the request and leaves the receive ready for the next one, that is not created
+static void http_receive_request_clear (HttpReceive *http_receive) {
+
+	http_receive_request_end (http_receive);
+
+	http_receive_request_init (http_receive);
+
+	// the parser keeps its type, its lenient flags, its limits and the array of its fields
+	cerver_http_parser_reset (&http_receive->parser);
+
+	http_receive_buffer_reset (http_receive->head_buffer);
+
+}
+
+void http_receive_rest (HttpReceive *http_receive) {
+
+	http_receive_request_clear (http_receive);
+
+	http_receive->arena = NULL;
+
+}
+
+u8 http_receive_wake (HttpReceive *http_receive, struct Arena *arena) {
+
+	http_receive->arena = arena;
+
+	const u8 retval = http_receive_request_create (http_receive);
+
+	if (!retval) http_receive_request_begin (http_receive);
+
+	return retval;
+
+}
+
 u8 http_receive_reset (HttpReceive *http_receive) {
 
 	u8 retval = 1;
 
 	if (http_receive) {
-		http_receive_request_end (http_receive);
+		http_receive_request_clear (http_receive);
 
-		// the data of the request that ended is released all at once
-		if (http_receive->arena) arena_reset (http_receive->arena);
-
-		http_receive_request_init (http_receive);
-
-		// the parser keeps its type, its lenient flags, its limits and the array of its fields
-		cerver_http_parser_reset (&http_receive->parser);
-
-		http_receive_buffer_reset (http_receive->head_buffer);
+		// the data of the request that ended is released all at once, and none of it stays for who has the arena next
+		if (http_receive->arena) arena_wipe (http_receive->arena);
 
 		retval = http_receive_request_create (http_receive);
 
@@ -679,7 +707,7 @@ void http_receive_delete (HttpReceive *http_receive) {
 		http_receive_delete_buffers (http_receive);
 
 		// a receive that was prepared lives in the memory of its owner
-		if (!http_receive->arena) free (http_receive);
+		if (!http_receive->borrowed_buffers) free (http_receive);
 	}
 
 }

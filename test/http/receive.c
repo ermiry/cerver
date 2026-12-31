@@ -5937,6 +5937,10 @@ static void test_receive_loop_parked_place (Cerver *cerver) {
 
 // the requests of a pipeline that is larger than what an idle connection keeps
 #define TEST_RECEIVE_IDLE_REQUESTS				128
+#define TEST_RECEIVE_IDLE_ROUNDS				3
+#define TEST_RECEIVE_IDLE_MARK					'M'
+#define TEST_RECEIVE_IDLE_MARK_SIZE				4096
+#define TEST_RECEIVE_IDLE_REST_SIZE				256
 #define TEST_RECEIVE_IDLE_REQUEST				"GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
 
 // a connection that waits idle does not keep the memory of the largest pipeline that its client sent
@@ -6004,6 +6008,95 @@ static void test_receive_loop_idle_memory (Cerver *cerver) {
 
 }
 
+// a connection has an arena only while it has a request: when it waits idle its loop has it, without the data of the
+// request, and the next one takes it again
+static void test_receive_loop_idle_arena (Cerver *cerver) {
+
+	current_case = "loop: the arena of an idle connection";
+	current_mode = "whole";
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_keep_alive (http_cerver, true);
+
+	test_receive_loop_start (cerver);
+
+	// a loop that recycles starts with an arena whose bytes are all known; the sanitizers recycle nothing
+	const unsigned int kept = receive_loop->recycle_limit ? 1 : 0;
+	if (kept) {
+		Arena *arena = arena_create (ARENA_DEFAULT_CHUNK_SIZE);
+		test_check_ptr (arena_calloc (arena, ARENA_DEFAULT_CHUNK_SIZE));
+		arena_reset (arena);
+
+		receive_loop->arenas[0] = arena;
+		receive_loop->n_arenas = 1;
+	}
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const HttpConnection *connection = receive_loop->active;
+	test_check_ptr (connection);
+	test_check_ptr (connection->arena);
+	test_check_unsigned_eq (receive_loop->n_arenas, 0, NULL);
+
+	// a large request full of a mark and a small one behind it: the last one uses less of the arena
+	char mark[TEST_RECEIVE_IDLE_MARK_SIZE + 1];
+	(void) memset (mark, TEST_RECEIVE_IDLE_MARK, TEST_RECEIVE_IDLE_MARK_SIZE);
+	mark[TEST_RECEIVE_IDLE_MARK_SIZE] = '\0';
+
+	char requests[TEST_RECEIVE_IDLE_MARK_SIZE + TEST_RECEIVE_IDLE_REST_SIZE];
+	const size_t length = (size_t) snprintf (
+		requests, sizeof (requests), "GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\nX-Mark: %s\r\n\r\n%s",
+		mark, TEST_RECEIVE_IDLE_REQUEST
+	);
+
+	for (unsigned int request = 2; request <= (2 * TEST_RECEIVE_IDLE_ROUNDS); request += 2) {
+		test_check (
+			send (fds[TEST_RECEIVE_CLIENT], requests, length, MSG_NOSIGNAL) == (ssize_t) length, "the requests were not sent"
+		);
+
+		for (
+			unsigned int steps = 0;
+			((connection->receive.n_requests < request) || !event_loop_idle (receive_loop)) && (steps < TEST_RECEIVE_LOOP_STEPS);
+			steps++
+		) {
+			(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+		}
+
+		test_check_unsigned_eq ((unsigned int) connection->receive.n_requests, request, NULL);
+		test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+		test_check_null_ptr (connection->arena);
+		test_check_null_ptr (connection->receive.arena);
+		test_check_null_ptr (connection->receive.request);
+		test_check_unsigned_eq (receive_loop->n_arenas, kept, NULL);
+
+		if (kept) {
+			const char *bytes = (const char *) arena_alloc (receive_loop->arenas[0], ARENA_DEFAULT_CHUNK_SIZE);
+			test_check_ptr (bytes);
+
+			bool clean = true;
+			for (size_t idx = 0; clean && (idx < ARENA_DEFAULT_CHUNK_SIZE); idx++) clean = !bytes[idx];
+			test_check (clean, "the arena of the loop has data of a request");
+
+			arena_reset (receive_loop->arenas[0]);
+		}
+	}
+
+	// its client leaves while it has no request
+	(void) close (fds[TEST_RECEIVE_CLIENT]);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	cerver_http_set_keep_alive (http_cerver, false);
+
+	test_receive_loop_end ();
+
+}
+
 // a parked request whose pool has a place when its loop comes back late, after the end of its wait: the request
 // takes the place before the timers of the loop expire. Until the 3.0b-16 the loop looked at its parked requests
 // after its timers: the request was answered with 503 with its place free
@@ -6059,6 +6152,7 @@ static void test_receive_loop_parked (Cerver *cerver) {
 	test_receive_loop_parked_timeout (cerver);
 	test_receive_loop_parked_late (cerver);
 	test_receive_loop_idle_memory (cerver);
+	test_receive_loop_idle_arena (cerver);
 	test_receive_loop_parked_wake (cerver);
 	test_receive_loop_parked_place (cerver);
 

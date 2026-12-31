@@ -13,6 +13,9 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/collections/arena.h"
+#include "cerver/collections/internal.h"
+
 #include "cerver/config.h"
 
 #include "cerver/connection/connection.h"
@@ -100,6 +103,11 @@ void event_loop_delete (EventLoop *loop) {
 		event_loop_current_forget (loop);
 
 		event_loop_recycled_delete (loop);
+
+		while (loop->n_arenas) {
+			loop->n_arenas -= 1;
+			arena_delete (loop->arenas[loop->n_arenas]);
+		}
 
 		event_loop_held_close (loop);
 
@@ -589,6 +597,38 @@ void event_loop_connection_recycle (EventLoop *loop, struct HttpConnection *conn
 	else {
 		http_connection_delete (connection);
 	}
+
+}
+
+struct Arena *event_loop_arena_take (EventLoop *loop) {
+
+	Arena *arena = NULL;
+
+	if (loop->n_arenas) {
+		loop->n_arenas -= 1;
+		arena = loop->arenas[loop->n_arenas];
+	}
+
+	else arena = arena_create (ARENA_DEFAULT_CHUNK_SIZE);
+
+	return arena;
+
+}
+
+// one that used more than a chunk is released, so the loop never keeps the memory of its biggest requests
+void event_loop_arena_give (EventLoop *loop, struct Arena *arena) {
+
+	const bool kept = arena && (arena->used <= arena->chunk_size)
+		&& (loop->n_arenas < EVENT_LOOP_ARENAS_KEPT) && (loop->n_arenas < loop->recycle_limit);
+
+	arena_wipe (arena);
+
+	if (kept) {
+		loop->arenas[loop->n_arenas] = arena;
+		loop->n_arenas += 1;
+	}
+
+	else arena_delete (arena);
 
 }
 
