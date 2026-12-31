@@ -5095,14 +5095,29 @@ static bool http_response_writer_has_length (const CerverHttpStatus status) {
 
 }
 
+// the handler set one length, and it is a number: who reads more than one, or another value, can refuse the response
+static bool http_response_writer_length_is_valid (const HttpResponse *writer) {
+
+	size_t length = 0;
+	const char *value = (http_response_header_count (writer, HTTP_HEADER_CONTENT_LENGTH) == 1) ?
+		http_response_header_get (writer, HTTP_HEADER_CONTENT_LENGTH, 0, &length) : NULL;
+
+	bool valid = value && length;
+	for (size_t idx = 0; valid && (idx < length); idx++) {
+		valid = (value[idx] >= '0') && (value[idx] <= '9');
+	}
+
+	return valid;
+
+}
+
 // a handler that answers a HEAD without the body keeps the length that it set: it is the one of the response to a GET
 // (RFC 9110 section 8.6)
 static bool http_response_writer_keeps_length (
 	const HttpReceive *http_receive, const HttpResponse *writer, const void *data
 ) {
 
-	return !data && http_response_is_head (http_receive)
-		&& http_response_header_count (writer, HTTP_HEADER_CONTENT_LENGTH);
+	return !data && http_response_is_head (http_receive) && http_response_writer_length_is_valid (writer);
 
 }
 
