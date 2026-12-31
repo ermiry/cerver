@@ -248,6 +248,8 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
  * http_cache_scope_public () and it has an authentication, or when its scope is http_cache_scope_credentials () and
  * its authentication is a custom one or the certificate of its clients. The authentication and the certificate are
  * the ones that the endpoint has when the cerver starts, with what it inherits from its groups.
+ * @note An answer is kept after it was sent, when its handler ends: a request that arrives in another connection right
+ * after the response can still run its handler.
  * @since 2.4
  */
 CERVER_EXPORT u8 http_endpoint_set_cache (
