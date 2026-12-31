@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "cerver/types/types.h"
 
@@ -18,6 +19,7 @@
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/compression.h"
 #include "cerver/http/responses/conditional.h"
+#include "cerver/http/responses/date.h"
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/responses/status.h"
@@ -57,6 +59,21 @@ static const char *http_cache_block_refused_names[] = {
 };
 
 static const char http_cache_block_control_name[] = { "Cache-Control" };
+static const char http_cache_block_expires_name[] = { "Expires" };
+static const char http_cache_block_pragma_name[] = { "Pragma" };
+
+// the directive of a Pragma that asks for what the no-cache of a Cache-Control does (RFC 9111 section 5.4)
+static const char http_cache_block_pragma_refused[] = { "no-cache" };
+
+// the directives of a Cache-Control with the seconds that a response is fresh (RFC 9111 section 5.2.2)
+static const char *http_cache_block_control_ages[] = {
+	"max-age=",
+	"s-maxage="
+};
+
+#define HTTP_CACHE_BLOCK_AGE_BASE				10
+// a number of seconds that is never reached, so a longer one says nothing more
+#define HTTP_CACHE_BLOCK_AGE_MAX				((u64) 1 << 32)
 
 // the directives of a Cache-Control that say that the response is of one client, or that it is not kept
 static const char *http_cache_block_control_refused[] = {
@@ -133,6 +150,10 @@ static bool http_cache_block_field_is_refused (const HttpHeaders *headers, const
 		refused = http_cache_block_control_is_refused (value, value_length);
 	}
 
+	if (!refused && value && name && http_cache_block_name_is (name, name_length, http_cache_block_pragma_name)) {
+		refused = http_cache_block_value_has (value, value_length, http_cache_block_pragma_refused);
+	}
+
 	return refused;
 
 }
@@ -157,6 +178,108 @@ bool http_cache_response_is_storable (const HttpCerver *http_cerver, const HttpR
 		&& !response->header_is_raw
 		&& http_cache_block_headers_are_storable (&response->headers)
 		&& http_cache_block_headers_are_storable (&http_cerver->response_headers);
+
+}
+
+#pragma endregion
+
+#pragma region freshness
+
+// the seconds of a directive, 0 for a value that is not a number: what can not be read is stale (RFC 9111 section
+// 4.2.1)
+static u64 http_cache_block_age_value (const char *value, const size_t value_length) {
+
+	u64 seconds = 0;
+
+	size_t idx = ((value_length > 0) && (value[0] == '"')) ? 1 : 0;
+	const size_t first = idx;
+
+	while ((idx < value_length) && (value[idx] >= '0') && (value[idx] <= '9')) {
+		if (seconds < HTTP_CACHE_BLOCK_AGE_MAX) {
+			seconds = (seconds * HTTP_CACHE_BLOCK_AGE_BASE) + (u64) (value[idx] - '0');
+		}
+
+		idx += 1;
+	}
+
+	return (idx > first) ? seconds : 0;
+
+}
+
+// the smallest number of seconds that the directives of a Cache-Control give to its response
+static u64 http_cache_block_control_fresh (const char *value, const size_t value_length, u64 fresh) {
+
+	const size_t count = sizeof (http_cache_block_control_ages) / sizeof (http_cache_block_control_ages[0]);
+
+	for (size_t idx = 0; idx < count; idx++) {
+		const size_t length = strlen (http_cache_block_control_ages[idx]);
+
+		for (size_t start = 0; (start + length) <= value_length; start++) {
+			if (!strncasecmp (value + start, http_cache_block_control_ages[idx], length)) {
+				const u64 seconds = http_cache_block_age_value (
+					value + start + length, value_length - start - length
+				);
+
+				if (seconds < fresh) fresh = seconds;
+			}
+		}
+	}
+
+	return fresh;
+
+}
+
+// the seconds that are left to the date of an Expires, 0 for one that passed or that is not a date (RFC 9111
+// section 5.3)
+static u64 http_cache_block_expires_fresh (const char *value, const size_t value_length, const time_t now) {
+
+	time_t expires = 0;
+
+	return (http_date_parse (value, value_length, &expires) && (expires > now)) ? (u64) (expires - now) : 0;
+
+}
+
+static u64 http_cache_block_headers_fresh (const HttpHeaders *headers, const time_t now, u64 fresh) {
+
+	for (unsigned int idx = 0; idx < headers->count; idx++) {
+		const HttpHeaderField *field = http_headers_get (headers, idx);
+
+		size_t name_length = 0;
+		const char *name = field ? http_headers_field_name (headers, field, &name_length) : NULL;
+
+		size_t value_length = 0;
+		const char *value = field ? http_headers_field_value (headers, field, &value_length) : NULL;
+
+		if (!field || !value) fresh = 0;
+
+		else if (
+			(field->type == HTTP_HEADER_CACHE_CONTROL)
+			|| (name && http_cache_block_name_is (name, name_length, http_cache_block_control_name))
+		) {
+			fresh = http_cache_block_control_fresh (value, value_length, fresh);
+		}
+
+		else if (
+			(field->type == HTTP_HEADER_EXPIRES)
+			|| (name && http_cache_block_name_is (name, name_length, http_cache_block_expires_name))
+		) {
+			const u64 seconds = http_cache_block_expires_fresh (value, value_length, now);
+
+			if (seconds < fresh) fresh = seconds;
+		}
+	}
+
+	return fresh;
+
+}
+
+u64 http_cache_response_fresh_seconds (
+	const HttpCerver *http_cerver, const HttpResponse *response, const time_t now, const u64 seconds
+) {
+
+	return http_cache_block_headers_fresh (
+		&http_cerver->response_headers, now, http_cache_block_headers_fresh (&response->headers, now, seconds)
+	);
 
 }
 

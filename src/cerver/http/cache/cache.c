@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <pthread.h>
 
@@ -641,11 +642,29 @@ static bool http_cache_receive_can_store (const HttpReceive *http_receive, const
 
 }
 
+// an answer is never kept longer than what its own response says, false for one that is already stale
+static bool http_cache_receive_is_fresh (const HttpReceive *http_receive, HttpCacheRequest *request) {
+
+	const u64 seconds = (request->expires - request->started) / HTTP_CACHE_MILLISECONDS;
+
+	const u64 fresh = http_cache_response_fresh_seconds (
+		http_receive->http_cerver, request->captured, time (NULL), seconds
+	);
+
+	if (fresh < seconds) request->expires = request->started + (fresh * HTTP_CACHE_MILLISECONDS);
+
+	return fresh > 0;
+
+}
+
 void http_cache_receive_end (HttpReceive *http_receive) {
 
 	HttpCacheRequest *request = http_receive->cache;
 	if (request) {
-		if (http_cache_receive_can_store (http_receive, request)) {
+		if (
+			http_cache_receive_can_store (http_receive, request)
+			&& http_cache_receive_is_fresh (http_receive, request)
+		) {
 			HttpResponse *captured = request->captured;
 			request->captured = NULL;
 

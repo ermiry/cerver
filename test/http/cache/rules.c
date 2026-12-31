@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerver/types/types.h>
@@ -23,7 +24,12 @@
 #include "../http.h"
 #include "cache.h"
 
-// the rules of the responses cache that do not depend on who asks: the scopes that a cerver refuses when it starts
+// the rules of the responses cache that do not depend on who asks: the scopes that a cerver refuses when it starts,
+// and the time that a response gives to itself
+
+#define RULES_DATE_SIZE						(1 << 6)
+#define RULES_DATE_FORMAT					"%a, %d %b %Y %H:%M:%S GMT"
+#define RULES_HOUR							3600
 
 #define RULES_KEY_NAME						"X-API-Key"
 #define RULES_FIRST_KEY						"X-API-Key: first-key\r\n"
@@ -50,6 +56,86 @@ static bool rules_scope (const HttpReceive *receive, const HttpRequest *request,
 	const char *value = http_request_get_custom_header (request, RULES_KEY_NAME);
 
 	return value && !http_cache_key_add_string (key, value);
+
+}
+
+static void rules_fresh (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "max-age=60", 0);
+
+}
+
+static void rules_revalidate (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "must-revalidate", 0);
+
+}
+
+static void rules_brief (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "public, max-age=1, must-revalidate", 0);
+
+}
+
+static void rules_shared_brief (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_UNDEFINED, "cache-control", "max-age=60, S-MaxAge=1", 0);
+
+}
+
+static void rules_stale (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "max-age=0", 0);
+
+}
+
+static void rules_shared_stale (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "max-age=60, s-maxage=0", 0);
+
+}
+
+static void rules_unread (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_CACHE_CONTROL, NULL, "max-age=soon", 0);
+
+}
+
+static void rules_pragma (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_UNDEFINED, "Pragma", "no-cache", 0);
+
+}
+
+static void rules_expires_with (const HttpReceive *receive, const HttpRequest *request, const long seconds) {
+
+	char date[RULES_DATE_SIZE] = { 0 };
+
+	const time_t when = time (NULL) + (time_t) seconds;
+
+	struct tm parts;
+	(void) gmtime_r (&when, &parts);
+	(void) strftime (date, sizeof (date), RULES_DATE_FORMAT, &parts);
+
+	cache_answer_with (receive, request, HTTP_HEADER_UNDEFINED, "Expires", date, 0);
+
+}
+
+static void rules_expires (const HttpReceive *receive, const HttpRequest *request) {
+
+	rules_expires_with (receive, request, RULES_HOUR);
+
+}
+
+static void rules_expired (const HttpReceive *receive, const HttpRequest *request) {
+
+	rules_expires_with (receive, request, -RULES_HOUR);
+
+}
+
+static void rules_expires_zero (const HttpReceive *receive, const HttpRequest *request) {
+
+	cache_answer_with (receive, request, HTTP_HEADER_UNDEFINED, "expires", "0", 0);
 
 }
 
@@ -237,12 +323,99 @@ static void rules_test_keys (void) {
 
 #pragma endregion
 
+#pragma region freshness
+
+// the second request of a route gets the answer of the first one
+static void rules_check_kept (const int fd, const char *target) {
+
+	CacheResponse response;
+
+	const unsigned int before = cache_count ();
+
+	cache_get (fd, target, CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: miss"));
+
+	cache_get (fd, target, CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: hit"));
+
+	test_check_unsigned_eq (cache_count (), before + 1, target);
+
+}
+
+// an answer is never kept longer than what its own response says
+static void rules_test_freshness (void) {
+
+	CacheServer server;
+	CacheResponse response;
+
+	HttpCerver *http_cerver = cache_server_create (&server, CERVER_HANDLER_TYPE_EVENTS);
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+
+	(void) cache_route (root, "fresh", rules_fresh, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "revalidate", rules_revalidate, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "expires", rules_expires, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "brief", rules_brief, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "shared", rules_shared_brief, server.cache, CACHE_SECONDS, cache_scope);
+
+	(void) cache_route (root, "stale", rules_stale, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "sharedstale", rules_shared_stale, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "unread", rules_unread, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "pragma", rules_pragma, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "expired", rules_expired, server.cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "zero", rules_expires_zero, server.cache, CACHE_SECONDS, cache_scope);
+
+	cache_server_run (&server);
+
+	const int fd = cache_connect (server.port);
+
+	// a response that is fresh, and one that only asks to be validated when it is not (RFC 9111 section 5.2.2.2)
+	rules_check_kept (fd, "fresh");
+	rules_check_kept (fd, "revalidate");
+	rules_check_kept (fd, "expires");
+
+	// one that is already stale, or whose time can not be read
+	cache_check_never (fd, "stale", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "sharedstale", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "unread", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "pragma", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "expired", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "zero", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+
+	// one second of its own in an endpoint that keeps its answers for sixty
+	rules_check_kept (fd, "brief");
+	rules_check_kept (fd, "shared");
+
+	const unsigned int before = cache_count ();
+
+	(void) usleep (CACHE_SHORT_MICROSECONDS);
+
+	cache_get (fd, "brief", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: miss"));
+
+	cache_get (fd, "shared", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: miss"));
+
+	test_check_unsigned_eq (cache_count (), before + 2, "the handlers ran again after their second");
+
+	// the ones of sixty are still there
+	cache_get (fd, "fresh", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: hit"));
+
+	(void) close (fd);
+
+	cache_server_stop (&server);
+
+}
+
+#pragma endregion
+
 void http_tests_cache_rules (void) {
 
 	(void) printf ("Testing HTTP responses cache rules...\n");
 
 	test_run (rules_test_credentials);
 	test_run (rules_test_keys);
+	test_run (rules_test_freshness);
 
 	(void) printf ("Done!\n");
 

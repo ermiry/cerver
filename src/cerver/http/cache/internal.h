@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include <pthread.h>
 
@@ -226,6 +227,25 @@ CERVER_PRIVATE void http_cache_block_release (HttpCacheBlock *block);
  * @since 2.4
  */
 CERVER_PRIVATE bool http_cache_response_is_storable (const HttpCerver *http_cerver, const HttpResponse *response);
+
+/**
+ * @internal
+ * @brief The seconds that a response can be kept, by what it says of itself (RFC 9111 section 4.2.1): the max-age and
+ * the s-maxage of its Cache-Control and the date of its Expires, also in the headers of every response of the cerver.
+ *
+ * An answer is never served after its time ended, so a must-revalidate alone changes nothing (RFC 9111 section
+ * 5.2.2.2).
+ *
+ * @param[in] http_cerver the cerver
+ * @param[in] response the response of a handler
+ * @param[in] now the time of the system
+ * @param[in] seconds the ones that its endpoint keeps an answer
+ * @return the smallest one, 0 for a response that is already stale or whose time can not be read
+ * @since 2.4
+ */
+CERVER_PRIVATE u64 http_cache_response_fresh_seconds (
+	const HttpCerver *http_cerver, const HttpResponse *response, const time_t now, const u64 seconds
+);
 
 /**
  * @internal

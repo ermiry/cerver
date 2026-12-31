@@ -205,8 +205,13 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
  *
  * Only a GET with a 200 is kept, when its response is a whole one (not a file, a stream or an upgrade), smaller
  * than a sixteenth of the cache, without a Set-Cookie, a Vary, a Cache-Control with no-store, private or no-cache,
- * or any header that belongs to its request. A HEAD gets the answer of its GET and never keeps one. A request with
- * a body always runs its handler.
+ * a Pragma with no-cache, or any header that belongs to its request. A HEAD gets the answer of its GET and never
+ * keeps one. A request with a body always runs its handler.
+ *
+ * An answer is never kept longer than what its own response says (RFC 9111 section 4.2.1): the max-age and the
+ * s-maxage of its Cache-Control and the date of its Expires shorten the seconds of the endpoint, and a response
+ * with a max-age of 0, with an Expires that passed or with one of them that can not be read is not kept. An answer
+ * is never served after its time ended, so a must-revalidate changes nothing (RFC 9111 section 5.2.2.2).
  *
  * The key of an answer has the endpoint, what its scope adds, and the scheme, the host, the path and the query of
  * its request as they came: the same parameters in another order are another answer.
