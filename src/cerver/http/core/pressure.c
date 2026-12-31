@@ -497,13 +497,13 @@ static void http_pressure_count (
 
 	// the first look after the response settled: a client without room then was given what was counted so far
 	// without reading it, by its kernel or by the window that its stream started with, and what it takes is
-	// counted from here. The kernel of the client of a socket can have taken all of it before the first wait, so
-	// nothing was counted since: it is watched from here all the same. A stream that was given nothing is counted
-	// as it was, its window started closed
+	// counted from here. All of it can have been taken before the first wait, by the kernel of the client of a
+	// socket or with the window that a stream started with, so nothing was counted since: it is watched from here
+	// all the same. Only a stream that was given nothing is counted as it was, its window started closed
 	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= HTTP_PRESSURE_SETTLE)) {
 		watch->settled = true;
 
-		if (closed && (confirmed || (watch != &http_pressure_stream_of_thread))) {
+		if (closed && (confirmed || !watch->own || watch->left)) {
 			watch->discount = confirmed;
 			watch->rated = now;
 
