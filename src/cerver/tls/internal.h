@@ -56,6 +56,9 @@ extern "C" {
 /** @internal @brief The most blocks of the output of a connection: a session that needs more fails. */
 #define TLS_BLOCKS_MAX						8
 
+/** @internal @brief The most blocks that an event loop keeps for its connections. */
+#define TLS_BLOCKS_KEPT						16
+
 /** @internal @brief The most bytes that the output of a connection can hold. */
 #define TLS_OUTPUT_MAX_SIZE					(TLS_BLOCKS_MAX * TLS_BLOCK_SIZE)
 
@@ -229,6 +232,36 @@ typedef struct TlsBlock {
 
 /**
  * @internal
+ * @brief The blocks that an event loop keeps for the outputs of its connections: an output has one only while it
+ * has something to send. Only the thread of the loop uses them.
+ */
+typedef struct TlsBlocks {
+
+	/** @internal @brief The first one, NULL without blocks. */
+	TlsBlock *head;
+	/** @internal @brief How many there are, up to #TLS_BLOCKS_KEPT. */
+	unsigned int n_blocks;
+
+} TlsBlocks;
+
+/**
+ * @internal
+ * @brief Creates the blocks of an event loop, without any.
+ *
+ * @return the blocks, NULL without memory; delete them with tls_blocks_delete ()
+ */
+CERVER_PRIVATE TlsBlocks *tls_blocks_create (void);
+
+/**
+ * @internal
+ * @brief Releases the blocks, after the last use of the outputs that have them.
+ *
+ * @param[in,out] blocks the blocks, it can be NULL
+ */
+CERVER_PRIVATE void tls_blocks_delete (TlsBlocks *blocks);
+
+/**
+ * @internal
  * @brief The records that a session wrote and that were not sent yet, a list of blocks.
  */
 typedef struct TlsOutput {
@@ -239,6 +272,12 @@ typedef struct TlsOutput {
 	TlsBlock *tail;
 	/** @internal @brief How many blocks it has. */
 	unsigned int n_blocks;
+	/**
+	 * @internal
+	 * @brief Where its blocks come from and go back to once they are sent; NULL to allocate them, and to keep the last
+	 * one to be written again.
+	 */
+	TlsBlocks *blocks;
 	/** @internal @brief The bytes that wait to be sent in all the blocks. */
 	size_t waiting;
 	/** @internal @brief A block was not allocated or the output passed #TLS_BLOCKS_MAX: bytes of a record were lost. */
@@ -594,6 +633,15 @@ CERVER_PRIVATE size_t tls_connection_output_sent (TlsConnection *connection, con
  * @return the bytes
  */
 CERVER_PRIVATE size_t tls_connection_output_waiting (const TlsConnection *connection);
+
+/**
+ * @internal
+ * @brief Sets the blocks of its event loop to a connection that has not written anything yet.
+ *
+ * @param[in,out] connection the connection; from here on only the thread of the loop writes to it and sends
+ * @param[in] blocks the blocks
+ */
+CERVER_PRIVATE void tls_connection_blocks_set (TlsConnection *connection, TlsBlocks *blocks);
 
 /**
  * @internal

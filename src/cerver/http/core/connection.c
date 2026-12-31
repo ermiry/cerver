@@ -5740,7 +5740,9 @@ static bool http_connection_secure_buffers (EventLoop *loop) {
 	if (!loop->secure_buffer) loop->secure_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
 	if (!loop->secure_file_buffer) loop->secure_file_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
 
-	return loop->secure_buffer && loop->secure_file_buffer;
+	if (!loop->secure_blocks) loop->secure_blocks = tls_blocks_create ();
+
+	return loop->secure_buffer && loop->secure_file_buffer && loop->secure_blocks;
 
 }
 
@@ -6716,6 +6718,8 @@ static void http_connection_secure_start (HttpConnection *connection, struct _Ce
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_HANDSHAKE);
 
 	if (connection->tls) {
+		tls_connection_blocks_set (connection->tls, loop->secure_blocks);
+
 		connection->transport = &http_connection_secure_transport;
 
 		connection->secure.handshake_deadline = loop->now

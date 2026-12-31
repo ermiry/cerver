@@ -119,6 +119,64 @@ void tls_input_clear (TlsInput *input) {
 
 #pragma endregion
 
+#pragma region kept
+
+static void tls_blocks_free (TlsBlock *block) {
+
+	while (block) {
+		TlsBlock *next = block->next;
+		free (block);
+		block = next;
+	}
+
+}
+
+TlsBlocks *tls_blocks_create (void) {
+
+	return (TlsBlocks *) calloc (1, sizeof (TlsBlocks));
+
+}
+
+void tls_blocks_delete (TlsBlocks *blocks) {
+
+	if (blocks) {
+		tls_blocks_free (blocks->head);
+
+		free (blocks);
+	}
+
+}
+
+// a block that is kept, or a new one
+static TlsBlock *tls_blocks_take (TlsBlocks *blocks) {
+
+	TlsBlock *block = blocks ? blocks->head : NULL;
+	if (block) {
+		blocks->head = block->next;
+		blocks->n_blocks -= 1;
+	}
+
+	else block = (TlsBlock *) malloc (sizeof (TlsBlock));
+
+	return block;
+
+}
+
+static void tls_blocks_give (TlsBlocks *blocks, TlsBlock *block) {
+
+	if (blocks && (blocks->n_blocks < TLS_BLOCKS_KEPT)) {
+		block->next = blocks->head;
+
+		blocks->head = block;
+		blocks->n_blocks += 1;
+	}
+
+	else free (block);
+
+}
+
+#pragma endregion
+
 #pragma region output
 
 // adds a block at the end of the output
@@ -127,7 +185,7 @@ static TlsBlock *tls_output_block_add (TlsOutput *output) {
 	TlsBlock *block = NULL;
 
 	if (output->n_blocks < TLS_BLOCKS_MAX) {
-		block = (TlsBlock *) malloc (sizeof (TlsBlock));
+		block = tls_blocks_take (output->blocks);
 		if (block) {
 			block->next = NULL;
 			block->length = 0;
@@ -207,17 +265,19 @@ const char *tls_output_peek (TlsOutput *output, size_t *length) {
 
 }
 
-// the first block was sent whole: the next one takes its place, or it is written again from its start when it is
-// the only one
+// the first block was sent whole: the next one takes its place. The only one goes back to the blocks of its loop, or
+// without them it is written again from its start
 static void tls_output_head_done (TlsOutput *output) {
 
 	TlsBlock *block = output->head;
 
-	if (block->next) {
+	if (block->next || output->blocks) {
 		output->head = block->next;
 		output->n_blocks -= 1;
 
-		free (block);
+		if (!output->head) output->tail = NULL;
+
+		tls_blocks_give (output->blocks, block);
 	}
 
 	else {
@@ -254,14 +314,10 @@ size_t tls_output_sent (TlsOutput *output, const size_t sent) {
 
 }
 
+// they are released, not given back: a connection can be deleted after its loop
 void tls_output_clear (TlsOutput *output) {
 
-	TlsBlock *block = output->head;
-	while (block) {
-		TlsBlock *next = block->next;
-		free (block);
-		block = next;
-	}
+	tls_blocks_free (output->head);
 
 	output->head = NULL;
 	output->tail = NULL;

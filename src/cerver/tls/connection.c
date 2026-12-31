@@ -475,6 +475,12 @@ size_t tls_connection_output_waiting (const TlsConnection *connection) {
 
 }
 
+void tls_connection_blocks_set (TlsConnection *connection, TlsBlocks *blocks) {
+
+	connection->output.blocks = blocks;
+
+}
+
 #pragma endregion
 
 #pragma region peer

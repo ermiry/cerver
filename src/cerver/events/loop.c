@@ -26,6 +26,8 @@
 
 #include "cerver/http/core/connection.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 
 // an event loop asks its backend for the operations of its sockets and handles their completions:
@@ -110,6 +112,7 @@ void event_loop_delete (EventLoop *loop) {
 
 		free (loop->secure_buffer);
 		free (loop->secure_file_buffer);
+		tls_blocks_delete (loop->secure_blocks);
 
 		(void) pthread_cond_destroy (&loop->output_condition);
 		(void) pthread_mutex_destroy (&loop->output_mutex);

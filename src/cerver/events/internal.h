@@ -377,6 +377,7 @@ struct _Cerver;
 struct _HttpReceive;
 struct HttpConnection;
 struct EventLoopGroup;
+struct TlsBlocks;
 
 /** @internal @brief Gives the jobs of the connections to the threads that run them. */
 typedef struct EventDispatcher EventDispatcher;
@@ -634,6 +635,8 @@ typedef struct EventLoop {
 	 */
 	char *secure_buffer;
 	char *secure_file_buffer;
+	/** @internal @brief The blocks of the outputs of its connections with TLS, NULL until the first one. */
+	struct TlsBlocks *secure_blocks;
 	/** @internal @brief The connections whose request has not been given to the pool to be handled; atomic. */
 	unsigned int n_pending;
 	/**
