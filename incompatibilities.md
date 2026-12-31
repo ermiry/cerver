@@ -3,6 +3,27 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-47 (from 3.0b-46)
+
+A client that does not read its response no longer keeps a thread of the pools. The API only has one new function, and
+no public structure changes.
+
+- **A thread of a pool that sends a whole response does not wait for its client:** the event loop of its connection ends
+  it, also when the response has more than 1 MB, and the thread takes the next request. What the client did not read
+  stays in memory until it does, or until the send timeout. Once the responses of a cerver keep 64 MB, or the ones of a
+  connection of HTTP/2 1 MB, the thread of one of more than 1 MB waits for its client, like before. The thread of a
+  stream (`cerver_http_response_stream_write ()`) always does.
+- **A send that returns 0 can fail later,** also with a large response: its handler ended before its client read it. That
+  a client left, or that it did not read in time, is known by its loop.
+- **A file that is sent stays open until its client has it, within some limits:** 64 files in a connection of HTTP/2,
+  and 1024 in all the cervers of the process, or a quarter of the descriptors that it can have when it is less. Over
+  them a file is opened again each time that some of it is sent, and one that was replaced, removed or changed since
+  its response started ends it, also when only its permissions, its name or its hard links changed: the connection in
+  HTTP/1.1, only its stream in HTTP/2. Before, every file was kept open and sent whole.
+- **It is the same for `cerver_http_response_send_video ()`:** over those limits, a video that is replaced while it is
+  sent ends its response. Before, it was sent whole, and its handler kept its thread while its client did not read it.
+- **New: `cerver_http_set_max_output_memory ()`** sets those 64 MB, and with 0 there is no limit.
+
 ## 3.0b-46 (from 3.0b-45)
 
 The memory of the connections without activity, and which one gives its place at the limit of connections. The API does

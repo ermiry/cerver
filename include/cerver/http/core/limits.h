@@ -255,7 +255,7 @@ CERVER_EXPORT void cerver_http_set_send_timeout_milliseconds (
  * @param[in] max_memory the bytes, 0 for no limit; the default is #CERVER_HTTP_DEFAULT_MAX_OUTPUT_MEMORY
  * @warning It is not a limit of the memory of the cerver: the smaller responses and the ones of the handlers that run in
  * an event loop never wait, and each thread can keep one more over it.
- * @since 3.0b-44
+ * @since 3.0b-47
  */
 CERVER_EXPORT void cerver_http_set_max_output_memory (
 	CerverHttp *http_cerver, const size_t max_memory
