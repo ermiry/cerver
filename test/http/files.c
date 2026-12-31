@@ -197,6 +197,18 @@ static void files_test_send_handler (CerverHttpContext *context) {
 
 }
 
+static void files_test_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, FILES_TEST_PLAIN "/file.txt");
+
+}
+
+static void files_test_empty_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, FILES_TEST_PLAIN "/empty.txt");
+
+}
+
 static void files_test_created_handler (CerverHttpContext *context) {
 
 	cerver_http_response_set_status (context, HTTP_STATUS_CREATED);
@@ -944,6 +956,41 @@ static size_t files_test_descriptors (void) {
 
 }
 
+// the descriptors once the connections of before are closed
+static size_t files_test_descriptors_settled (void) {
+
+	const struct timespec interval = { 0, FILES_TEST_INTERVAL };
+
+	size_t before = files_test_descriptors ();
+	for (size_t wait = 0; wait < FILES_TEST_DESCRIPTOR_WAITS; wait++) {
+		(void) nanosleep (&interval, NULL);
+
+		const size_t now = files_test_descriptors ();
+		if (now == before) break;
+
+		before = now;
+	}
+
+	return before;
+
+}
+
+// the cerver closes the last connections after their responses left
+static void files_test_descriptors_check (const size_t before) {
+
+	const struct timespec interval = { 0, FILES_TEST_INTERVAL };
+
+	size_t after = files_test_descriptors ();
+	for (size_t wait = 0; (after != before) && (wait < FILES_TEST_DESCRIPTOR_WAITS); wait++) {
+		(void) nanosleep (&interval, NULL);
+
+		after = files_test_descriptors ();
+	}
+
+	test_check_unsigned_eq (after, before, NULL);
+
+}
+
 // the responses of a connection that sent its requests together, counted by their status lines
 static size_t files_test_pipeline (const char *path, const size_t n_requests) {
 
@@ -987,17 +1034,7 @@ static void test_files_descriptors (void) {
 	files_test_request ("GET", "/api/send", "", &response);
 	test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the file was not sent");
 
-	struct timespec interval = { 0, FILES_TEST_INTERVAL };
-
-	size_t before = files_test_descriptors ();
-	for (size_t wait = 0; wait < FILES_TEST_DESCRIPTOR_WAITS; wait++) {
-		(void) nanosleep (&interval, NULL);
-
-		const size_t now = files_test_descriptors ();
-		if (now == before) break;
-
-		before = now;
-	}
+	const size_t before = files_test_descriptors_settled ();
 
 	for (size_t round = 0; round < FILES_TEST_DESCRIPTOR_ROUNDS; round++) {
 		files_test_request ("GET", "/api/send", "", &response);
@@ -1017,15 +1054,46 @@ static void test_files_descriptors (void) {
 		test_check_unsigned_eq (response.body_length, 0, NULL);
 	}
 
-	// the cerver closes the last connections after their responses left
-	size_t after = files_test_descriptors ();
-	for (size_t wait = 0; (after != before) && (wait < FILES_TEST_DESCRIPTOR_WAITS); wait++) {
-		(void) nanosleep (&interval, NULL);
+	files_test_descriptors_check (before);
 
-		after = files_test_descriptors ();
+}
+
+// the video that its connection takes is closed by it, and the one of a response without its bytes by its handler: a
+// HEAD, a range that starts after its end and an empty one
+static void test_files_descriptors_video (void) {
+
+	FilesTestResponse response;
+
+	files_test_request ("GET", "/api/video", "", &response);
+	test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the video was not sent");
+
+	const size_t before = files_test_descriptors_settled ();
+
+	for (size_t round = 0; round < FILES_TEST_DESCRIPTOR_ROUNDS; round++) {
+		files_test_request ("GET", "/api/video", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the video was not sent");
+		test_check_unsigned_eq (response.body_length, strlen (files_test_content), NULL);
+		test_check (!memcmp (response.body, files_test_content, response.body_length), "the body is not the video");
+
+		files_test_request ("GET", "/api/video", "Range: bytes=4-7\r\n", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 206", 12), "the range of the video was not sent");
+		test_check_unsigned_eq (response.body_length, 4, NULL);
+		test_check (!memcmp (response.body, files_test_content + 4, 4), "the body is not the range of the video");
+
+		files_test_request ("HEAD", "/api/video", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the head of the video was not sent");
+		test_check_unsigned_eq (response.body_length, 0, NULL);
+
+		files_test_request ("GET", "/api/video", "Range: bytes=20-\r\n", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 416", 12), "a range after the end of the video was answered");
+		test_check_unsigned_eq (response.body_length, 0, NULL);
+
+		files_test_request ("GET", "/api/video/empty", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the empty video was not answered");
+		test_check_unsigned_eq (response.body_length, 0, NULL);
 	}
 
-	test_check_unsigned_eq (after, before, NULL);
+	files_test_descriptors_check (before);
 
 }
 
@@ -1070,6 +1138,8 @@ void http_tests_files (void) {
 
 	HttpGroup *api = cerver_http_group_create (http_cerver, "api");
 	test_check_ptr (cerver_http_group_get (api, "send", files_test_send_handler));
+	test_check_ptr (cerver_http_group_get (api, "video", files_test_video_handler));
+	test_check_ptr (cerver_http_group_get (api, "video/empty", files_test_empty_video_handler));
 	test_check_ptr (cerver_http_group_get (api, "created", files_test_created_handler));
 	test_check_ptr (cerver_http_group_get (api, "missing", files_test_missing_handler));
 
@@ -1090,6 +1160,7 @@ void http_tests_files (void) {
 	test_run (test_files_precompressed);
 	test_run (test_files_formats);
 	test_run (test_files_descriptors);
+	test_run (test_files_descriptors_video);
 
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
 
