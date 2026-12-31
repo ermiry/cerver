@@ -11715,6 +11715,12 @@ static void test_server_pressure_toggle (void) {
 #define SERVER_TEST_PRESSURE_DRIP_SECONDS		10.0
 #define SERVER_TEST_PRESSURE_DRIP_HEALTHY		6.0
 
+// the times that each client opens its windows before a request waits
+#define SERVER_TEST_PRESSURE_DRIP_BEFORE		2
+
+// the bytes that a client opens each time to take so many KiB in a second, at a pace in milliseconds
+#define SERVER_TEST_PRESSURE_DRIP_BYTES(kib, every)		((u32) (((kib) * 1024 * (every)) / 1000))
+
 // the window of a stream that never has to open again
 #define SERVER_TEST_PRESSURE_DRIP_OPEN			(1 << 24)
 
@@ -11761,19 +11767,38 @@ static void server_test_pressure_drip (
 		test_check_unsigned_eq ((unsigned int) taken[index].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
 	}
 
-	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
-
 	Http2TestResponse response;
 	http2_client_response_init (&response, 1);
-
-	const double start = test_wait_now ();
-	const double seconds = ends ? SERVER_TEST_PRESSURE_DRIP_SECONDS : SERVER_TEST_PRESSURE_DRIP_HEALTHY;
 
 	// one client in each step, so none of them opens its windows with another
 	const int step = every / SERVER_TEST_THREADS;
 
+	// they take their responses at their pace for a while before a request waits: when it arrives, each one is
+	// already the client that it is, and none of their responses ended without it
+	unsigned int turn = 0;
+
+	const double before = test_wait_now () + (((double) every * SERVER_TEST_PRESSURE_DRIP_BEFORE) / SERVER_TEST_MILLISECONDS_PER_SECOND);
+	for (; test_wait_now () < before; turn++) {
+		const unsigned int index = turn % SERVER_TEST_THREADS;
+
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
+		if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
+
+		(void) http2_client_collect (&clients[index], &taken[index], 1, 1);
+		(void) http2_client_collect (&client, &response, 1, step - 1);
+	}
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0, "a response ended without pressure"
+	);
+
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	const double start = test_wait_now ();
+	const double seconds = ends ? SERVER_TEST_PRESSURE_DRIP_SECONDS : SERVER_TEST_PRESSURE_DRIP_HEALTHY;
+
 	bool answered = false;
-	for (unsigned int turn = 0; !answered && ((test_wait_now () - start) < seconds); turn++) {
+	for (; !answered && ((test_wait_now () - start) < seconds); turn++) {
 		const unsigned int index = turn % SERVER_TEST_THREADS;
 
 		if (!taken[index].reset) {
@@ -11841,6 +11866,28 @@ static void test_server_pressure_drip_often (void) {
 static void test_server_pressure_drip_often_enough (void) {
 
 	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_OFTEN_ENOUGH, SERVER_TEST_PRESSURE_DRIP_OFTEN, false, false);
+
+}
+
+// at any pace, faster and slower than the looks at a response and than what makes two of them follow each other:
+// under the least that is asked no client keeps its thread, and over it none loses it
+static void test_server_pressure_drip_paces (void) {
+
+	static const int paces[] = { 100, 400, 600, 750, 900, 1500 };
+
+	for (unsigned int index = 0; index < (sizeof (paces) / sizeof (paces[0])); index++) {
+		server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_BYTES (3, paces[index]), paces[index], false, true);
+	}
+
+}
+
+static void test_server_pressure_drip_paces_enough (void) {
+
+	static const int paces[] = { 100, 600, 1500 };
+
+	for (unsigned int index = 0; index < (sizeof (paces) / sizeof (paces[0])); index++) {
+		server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_BYTES (12, paces[index]), paces[index], false, false);
+	}
 
 }
 
@@ -11926,6 +11973,8 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	test_run (test_server_pressure_drip_enough);
 	test_run (test_server_pressure_drip_often);
 	test_run (test_server_pressure_drip_often_enough);
+	test_run (test_server_pressure_drip_paces);
+	test_run (test_server_pressure_drip_paces_enough);
 
 }
 
@@ -12037,6 +12086,8 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_pressure_drip_enough);
 	test_run (test_server_pressure_drip_often);
 	test_run (test_server_pressure_drip_often_enough);
+	test_run (test_server_pressure_drip_paces);
+	test_run (test_server_pressure_drip_paces_enough);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
 	test_run (test_server_buffered);
