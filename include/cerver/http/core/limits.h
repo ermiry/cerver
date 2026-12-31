@@ -262,9 +262,9 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * passed, when that is less than 8 KiB per second (see http_cerver_set_send_pressure_min_rate ()). One response ends
  * at a time, and never more of them than requests wait.
  *
- * A client that takes more than the minimum always keeps its thread: a pool with more downloads than threads serves
- * them in turns, as without the relief. The address of a client is never looked at, as the clients behind a proxy,
- * or behind the same operator, share one.
+ * A client that takes more than the minimum keeps its thread, when it never stops for two seconds: a pool with more
+ * downloads than threads serves them in turns, as without the relief. The address of a client is never looked at,
+ * as the clients behind a proxy, or behind the same operator, share one.
  *
  * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread
  * was sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one
@@ -273,6 +273,17 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * requests waiting as the pool has threads; one that went on for a while before it first waited has that long more,
  * four seconds at most. A request has to wait through two looks in a row, a quarter of a second apart. A pool that
  * is not under pressure changes nothing: a slow client has its whole send timeout.
+ *
+ * What the kernel of a client takes by itself is not what the client reads: the start of the response of a client
+ * that never reads is confirmed, as much as its buffer holds, and then its kernel says that it has no room. A response
+ * whose client has no room half a second after it first waited is counted from there, and it is watched for two
+ * seconds more before it can end, however many requests wait. The window that a stream of HTTP/2 starts with is the
+ * same: its client gave it without reading.
+ *
+ * A client that reads slowly from a buffer that is full is seen only when its kernel has room again, that with the
+ * buffers of Linux by default is after it read around 100 KiB: under pressure, one that reads less than that in
+ * two seconds, around 50 KiB per second, can be taken for one that does not read. A client that its network keeps
+ * slow is seen as it takes, and so is one whose buffer is small.
  *
  * The waits of the streams of HTTP/2 are the same: for the socket, for the window of the client or the turn of the
  * stream, and for room in what an event loop sends. What the client takes is counted for its whole connection: a
@@ -293,6 +304,8 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * @note In a pool with a single thread, a response whose client takes less than the minimum for more than a second
  * ends when another request keeps waiting.
  * @note A process tells the relief of 32 HTTP cervers apart: the ones after them keep the defaults.
+ * @note Whether a client has room is known since Linux 5.4. Before it, what the kernel of a client took counts as
+ * taken, and a client that does not read keeps its thread for around four seconds.
  */
 CERVER_EXPORT void http_cerver_set_send_pressure_relief (
 	HttpCerver *http_cerver, const bool relief

@@ -9,6 +9,7 @@
 
 #include <netinet/in.h>
 #include <linux/tcp.h>
+#include <linux/version.h>
 
 #include "cerver/types/types.h"
 
@@ -90,6 +91,13 @@ typedef struct HttpPressureWatch {
 	u64 previous_confirmed;
 	u64 previous_time;
 	bool has_previous;
+
+	// what the kernel of its client took by itself when the response started is not what its client reads: a
+	// client that has no room a moment after the first wait is counted from there, once. What it had taken then,
+	// and when its speed is counted from
+	bool settled;
+	u64 discount;
+	u64 rated;
 
 } HttpPressureWatch;
 
@@ -314,7 +322,7 @@ static void http_pressure_list_remove (HttpPressureWatch *watch) {
 // as what it took while the thread waited: a client that reads fast and stops for a moment is a fast one
 static u64 http_pressure_rate (const HttpPressureWatch *watch, const u64 now) {
 
-	const u64 age = (now > watch->started) ? (now - watch->started) : 1;
+	const u64 age = (now > watch->rated) ? (now - watch->rated) : 1;
 	const u64 whole = (watch->confirmed * HTTP_PRESSURE_MILLISECONDS_PER_SECOND) / age;
 
 	if (!watch->has_previous) return whole;
@@ -333,7 +341,12 @@ static u64 http_pressure_rate (const HttpPressureWatch *watch, const u64 now) {
 // with the mutex: a response that can be the one that ends
 static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 now, const u64 grace) {
 
-	return watch->judged && (now >= watch->started) && ((now - watch->started) >= (grace + watch->patience));
+	// one that is counted again from after its first wait is watched for as long as a window: a client that reads
+	// less than its buffer holds in that time shows nothing until its kernel has room again
+	const bool observed = (watch->rated == watch->started)
+		|| ((now >= watch->rated) && ((now - watch->rated) >= HTTP_PRESSURE_OBSERVED));
+
+	return watch->judged && (now >= watch->started) && ((now - watch->started) >= (grace + watch->patience)) && observed;
 
 }
 
@@ -378,7 +391,33 @@ static unsigned int http_pressure_recent_count (const Thpool *thpool, const u64 
 }
 
 // with the mutex: what the client of a response took so far
-static void http_pressure_count (HttpPressureWatch *watch, const u64 now, const u64 confirmed) {
+static void http_pressure_count (
+	HttpPressureWatch *watch, const u64 now, const u64 confirmed, const bool closed
+) {
+
+	// the first look after the response settled: a client without room then was given what was counted so far
+	// without reading it, by its kernel or by the window that its stream started with, and what it takes is
+	// counted from here. One that was given nothing is counted as it was
+	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= HTTP_PRESSURE_SETTLE)) {
+		watch->settled = true;
+
+		if (closed && confirmed) {
+			watch->discount = confirmed;
+			watch->rated = now;
+
+			watch->confirmed = 0;
+
+			watch->window_started = now;
+			watch->window_first = 0;
+			watch->previous_confirmed = 0;
+			watch->previous_time = 0;
+			watch->has_previous = false;
+
+			return;
+		}
+	}
+
+	const u64 taken = (confirmed > watch->discount) ? (confirmed - watch->discount) : 0;
 
 	// a window that ended is the one before the next
 	if ((now - watch->window_started) >= HTTP_PRESSURE_WINDOW) {
@@ -390,7 +429,7 @@ static void http_pressure_count (HttpPressureWatch *watch, const u64 now, const 
 		watch->window_started = now;
 	}
 
-	if (confirmed > watch->confirmed) watch->confirmed = confirmed;
+	if (taken > watch->confirmed) watch->confirmed = taken;
 
 }
 
@@ -420,12 +459,18 @@ static void http_pressure_starts (HttpPressureWatch *watch, const bool measured,
 	watch->measured = measured;
 	watch->first = first;
 
+	watch->settled = false;
+	watch->discount = 0;
+	watch->rated = watch->started;
+
 }
 
 // before each part of a wait of a thread, after the first one: the response waits with the others of its pool, and
 // it ends when it is the worst of them and a request keeps waiting for a thread
 // returns true to end the wait as one whose time passed
-static bool http_pressure_part (HttpPressureWatch *watch, const bool measured, const u64 confirmed) {
+static bool http_pressure_part (
+	HttpPressureWatch *watch, const bool measured, const u64 confirmed, const bool closed
+) {
 
 	// a wait that something else than the time wakes up is looked at once in each part of it: two looks are never
 	// closer than that, or a request that waited for an instant would seem one that keeps waiting
@@ -446,7 +491,7 @@ static bool http_pressure_part (HttpPressureWatch *watch, const bool measured, c
 	const u64 now = http_pressure_now ();
 
 	watch->judged = measured;
-	if (measured) http_pressure_count (watch, now, confirmed);
+	if (measured) http_pressure_count (watch, now, confirmed, closed);
 
 	http_pressure_list_add (watch);
 
@@ -554,8 +599,9 @@ static void http_pressure_log (void) {
 
 }
 
-// the bytes that the peer of a socket confirmed since it was connected
-static bool http_pressure_acked (const int sock_fd, u64 *acked) {
+// the bytes that the peer of a socket confirmed since it was connected, and whether it says now that it has no room
+// for a segment more: a kernel that does not tell its window is one whose client always has room
+static bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed) {
 
 	struct tcp_info info;
 	(void) memset (&info, 0, sizeof (struct tcp_info));
@@ -565,6 +611,14 @@ static bool http_pressure_acked (const int sock_fd, u64 *acked) {
 		&& (size >= (offsetof (struct tcp_info, tcpi_bytes_acked) + sizeof (info.tcpi_bytes_acked)));
 
 	if (known) *acked = (u64) info.tcpi_bytes_acked;
+
+	*closed = false;
+
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+	if (known && (size >= (offsetof (struct tcp_info, tcpi_snd_wnd) + sizeof (info.tcpi_snd_wnd)))) {
+		*closed = (info.tcpi_snd_wnd < info.tcpi_snd_mss);
+	}
+	#endif
 
 	return known;
 
@@ -576,10 +630,11 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 	HttpPressureWatch *watch = (HttpPressureWatch *) base;
 
 	u64 acked = 0;
+	bool closed = false;
 
 	if (http_pressure_wait_starts (watch)) {
 		if (!watch->started) {
-			const bool measured = http_pressure_acked (sock_fd, &acked);
+			const bool measured = http_pressure_acked (sock_fd, &acked, &closed);
 
 			http_pressure_starts (watch, measured, acked);
 		}
@@ -587,9 +642,10 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 		return false;
 	}
 
-	const bool measured = watch->measured && http_pressure_acked (sock_fd, &acked) && (acked >= watch->first);
+	const bool measured = watch->measured && http_pressure_acked (sock_fd, &acked, &closed)
+		&& (acked >= watch->first);
 
-	return http_pressure_part (watch, measured, measured ? (acked - watch->first) : 0);
+	return http_pressure_part (watch, measured, measured ? (acked - watch->first) : 0, closed);
 
 }
 
@@ -660,6 +716,10 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->previous_time = 0;
 	watch->has_previous = false;
 
+	watch->settled = false;
+	watch->discount = 0;
+	watch->rated = 0;
+
 	return true;
 
 }
@@ -701,7 +761,9 @@ void http_pressure_watch (
 
 }
 
-bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own, const u64 sent) {
+bool http_pressure_stream_wait (
+	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent
+) {
 
 	HttpPressureWatch *watch = &http_pressure_stream_of_thread;
 
@@ -726,7 +788,8 @@ bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own,
 	const int sock_fd = has_socket ? http_receive->cr->connection->socket->sock_fd : -1;
 
 	u64 taken = sent;
-	const bool known = own || http_pressure_acked (sock_fd, &taken);
+	bool full = false;
+	const bool known = own || http_pressure_acked (sock_fd, &taken, &full);
 
 	const bool starts = http_pressure_wait_starts (watch);
 
@@ -752,7 +815,10 @@ bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own,
 
 	if (measured) watch->total = watch->counted + (taken - watch->first);
 
-	return http_pressure_part (watch, measured, measured ? watch->total : 0);
+	// no room in the windows of HTTP/2, or in the socket of a client that opens them and does not read: what was
+	// counted until a moment after the first wait can be the window that every stream starts with, that its
+	// client gave without reading, as what a kernel takes by itself
+	return http_pressure_part (watch, measured, measured ? watch->total : 0, closed || full);
 
 }
 

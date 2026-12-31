@@ -31,6 +31,12 @@ extern "C" {
 /** @internal @brief The same, in a pool with twice as many jobs waiting as it has threads. */
 #define HTTP_PRESSURE_GRACE_HEAVY					250
 
+/** @internal @brief The milliseconds after its first wait in which the kernel of a client takes a response by itself. */
+#define HTTP_PRESSURE_SETTLE						500
+
+/** @internal @brief The milliseconds that a client that is counted again from there is watched before it is judged. */
+#define HTTP_PRESSURE_OBSERVED						HTTP_PRESSURE_WINDOW
+
 /** @internal @brief The milliseconds of each of the two windows where what a client confirmed lately is counted. */
 #define HTTP_PRESSURE_WINDOW						2000
 
@@ -78,10 +84,13 @@ CERVER_HIDDEN void http_pressure_watch (
  *
  * @param[in] http_receive the request of the stream
  * @param[in] own the window of the stream has no room: its client is what it waits for
+ * @param[in] closed the window of the stream or the one of its connection has no room
  * @param[in] sent the bytes of the response that left the stream so far
  * @return true to end the wait as one whose deadline passed
  */
-CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own, const u64 sent);
+CERVER_HIDDEN bool http_pressure_stream_wait (
+	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent
+);
 
 /** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */
 CERVER_HIDDEN void http_pressure_stream_leave (void);
