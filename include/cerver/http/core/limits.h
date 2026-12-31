@@ -300,6 +300,13 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * waits: the relief does not count it. With two of them in a pool it never finds all the threads but one waiting
  * for their clients, so no response ends by it; how long that wait lasts is what its application gave it.
  *
+ * A response that was deferred (http_receive_defer ()) and that another thread sends is not one of them either: a
+ * thread of the application, or of another pool, is not one that the pool of its connection gets back, so its wait
+ * is not counted and its response is never ended by the relief. A client that does not read it has the whole send
+ * timeout, and keeps that thread for it. Only the thread of the pool that sends it, as the one of its handler before
+ * it returns, is counted. Without event loops the thread of the handler that deferred it waits until it is completed
+ * and is not counted either: with two of them in a pool the relief does not act in it, as with those handlers.
+ *
  * With a thread for each connection, an idle connection that its thread gave back to the queue of the pool is not
  * a request that waits: a free thread goes from one of them to the next in milliseconds. One that waited there for
  * a quarter of a second, four milliseconds more for each of them in the queue and a second at most, counts as one:
