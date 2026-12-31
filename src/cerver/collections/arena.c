@@ -25,6 +25,9 @@ struct _ArenaLarge {
 
 typedef struct _ArenaLarge ArenaLarge;
 
+// the bytes of the chunks that an arena keeps when it is reset
+#define ARENA_RESET_KEPT_SIZE				((size_t) 1 << 20)
+
 #pragma region internal
 
 static size_t arena_align (const size_t size) {
@@ -199,13 +202,34 @@ void *arena_calloc (Arena *arena, const size_t size) {
 
 }
 
-// every chunk is kept to be reused, so a thread that handles
-// big requests does not allocate them again, the large allocations are released
+// the chunks after the ones that are kept are released: the first one always stays
+static void arena_chunks_trim (Arena *arena) {
+
+	ArenaChunk *last = arena->chunks;
+	size_t kept = last->size;
+
+	while (last->next && ((kept + last->next->size) <= ARENA_RESET_KEPT_SIZE)) {
+		last = last->next;
+		kept += last->size;
+	}
+
+	if (last->next) {
+		arena_chunks_delete (last->next);
+		last->next = NULL;
+	}
+
+}
+
+// the chunks are kept to be reused, so a thread that handles big requests does not allocate them again, up to
+// ARENA_RESET_KEPT_SIZE of them: the rest and the large allocations are released
 void arena_reset (Arena *arena) {
 
 	if (arena) {
 		arena_large_delete_all (arena->large);
 		arena->large = NULL;
+
+		// its chunks are counted and not what was taken from them, that can be less than a half
+		if (arena->chunks->next) arena_chunks_trim (arena);
 
 		arena->chunks->used = 0;
 		arena->current = arena->chunks;
