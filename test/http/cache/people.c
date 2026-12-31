@@ -617,6 +617,10 @@ static void people_test_deferred (void) {
 
 	people_jobs_join ();
 
+	// the last one that was completed in time is kept after it was sent
+	cache_wait_stored (server.cache, 3);
+	(void) usleep (CACHE_STORED_PAUSE);
+
 	HttpCacheStats stats;
 	http_cache_get_stats (server.cache, &stats);
 	test_check_unsigned_eq (stats.stored, 3, "only the answers that were completed in time");

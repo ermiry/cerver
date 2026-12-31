@@ -18,6 +18,7 @@
 #include <cerver/core/types.h>
 
 #include <cerver/http/cache/cache.h>
+#include "cerver/http/cache/internal.h"
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
@@ -458,6 +459,27 @@ void cache_get (const int fd, const char *target, const char *identity, CacheRes
 
 }
 
+u64 cache_stored (HttpCache *cache) {
+
+	HttpCacheStats stats;
+	(void) memset (&stats, 0, sizeof (HttpCacheStats));
+
+	http_cache_get_stats (cache, &stats);
+
+	return stats.stored;
+
+}
+
+void cache_wait_stored (HttpCache *cache, const u64 expected) {
+
+	for (unsigned int attempt = 0; (attempt < CACHE_STORED_ATTEMPTS) && (cache_stored (cache) < expected); attempt++) {
+		(void) usleep (CACHE_STORED_INTERVAL);
+	}
+
+	test_check_true (cache_stored (cache) >= expected);
+
+}
+
 unsigned int cache_count (void) {
 
 	return __atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST);
@@ -721,6 +743,7 @@ static void cache_test_refused (void) {
 
 	// the handler that answers twice, each time in a connection of its own: what follows its first response is not read
 	unsigned int before = cache_count ();
+	const u64 stored = cache_stored (server.cache);
 	for (unsigned int idx = 0; idx < 2; idx++) {
 		const int twice = cache_connect (server.port);
 
@@ -732,6 +755,10 @@ static void cache_test_refused (void) {
 	}
 
 	test_check_unsigned_eq (cache_count (), before + 2, "none of its two responses was kept");
+
+	// also after its handlers ended
+	(void) usleep (CACHE_STORED_PAUSE);
+	test_check_true (cache_stored (server.cache) == stored);
 
 	// an answer for everyone is not the one of a request that says who asks
 	before = cache_count ();

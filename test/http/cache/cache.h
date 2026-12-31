@@ -41,6 +41,10 @@
 #define CACHE_LISTEN_ATTEMPTS				(1 << 9)
 #define CACHE_LISTEN_INTERVAL				(1 << 12)
 #define CACHE_STATUS_OFFSET					9
+// how long a test waits for an answer to be kept, and for one that must not be
+#define CACHE_STORED_ATTEMPTS				(1 << 12)
+#define CACHE_STORED_INTERVAL				(1 << 12)
+#define CACHE_STORED_PAUSE					(1 << 17)
 
 // the requests of each client of the test that decides, and the entries that fill a small cache
 #define CACHE_ROUNDS						(1 << 8)
@@ -120,6 +124,12 @@ extern void cache_exchange (
 );
 
 extern void cache_get (const int fd, const char *target, const char *identity, CacheResponse *response);
+
+// waits until the cache kept that many answers: one is kept after it was sent, when its handler ends
+extern void cache_wait_stored (HttpCache *cache, const u64 expected);
+
+// how many answers the cache kept
+extern u64 cache_stored (HttpCache *cache);
 
 extern unsigned int cache_count (void);
 

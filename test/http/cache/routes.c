@@ -237,6 +237,9 @@ static void routes_test_listeners (void) {
 	cache_get (outside, "boards", CACHE_FIRST_ADMIN, &response);
 	test_check_true (cache_has (&response, "X-Cache: miss"));
 
+	// it is kept after it was sent, and the other connection can be handled before
+	cache_wait_stored (server.cache, 2);
+
 	cache_get (inside, "boards", CACHE_FIRST_ADMIN, &response);
 	test_check_true (cache_has (&response, "X-Cache: hit"));
 	cache_check_identity (&response, CACHE_FIRST_ADMIN);
@@ -280,6 +283,9 @@ static void routes_test_metrics (void) {
 	cache_get (fd, "boards", CACHE_SECOND_ADMIN, &response);
 
 	(void) close (fd);
+
+	// the last answer is kept after it was sent
+	cache_wait_stored (server.cache, 2);
 
 	String *metrics = http_cerver_metrics_generate (http_cerver);
 	test_check_ptr (metrics);

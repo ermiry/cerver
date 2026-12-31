@@ -10,7 +10,6 @@
 #include <cerver/core/types.h>
 
 #include <cerver/http/cache/cache.h>
-#include "cerver/http/cache/internal.h"
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/settings.h>
@@ -25,10 +24,6 @@
 
 // one kept answer and the requests that do not get the same bytes of it: the ones that accept a compressed body and
 // the ones that do not, and the ones of each origin
-
-// how long a test waits for an answer to be kept
-#define VARIANTS_STORED_ATTEMPTS			(1 << 12)
-#define VARIANTS_STORED_INTERVAL			(1 << 12)
 
 #define VARIANTS_VALUE_SIZE					(1 << 7)
 
@@ -134,23 +129,6 @@ static void variants_check_not_modified (const int fd, const char *identity, con
 
 // an answer is kept as its handler sent it and with its body compressed: a request gets the one that it accepts,
 // whatever the request that computed it accepted, and each one has its own entity tag
-// waits until the cache kept that many answers
-static void variants_wait_stored (HttpCache *cache, const u64 expected) {
-
-	HttpCacheStats stats;
-	(void) memset (&stats, 0, sizeof (HttpCacheStats));
-
-	for (unsigned int attempt = 0; attempt < VARIANTS_STORED_ATTEMPTS; attempt++) {
-		http_cache_get_stats (cache, &stats);
-		if (stats.stored >= expected) break;
-
-		(void) usleep (VARIANTS_STORED_INTERVAL);
-	}
-
-	test_check_true (stats.stored >= expected);
-
-}
-
 static void variants_test_compressed (void) {
 
 	CacheServer server;
@@ -220,7 +198,7 @@ static void variants_test_compressed (void) {
 		}
 
 		// an answer is kept after it was sent: a request of another connection can be handled before
-		variants_wait_stored (server.cache, 2);
+		cache_wait_stored (server.cache, 2);
 
 		variants_exchange (fd, CACHE_SECOND_VIEWER, NULL, "hit", &response);
 		variants_check_plain (&response, CACHE_SECOND_VIEWER);
