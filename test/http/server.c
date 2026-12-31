@@ -4206,16 +4206,18 @@ static void test_server_pressure_buffered_reader (void) {
 
 }
 
-// the buffer of a client that is full before its thread waits for it, what it reads each tenth of a second, the
-// requests that wait and the tenths of a second that they do
+// the buffer of a client that is full before its thread waits for it, the tenths of a second before it reads, what
+// it reads in each one after them, the requests that wait and the tenths of a second that they do
 #define SERVER_TEST_PRESSURE_FULL_BUFFER		(1 << 17)
+#define SERVER_TEST_PRESSURE_FULL_DELAY			7
 #define SERVER_TEST_PRESSURE_FULL_PIECE			10240
 #define SERVER_TEST_PRESSURE_FULL_WAITING		8
 #define SERVER_TEST_PRESSURE_FULL_PARTS			35
 
-// every thread of a pool waits for a client that reads all the time, well over the minimum, from a large buffer of
-// its own that was full before its thread waited for it, so its kernel confirms nothing for a while; with twice as
-// many requests waiting as the pool has threads, none of their responses ends
+// every thread of a pool waits for a client whose buffer was full before its thread waited for it, and that starts
+// to read a moment after the response settled, well over the minimum: its kernel confirmed nothing since the first
+// wait when it is looked at then. With twice as many requests waiting as the pool has threads, it is watched for
+// its two seconds all the same, and none of their responses ends
 static void test_server_pressure_full_reader (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
@@ -4227,6 +4229,7 @@ static void test_server_pressure_full_reader (void) {
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
 		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
 		readers[idx].piece = SERVER_TEST_PRESSURE_FULL_PIECE;
+		readers[idx].delay_parts = SERVER_TEST_PRESSURE_FULL_DELAY;
 		readers[idx].fd = server_test_pressure_connect (
 			server->port, addresses[idx], big_request, SERVER_TEST_PRESSURE_FULL_BUFFER
 		);
