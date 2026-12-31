@@ -106,6 +106,8 @@ extern void http_tests_cache (void);
 
 extern void http_tests_cache_rules (void);
 
+extern void http_tests_cache_times (void);
+
 extern void http_tests_cache_people (void);
 
 extern void http_tests_cache_variants (void);
