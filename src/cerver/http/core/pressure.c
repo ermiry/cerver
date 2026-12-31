@@ -25,6 +25,8 @@
 #include "cerver/http/core/limits.h"
 #include "cerver/http/core/pressure.h"
 
+#include "cerver/http/http2/connection.h"
+
 #include "cerver/utils/log.h"
 
 #define HTTP_PRESSURE_MILLISECONDS_PER_SECOND		1000
@@ -900,6 +902,11 @@ static void http_pressure_leave (SocketWaitWatch *base) {
 // the pool whose thread sends the responses of a request: the one of its endpoint with event loops, the one of its
 // cerver without them
 static Thpool *http_pressure_pool (const HttpReceive *http_receive) {
+
+	// the receive of a stream of HTTP/2 has no connection of its own: its job runs in the pool that its loop chose
+	// for it, the one of its endpoint. Without event loops it has none, and it is the one of the cerver
+	const struct HttpPool *of_stream = http_receive->http2 ? http_receive->http2->pool : NULL;
+	if (of_stream && of_stream->thpool) return of_stream->thpool;
 
 	const HttpConnection *connection = http_receive->connection;
 	if (connection && connection->pool && connection->pool->thpool) return connection->pool->thpool;
