@@ -157,6 +157,8 @@ static void load_later (const HttpReceive *receive, const HttpRequest *request) 
 
 	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
 
+	(void) __atomic_add_fetch (&load_slow_started, 1, __ATOMIC_RELEASE);
+
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, load_later_thread, (void *) receive), 0, NULL);
 	(void) pthread_detach (thread);
@@ -494,6 +496,64 @@ static void load_test_answer_race (const unsigned int threads) {
 
 }
 
+static void *load_teardown_thread (void *cerver_ptr) {
+
+	test_check_unsigned_eq (cerver_teardown ((Cerver *) cerver_ptr), 0, NULL);
+
+	return NULL;
+
+}
+
+// a cerver that stops answers the requests that nobody completes, and only the ones that their handlers deferred are
+// counted as deferred ones
+static void load_test_answer_stop (const char *path, const unsigned int abandoned) {
+
+	LoadServer server;
+	load_server_prepare (&server);
+	cerver_set_thpool_n_threads (server.cerver, LOAD_RACE_THREADS);
+
+	HttpGroup *root = http_cerver_group_create (server.http_cerver, "timed");
+	http_group_set_timeout (root, LOAD_TIMEOUT_LONG_MILLISECONDS);
+	http_group_set_timeout_answer (root, true);
+	(void) http_group_get (root, "slow", load_slow);
+	(void) http_group_get (root, "later", load_later);
+
+	load_server_run (&server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server.port);
+
+	// the GOAWAY of the stop comes before the response
+	client.keep_goaways = true;
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	http2_client_request (&client, 1, "GET", path, NULL, 0, true);
+	test_check_unsigned_eq (
+		test_wait_counter (&load_slow_started, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL
+	);
+
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server.thread, NULL), 0, NULL);
+
+	pthread_t teardown;
+	test_check_int_eq (pthread_create (&teardown, NULL, load_teardown_thread, server.cerver), 0, NULL);
+
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (
+		(unsigned int) CERVER_STATS_GET (server.http_cerver->n_deferred_abandoned), abandoned, NULL
+	);
+
+	__atomic_store_n (&load_gate, true, __ATOMIC_RELEASE);
+	test_check_int_eq (pthread_join (teardown, NULL), 0, NULL);
+
+	http2_client_close (&client);
+
+}
+
 #pragma endregion
 
 void http2_tests_load (void) {
@@ -510,6 +570,8 @@ void http2_tests_load (void) {
 	load_test_answer ();
 	load_test_answer_race (LOAD_RACE_THREADS);
 	load_test_answer_race (LOAD_RACE_THREADS_SPARE);
+	load_test_answer_stop ("/timed/slow", 0);
+	load_test_answer_stop ("/timed/later", 1);
 
 	(void) printf ("Done!\n");
 

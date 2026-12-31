@@ -64,6 +64,7 @@ typedef struct AnswerServer {
 	HttpCerver *http_cerver;
 	HttpGroup *root;
 	HttpEndpoint *stuck;
+	HttpEndpoint *held;
 	HttpEndpoint *race;
 	pthread_t thread;
 	u16 port;
@@ -73,6 +74,7 @@ typedef struct AnswerServer {
 static u16 answer_port = ANSWER_PORT_BASE;
 
 static bool answer_gate = false;
+static bool answer_last_gate = false;
 static unsigned int answer_started = 0;
 static unsigned int answer_ended = 0;
 // the handlers that saw that their client was answered, and the sends that failed after it
@@ -111,6 +113,18 @@ static void answer_gate_wait (void) {
 #pragma region handlers
 
 // holds its thread until the gate opens, and then it answers late
+static void answer_last (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	answer_count (&answer_started);
+
+	while (!__atomic_load_n (&answer_last_gate, __ATOMIC_ACQUIRE)) (void) usleep (ANSWER_MICROSECONDS);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "last");
+
+}
+
 static void answer_stuck (const HttpReceive *receive, const HttpRequest *request) {
 
 	(void) request;
@@ -339,6 +353,7 @@ static void answer_server_start_threads (
 
 	answer_started = answer_ended = answer_gone = answer_refused = answer_incomplete = answer_race_turn = 0;
 	answer_gate_set (false);
+	__atomic_store_n (&answer_last_gate, false, __ATOMIC_RELEASE);
 
 	server->port = answer_port++;
 	server->cerver = cerver_create_web ("test-answer", server->port, ANSWER_CONNECTIONS);
@@ -355,9 +370,10 @@ static void answer_server_start_threads (
 
 	const u32 timeout = (u32) test_milliseconds (ANSWER_TIMEOUT_MILLISECONDS);
 	server->stuck = answer_route (server, "stuck", answer_stuck, timeout);
-	(void) answer_route (server, "held", answer_stuck, ANSWER_TIMEOUT_LONG_MILLISECONDS);
+	server->held = answer_route (server, "held", answer_stuck, ANSWER_TIMEOUT_LONG_MILLISECONDS);
 	(void) answer_route (server, "fast", answer_fast, ANSWER_TIMEOUT_LONG_MILLISECONDS);
 	(void) answer_route (server, "nothing", answer_nothing, ANSWER_TIMEOUT_LONG_MILLISECONDS);
+	(void) answer_route (server, "last", answer_last, ANSWER_TIMEOUT_LONG_MILLISECONDS);
 	(void) answer_route (server, "stream", answer_stream, timeout);
 	(void) answer_route (server, "defer", answer_defer, ANSWER_TIMEOUT_LONG_MILLISECONDS);
 	(void) answer_route (server, "defer/late", answer_defer_late, timeout);
@@ -726,14 +742,32 @@ static void *answer_teardown_thread (void *cerver_ptr) {
 
 }
 
+// a request that the stop of its cerver ended is not one of the requests whose time ended
+static void answer_check_stopped (const HttpEndpoint *endpoint) {
+
+	HttpRouteStats stats;
+	http_route_stats_snapshot (endpoint->stats, &stats);
+	for (unsigned int attempt = 0; !stats.n_requests && (attempt < ANSWER_LISTEN_ATTEMPTS); attempt++) {
+		(void) usleep (ANSWER_LISTEN_INTERVAL);
+		http_route_stats_snapshot (endpoint->stats, &stats);
+	}
+
+	test_check_unsigned_eq ((unsigned int) stats.n_requests, 1, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.n_timed_out, 0, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.n_timed_out_ended, 0, NULL);
+
+}
+
 // a cerver that stops while a handler does not return: its client is answered, by its time or by the one of the drain
-static void answer_test_stop (const char *path) {
+static void answer_test_stop (const char *path, const bool stopped) {
 
 	AnswerServer server;
 	answer_server_start (&server, CERVER_HANDLER_TYPE_EVENTS);
 
+	// its handler keeps the cerver while the other one ends
+	const int last = answer_ask (&server, "GET", "/last");
 	const int fd = answer_ask (&server, "GET", path);
-	answer_wait (&answer_started, 1);
+	answer_wait (&answer_started, 2);
 
 	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
 	test_check_int_eq (pthread_join (server.thread, NULL), 0, NULL);
@@ -745,8 +779,16 @@ static void answer_test_stop (const char *path) {
 	test_check_unsigned_eq (__atomic_load_n (&answer_ended, __ATOMIC_ACQUIRE), 0, NULL);
 	answer_check_end (fd);
 
+	// none of them was deferred by its handler
+	const HttpCerver *http_cerver = (const HttpCerver *) server.cerver->cerver_data;
+	test_check_unsigned_eq ((unsigned int) CERVER_STATS_GET (http_cerver->n_deferred_abandoned), 0, NULL);
+
 	answer_gate_set (true);
+	if (stopped) answer_check_stopped (server.held);
+
+	__atomic_store_n (&answer_last_gate, true, __ATOMIC_RELEASE);
 	test_check_int_eq (pthread_join (teardown, NULL), 0, NULL);
+	(void) close (last);
 
 }
 
@@ -858,8 +900,8 @@ void http_tests_answer (void) {
 	answer_test_race (ANSWER_THREADS);
 	answer_test_race (ANSWER_THREADS_SPARE);
 
-	answer_test_stop ("/stuck");
-	answer_test_stop ("/held");
+	answer_test_stop ("/stuck", false);
+	answer_test_stop ("/held", true);
 
 	(void) printf ("Done!\n");
 

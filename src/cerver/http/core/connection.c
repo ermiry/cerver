@@ -3128,7 +3128,8 @@ static void http_connection_deferred_abandoned (HttpConnection *connection) {
 
 	HttpCerver *http_cerver = http_connection_deferred_cerver (connection);
 
-	CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
+	// one that its handler did not defer is not a deferred one
+	if (!connection->deferred.guarded) CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
 
 	if (http_deferred_output_claim (&connection->deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
 		if (http_connection_deferred_answer (connection)) {
@@ -3150,6 +3151,8 @@ static void http_connection_deferred_give_up (HttpConnection *connection, const 
 
 	if (http_deferred_abandon (deferred)) {
 		http_connection_deadline_clear (connection);
+
+		deferred->guard_stopped = connection->guarding;
 
 		http_connection_deferred_abandoned (connection);
 

@@ -69,6 +69,7 @@ void http_deferred_clear (HttpDeferred *deferred) {
 	deferred->attached = false;
 	deferred->guard_deadline = 0;
 	deferred->stats = NULL;
+	deferred->guard_stopped = false;
 	deferred->head = false;
 	deferred->events = NULL;
 
@@ -514,7 +515,8 @@ bool http_receive_is_guarded (const HttpReceive *http_receive) {
 void http_receive_guard_end (const HttpReceive *http_receive) {
 
 	// its loop does not answer it anymore, if it has not done it
-	if (!http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER)) {
+	const bool claimed = http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+	if (!claimed && !http_receive->deferred->guard_stopped) {
 		http_route_stats_timed_out_end (http_receive->deferred->stats);
 	}
 

@@ -639,8 +639,9 @@ CERVER_EXPORT void http_endpoint_set_timeout (
  * @note A handler that defers its response before the time ends (http_receive_defer ()) leaves this time: the one of the
  * deferred requests starts then. A handler can not open live events in an endpoint with it.
  * @note Its event loop looks at the time every 256 milliseconds, so the 503 can leave that much later.
- * @note Each request costs two more steps of its event loop, and its thread does not follow its connection to the next
- * request.
+ * @note Each request costs two more steps of its event loop, also the ones that end in time, and its thread does not
+ * follow its connection to the next request, so each one costs more CPU. It is for the routes that can take long, not
+ * for the ones that answer at once.
  * @since 2.4
  */
 CERVER_EXPORT void http_endpoint_set_timeout_answer (

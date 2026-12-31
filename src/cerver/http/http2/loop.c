@@ -1727,7 +1727,8 @@ static void http2_loop_deferred_abandoned (Http2Connection *connection, Http2Str
 
 	HttpCerver *http_cerver = connection->http_cerver;
 
-	CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
+	// one that its handler did not defer is not a deferred one
+	if (!stream->deferred.guarded) CERVER_STATS_ADD (http_cerver->n_deferred_abandoned, 1);
 
 	const bool answers = http_deferred_output_claim (&stream->deferred, HTTP_DEFERRED_OUTPUT_CERVER);
 
@@ -1761,7 +1762,11 @@ static void http2_loop_guard_check (Http2Connection *connection, Http2Stream *st
 	const u64 now = connection->loop->now;
 
 	if (http_cerver_drain_is_expired (connection->http_cerver)) {
-		if (http_deferred_abandon (deferred)) http2_loop_deferred_abandoned (connection, stream);
+		if (http_deferred_abandon (deferred)) {
+			deferred->guard_stopped = true;
+
+			http2_loop_deferred_abandoned (connection, stream);
+		}
 
 		else if (http_deferred_is_pending (deferred)) {
 			deferred->guard_deadline = now + EVENT_WHEEL_TICK;

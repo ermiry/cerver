@@ -81,8 +81,8 @@ typedef enum HttpDeferredOutput {
 	HTTP_DEFERRED_OUTPUT_EVENTS			= 3,
 	/**
 	 * @internal
-	 * @brief Nobody started to write it, and the time of its endpoint can still end it: only the loop of a guarded
-	 * request takes it from here for cerver, so a handler that defers it leaves that time with one exchange.
+	 * @brief Nobody started to write it, and the time of its endpoint can still end it: the loop of a guarded request
+	 * takes it from here for cerver, also when it stops, so a handler that defers it leaves that time with one exchange.
 	 *
 	 * @since 2.4
 	 */
@@ -181,7 +181,8 @@ typedef struct HttpDeferred {
 	 * @internal
 	 * @brief Cerver deferred the request, not its handler: its loop has the time of its endpoint while the handler runs
 	 * (http_endpoint_set_timeout_answer ()), whose thread completes it when it returns. Only the thread of the handler
-	 * reads it, until it defers its response: the loop has a mark of its own.
+	 * reads it, until it defers its response: the loop has a mark of its own, and it only reads this one after it
+	 * abandoned the request, when the handler can not defer it anymore.
 	 *
 	 * @since 2.4
 	 */
@@ -208,6 +209,14 @@ typedef struct HttpDeferred {
 	 * @since 2.4
 	 */
 	struct _HttpRouteStats *stats;
+	/**
+	 * @internal
+	 * @brief The client of a guarded request was answered, or cut, because its cerver stops: it is not one of the
+	 * requests whose time ended. The loop writes it before it takes the output, that the thread of the handler reads first.
+	 *
+	 * @since 2.4
+	 */
+	bool guard_stopped;
 
 	/** @internal @brief The request is a HEAD, written before another thread has the deferral. */
 	bool head;
