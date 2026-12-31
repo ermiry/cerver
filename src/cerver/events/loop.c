@@ -615,15 +615,14 @@ struct Arena *event_loop_arena_take (EventLoop *loop) {
 
 }
 
-// one that used more than a chunk is released, so the loop never keeps the memory of its biggest requests
+// only its first chunk is kept, so the loop never has the memory of its biggest requests
 void event_loop_arena_give (EventLoop *loop, struct Arena *arena) {
-
-	const bool kept = arena && (arena->used <= arena->chunk_size)
-		&& (loop->n_arenas < EVENT_LOOP_ARENAS_KEPT) && (loop->n_arenas < loop->recycle_limit);
 
 	arena_wipe (arena);
 
-	if (kept) {
+	if (arena && (loop->n_arenas < EVENT_LOOP_ARENAS_KEPT) && (loop->n_arenas < loop->recycle_limit)) {
+		arena_trim (arena);
+
 		loop->arenas[loop->n_arenas] = arena;
 		loop->n_arenas += 1;
 	}

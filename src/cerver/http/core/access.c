@@ -413,7 +413,7 @@ void http_access_request (const HttpReceive *http_receive) {
 		http_access_status (http_receive, process_time);
 	}
 
-	// there was no memory for it: it never completed
+	// it never completed: its client sent nothing, or there was no memory for it
 	else {
 		cerver_log_context_start (&context, NULL, NULL);
 		http_access_incomplete (http_receive, process_time);

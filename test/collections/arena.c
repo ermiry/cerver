@@ -159,6 +159,10 @@ static void test_arena_wipe (void) {
 		test_check_ptr (large);
 		(void) memset (large, 'M', ARENA_TEST_WIPE_CHUNK + 1);
 
+		// a reset before the wipe, as a handler can do, does not hide what was used
+		arena_reset (arena);
+		test_check_ptr (arena_alloc (arena, 1));
+
 		arena_wipe (arena);
 
 		test_check_unsigned_eq ((unsigned int) arena->used, 0, NULL);
@@ -170,6 +174,14 @@ static void test_arena_wipe (void) {
 			}
 		}
 	}
+
+	// it goes on with its first chunk
+	arena_trim (NULL);
+	test_check_ptr (*((void **) arena->chunks));
+	arena_trim (arena);
+	test_check_null_ptr (*((void **) arena->chunks));
+	test_check_ptr_eq (arena_alloc (arena, ARENA_TEST_WIPE_CHUNK), chunks[0]);
+	test_check_ptr (arena_alloc (arena, ARENA_TEST_WIPE_CHUNK));
 
 	arena_delete (arena);
 

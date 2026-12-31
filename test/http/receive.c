@@ -5939,6 +5939,7 @@ static void test_receive_loop_parked_place (Cerver *cerver) {
 #define TEST_RECEIVE_IDLE_REQUESTS				128
 #define TEST_RECEIVE_IDLE_ROUNDS				3
 #define TEST_RECEIVE_IDLE_MARK					'M'
+#define TEST_RECEIVE_IDLE_MARKS					3
 #define TEST_RECEIVE_IDLE_MARK_SIZE				4096
 #define TEST_RECEIVE_IDLE_REST_SIZE				256
 #define TEST_RECEIVE_IDLE_REQUEST				"GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
@@ -6050,10 +6051,12 @@ static void test_receive_loop_idle_arena (Cerver *cerver) {
 	(void) memset (mark, TEST_RECEIVE_IDLE_MARK, TEST_RECEIVE_IDLE_MARK_SIZE);
 	mark[TEST_RECEIVE_IDLE_MARK_SIZE] = '\0';
 
-	char requests[TEST_RECEIVE_IDLE_MARK_SIZE + TEST_RECEIVE_IDLE_REST_SIZE];
+	// its marks do not fit in a chunk of the arena
+	char requests[(TEST_RECEIVE_IDLE_MARKS * TEST_RECEIVE_IDLE_MARK_SIZE) + TEST_RECEIVE_IDLE_REST_SIZE];
 	const size_t length = (size_t) snprintf (
-		requests, sizeof (requests), "GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\nX-Mark: %s\r\n\r\n%s",
-		mark, TEST_RECEIVE_IDLE_REQUEST
+		requests, sizeof (requests),
+		"GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\nX-First: %s\r\nX-Second: %s\r\nX-Third: %s\r\n\r\n%s",
+		mark, mark, mark, TEST_RECEIVE_IDLE_REQUEST
 	);
 
 	for (unsigned int request = 2; request <= (2 * TEST_RECEIVE_IDLE_ROUNDS); request += 2) {
@@ -6084,6 +6087,7 @@ static void test_receive_loop_idle_arena (Cerver *cerver) {
 			bool clean = true;
 			for (size_t idx = 0; clean && (idx < ARENA_DEFAULT_CHUNK_SIZE); idx++) clean = !bytes[idx];
 			test_check (clean, "the arena of the loop has data of a request");
+			test_check_null_ptr (*((void **) receive_loop->arenas[0]->chunks));
 
 			arena_reset (receive_loop->arenas[0]);
 		}
