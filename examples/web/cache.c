@@ -21,6 +21,7 @@
 #include <cerver/http/headers/types.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/routes/middleware.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 
@@ -35,6 +36,10 @@
 
 #define BOARD_TAG					"boards"
 #define BOARD_MESSAGE_SIZE			128
+
+// the header with the key of a partner, that cerver knows nothing of
+#define REPORTS_KEY_NAME			"X-API-Key"
+#define REPORTS_KEY_PREFIX			"partner-"
 
 static Cerver *web_cerver = NULL;
 
@@ -138,6 +143,58 @@ static void status_handler (
 
 }
 
+// the key of the partner that asks, NULL without one that is valid
+static const char *reports_key (const HttpRequest *request) {
+
+	const char *key = http_request_get_custom_header (request, REPORTS_KEY_NAME);
+
+	return (key && !strncmp (key, REPORTS_KEY_PREFIX, strlen (REPORTS_KEY_PREFIX))) ? key : NULL;
+
+}
+
+// only the partners get the reports: this middleware runs before the handler and before a kept answer, so a
+// request that it refuses is refused also when the cache has the report of another one
+static HttpMiddlewareResult reports_before (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	HttpMiddlewareResult result = HTTP_MIDDLEWARE_RESULT_CONTINUE;
+
+	if (!reports_key (request)) {
+		(void) http_response_json_error_send (http_receive, HTTP_STATUS_UNAUTHORIZED, "A key is needed!");
+
+		result = HTTP_MIDDLEWARE_RESULT_STOP;
+	}
+
+	return result;
+
+}
+
+// the report is the one of the partner that asks, so its key is a part of the key of the answer. The middleware lets
+// every partner through, and cerver does not know that they are different: with http_cache_scope_public () the
+// first report that is kept would be the answer of all of them, and http_cache_scope_credentials () only reads
+// the Authorization and the Cookie
+static bool reports_scope (const HttpReceive *http_receive, const HttpRequest *request, HttpCacheKey *key) {
+
+	(void) http_receive;
+
+	const char *partner = reports_key (request);
+
+	return partner && !http_cache_key_add_string (key, partner);
+
+}
+
+// GET /reports
+// the report of the partner of the key
+static void reports_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	char message[BOARD_MESSAGE_SIZE] = { 0 };
+	(void) snprintf (message, BOARD_MESSAGE_SIZE, "The report of %s", reports_key (request));
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, message);
+
+}
+
 #pragma endregion
 
 #pragma region start
@@ -168,6 +225,11 @@ static void web_cerver_configure (void) {
 	// GET /status
 	HttpEndpoint *status = http_group_get (root, "status", status_handler);
 	(void) http_endpoint_set_cache (status, boards_cache, BOARDS_CACHE_SECONDS, http_cache_scope_public);
+
+	// GET /reports
+	HttpEndpoint *reports = http_group_get (root, "reports", reports_handler);
+	(void) http_endpoint_add_before (reports, reports_before);
+	(void) http_endpoint_set_cache (reports, boards_cache, BOARDS_CACHE_SECONDS, reports_scope);
 
 }
 

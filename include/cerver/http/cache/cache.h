@@ -152,6 +152,13 @@ CERVER_EXPORT u8 http_cache_key_add_string (HttpCacheKey *key, const char *strin
  * @param[in] request the request
  * @param[in,out] key the key, that is left as it was
  * @return true
+ * @warning It only sees the credentials that cerver knows. An endpoint whose before middleware or whose handler
+ * allows a request by something else (a key in a header of its own like X-API-Key, a parameter of its query that is
+ * a secret, the address of its client) is not public: with this scope, the answer that was computed for a valid key
+ * is given to the requests that bring the same path and query, and the handler that would refuse them does not run.
+ * A before middleware does run before a kept answer, so one that refuses a request still refuses it; what it lets
+ * through shares one answer. Such an endpoint needs a scope of its own that adds what tells its clients apart, as
+ * the reports of `examples/web/cache.c` do with the key of each partner.
  * @since 2.4
  */
 CERVER_EXPORT bool http_cache_scope_public (
