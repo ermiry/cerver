@@ -249,7 +249,8 @@ CERVER_EXPORT void cerver_http_endpoint_set_decode_data_into_json (
  *
  * @param[in,out] endpoint the endpoint
  * @param[in] authentication_handler the handler, it returns 0 on success and 1 on error
- * @note A response that the handler sends ends its connection, also when it returns 0.
+ * @note A response that the handler sends ends its connection of HTTP/1.1, also when it returns 0. In HTTP/2 it only ends
+ * its request.
  */
 CERVER_EXPORT void cerver_http_endpoint_set_authentication_handler (
 	CerverHttpEndpoint *endpoint, const HttpAuthenticationHandler authentication_handler
