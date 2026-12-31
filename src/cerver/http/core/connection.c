@@ -1041,18 +1041,35 @@ static bool http_connection_pool_is_full (const HttpConnection *connection) {
 
 }
 
-// the job waits in the loop for a place in its pool, without a thread
+// a request that its pool had no place for: at once, or when its wait ended
+static void http_connection_pool_refused (const HttpConnection *connection) {
+
+	const HttpEndpoint *endpoint = connection->receive.endpoint;
+
+	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_unavailable, 1, __ATOMIC_RELEASE);
+
+	if (endpoint) http_route_stats_unavailable (endpoint->stats);
+
+}
+
+// the job waits in the loop for a place in its pool, without a thread; a pool that already has all the requests
+// that can wait for it (http_pool_set_max_parked ()) answers 503 now
 static void http_connection_park (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
+
+	if (!http_pool_park (connection->pool)) {
+		http_connection_pool_refused (connection);
+		http_connection_unavailable (connection);
+
+		return;
+	}
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_PARKED);
 
 	connection->parked_since = loop->now;
 
 	event_loop_park (loop, connection);
-
-	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_parked, 1, __ATOMIC_RELEASE);
 
 	http_connection_deadline_set (
 		connection,
@@ -1074,13 +1091,6 @@ static bool http_connection_can_wait (const HttpConnection *connection) {
 		&& http_pool_wait_timeout (loop->cerver, connection->pool)
 		&& !__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)
 		&& !__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE);
-
-}
-
-// a request that its pool had no place for: at once, or when its wait ended
-static void http_connection_pool_refused (const HttpConnection *connection) {
-
-	if (connection->pool) (void) __atomic_add_fetch (&connection->pool->n_unavailable, 1, __ATOMIC_RELEASE);
 
 }
 
@@ -1129,6 +1139,9 @@ static void http_connection_submit (
 	http_connection_deadline_clear (connection);
 
 	http_connection_pool_select (connection);
+
+	// the time of a request counts what it waits for its thread
+	if (job == HTTP_CONNECTION_JOB_DISPATCH) http_receive_time_start (&connection->receive, loop->now);
 
 	if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) {
 		http_connection_unavailable (connection);
@@ -2608,6 +2621,30 @@ static void http_connection_work_read (HttpConnection *connection) {
 
 }
 
+// a request that waited for its thread more than the time of its pool or of its endpoint is not handled: the loop
+// answers it with 503, like a job that its pool dropped; the clock is only read for a request with a time
+// a client that only closed its side still reads its 503, the one whose connection failed is counted apart
+static bool http_connection_work_expired (HttpConnection *connection) {
+
+	const u64 limit = http_pool_queue_limit (connection->pool, &connection->receive);
+
+	const bool expired = limit && (event_clock_milliseconds () >= limit);
+
+	if (expired) {
+		char byte = 0;
+		const ssize_t peeked = recv (connection->receive.sock_fd, &byte, sizeof (byte), MSG_PEEK | MSG_DONTWAIT);
+
+		http_pool_expired_count (
+			connection->pool, (peeked < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)
+		);
+
+		if (connection->receive.endpoint) http_route_stats_unavailable (connection->receive.endpoint->stats);
+	}
+
+	return expired;
+
+}
+
 void http_connection_work (void *connection_ptr) {
 
 	HttpConnection *connection = (HttpConnection *) connection_ptr;
@@ -2617,7 +2654,8 @@ void http_connection_work (void *connection_ptr) {
 
 	switch (connection->job) {
 		case HTTP_CONNECTION_JOB_DISPATCH:
-			http_connection_work_dispatch (connection);
+			if (http_connection_work_expired (connection)) http_connection_work_dropped (connection);
+			else http_connection_work_dispatch (connection);
 			break;
 
 		case HTTP_CONNECTION_JOB_READ:

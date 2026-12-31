@@ -98,11 +98,23 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * the actions that run with the lock of the game cerver (game_cerver_lock ()): they use cerver_shutdown (). When the
  * end of every game starts another one, it does not return.
  *
+ * When a handler made that call, the memory is released by another call to cerver_teardown (), from another thread and
+ * after the first one: it waits for the handler, up to #CERVER_DRAIN_GRACE_TIMEOUT seconds, and releases nothing when it
+ * did not return. When a wait ended before a handler or a connection did, the return does not tell it: the cerver is not
+ * torn down again, and its memory and the threads that ended later are kept until the process ends.
+ *
+ * When two threads call it, only one tears the cerver down. The other one waits for it, and tears it down when the first
+ * one did not release it: so the memory is released when a handler and the main thread call it. A thread that the
+ * cerver waits for (one of its handlers, connections, events or updates) does not wait: it returns 0 at once, and the
+ * cerver is still being torn down.
+ *
  * An event with its own thread can not call it in any cerver, because it waits for that thread. The actions of the
  * events of a new connection can not call it either in a cerver with TLS that is not a web one (cerver_set_tls ()).
  *
- * @param[in] cerver the cerver, invalid after the call when it returns 0
- * @retval 0 the cerver was torn down
+ * @param[in] cerver the cerver, nobody uses it after the call when it returns 0, except the handler that called it, until
+ * it returns, and the next call that releases what that handler kept. Who calls it from two threads makes sure that the
+ * cerver was not released yet when the second one enters
+ * @retval 0 the cerver was torn down, or another thread is doing it
  * @retval 1 the cerver is NULL, or it is a game cerver and the thread has its lock, or runs one of its lobbies or the
  * end of one: nothing changed, and it can be called again by another thread or without the lock
  * @warning If some connections did not finish before the drain timeout, the memory of the cerver is not

@@ -136,6 +136,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->limiter = NULL;
 	settings->limiter_exempt = false;
 
+	settings->timeout = 0;
+
 	http_middlewares_init (&settings->middlewares);
 
 	http_web_socket_settings_init (&settings->web_socket);
@@ -250,6 +252,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_PRIORITY) resolved->priority = source->priority;
 
 	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
+
+	if (missing & HTTP_ROUTE_SETTING_TIMEOUT) resolved->timeout = source->timeout;
 
 	resolved->set |= missing;
 
@@ -474,6 +478,17 @@ void http_endpoint_set_body_streaming (
 	if (endpoint) {
 		endpoint->settings.body_streaming = streaming;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
+
+}
+
+void http_endpoint_set_timeout (
+	HttpEndpoint *endpoint, const u32 milliseconds
+) {
+
+	if (endpoint) {
+		endpoint->settings.timeout = milliseconds;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT;
 	}
 
 }
@@ -1125,6 +1140,17 @@ void http_group_set_body_streaming (
 	if (group) {
 		group->settings.body_streaming = streaming;
 		group->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
+
+}
+
+void http_group_set_timeout (
+	HttpGroup *group, const u32 milliseconds
+) {
+
+	if (group) {
+		group->settings.timeout = milliseconds;
+		group->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT;
 	}
 
 }
@@ -1898,6 +1924,11 @@ u8 http_tree_resolve_pool (
 
 			errors = 1;
 		}
+	}
+
+	// the admin routes and the metrics that chose no pool have the one of the cerver for them, when it has one
+	else if (http_cerver_admin_is_handler (endpoint->handler)) {
+		resolved->pool = http_cerver_pool_get_with_name (tree->http_cerver, HTTP_POOL_ADMIN_NAME);
 	}
 
 	return errors;

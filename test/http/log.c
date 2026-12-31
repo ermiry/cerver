@@ -52,6 +52,10 @@
 #define LOG_TEST_CONNECT_RETRIES		(1 << 8)
 #define LOG_TEST_LINE_RETRIES			(1 << 12)
 #define LOG_TEST_ACCESS					"\"type\":\"access\""
+#define LOG_TEST_ACCESS_TEXT			LOG_TEST_ADDRESS " -> "
+
+#define LOG_TEST_IPV6_ANY_ADDRESS		"::"
+#define LOG_TEST_IPV6_ADDRESS			"::1"
 // 2^22 ns
 #define LOG_TEST_INTERVAL				4194304L
 #define LOG_TEST_RECEIVE_TIMEOUT		16
@@ -64,6 +68,14 @@
 static unsigned int log_test_port = LOG_TEST_PORT_BASE;
 
 static CerverHandlerType log_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+static LogFormat log_test_format = LOG_FORMAT_JSON;
+
+static bool log_test_quiet = false;
+
+// where the cerver listens, by default every IPv4, and where its client connects
+static const char *log_test_bind = NULL;
+static const char *log_test_client = LOG_TEST_ADDRESS;
 
 #pragma region clock
 
@@ -304,17 +316,14 @@ static int log_test_connect (const u16 port) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
 
+	struct sockaddr_storage address;
+	test_check_unsigned_eq (network_parse_address (log_test_client, port, &address), 0, NULL);
+
 	int fd = -1;
 	for (unsigned int i = 0; (i < LOG_TEST_CONNECT_RETRIES) && (fd < 0); i++) {
-		fd = socket (AF_INET, SOCK_STREAM, 0);
+		fd = socket (address.ss_family, SOCK_STREAM, 0);
 
-		struct sockaddr_in address;
-		(void) memset (&address, 0, sizeof (struct sockaddr_in));
-		address.sin_family = AF_INET;
-		address.sin_port = htons (port);
-		(void) inet_pton (AF_INET, LOG_TEST_ADDRESS, &address.sin_addr);
-
-		if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+		if (connect (fd, (const struct sockaddr *) &address, sock_address_size (&address))) {
 			(void) close (fd);
 			fd = -1;
 			(void) nanosleep (&interval, NULL);
@@ -392,6 +401,10 @@ static void log_test_wait_access (char *contents, const size_t expected) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
 
+	char text[LOG_TEST_FILE_SIZE] = { 0 };
+	(void) snprintf (text, LOG_TEST_FILE_SIZE, "%s -> ", log_test_client);
+	const char *access = (log_test_format == LOG_FORMAT_JSON) ? LOG_TEST_ACCESS : text;
+
 	size_t found = 0;
 	for (unsigned int i = 0; (i < LOG_TEST_LINE_RETRIES) && (found < expected); i++) {
 		if (i) (void) nanosleep (&interval, NULL);
@@ -399,7 +412,7 @@ static void log_test_wait_access (char *contents, const size_t expected) {
 		log_test_load (contents, false);
 
 		found = 0;
-		for (const char *line = contents; (line = strstr (line, LOG_TEST_ACCESS)); line++) found++;
+		for (const char *line = contents; (line = strstr (line, access)); line++) found++;
 	}
 
 	test_check (found >= expected, "the request was not logged");
@@ -417,6 +430,7 @@ static void log_test_run (
 
 	cerver_set_handler_type (cerver, log_test_handler_type);
 	cerver_set_reusable_address_flags (cerver, true);
+	if (log_test_bind) test_check_unsigned_eq (cerver_set_bind_address (cerver, log_test_bind), 0, NULL);
 	cerver_set_thpool_n_threads (cerver, 1);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
@@ -444,7 +458,8 @@ static void log_test_run (
 	cerver_log_end ();
 	cerver_log_set_output_type (LOG_OUTPUT_TYPE_FILE);
 	test_check_unsigned_eq (cerver_log_set_path (LOG_TEST_PATH), 0, NULL);
-	cerver_log_set_format (LOG_FORMAT_JSON);
+	cerver_log_set_format (log_test_format);
+	cerver_log_set_quiet (log_test_quiet);
 	cerver_log_init ();
 
 	pthread_t thread;
@@ -453,8 +468,8 @@ static void log_test_run (
 	for (size_t i = 0; i < n_requests; i++) {
 		log_test_request (port, requests[i]);
 
-		// one that waits is logged when another request completes it
-		if (!__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) log_test_wait_access (contents, i + 1);
+		// one that waits is logged when another request completes it, and none of them when the log is quiet
+		if (!log_test_quiet && !__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) log_test_wait_access (contents, i + 1);
 	}
 
 	log_test_run_outside (cerver);
@@ -474,6 +489,7 @@ static void log_test_run (
 
 	cerver_log_end ();
 	cerver_log_set_format (LOG_FORMAT_TEXT);
+	cerver_log_set_quiet (false);
 	cerver_log_set_output_type (LOG_OUTPUT_TYPE_STD);
 	cerver_log_init ();
 
@@ -648,6 +664,79 @@ static void test_log_requests (void) {
 
 }
 
+// the line of each request in text, with the proxy that forwarded it
+static void test_log_requests_text (void) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = LOG_FORMAT_TEXT;
+	log_test_run (log_test_requests, sizeof (log_test_requests) / sizeof (const char *), true, buffer);
+	log_test_format = LOG_FORMAT_JSON;
+
+	test_check_null_ptr (strstr (buffer, "secret"));
+
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /api/items/:id - "));
+	test_check_ptr (strstr (buffer, "10.0.0.9 via " LOG_TEST_ADDRESS " -> [GET] /api/private - "));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /missing/"));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> [GET] /index.html - "));
+	test_check_ptr (strstr (buffer, LOG_TEST_ADDRESS " -> Bad request - "));
+
+	// only one of them came from a proxy
+	const char *via = strstr (buffer, " via ");
+	test_check_null_ptr (strstr (via + 1, " via "));
+
+	free (buffer);
+
+}
+
+// a cerver of IPv6 writes its IPv6 clients, and the IPv4 ones that its socket takes as ::ffff: like an IPv4
+static void test_log_requests_ipv6 (const char *client) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = LOG_FORMAT_TEXT;
+	log_test_bind = LOG_TEST_IPV6_ANY_ADDRESS;
+	log_test_client = client;
+	log_test_run (log_test_requests, 2, true, buffer);
+	log_test_client = LOG_TEST_ADDRESS;
+	log_test_bind = NULL;
+	log_test_format = LOG_FORMAT_JSON;
+
+	char expected[LOG_TEST_FILE_SIZE] = { 0 };
+	(void) snprintf (expected, LOG_TEST_FILE_SIZE, "%s -> [GET] /api/items/:id - ", client);
+	test_check_ptr (strstr (buffer, expected));
+
+	(void) snprintf (expected, LOG_TEST_FILE_SIZE, "10.0.0.9 via %s -> [GET] /api/private - ", client);
+	test_check_ptr (strstr (buffer, expected));
+
+	test_check_null_ptr (strstr (buffer, "::ffff:"));
+
+	free (buffer);
+
+}
+
+// a quiet log only has the error of the handler, without the line of any request
+static void test_log_requests_quiet (const LogFormat format) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_format = format;
+	log_test_quiet = true;
+	log_test_run (log_test_requests, sizeof (log_test_requests) / sizeof (const char *), true, buffer);
+	log_test_quiet = false;
+	log_test_format = LOG_FORMAT_JSON;
+
+	test_check_ptr (strstr (buffer, "the handler failed"));
+	test_check_null_ptr (strstr (buffer, LOG_TEST_ACCESS));
+	test_check_null_ptr (strstr (buffer, LOG_TEST_ACCESS_TEXT));
+
+	free (buffer);
+
+}
+
 // without the settings of the ids, nothing has them
 static void test_log_requests_without_ids (void) {
 
@@ -795,6 +884,11 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 	log_test_handler_type = handler_type;
 
 	test_log_requests ();
+	test_log_requests_text ();
+	test_log_requests_ipv6 (LOG_TEST_IPV6_ADDRESS);
+	test_log_requests_ipv6 (LOG_TEST_ADDRESS);
+	test_log_requests_quiet (LOG_FORMAT_TEXT);
+	test_log_requests_quiet (LOG_FORMAT_JSON);
 	test_log_requests_without_ids ();
 	test_log_outside ();
 	test_log_clock ();

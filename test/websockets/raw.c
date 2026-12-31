@@ -30,7 +30,7 @@ static const u8 raw_mask[HTTP_WEB_SOCKET_MASK_SIZE] = { 0x5A, 0xC3, 0x17, 0xE9 }
 
 static const char *raw_headers_end = { "\r\n\r\n" };
 
-static int raw_connect_once (const u16 port) {
+int raw_connect_try (const u16 port) {
 
 	const char *address = test_address ();
 	const bool ipv6 = (strchr (address, ':') != NULL);
@@ -71,10 +71,10 @@ int raw_connect (const u16 port) {
 
 	const double deadline = test_wait_now () + ((double) RAW_CONNECT_TIMEOUT / 1000.0);
 
-	int fd = raw_connect_once (port);
+	int fd = raw_connect_try (port);
 	while ((fd < 0) && (test_wait_now () < deadline)) {
 		(void) usleep (RAW_CONNECT_RETRY * 1000);
-		fd = raw_connect_once (port);
+		fd = raw_connect_try (port);
 	}
 
 	test_check (fd > -1, "the cerver never listened");

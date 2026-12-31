@@ -26,6 +26,9 @@
 // the position of the default pool in the pools of its cerver
 #define HTTP_POOL_DEFAULT_INDEX				0
 
+// the threads of the pool of the admin routes that the cerver creates
+#define HTTP_POOL_ADMIN_THREADS				1
+
 #pragma region pool
 
 static bool http_pool_name_is_valid (const char *name) {
@@ -179,9 +182,89 @@ unsigned int http_pool_wait_timeout (
 
 }
 
+void http_pool_set_queue_timeout (
+	HttpPool *pool, const u32 milliseconds
+) {
+
+	if (pool) {
+		pool->queue_timeout = milliseconds;
+		pool->queue_configured = true;
+	}
+
+}
+
+void http_cerver_set_queue_timeout (
+	HttpCerver *http_cerver, const u32 milliseconds
+) {
+
+	if (http_cerver) http_cerver->queue_timeout = milliseconds;
+
+}
+
+void http_pool_set_max_parked (
+	HttpPool *pool, const size_t max_parked
+) {
+
+	if (pool) pool->max_parked = max_parked;
+
+}
+
+static u32 http_pool_queue_timeout (const struct HttpPool *pool, const HttpCerver *http_cerver) {
+
+	return (pool && pool->queue_configured) ? pool->queue_timeout : http_cerver->queue_timeout;
+
+}
+
+u64 http_pool_queue_limit (const struct HttpPool *pool, const struct _HttpReceive *http_receive) {
+
+	const u32 timeout = http_pool_queue_timeout (pool, http_receive->http_cerver);
+
+	u64 limit = (timeout && http_receive->completed) ? (http_receive->completed + timeout) : 0;
+
+	if (http_receive->deadline && (!limit || (http_receive->deadline < limit))) limit = http_receive->deadline;
+
+	return limit;
+
+}
+
+void http_pool_expired_count (struct HttpPool *pool, const bool gone) {
+
+	if (pool) {
+		(void) __atomic_add_fetch (&pool->n_expired, 1, __ATOMIC_RELAXED);
+
+		if (gone) (void) __atomic_add_fetch (&pool->n_expired_gone, 1, __ATOMIC_RELAXED);
+	}
+
+}
+
+// the count can pass the limit by the requests that the other loops park at the same time, never by more
+bool http_pool_park (struct HttpPool *pool) {
+
+	bool parked = true;
+
+	if (pool) {
+		const size_t waiting = __atomic_add_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+
+		(void) __atomic_add_fetch (&pool->n_parked, 1, __ATOMIC_RELEASE);
+
+		if (pool->max_parked && (waiting > pool->max_parked)) {
+			(void) __atomic_sub_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+			(void) __atomic_sub_fetch (&pool->n_parked, 1, __ATOMIC_RELEASE);
+
+			parked = false;
+		}
+	}
+
+	return parked;
+
+}
+
+// every request that parked stops waiting once, and it is counted here
 void http_pool_parked_count (struct HttpPool *pool, const u64 milliseconds) {
 
 	if (pool) {
+		(void) __atomic_sub_fetch (&pool->parked, 1, __ATOMIC_RELAXED);
+
 		const u64 microseconds = milliseconds * THPOOL_MICROSECONDS_PER_MILLISECOND;
 
 		(void) __atomic_add_fetch (
@@ -219,7 +302,7 @@ void http_cerver_pools_delete (struct _HttpCerver *http_cerver) {
 
 // the thpool of a named pool, with its own threads and its own queue
 // returns 0 on success, 1 on error
-static unsigned int http_pool_start (HttpPool *pool) {
+static unsigned int http_pool_start (HttpPool *pool, const struct _Cerver *cerver) {
 
 	unsigned int errors = 1;
 
@@ -229,7 +312,7 @@ static unsigned int http_pool_start (HttpPool *pool) {
 
 		errors = pool->queue_size ? thpool_set_queue_size (thpool, pool->queue_size) : 0;
 
-		errors |= thpool_init (thpool);
+		errors |= thpool_init_of (thpool, cerver);
 	}
 
 	// the threads that started end with the thpool
@@ -268,7 +351,7 @@ static unsigned int http_cerver_pools_start_named (HttpCerver *http_cerver) {
 		HttpPool *pool = http_cerver->pools[idx];
 
 		// a cerver that is initialized again keeps the threads that it has
-		if (!pool->owns_thpool) errors = http_pool_start (pool);
+		if (!pool->owns_thpool) errors = http_pool_start (pool, http_cerver->cerver);
 
 		if (!errors) http_pool_start_log (pool);
 	}
@@ -311,9 +394,29 @@ static void http_cerver_pools_start_default (HttpCerver *http_cerver) {
 
 }
 
+// the admin routes and the metrics have a thread of their own, to be answered when the other ones are busy: that is
+// when they are needed; an application that created a pool with that name already gave them one
+// a cerver that can not have another pool handles them in its default one, like before
+static void http_cerver_pools_admin (HttpCerver *http_cerver) {
+
+	if (
+		http_cerver->enable_admin_routes
+		&& (http_cerver->n_pools < HTTP_CERVER_POOLS_SIZE)
+		&& !http_cerver_pool_get_with_name (http_cerver, HTTP_POOL_ADMIN_NAME)
+	) {
+		HttpPool *pool = http_cerver_pool_add (http_cerver, HTTP_POOL_ADMIN_NAME, HTTP_POOL_ADMIN_THREADS);
+
+		// its requests never expire in its queue, also when the cerver has a time for the other pools
+		if (pool) pool->queue_configured = true;
+	}
+
+}
+
 unsigned int http_cerver_pools_start (struct _HttpCerver *http_cerver) {
 
 	unsigned int errors = 0;
+
+	if (http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) http_cerver_pools_admin (http_cerver);
 
 	http_cerver->pools_started = true;
 
@@ -447,7 +550,7 @@ bool http_cerver_is_ready (const HttpCerver *http_cerver) {
 
 	bool ready = false;
 
-	if (http_cerver && cerver_is_running (http_cerver->cerver) && !cerver_is_stopping (http_cerver->cerver)) {
+	if (http_cerver && cerver_is_running (http_cerver->cerver) && !cerver_is_leaving (http_cerver->cerver)) {
 		ready = true;
 
 		for (unsigned int idx = 0; (idx < http_cerver->n_pools) && ready; idx++) {

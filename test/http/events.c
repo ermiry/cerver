@@ -41,6 +41,8 @@
 
 #define EVENTS_THREADS						(1 << 3)
 #define EVENTS_BACKLOG						(1 << 10)
+// the stop delay of a test that ends it with a second request to stop
+#define EVENTS_STOP_DELAY					(1 << 16)
 #define EVENTS_DRAIN_TIMEOUT				2
 
 #define EVENTS_TOTAL						(1 << 12)
@@ -1262,6 +1264,40 @@ static void events_test_stop (void) {
 
 }
 
+// a cerver that leaves still gives its events to the streams that are open, they end with the drain, after the delay
+static void events_test_delay (void) {
+
+	EventsServer server;
+	events_server_prepare (&server, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_stop_delay (server.cerver, EVENTS_STOP_DELAY);
+	events_server_run (&server);
+
+	EventsClient client;
+	(void) memset (&client, 0, sizeof (EventsClient));
+	test_check_unsigned_eq (events_client_open (&client, server.port, "listen", NULL), HTTP_STATUS_OK, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&events_opened, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL
+	);
+
+	test_check_unsigned_eq (cerver_shutdown (server.cerver), 0, NULL);
+	test_check_true (cerver_is_running (server.cerver));
+
+	events_publish_number (&server, 1);
+	events_client_check_number (&client, 1);
+
+	events_publish_number (&server, 2);
+	events_client_check_number (&client, 2);
+
+	// the second request to stop ends the delay
+	events_server_stop (&server);
+
+	test_check_int_gt (events_client_event (&client), 0);
+	test_check_int_eq (strncmp (client.event, "retry: ", strlen ("retry: ")), 0, NULL);
+	test_check_int_eq (events_client_event (&client), 0, NULL);
+	events_client_close (&client);
+
+}
+
 static void *events_storm_publisher (void *server_ptr) {
 
 	EventsServer *server = (EventsServer *) server_ptr;
@@ -1376,6 +1412,7 @@ void http_tests_events (void) {
 	events_test_rules ();
 	events_test_times ();
 	events_test_stop ();
+	events_test_delay ();
 	events_test_burst ();
 	events_test_late ();
 	events_test_places ();

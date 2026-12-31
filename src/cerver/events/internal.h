@@ -829,6 +829,28 @@ typedef struct EventLoop {
 	 * @since 2.1b-19
 	 */
 	u64 accept_resume;
+	/**
+	 * @internal
+	 * @brief When the loop saw that the cerver stopped, in the milliseconds of its clock, while it accepts what waits in
+	 * its #listeners (cerver_set_stop_accept_timeout ()).
+	 *
+	 * @since 2.3
+	 */
+	u64 accept_stop;
+	/**
+	 * @internal
+	 * @brief The loop saw that the cerver stopped, #accept_stop is set.
+	 *
+	 * @since 2.3
+	 */
+	bool accept_stopping;
+	/**
+	 * @internal
+	 * @brief The loop stopped and it can still accept more connections, it does not wait in its poller.
+	 *
+	 * @since 2.3
+	 */
+	bool accept_more;
 
 	/** @internal @brief The buffer of the reads. */
 	char *buffer;
@@ -969,6 +991,14 @@ typedef struct EventLoop {
 	 * @since 2.1b-32
 	 */
 	bool stopped;
+	/**
+	 * @internal
+	 * @brief The thread of the loop told its connections that the cerver is leaving (cerver_set_stop_delay ()); only
+	 * its thread uses it.
+	 *
+	 * @since 2.3
+	 */
+	bool left;
 	/** @internal @brief Pending connections are answered with 503 instead of being completed; atomic. */
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */

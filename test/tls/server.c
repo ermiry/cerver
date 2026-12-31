@@ -1706,6 +1706,41 @@ static void test_server_early_streams (const TestCertificates *certificates) {
 		SSL_SESSION_free (options.session);
 	}
 
+	// a flight that ends in the middle of a frame: the rest of that frame and a whole stream come together after the
+	// handshake, and only the stream of the frame that started in the early data is of it
+	options.early_data = NULL;
+	options.early_size = 0;
+	options.session = NULL;
+	options.session = server_frames_session (server, &options);
+
+	unsigned char first[SERVER_FRAMES_SIZE];
+	const size_t first_size = server_frames_request (first, 1, true, "/early");
+
+	size = server_frames_start (frames);
+	(void) memcpy (frames + size, first, first_size / 2);
+	size += first_size / 2;
+
+	options.early_data = (const char *) frames;
+	options.early_size = size;
+
+	raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+
+	size = first_size - (first_size / 2);
+	(void) memcpy (frames, first + (first_size / 2), size);
+	size += server_frames_body (frames + size, 1);
+	size += server_frames_request (frames + size, 3, true, "/early");
+	size += server_frames_body (frames + size, 3);
+	test_check_true (SSL_write_ex (raw->ssl, frames, size, &done) == 1);
+
+	test_check_true (server_wait_stat (server, server_early_rejected, 5) == 5);
+	test_check_unsigned_eq (server_counted_wait (5), 5, "the stream that came whole after the handshake");
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
 	test_check_unsigned_eq (__atomic_load_n (&server_early_messages, __ATOMIC_SEQ_CST), 0, "no message of the early data");
 
 	// the idempotent request of the first connection is the only one that was answered from the early data

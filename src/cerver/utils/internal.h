@@ -201,6 +201,15 @@ CERVER_HIDDEN void cerver_log_context_restore (const LogContext *previous);
 
 /**
  * @internal
+ * @brief Returns whether the log only writes the success, warning and error messages: the line of a request, that
+ * has no type, is not written.
+ *
+ * @return true with cerver_log_set_quiet ()
+ */
+CERVER_HIDDEN bool cerver_log_is_quiet (void);
+
+/**
+ * @internal
  * @brief Returns whether the log is written in JSON.
  *
  * @return true with LOG_FORMAT_JSON

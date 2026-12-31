@@ -19,6 +19,7 @@
 #include "cerver/connection/end.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
+#include "cerver/core/internal.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/internal.h"
@@ -41,6 +42,7 @@
 #include "cerver/http/http2/queue.h"
 #include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
+#include "cerver/http/responses/internal.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/websocket.h"
@@ -71,6 +73,9 @@
 
 // the bytes of a file that are read at once
 #define HTTP2_LOOP_FILE_SIZE					(1 << 14)
+
+// the field of the seconds after which the client of a 503 can come back
+static const char http2_loop_retry_after[] = "retry-after";
 
 // the part of the threads of a pool that the requests of a connection use, one at least
 #define HTTP2_LOOP_POOL_PART					2
@@ -497,12 +502,31 @@ static void http2_loop_windows (Http2Connection *connection) {
 
 }
 
+// a 503 asks its client to come back later, like the ones of HTTP/1.1
+static u8 http2_loop_encode_status (Http2Connection *connection, const unsigned int status) {
+
+	u8 retval = http2_response_head_encode (connection->encoder, status, NULL, 0);
+
+	if (!retval && (status == HTTP2_STATUS_UNAVAILABLE)) {
+		const char *seconds = http_response_unavailable_retry_after ();
+
+		const Http2HpackField field = {
+			http2_loop_retry_after, sizeof (http2_loop_retry_after) - 1, seconds, strlen (seconds), false
+		};
+
+		retval = http2_hpack_encoder_add (connection->encoder, &field);
+	}
+
+	return retval;
+
+}
+
 // called with the mutex of the connection
 static u8 http2_loop_queue_status (Http2Connection *connection, const u32 stream_id, const unsigned int status) {
 
 	http2_hpack_encoder_begin (connection->encoder);
 
-	const u8 failed = http2_response_head_encode (connection->encoder, status, NULL, 0);
+	const u8 failed = http2_loop_encode_status (connection, status);
 	if (failed) http2_connection_encoder_failed (connection);
 
 	return failed ? failed : http2_loop_queue_block (connection, stream_id, HTTP2_FRAME_FLAG_END_STREAM);
@@ -1908,6 +1932,22 @@ static void http2_loop_deferred_job (Http2Stream *stream) {
 
 }
 
+static void http2_loop_unavailable (Http2Stream *stream, const bool no_place);
+
+// a request that waited for its thread more than the time of its pool or of its endpoint is not handled, like the
+// ones of HTTP/1.1: the clock is only read for a request with a time
+static bool http2_loop_job_expired (Http2Stream *stream) {
+
+	const u64 limit = http_pool_queue_limit (stream->pool, stream->receive);
+
+	const bool expired = limit && (event_clock_milliseconds () >= limit);
+
+	if (expired) http_pool_expired_count (stream->pool, false);
+
+	return expired;
+
+}
+
 static void http2_loop_job (void *stream_ptr) {
 
 	Http2Stream *stream = (Http2Stream *) stream_ptr;
@@ -1920,8 +1960,17 @@ static void http2_loop_job (void *stream_ptr) {
 
 	Http2Handled handled = HTTP2_HANDLED_ENDED;
 
+	const bool cancelled = http2_stream_is_cancelled (stream);
+
+	// its client gets a 503, and the thread is free for the requests that can still be answered in time
+	if (!cancelled && http2_loop_job_expired (stream)) {
+		http2_loop_unavailable (stream, false);
+
+		return;
+	}
+
 	// a stream that was reset while it waited has no one to answer
-	if (!http2_stream_is_cancelled (stream)) {
+	if (!cancelled) {
 		http2_loop_deferred_init (stream);
 
 		handled = http2_stream_handle (stream);
@@ -2000,16 +2049,23 @@ static bool http2_loop_can_wait (const Http2Stream *stream) {
 
 }
 
-// no thread has the request: its receive is still of the loop
-static void http2_loop_unavailable_count (Http2Stream *stream) {
+// a request that its pool had no place for is counted by its loop, that has its receive: no thread took it
+// one whose time ended in the queue of its pool had its place: it is only counted as expired, by the thread that took
+// it, while the loop can still receive the body of a request that is read by pieces
+static void http2_loop_unavailable_count (Http2Stream *stream, const bool no_place) {
 
 	HttpReceive *receive = stream->receive;
 
-	if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_unavailable, 1, __ATOMIC_RELEASE);
+	if (no_place && stream->pool) (void) __atomic_add_fetch (&stream->pool->n_unavailable, 1, __ATOMIC_RELEASE);
+
+	if (receive->endpoint) http_route_stats_unavailable (receive->endpoint->stats);
 
 	CERVER_STATS_ADD (stream->connection->cerver->stats->total_rejected_connections, 1);
 
+	if (!no_place) (void) pthread_mutex_lock (&stream->connection->mutex);
 	receive->received = (size_t) stream->received;
+	if (!no_place) (void) pthread_mutex_unlock (&stream->connection->mutex);
+
 	receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
 	receive->status = HTTP_STATUS_SERVICE_UNAVAILABLE;
 	http_access_request (receive);
@@ -2023,18 +2079,18 @@ bool http2_loop_refuse_head (Http2Stream *stream) {
 	const EventDispatcher *dispatcher = http2_loop_dispatcher (stream);
 
 	const bool refused = !http2_loop_can_wait (stream) && dispatcher->is_full (dispatcher);
-	if (refused) http2_loop_unavailable_count (stream);
+	if (refused) http2_loop_unavailable_count (stream, true);
 
 	return refused;
 
 }
 
 // the pool had no place for the request in the time that it waits for one
-static void http2_loop_unavailable (Http2Stream *stream) {
+static void http2_loop_unavailable (Http2Stream *stream, const bool no_place) {
 
 	Http2Connection *connection = stream->connection;
 
-	http2_loop_unavailable_count (stream);
+	http2_loop_unavailable_count (stream, no_place);
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
@@ -2109,18 +2165,16 @@ static void http2_loop_no_place (Http2Stream *stream) {
 
 	if (http2_loop_is_rejecting (stream->connection)) http2_loop_refuse (stream);
 
-	else if (http2_loop_can_wait (stream)) {
+	else if (http2_loop_can_wait (stream) && http_pool_park (stream->pool)) {
 		stream->waiter.owner = stream;
 		stream->waiter.lane = stream->lane;
 		stream->waiter.submit = http2_loop_waiter_submit;
 		stream->parked_since = stream->connection->loop->now;
 
 		event_loop_waiter_add (stream->connection->loop, &stream->waiter);
-
-		if (stream->pool) (void) __atomic_add_fetch (&stream->pool->n_parked, 1, __ATOMIC_RELEASE);
 	}
 
-	else http2_loop_unavailable (stream);
+	else http2_loop_unavailable (stream, true);
 
 }
 
@@ -2202,6 +2256,9 @@ static void http2_loop_pump (Http2Connection *connection) {
 static void http2_loop_dispatch (Http2Connection *connection, Http2Stream *stream) {
 
 	http2_loop_pool_select (stream);
+
+	// the time of a request counts what it waits for its turn in its connection and for its thread
+	http_receive_time_start (stream->receive, connection->loop->now);
 
 	stream->ready_at = http2_time ();
 
@@ -2680,6 +2737,20 @@ static void http2_loop_check_drain (Http2Connection *connection) {
 
 }
 
+// a connection that came while its cerver was leaving (cerver_set_stop_delay ()) is told like the ones that the
+// loop had, after its settings: it ends after the requests that it has
+static void http2_loop_check_leave (Http2Connection *connection) {
+
+	if (
+		(connection->loop_state == HTTP2_LOOP_STATE_OPEN)
+		&& !connection->closing && (connection->drain == HTTP2_DRAIN_NONE)
+		&& connection->settings_received && cerver_is_leaving (connection->cerver)
+	) {
+		http2_loop_drain (connection);
+	}
+
+}
+
 // a connection that takes no more streams ends once the ones that it had were answered
 static void http2_loop_check_closed (Http2Connection *connection) {
 
@@ -2727,6 +2798,7 @@ static void http2_loop_update (Http2Connection *connection) {
 	if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) {
 		http2_loop_check (connection);
 		http2_loop_check_drain (connection);
+		http2_loop_check_leave (connection);
 	}
 
 	http2_loop_pump (connection);
@@ -2856,7 +2928,7 @@ static Http2Stream *http2_loop_take_waiting (Http2Connection *connection, const 
 static void http2_loop_expire_waiting (Http2Connection *connection, const double now) {
 
 	Http2Stream *stream = NULL;
-	while ((stream = http2_loop_take_waiting (connection, now, false))) http2_loop_unavailable (stream);
+	while ((stream = http2_loop_take_waiting (connection, now, false))) http2_loop_unavailable (stream, true);
 
 }
 
@@ -3091,6 +3163,19 @@ static void http2_loop_stop_connection (Http2Connection *connection) {
 		http2_loop_write_last (connection);
 		http2_loop_end (connection, false);
 		http2_loop_update (connection);
+	}
+
+}
+
+void http2_loop_leave (EventLoop *loop) {
+
+	Http2Connection *connection = loop->http2_connections;
+	while (connection) {
+		Http2Connection *next = connection->loop_next;
+
+		http2_loop_update (connection);
+
+		connection = next;
 	}
 
 }

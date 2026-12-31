@@ -162,6 +162,12 @@ void cerver_log_set_format (const LogFormat format) {
 
 }
 
+bool cerver_log_is_quiet (void) {
+
+	return quiet;
+
+}
+
 bool cerver_log_is_json (void) {
 
 	return log_format == LOG_FORMAT_JSON;

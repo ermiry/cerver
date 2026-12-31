@@ -557,6 +557,18 @@ static size_t http_metrics_pool_unavailable (const HttpPool *pool) {
 
 }
 
+static size_t http_metrics_pool_expired (const HttpPool *pool) {
+
+	return (size_t) __atomic_load_n (&pool->n_expired, __ATOMIC_RELAXED);
+
+}
+
+static size_t http_metrics_pool_expired_gone (const HttpPool *pool) {
+
+	return (size_t) __atomic_load_n (&pool->n_expired_gone, __ATOMIC_RELAXED);
+
+}
+
 // a metric of the pools of the cerver, with a value for each pool
 typedef struct HttpMetricsPool {
 
@@ -595,6 +607,14 @@ static const HttpMetricsPool http_metrics_pools_values[] = {
 	{
 		"cerver_http_pool_unavailable_total", "The requests that were answered with 503 because their pool had no place for them.",
 		true, http_metrics_pool_unavailable
+	},
+	{
+		"cerver_http_pool_expired_total", "The requests that were answered with 503 because their time ended before a thread of their pool took them.",
+		true, http_metrics_pool_expired
+	},
+	{
+		"cerver_http_pool_expired_gone_total", "The requests whose time ended before a thread of their pool took them, and whose client had cut its connection.",
+		true, http_metrics_pool_expired_gone
 	}
 };
 
@@ -1082,6 +1102,17 @@ static void http_metrics_endpoint_requests (String *metrics, const HttpEndpoint 
 
 }
 
+static void http_metrics_endpoint_unavailable (String *metrics, const HttpEndpoint *endpoint) {
+
+	HttpRouteStats snapshot;
+	http_metrics_endpoint_snapshot (endpoint, &snapshot);
+
+	http_metrics_endpoint_value (
+		metrics, endpoint, "cerver_http_requests_unavailable_total", snapshot.n_unavailable
+	);
+
+}
+
 static void http_metrics_endpoint_received (String *metrics, const HttpEndpoint *endpoint) {
 
 	HttpRouteStats snapshot;
@@ -1147,6 +1178,14 @@ static void http_metrics_endpoints_all (String *metrics, const HttpCerver *http_
 	);
 
 	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_requests);
+
+	http_metrics_header (
+		metrics, "cerver_http_requests_unavailable_total",
+		"The requests of each endpoint that were answered with 503 before their handler ran.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_unavailable);
 
 	http_metrics_header (
 		metrics, "cerver_http_request_bytes_total", "The bytes received by each endpoint.",

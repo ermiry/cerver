@@ -7,6 +7,9 @@
 #include <time.h>
 
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -39,6 +42,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/internal.h"
@@ -66,9 +70,27 @@
 
 #pragma region end
 
+#define CERVER_STOP_DELAY_WAIT_FOREVER		(-1)
+
+#define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
+
+// the nanoseconds between two looks at the thread that accepts
+#define CERVER_ACCEPT_THREAD_POLL					1000000
+
+// the filter of a listener that takes no more connections: the byte of the flags of TCP, and a whole packet
+#define CERVER_STOP_TCP_FLAGS_OFFSET				13
+#define CERVER_STOP_FILTER_ACCEPT					UINT32_MAX
+
+// the hops that a packet can have left at most, only one that did not pass by a router has them
+#define CERVER_STOP_MAX_HOPS						255
+
+// the milliseconds that a handshake that had started has to end
+#define CERVER_STOP_SETTLE_MILLISECONDS				1
+
 static const char CERVER_STOP_PIPE_BYTE = 1;
 
 static const i64 CERVER_STOP_MICROSECONDS_PER_SECOND = 1000000;
+static const i64 CERVER_STOP_MICROSECONDS_PER_MILLISECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_MICROSECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_SECOND = 1000000000;
 
@@ -157,30 +179,133 @@ void cerver_stop_wait (Cerver *cerver, i64 microseconds) {
 
 }
 
+// wakes up the threads blocked in accept () or poll (),
+// a socket created after this load is never listened in
+static void cerver_stop_listeners (const Cerver *cerver) {
+
+	const i32 sock = __atomic_load_n (&cerver->sock, __ATOMIC_SEQ_CST);
+	if (sock >= 0) {
+		(void) shutdown (sock, SHUT_RDWR);
+	}
+
+	cerver_listeners_shutdown (cerver);
+
+}
+
+// a connection that waits in the listener ends the wait of accept (), also when its thread did not run yet
+bool cerver_stop_listener_is_empty (const i32 sock) {
+
+	struct pollfd listener = CERVER_ZERO_INITIALIZER;
+	listener.fd = sock;
+	listener.events = POLLIN;
+
+	return poll (&listener, 1, 0) <= 0;
+
+}
+
+// the least hops that a packet of the socket must have left, an IPv6 socket has them of the two families
+static void cerver_stop_set_hops (const i32 sock, const int from, const int to) {
+
+	int hops = 0;
+	socklen_t length = sizeof (hops);
+	if (!getsockopt (sock, IPPROTO_IP, IP_MINTTL, &hops, &length) && (hops == from)) {
+		(void) setsockopt (sock, IPPROTO_IP, IP_MINTTL, &to, sizeof (to));
+	}
+
+	length = sizeof (hops);
+	if (!getsockopt (sock, IPPROTO_IPV6, IPV6_MINHOPCOUNT, &hops, &length) && (hops == from)) {
+		(void) setsockopt (sock, IPPROTO_IPV6, IPV6_MINHOPCOUNT, &to, sizeof (to));
+	}
+
+}
+
+// the kernel drops the first packet (SYN) of the new connections, that send it again later, so they do not arrive
+// between the last look at the listener and its shutdown (), that would reset them
+// only a handshake that had started and takes longer than the wait can still end there
+// a backlog of 0 is not the same: the kernel can answer them with SYN cookies
+// where the system does not allow the filter, it drops the packets that did not start with the most hops: that is
+// every client but the ones that use 255 and are in the same network
+static void cerver_stop_listener_ignore (const i32 sock) {
+
+	struct sock_filter code[] = {
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, CERVER_STOP_TCP_FLAGS_OFFSET),
+		BPF_STMT (BPF_ALU | BPF_AND | BPF_K, TH_SYN | TH_ACK),
+		BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TH_SYN, 0, 1),
+		BPF_STMT (BPF_RET | BPF_K, 0),
+		BPF_STMT (BPF_RET | BPF_K, CERVER_STOP_FILTER_ACCEPT)
+	};
+
+	const struct sock_fprog filter = { sizeof (code) / sizeof (struct sock_filter), code };
+	if (setsockopt (sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof (struct sock_fprog))) {
+		cerver_stop_set_hops (sock, 0, CERVER_STOP_MAX_HOPS);
+	}
+
+}
+
+// a listener that was shut down reports POLLHUP alone
+bool cerver_stop_listener_settle (const i32 sock) {
+
+	cerver_stop_listener_ignore (sock);
+
+	struct pollfd listener = CERVER_ZERO_INITIALIZER;
+	listener.fd = sock;
+	listener.events = POLLIN;
+
+	return (poll (&listener, 1, CERVER_STOP_SETTLE_MILLISECONDS) > 0) && (listener.revents & POLLIN);
+
+}
+
+// a connection whose handshake ended after it has the hops of its listener, that would drop what its client sends
+void cerver_stop_accepted (const Cerver *cerver, const i32 sock) {
+
+	if (!cerver_is_running (cerver)) cerver_stop_set_hops (sock, CERVER_STOP_MAX_HOPS, 0);
+
+}
+
+// the threads that accept end the listeners when no connection waits in them, and the stop pipe wakes them up;
+// only the shutdown () of an empty listener ends the wait of the one that is in accept (), with nothing to reset
+// a connection that waits already ends it, and the listener still takes the new ones until the last look
+// a signal handler that runs in that same thread can not know if its accept () starts again (SA_RESTART):
+// then it finds a socket that does not block
+static void cerver_stop_accept_wake (const Cerver *cerver) {
+
+	// its wait uses the thpool, so it was not deleted
+	if (__atomic_load_n (&cerver->accept_thread_space, __ATOMIC_SEQ_CST)) thpool_wait_space_end (cerver->thpool);
+
+	if (__atomic_load_n (&cerver->accept_thread_waits, __ATOMIC_SEQ_CST)) {
+		(void) sock_set_blocking (cerver->sock, false);
+
+		if (
+			!pthread_equal (cerver->accept_thread_id, pthread_self ())
+			&& cerver_stop_listener_is_empty (cerver->sock)
+			&& !cerver_stop_listener_settle (cerver->sock)
+		) {
+			cerver_stop_listeners (cerver);
+		}
+	}
+
+}
+
 // stops accepting new connections and wakes up cerver_start ()
 // the listening socket is only closed by cerver_teardown (),
 // so its fd can not be reused while another thread is inside accept ()
 // a request before cerver_start () cancels the start
 // it is called from signal handlers, so it keeps the errno of the thread that it interrupted,
 // the shutdown () of an UDP socket that is not connected fails with ENOTCONN,
-// and it only uses atomics, shutdown () and write (), never a lock
+// and it only uses atomics, setsockopt (), poll (), shutdown () and write (), never a lock
 void cerver_stop_request (Cerver *cerver) {
 
 	const int saved_errno = errno;
 
 	if (cerver) {
+		__atomic_store_n (&cerver->stop_leaving, true, __ATOMIC_SEQ_CST);
+
 		__atomic_store_n (&cerver->stop_requested, true, __ATOMIC_SEQ_CST);
 
 		cerver_set_running (cerver, false);
 
-		// wakes up the threads blocked in accept () or poll (),
-		// a socket created after this load is never listened in
-		const i32 sock = __atomic_load_n (&cerver->sock, __ATOMIC_SEQ_CST);
-		if (sock >= 0) {
-			(void) shutdown (sock, SHUT_RDWR);
-		}
-
-		cerver_listeners_shutdown (cerver);
+		if (!__atomic_load_n (&cerver->stop_accepts, __ATOMIC_SEQ_CST)) cerver_stop_listeners (cerver);
+		else cerver_stop_accept_wake (cerver);
 
 		cerver_stop_wake_threads (cerver);
 	}
@@ -188,6 +313,238 @@ void cerver_stop_request (Cerver *cerver) {
 	errno = saved_errno;
 
 }
+
+#pragma region accept
+
+// the shutdown () of a listener resets the connections that wait in it, their clients could have sent a request:
+// a web cerver accepts them first
+
+bool cerver_stop_accept_start (Cerver *cerver) {
+
+	const bool accepts = (cerver->type == CERVER_TYPE_WEB) && cerver->stop_accept_timeout
+		&& (cerver->stop_pipe[CERVER_STOP_PIPE_READ] >= 0);
+
+	if (accepts) __atomic_store_n (&cerver->stop_accepts, true, __ATOMIC_SEQ_CST);
+
+	return accepts;
+
+}
+
+u64 cerver_stop_accept_time (const Cerver *cerver) {
+
+	u64 milliseconds = 0;
+
+	if (__atomic_load_n (&cerver->stop_accepts, __ATOMIC_SEQ_CST)) {
+		const u64 drain = (u64) cerver->drain_timeout * CERVER_DRAIN_MILLISECONDS_PER_SECOND;
+
+		milliseconds = (u64) cerver->stop_accept_timeout;
+		if (drain && (drain < milliseconds)) milliseconds = drain;
+	}
+
+	return milliseconds;
+
+}
+
+void cerver_stop_accept_end (Cerver *cerver) {
+
+	const int saved_errno = errno;
+
+	__atomic_store_n (&cerver->stop_accepts, false, __ATOMIC_SEQ_CST);
+
+	cerver_stop_listeners (cerver);
+
+	errno = saved_errno;
+
+}
+
+static bool cerver_accept_thread_runs (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->accept_thread_running, __ATOMIC_SEQ_CST);
+
+}
+
+// returns false when the thread that accepts still uses the cerver after the time
+static bool cerver_accept_thread_wait (Cerver *cerver, const u64 milliseconds) {
+
+	const struct timespec interval = { 0, CERVER_ACCEPT_THREAD_POLL };
+
+	struct timespec deadline = CERVER_ZERO_INITIALIZER;
+	cerver_stop_wait_deadline (&deadline, (i64) milliseconds * CERVER_STOP_MICROSECONDS_PER_MILLISECOND);
+
+	struct timespec remaining = CERVER_ZERO_INITIALIZER;
+	while (cerver_accept_thread_runs (cerver) && cerver_stop_wait_remaining (&deadline, &remaining)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	return !cerver_accept_thread_runs (cerver);
+
+}
+
+// the connections that are accepted last are drained too, so the drain starts when their thread ended
+// a teardown in that same thread, from a signal handler or an event, can not wait for it: the port is closed at once
+// returns false when the thread did not end, then the cerver can not be released
+static bool cerver_accept_thread_end (Cerver *cerver) {
+
+	bool ended = true;
+
+	if (cerver_accept_thread_runs (cerver)) {
+		if (pthread_equal (cerver->accept_thread_id, pthread_self ())) cerver_stop_accept_end (cerver);
+
+		else if (!cerver_accept_thread_wait (cerver, CERVER_STOP_ACCEPT_TIMES * cerver_stop_accept_time (cerver))) {
+			cerver_stop_accept_end (cerver);
+
+			ended = cerver_accept_thread_wait (
+				cerver, (u64) CERVER_DRAIN_GRACE_TIMEOUT * CERVER_DRAIN_MILLISECONDS_PER_SECOND
+			);
+		}
+	}
+
+	return ended;
+
+}
+
+#pragma endregion
+
+#pragma region delay
+
+void cerver_stop_delay_pipe_close (Cerver *cerver) {
+
+	for (unsigned int end = 0; end < CERVER_STOP_PIPE_ENDS; end++) {
+		if (cerver->stop_delay_pipe[end] >= 0) {
+			(void) close (cerver->stop_delay_pipe[end]);
+			cerver->stop_delay_pipe[end] = -1;
+		}
+	}
+
+}
+
+// the first request to stop a cerver with a delay only tells that it is leaving, and wakes up the thread that
+// waits the delay; the next one, or one that the thread can not get, stops it
+// it is called from signal handlers: only atomics and write ()
+// returns true when the thread of the delay stops the cerver later
+static bool cerver_stop_delay_take (Cerver *cerver) {
+
+	const int saved_errno = errno;
+
+	bool taken = false;
+
+	// it is looked at again: a thread that can not wait disarms it first, and then it looks if the cerver is leaving
+	if (
+		__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
+		&& !__atomic_exchange_n (&cerver->stop_leaving, true, __ATOMIC_SEQ_CST)
+		&& __atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST)
+	) {
+		taken = (
+			write (
+				cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE],
+				&CERVER_STOP_PIPE_BYTE, sizeof (CERVER_STOP_PIPE_BYTE)
+			) == (ssize_t) sizeof (CERVER_STOP_PIPE_BYTE)
+		);
+	}
+
+	errno = saved_errno;
+
+	return taken;
+
+}
+
+// a signal that interrupts the thread of cerver_start () asks for a stop, also when its handler only sets a flag or
+// can not run until cerver_start () returns; its handler could have asked for it already, so the first interruption
+// never ends the delay, and the second one does, like a second request
+bool cerver_stop_delay_interrupted (Cerver *cerver) {
+
+	// its handler asked for the stop; when the thread of the delay can not get this one, the cerver stops now
+	const bool asked = cerver_is_leaving (cerver);
+
+	const bool first = !cerver->stop_delay_interrupted;
+	cerver->stop_delay_interrupted = true;
+
+	return first && (
+		asked ? (
+			__atomic_load_n (&cerver->stop_delay_armed, __ATOMIC_SEQ_CST) && !cerver_is_stopping (cerver)
+		) : cerver_stop_delay_take (cerver)
+	);
+
+}
+
+// waits until a stop is requested: the pipe of the delay for one that waits, the stop pipe for one that does not
+// a signal interrupts the poll with EINTR, and the thread waits again
+// returns false when it can not wait: nobody asked for a stop
+static bool cerver_stop_delay_wait (const Cerver *cerver) {
+
+	struct pollfd pipes[CERVER_STOP_PIPE_ENDS] = CERVER_ZERO_INITIALIZER;
+	pipes[0].fd = cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ];
+	pipes[0].events = POLLIN;
+	pipes[1].fd = cerver->stop_pipe[CERVER_STOP_PIPE_READ];
+	pipes[1].events = POLLIN;
+
+	bool waits = true;
+	while (waits && !cerver_is_leaving (cerver)) {
+		waits = (poll (pipes, CERVER_STOP_PIPE_ENDS, CERVER_STOP_DELAY_WAIT_FOREVER) >= 0) || (errno == EINTR);
+	}
+
+	return cerver_is_leaving (cerver);
+
+}
+
+// the cerver that leaves keeps running the milliseconds of its delay, a stop in that time ends the wait
+static void *cerver_stop_delay_thread (void *cerver_ptr) {
+
+	Cerver *cerver = (Cerver *) cerver_ptr;
+
+	// a thread that can not wait leaves the stop to the requests, that stop the cerver at once from now on; one
+	// that it took while it was leaving is not lost
+	if (!cerver_stop_delay_wait (cerver)) {
+		__atomic_store_n (&cerver->stop_delay_armed, false, __ATOMIC_SEQ_CST);
+
+		if (cerver_is_leaving (cerver)) cerver_stop_request (cerver);
+	}
+
+	else if (!cerver_is_stopping (cerver)) {
+		cerver_stop_wait (cerver, (i64) cerver->stop_delay * CERVER_STOP_MICROSECONDS_PER_MILLISECOND);
+
+		cerver_stop_request (cerver);
+	}
+
+	return NULL;
+
+}
+
+u8 cerver_stop_delay_start (Cerver *cerver) {
+
+	u8 retval = 0;
+
+	if (cerver->stop_delay) {
+		retval = 1;
+
+		if (
+			(cerver->stop_pipe[CERVER_STOP_PIPE_READ] >= 0)
+			&& !pipe2 (cerver->stop_delay_pipe, O_CLOEXEC | O_NONBLOCK)
+		) {
+			// it is armed before its thread starts, that disarms it when it can not wait
+			__atomic_store_n (&cerver->stop_delay_armed, true, __ATOMIC_SEQ_CST);
+
+			retval = thread_create_joinable (&cerver->stop_delay_thread_id, cerver_stop_delay_thread, cerver) ? 1 : 0;
+			if (retval) __atomic_store_n (&cerver->stop_delay_armed, false, __ATOMIC_SEQ_CST);
+		}
+
+		else {
+			cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ] = -1;
+			cerver->stop_delay_pipe[CERVER_STOP_PIPE_WRITE] = -1;
+		}
+
+		if (retval) {
+			cerver_log_error (
+				"Failed to start the stop delay of cerver %s!", cerver->info->name
+			);
+		}
+	}
+
+	return retval;
+
+}
+
+#pragma endregion
 
 #pragma region calls
 
@@ -267,6 +624,8 @@ static bool cerver_shutdown_calls_wait (const Cerver *cerver) {
 #pragma endregion
 
 // stops accepting new connections and wakes up cerver_start ()
+// with a stop delay (cerver_set_stop_delay ()) the first call only tells that the cerver is leaving
+// a web cerver that stops accepts what already waits in its listeners, one more call closes them at once
 // it can be called after the cerver was stopped by a signal, and from a signal handler:
 // it does not log, cerver_start () logs the stop in its own thread
 // returns 0 on success, 1 on error
@@ -277,7 +636,12 @@ u8 cerver_shutdown (Cerver *cerver) {
 	if (cerver) {
 		const unsigned int place = cerver_shutdown_enter (cerver);
 
-		cerver_stop_request (cerver);
+		if (!cerver_stop_delay_take (cerver)) {
+			// the application does not want to wait for the connections that are still accepted
+			if (__atomic_exchange_n (&cerver->stop_asked, true, __ATOMIC_SEQ_CST)) cerver_stop_accept_end (cerver);
+
+			cerver_stop_request (cerver);
+		}
 
 		// a teardown in another thread can release the cerver from now on
 		cerver_shutdown_leave (place);
@@ -323,6 +687,7 @@ static void cerver_stop_threads (Cerver *cerver) {
 	cerver_thread_join (&cerver->update_interval_thread_id);
 	cerver_thread_join (&cerver->inactive_thread_id);
 	cerver_thread_join (&cerver->on_hold_poll_thread_id);
+	cerver_thread_join (&cerver->stop_delay_thread_id);
 
 }
 
@@ -472,8 +837,6 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 		+ (http_cerver ? http_cerver_pools_queued (http_cerver) : 0);
 
 }
-
-#define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
 // what the requests that the last works completed have to end
 #define CERVER_DRAIN_LAST_TIMEOUT					1
@@ -813,8 +1176,13 @@ static bool cerver_clean (Cerver *cerver) {
 	bool admins_ended = true;
 
 	if (cerver) {
+		// another teardown did not release it: a handler that called that one can still be in its method
+		const bool again = !cerver->drained;
+
 		// stop accepting new connections
 		cerver_stop_request (cerver);
+
+		const bool accept_ended = cerver_accept_thread_end (cerver);
 
 		cerver_notify_teardown (cerver);
 
@@ -841,12 +1209,15 @@ static bool cerver_clean (Cerver *cerver) {
 		admins_ended = admin_cerver_threads_wait (cerver->admin);
 
 		// a handler that tears its cerver down uses it when its method returns
-		const bool called_by_handler = cerver_handlers_detach_current (cerver);
+		const bool called_by_handler = cerver_handlers_is_current (cerver);
+
+		// it may never return, so it does not hold this call like the ones of the first teardown do
+		const bool handlers_ended = !again || called_by_handler || cerver_handlers_wait (cerver);
 
 		// the last ones that asked for its stop, also while it was drained
 		const bool calls_ended = cerver_shutdown_calls_wait (cerver);
 
-		if (!admins_ended || called_by_handler || !calls_ended) {
+		if (!admins_ended || called_by_handler || !handlers_ended || !accept_ended || !calls_ended) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services
@@ -937,13 +1308,146 @@ static void cerver_clean_data (Cerver *cerver) {
 
 }
 
-// also tells if the cerver was drained: one that was not drained is not released
-u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
+#pragma region twice
+
+// the teardowns that did not end, each one is in the stack of its thread
+typedef struct CerverTeardown {
+
+	const Cerver *cerver;
+	pthread_t thread;
+
+	// the calls that wait for it to end
+	unsigned int waiting;
+
+	// from then on only its thread uses the cerver, that is deleted after it
+	bool released;
+	bool ended;
+
+	struct CerverTeardown *next;
+
+} CerverTeardown;
+
+typedef enum CerverTeardownEntry {
+
+	CERVER_TEARDOWN_ENTERED = 0,
+	// another call tears it down, or released it while this one waited
+	CERVER_TEARDOWN_ANOTHER,
+	// another call waits for what this thread has
+	CERVER_TEARDOWN_REFUSED
+
+} CerverTeardownEntry;
+
+static pthread_mutex_t cerver_teardowns_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cerver_teardowns_changed = PTHREAD_COND_INITIALIZER;
+static CerverTeardown *cerver_teardowns = NULL;
+
+static __thread const Cerver *cerver_thread_current = NULL;
+
+const Cerver *cerver_thread_enter (const Cerver *cerver) {
+
+	const Cerver *previous = cerver_thread_current;
+	cerver_thread_current = cerver;
+
+	return previous;
+
+}
+
+// a teardown waits for this thread. The cerver can be released meanwhile: it is only compared
+static bool cerver_thread_is_of (const Cerver *cerver) {
+
+	return (cerver_thread_current == cerver)
+		|| handler_direct_is_current (cerver)
+		|| thread_group_is_current (&cerver->connection_threads)
+		|| thread_group_is_current (&cerver->event_threads);
+
+}
+
+// a released cerver is not found: another one can have its address
+static CerverTeardown *cerver_teardown_find (const Cerver *cerver) {
+
+	CerverTeardown *teardown = cerver_teardowns;
+	while (teardown && ((teardown->cerver != cerver) || teardown->released || teardown->ended)) teardown = teardown->next;
+
+	return teardown;
+
+}
+
+// only one call tears down a cerver at a time: the other ones wait for it, and the next one goes on when the cerver was
+// not released. A thread that the first one waits for never waits, also the one that a signal interrupted in it
+static CerverTeardownEntry cerver_teardown_enter (CerverTeardown *teardown) {
+
+	CerverTeardownEntry entry = CERVER_TEARDOWN_ENTERED;
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+
+	CerverTeardown *other = cerver_teardown_find (teardown->cerver);
+	while (other && (entry == CERVER_TEARDOWN_ENTERED)) {
+		if (game_thread_is_working ()) entry = CERVER_TEARDOWN_REFUSED;
+
+		else if (pthread_equal (other->thread, pthread_self ()) || cerver_thread_is_of (teardown->cerver)) {
+			entry = CERVER_TEARDOWN_ANOTHER;
+		}
+
+		else {
+			other->waiting += 1;
+			while (!other->ended) (void) pthread_cond_wait (&cerver_teardowns_changed, &cerver_teardowns_lock);
+
+			if (other->released) entry = CERVER_TEARDOWN_ANOTHER;
+
+			// the thread of the other one goes on when nobody uses it
+			other->waiting -= 1;
+			(void) pthread_cond_broadcast (&cerver_teardowns_changed);
+
+			if (entry == CERVER_TEARDOWN_ENTERED) other = cerver_teardown_find (teardown->cerver);
+		}
+	}
+
+	if (entry == CERVER_TEARDOWN_ENTERED) {
+		teardown->next = cerver_teardowns;
+		cerver_teardowns = teardown;
+	}
+
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+	return entry;
+
+}
+
+// also in the ones that ended before: a call that waited for one of them can look at it after the cerver was deleted
+static void cerver_teardown_released (const Cerver *cerver) {
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+	for (CerverTeardown *teardown = cerver_teardowns; teardown; teardown = teardown->next) {
+		if (teardown->cerver == cerver) teardown->released = true;
+	}
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+}
+
+static void cerver_teardown_leave (CerverTeardown *teardown) {
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+
+	teardown->ended = true;
+	(void) pthread_cond_broadcast (&cerver_teardowns_changed);
+	while (teardown->waiting) (void) pthread_cond_wait (&cerver_teardowns_changed, &cerver_teardowns_lock);
+
+	CerverTeardown **link = &cerver_teardowns;
+	while (*link != teardown) link = &(*link)->next;
+	*link = teardown->next;
+
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+}
+
+#pragma endregion
+
+static u8 cerver_teardown_run (Cerver *cerver, bool *drained) {
 
 	u8 retval = 1;
 
 	// the lobbies end before the cerver, and they would wait for this thread
-	if (game_thread_is_of_cerver (cerver)) {
+	if (cerver && game_thread_is_of_cerver (cerver)) {
 		cerver_log_error (
 			"Cerver %s can not be torn down by a thread of its lobbies or with the lock of its game cerver!",
 			cerver->info->name
@@ -979,6 +1483,8 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 				cerver->info->name
 			);
 
+			cerver_teardown_released (cerver);
+
 			cerver_delete (cerver);
 		}
 
@@ -997,6 +1503,32 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 		#ifdef CERVER_DEBUG
 		cerver_log (LOG_TYPE_ERROR, LOG_TYPE_CERVER, "Can't teardown a NULL cerver!");
 		#endif
+	}
+
+	return retval;
+
+}
+
+// also tells if this call released the cerver: one that was not drained is not released
+u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
+
+	CerverTeardown teardown = { cerver, pthread_self (), 0, false, false, NULL };
+
+	u8 retval = 1;
+
+	// also when it returns an error: the cerver was not released
+	if (cerver) *drained = false;
+
+	switch (cerver ? cerver_teardown_enter (&teardown) : CERVER_TEARDOWN_ENTERED) {
+		case CERVER_TEARDOWN_ENTERED:
+			retval = cerver_teardown_run (cerver, drained);
+			if (cerver) cerver_teardown_leave (&teardown);
+			break;
+
+		// nothing of the cerver is used
+		case CERVER_TEARDOWN_ANOTHER: retval = 0; break;
+
+		default: break;
 	}
 
 	return retval;

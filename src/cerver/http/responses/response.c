@@ -61,6 +61,22 @@
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
 
+#ifdef __cplusplus
+	#define HTTP_RESPONSE_STATIC_ASSERT(condition, message)		static_assert (condition, message)
+#else
+	#define HTTP_RESPONSE_STATIC_ASSERT(condition, message)		_Static_assert (condition, message)
+#endif
+
+// the digits of the biggest size_t
+#define HTTP_RESPONSE_NUMBER_SIZE			20
+#define HTTP_RESPONSE_NUMBER_BASE			10
+
+// a status has three digits (RFC 9110 section 15)
+#define HTTP_RESPONSE_STATUS_MAX			999
+
+// the longest type that fits in HTTP_RESPONSE_HEADER_BUFFER_SIZE with the main header and the length
+#define HTTP_RESPONSE_DIRECT_TYPE_MAX		64
+
 // the header of the priority of a response (RFC 9218 section 5)
 static const char *http_response_priority_header = { "Priority" };
 
@@ -629,15 +645,34 @@ u8 http_response_add_content_type_header (
 
 }
 
+// writes the number in decimal, without an end
+// returns the length that was written
+static size_t http_response_number_write (char *end, const size_t number) {
+
+	char digits[HTTP_RESPONSE_NUMBER_SIZE];
+	size_t first = HTTP_RESPONSE_NUMBER_SIZE;
+
+	size_t left = number;
+	do {
+		first -= 1;
+		digits[first] = (char) ('0' + (left % HTTP_RESPONSE_NUMBER_BASE));
+		left /= HTTP_RESPONSE_NUMBER_BASE;
+	} while (left);
+
+	const size_t length = HTTP_RESPONSE_NUMBER_SIZE - first;
+	(void) memcpy (end, digits + first, length);
+
+	return length;
+
+}
+
 // the length of a body as the value of its header
 // returns the length of the value
 static size_t http_response_content_length_value (
 	const size_t length, char *value
 ) {
 
-	const int written = snprintf (value, HTTP_RESPONSE_CONTENT_LENGTH_SIZE, "%zu", length);
-
-	return (written > 0) ? (size_t) written : 0;
+	return http_response_number_write (value, length);
 
 }
 
@@ -946,24 +981,56 @@ HttpResponse *http_response_create (
 static const char http_response_header_end[] = { "\r\n" };
 static const size_t http_response_header_end_length = 2;
 
-// the status line and the Server header, the start of the header that HTTP/1.1 sends
+static const char http_response_status_start[] = { "HTTP/1.1 " };
+static const char http_response_server_line[] = { "\r\nServer: Cerver/" CERVER_VERSION "\r\n" };
+
+// its size is the one of the longest text of a status
+typedef union HttpResponseLongestReason {
+
+	#define XX(num, name, string) char reason_##name[sizeof (#string)];
+	HTTP_STATUS_MAP(XX)
+	#undef XX
+
+} HttpResponseLongestReason;
+
+HTTP_RESPONSE_STATIC_ASSERT (
+	(
+		sizeof (http_response_status_start) + HTTP_RESPONSE_NUMBER_SIZE
+		+ sizeof (HttpResponseLongestReason) + sizeof (http_response_server_line)
+	) <= HTTP_RESPONSE_MAIN_HEADER_SIZE,
+	"the main header of a response does not fit in its size"
+);
+
+// returns the end of what was written
+static char *http_response_bytes_write (
+	char *end, const char *bytes, const size_t length
+) {
+
+	(void) memcpy (end, bytes, length);
+
+	return end + length;
+
+}
+
+// the status line and the Server header, the start of the header that HTTP/1.1 sends,
+// the longest one takes less than HTTP_RESPONSE_MAIN_HEADER_SIZE
 // returns the length that was written
 static size_t http_response_main_header (
 	const http_status status, char *main_header
 ) {
 
-	const int written = snprintf (
-		main_header, HTTP_RESPONSE_MAIN_HEADER_SIZE,
-		"HTTP/1.1 %u %s\r\nServer: Cerver/%s\r\n",
-		(unsigned int) status, http_status_to_string (status),
-		CERVER_VERSION
-	);
+	const char *reason = http_status_to_string (status);
 
-	// a truncated main header is never used beyond its buffer
-	return (written < 0) ? 0 : (
-		((size_t) written < HTTP_RESPONSE_MAIN_HEADER_SIZE) ?
-			(size_t) written : HTTP_RESPONSE_MAIN_HEADER_SIZE - 1
-	);
+	char *end = main_header;
+
+	end = http_response_bytes_write (end, http_response_status_start, sizeof (http_response_status_start) - 1);
+	end += http_response_number_write (end, (size_t) (unsigned int) status);
+	*end = ' ';
+	end += 1;
+	end = http_response_bytes_write (end, reason, strlen (reason));
+	end = http_response_bytes_write (end, http_response_server_line, sizeof (http_response_server_line) - 1);
+
+	return (size_t) (end - main_header);
 
 }
 
@@ -1626,6 +1693,9 @@ typedef struct HttpResponseMessage {
 
 	bool compress;
 	bool compressed;
+
+	// its header has the length of its body, but it is not in the lists
+	bool with_length;
 
 	HttpHeaders extra;
 
@@ -2393,7 +2463,8 @@ static bool http_response_message_is_framed (
 	return http_response_is_head (http_receive)
 		|| http_response_status_has_no_body (message->status)
 		|| (with_body && (
-			http_response_message_has (message, HTTP_HEADER_CONTENT_LENGTH)
+			message->with_length
+			|| http_response_message_has (message, HTTP_HEADER_CONTENT_LENGTH)
 			|| http_headers_count (&message->extra, HTTP_HEADER_CONTENT_LENGTH)
 		));
 
@@ -2933,6 +3004,8 @@ static void http_response_message_init (
 
 	message->compress = false;
 	message->compressed = false;
+
+	message->with_length = false;
 
 	// the lists that are joined were already limited
 	http_headers_init (&message->extra);
@@ -3785,6 +3858,84 @@ u8 http_response_send_file_generate (
 
 #pragma region render
 
+static const char http_response_type_start[] = { "Content-Type: " };
+static const char http_response_length_start[] = { "\r\nContent-Length: " };
+
+// what the lookups of a header that was written directly read
+static const HttpHeaders http_response_without_headers = {
+	0, NULL, 0, 0, 0, NULL, 0, { { HTTP_HEADER_UNDEFINED, 0, 0, 0 } }, { 0 }
+};
+
+// the only headers of the response are the ones that cerver writes, and nothing changes its body,
+// so its header can be written without the list of a response; the one of a deferred request too: its output is
+// taken where the bytes leave, in http_response_send_vector ()
+static bool http_response_renders_directly (
+	const HttpReceive *http_receive, const http_status status
+) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return !http_receive->http2
+		&& http_receive->cr->connection
+		&& http_receive->http_cerver && !http_receive->http_cerver->response_headers.count
+		&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE)
+		&& (status <= HTTP_RESPONSE_STATUS_MAX) && !http_response_status_has_no_body (status)
+		&& !(
+			endpoint
+			&& (endpoint->resolved.etag || endpoint->resolved.compression || endpoint->resolved.cors)
+		);
+
+}
+
+// the same bytes that the list of a response makes: the main header, the type and the length
+// returns the length of the header
+static size_t http_response_direct_header (
+	const http_status status, const char *type, const size_t type_length,
+	const size_t data_len, char *header
+) {
+
+	char *end = header + http_response_main_header (status, header);
+
+	end = http_response_bytes_write (end, http_response_type_start, sizeof (http_response_type_start) - 1);
+	end = http_response_bytes_write (end, type, type_length);
+	end = http_response_bytes_write (end, http_response_length_start, sizeof (http_response_length_start) - 1);
+	end += http_response_number_write (end, data_len);
+	end = http_response_bytes_write (end, http_response_headers_end, http_response_headers_end_length);
+
+	return (size_t) (end - header);
+
+}
+
+static u8 http_response_render_directly (
+	const HttpReceive *http_receive,
+	const http_status status, const char *type, const size_t type_length,
+	const char *data, const size_t data_len
+) {
+
+	char header[HTTP_RESPONSE_HEADER_BUFFER_SIZE];
+	const size_t header_len = http_response_direct_header (status, type, type_length, data_len, header);
+
+	#ifdef HTTP_RESPONSE_DEBUG
+	cerver_log_msg ("\n%.*s\n", (int) header_len, header);
+	#endif
+
+	HttpResponseMessage message;
+	http_response_message_init (
+		&message, http_receive->http_cerver, status,
+		&http_response_without_headers, header, header_len, data, data_len
+	);
+	message.with_length = true;
+
+	http_response_message_extra (http_receive, &message, 0);
+
+	const u8 retval = http_response_message_send (http_receive, &message, true);
+
+	http_headers_reset (&message.extra);
+
+	return retval;
+
+}
+
 // sends the data with its type and its length as the headers of a response,
 // the data is not copied and the response is used again
 static u8 http_response_render (
@@ -3792,6 +3943,16 @@ static u8 http_response_render (
 	const http_status status, const ContentType type,
 	const char *data, const size_t data_len
 ) {
+
+	const char *mime = http_content_type_mime (type);
+	const size_t mime_length = strlen (mime);
+
+	if (
+		(mime_length <= HTTP_RESPONSE_DIRECT_TYPE_MAX)
+		&& http_response_renders_directly (http_receive, status)
+	) {
+		return http_response_render_directly (http_receive, status, mime, mime_length, data, data_len);
+	}
 
 	u8 retval = 1;
 
@@ -4802,10 +4963,51 @@ u8 http_response_send_service_unavailable (const int sock_fd) {
 
 }
 
+// the 503 of a request that the cerver can not run, with each one of the seconds that its client is asked to wait
+// every one of the seconds has a digit
+#define HTTP_RESPONSE_UNAVAILABLE_RETRY(seconds)				\
+	"HTTP/1.1 503 Service Unavailable\r\n"						\
+	"Content-Type: application/json\r\n"						\
+	"Content-Length: 33\r\n"									\
+	"Retry-After: " seconds "\r\n"								\
+	HTTP_RESPONSE_CONNECTION_CLOSE_HEADER						\
+	"\r\n"														\
+	HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY
+
+static const char *const http_response_unavailable_retries[] = {
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("1"),
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("2"),
+	HTTP_RESPONSE_UNAVAILABLE_RETRY ("3")
+};
+
+static const char *const http_response_unavailable_seconds[] = { "1", "2", "3" };
+
+#define HTTP_RESPONSE_UNAVAILABLE_RETRIES		\
+	(sizeof (http_response_unavailable_retries) / sizeof (http_response_unavailable_retries[0]))
+
+// the next one of them, atomic
+static unsigned int http_response_unavailable_turn = 0;
+
+// the clients of a cerver that has more requests than it can handle are asked to come back at different times, in
+// turns: all of them at once would fill it again
+static unsigned int http_response_unavailable_next (void) {
+
+	return __atomic_fetch_add (&http_response_unavailable_turn, 1, __ATOMIC_RELAXED) % HTTP_RESPONSE_UNAVAILABLE_RETRIES;
+
+}
+
+const char *http_response_unavailable_retry_after (void) {
+
+	return http_response_unavailable_seconds[http_response_unavailable_next ()];
+
+}
+
 u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 
+	// every one of them has the size of the response of a second
 	struct iovec part = {
-		(void *) http_response_service_unavailable, sizeof (http_response_service_unavailable) - 1
+		(void *) http_response_unavailable_retries[http_response_unavailable_next ()],
+		sizeof (http_response_service_unavailable) - 1
 	};
 
 	// the response to a HEAD only has the headers

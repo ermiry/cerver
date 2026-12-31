@@ -16,6 +16,10 @@
 // the base of a zone given as an interface index (fe80::1%2)
 #define NETWORK_ZONE_INDEX_BASE			10
 
+#define NETWORK_IPV4_BYTES				4
+#define NETWORK_IPV4_HUNDRED			100
+#define NETWORK_IPV4_TEN				10
+
 #pragma region resolve
 
 static void network_address_set_port (
@@ -435,6 +439,39 @@ static void sock_ip_to_string_zone (
 
 }
 
+// writes the four numbers of an IPv4 like inet_ntop (), that uses a printf for them: every connection has its ip as text
+// the buffer has at least INET_ADDRSTRLEN bytes
+static void sock_ip_to_string_ipv4 (
+	const unsigned char *address, char *ip_buffer
+) {
+
+	char *end = ip_buffer;
+
+	for (unsigned int idx = 0; idx < NETWORK_IPV4_BYTES; idx++) {
+		const unsigned int value = address[idx];
+
+		if (value >= NETWORK_IPV4_HUNDRED) {
+			*end = (char) ('0' + (value / NETWORK_IPV4_HUNDRED));
+			end += 1;
+		}
+
+		if (value >= NETWORK_IPV4_TEN) {
+			*end = (char) ('0' + ((value / NETWORK_IPV4_TEN) % NETWORK_IPV4_TEN));
+			end += 1;
+		}
+
+		*end = (char) ('0' + (value % NETWORK_IPV4_TEN));
+		end += 1;
+
+		*end = '.';
+		end += 1;
+	}
+
+	// the last separator is the end
+	*(end - 1) = '\0';
+
+}
+
 // an IPv4 inside an IPv6 address is written as the IPv4,
 // so a dual stack cerver logs and compares its IPv4 clients as IPv4
 static void sock_ip_to_string_ipv6 (
@@ -442,11 +479,7 @@ static void sock_ip_to_string_ipv6 (
 ) {
 
 	if (IN6_IS_ADDR_V4MAPPED (&address->sin6_addr)) {
-		(void) inet_ntop (
-			AF_INET,
-			&address->sin6_addr.s6_addr[NETWORK_IPV4_MAPPED_OFFSET],
-			ip_buffer, INET6_ADDRSTRLEN
-		);
+		sock_ip_to_string_ipv4 (&address->sin6_addr.s6_addr[NETWORK_IPV4_MAPPED_OFFSET], ip_buffer);
 	}
 
 	else {
@@ -466,10 +499,8 @@ unsigned int sock_ip_to_string_actual (
 
 	switch (address->sa_family) {
 		case AF_INET:
-			(void) inet_ntop (
-				AF_INET,
-				&((struct sockaddr_in *) address)->sin_addr,
-				ip_buffer, INET6_ADDRSTRLEN
+			sock_ip_to_string_ipv4 (
+				(const unsigned char *) &((const struct sockaddr_in *) address)->sin_addr, ip_buffer
 			);
 
 			retval = 0;

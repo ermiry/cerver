@@ -37,8 +37,8 @@ extern "C" {
 /** @brief The longest name of a header that is not one of the known ones. */
 #define HTTP_HEADER_NAME_MAX			128
 
-/** @brief The size of the open addressing table that finds a header type by its name, a power of 2 bigger than twice the number of headers. */
-#define HTTP_HEADERS_TABLE_SIZE			128
+/** @brief The size of the open addressing table that finds a header type by its name, a power of 2 with most of its slots empty. */
+#define HTTP_HEADERS_TABLE_SIZE			256
 /**
  * @brief The X-macro table of the known headers: the number, the name, the string and the description of each one.
  */

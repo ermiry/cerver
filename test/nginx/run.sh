@@ -34,6 +34,11 @@ RESTART_ROUNDS=2
 RESTART_TIMEOUT=16
 RESTART_PAUSE_SECONDS=2
 RESTART_REQUESTS_PER_THREAD=64
+# nginx does not send again a POST that it already sent: the cervers wait before they stop (cerver_set_stop_delay ()),
+# and in that time they close each connection that nginx keeps after its response; 0 shows the failures without it
+RESTART_POST_PATH=/features/echo
+RESTART_POST_BODY='{"restart":true}'
+RESTART_STOP_DELAY=${RESTART_STOP_DELAY:-2000}
 
 if [ "$BUILD" -ne 0 ]; then
 	$DOCKER build -t "$IMAGE" -f Dockerfile.test . || exit 1
@@ -144,23 +149,27 @@ nginx_restart () {
 	local restarts=$!
 
 	while kill -0 $restarts 2> /dev/null; do
-		COMMAND="./benchmarks/bin/load $NGINX_PORT $THREADS $requests GET $RESTART_PATH"
-		result=$(run_in_nginx)
-		loads=$(( loads + 1 ))
+		for COMMAND in \
+			"./benchmarks/bin/load $NGINX_PORT $THREADS $requests GET $RESTART_PATH" \
+			"./benchmarks/bin/load $NGINX_PORT $THREADS $requests POST $RESTART_POST_PATH '$RESTART_POST_BODY'"
+		do
+			result=$(run_in_nginx)
+			loads=$(( loads + 1 ))
 
-		other=$(echo "$result" | sed -E 's/.* - other ([0-9]+).*/\1/')
-		errors=$(echo "$result" | sed -E 's/.* - failed ([0-9]+).*/\1/')
-		if [ "$other" != "0" ] || [ "$errors" != "0" ]; then
-			echo "load $loads - $result"
-			failed=1
-		fi
+			other=$(echo "$result" | sed -E 's/.* - other ([0-9]+).*/\1/')
+			errors=$(echo "$result" | sed -E 's/.* - failed ([0-9]+).*/\1/')
+			if [ "$other" != "0" ] || [ "$errors" != "0" ]; then
+				echo "load $loads - $result"
+				failed=1
+			fi
+		done
 	done
 
 	wait $restarts
 
 	resets=$($COMPOSE logs nginx 2>&1 | grep -c "Connection reset by peer")
 	closed=$($COMPOSE logs nginx 2>&1 | grep -c "upstream prematurely closed")
-	echo "$NGINX_IMAGE: $loads loads of $requests requests while the cervers restarted - upstream resets: $resets - upstream closes before a response: $closed"
+	echo "$NGINX_IMAGE: $loads loads of $requests requests, GET and POST, while the cervers restarted with a stop delay of $RESTART_STOP_DELAY ms - upstream resets: $resets - upstream closes before a response: $closed"
 	if ! [ "$resets" -eq 0 ]; then
 		# the line of each reset: the log that follows a failure is too short to reach it
 		$COMPOSE logs nginx 2>&1 | grep "Connection reset by peer"
@@ -191,6 +200,13 @@ nginx_config_instances () {
 	case "$1" in
 		pair) echo "cerver-disconnect,cerver-disconnect-2" ;;
 		*) echo "cerver-disconnect" ;;
+	esac
+}
+
+nginx_config_stop_delay () {
+	case "$1" in
+		restart) echo "$RESTART_STOP_DELAY" ;;
+		*) echo "" ;;
 	esac
 }
 
@@ -294,6 +310,7 @@ nginx_run () {
 	export CERVER_TEST_HANDLER="$(nginx_handler_type "$HANDLER")"
 	export CERVER_TEST_KEEP_ALIVE="$(nginx_handler_keep_alive "$HANDLER")"
 	export CERVER_TEST_HTTP2="$(nginx_config_http2 "$CONFIG")"
+	export CERVER_TEST_STOP_DELAY="$(nginx_config_stop_delay "$CONFIG")"
 	export NGINX_CONF="$(nginx_config_file "$CONFIG")"
 	export COMPOSE_PROFILES="$(nginx_config_profiles "$CONFIG")"
 

@@ -3,6 +3,74 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.3 (from 2.2.3)
+
+- **`Cerver` has new fields:** everything that reads it has to be built again.
+- **A cerver can wait between the request to stop and its stop** with `cerver_set_stop_delay ()`, 0 by default. Without
+  it nothing changes.
+- **With a stop delay, the first `cerver_shutdown ()` does not stop the cerver:** `cerver_start ()` returns when the
+  delay ends, and `cerver_is_running ()` is true until then. In that time the cerver takes connections and requests,
+  its ready route answers 503, each connection of HTTP/1.1 is closed after its next response and each one of HTTP/2
+  gets its GOAWAY. An application that did something right after `cerver_shutdown ()` and expected the port to be
+  closed has to wait for `cerver_start ()` to return.
+- **With a stop delay, a second `cerver_shutdown ()` ends the wait** and the cerver stops at once: a signal handler
+  that is called twice (two `SIGTERM`) cuts the delay. Before, the second call did nothing.
+- **A signal that interrupts `cerver_start ()` also waits the stop delay,** when its handler does not call
+  `cerver_shutdown ()`: it is the first request to stop. A second signal that interrupts it ends the wait, whatever
+  its handler does.
+- **The number of the signal does not matter:** as before, any signal with a handler that interrupts
+  `cerver_start ()`, like a `SIGUSR1` or a `SIGCHLD` of the application, stops the cerver, and with a stop delay it
+  starts the wait. An ignored signal, a `SIGCHLD` without a handler and a handler that runs in another thread do not.
+- **A stop requested before `cerver_start ()` does not wait the delay,** and neither does a cerver that stops by
+  itself after an error.
+- **`HttpReceive`, `HttpCerver` and `HttpRouteSettings` have new fields:** everything that reads them has to be built
+  again.
+- **An endpoint or a group can have a time for its requests** with `http_endpoint_set_timeout ()` and
+  `http_group_set_timeout ()`, and a handler asks how much it has left with `http_receive_get_time_left ()`. A handler
+  that runs is never interrupted: the time only stops, with 503, the requests that did not get a thread in it.
+- **A request can have a time in the queue of its pool** with `http_pool_set_queue_timeout ()` and
+  `http_cerver_set_queue_timeout ()`, and a pool can limit the requests that wait in the event loops for a place in it
+  with `http_pool_set_max_parked ()`. Over them a request is answered with 503 and its handler does not run. All of
+  them are off by default, and they only work with event loops (`CERVER_HANDLER_TYPE_EVENTS`).
+- **With event loops, a cerver with admin routes has one thread more:** the pool `admin`
+  (`HTTP_POOL_ADMIN_NAME`), that handles the admin routes and the metrics, so they are answered when the other threads
+  are busy. They are not handled by the threads of the cerver anymore, and the metrics of the pools have that pool. An
+  application that already has a pool named `admin` gives it to them.
+- **The metrics have new series:** `cerver_http_pool_expired_total`, `cerver_http_pool_expired_gone_total` and, for
+  each endpoint, `cerver_http_requests_unavailable_total`. `HttpRouteStats` has a new field for it.
+- **The 503 of a request that the cerver can not run asks its client to come back in 1, 2 or 3 seconds,** in turns,
+  with event loops. Before, its `Retry-After` was always 1 in HTTP/1.1, and the 503 of HTTP/2 did not have one.
+- **The 503 of HTTP/2 that the event loops write have a `retry-after`,** also the one of a deferred request whose time
+  ended.
+- **A client that sends a file to a cerver without files loses its connection:** it gets a `CERVER_ERROR_SEND_FILE`
+  (before, a `CERVER_ERROR_GET_FILE`) and the cerver ends the connection, because the bytes of the file follow its
+  packet and they were read as packets. The admins too. A client that is still sending the file can see only the end of
+  the connection, without the error. A request to get a file is answered like before, and its connection goes on.
+- **Behind a load balancer that error reaches the client that made the request,** also the one of a request to get a
+  file: before, the balancer discarded it. The connection of the balancer with its service goes on, because it is of
+  all its clients.
+- **A web cerver that stops accepts the connections that already wait in its listeners,** with threads and with event
+  loops, for up to 250 milliseconds (`cerver_set_stop_accept_timeout ()`). Before, the stop reset them, also the ones
+  that had sent their request. Its port closes when none of them waits, so it can stay open that time after the request
+  to stop, and `cerver_start ()` of a cerver with threads returns after it. With 0 the port closes at once, like
+  before. A connection that sends nothing holds the drain like any other one that is in progress.
+  When the connections do not stop coming in all that time, a cerver with threads makes the kernel ignore the new ones,
+  that try again a second later, and it has the same time again to accept the ones that wait: they get a 503 when the
+  thpool has no place for them. So its port can be open for up to twice that time, 500 milliseconds by default.
+  Before the port closes the kernel ignores the new connections, for about a millisecond: a client that connects then
+  tries again a second later, instead of a reset, and finds the port closed or the next process that already opened it.
+  Where the system does not allow the filter that does it, a client of the same network whose packets start with 255
+  hops is not ignored, and it can still be reset.
+  With event loops, the connections that still wait when that time ends are reset.
+  It helps clients that are close: with the delay of a network, a connection that did not end its handshake when the
+  port closes can still be reset. A stop delay behind a balancer (`cerver_set_stop_delay ()`) avoids it.
+- **Another `cerver_shutdown ()` ends that time,** and `cerver_teardown ()` waits for it when `cerver_start ()` runs in
+  another thread. If that thread does not end in the time of the grace of the drain, the cerver is not released, like one
+  that was not drained.
+- **When two threads call `cerver_teardown ()`, only one tears the cerver down** and the other one waits for it. A thread
+  that the cerver waits for, like the one of a handler, gets 0 at once, and the cerver is still being torn down. Only one
+  thread can call `balancer_teardown ()` at a time.
+
 ## 2.2.3 (from 2.2.2)
 
 - **With event loops, the messages of a WebSocket with compression that are already decompressed and wait for its

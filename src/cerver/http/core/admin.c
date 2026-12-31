@@ -1113,6 +1113,32 @@ static bool http_cerver_admin_origin_is_allowed (
 
 }
 
+static void http_cerver_admin_info_head_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_info_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_stats_head_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_stats_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_file_systems_head_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_file_systems_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_workers_head_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_workers_handler (const HttpReceive *http_receive, const HttpRequest *request);
+static void http_cerver_admin_metrics_handler (const HttpReceive *http_receive, const HttpRequest *request);
+
+// the handlers of the admin routes and the metrics, that have a pool of their own (HTTP_POOL_ADMIN_NAME)
+bool http_cerver_admin_is_handler (const HttpHandler handler) {
+
+	return (handler == http_cerver_admin_options_handler)
+		|| (handler == http_cerver_admin_info_head_handler)
+		|| (handler == http_cerver_admin_info_handler)
+		|| (handler == http_cerver_admin_stats_head_handler)
+		|| (handler == http_cerver_admin_stats_handler)
+		|| (handler == http_cerver_admin_file_systems_head_handler)
+		|| (handler == http_cerver_admin_file_systems_handler)
+		|| (handler == http_cerver_admin_workers_head_handler)
+		|| (handler == http_cerver_admin_workers_handler)
+		|| (handler == http_cerver_admin_metrics_handler);
+
+}
+
 bool http_cerver_admin_is_preflight (const HttpReceive *http_receive) {
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;

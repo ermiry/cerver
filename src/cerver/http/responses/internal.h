@@ -173,6 +173,16 @@ CERVER_HIDDEN u8 http_response_send_unavailable (const struct _HttpReceive *http
 
 /**
  * @internal
+ * @brief Returns the seconds of the Retry-After of the next 503, in the same turns that
+ * http_response_send_unavailable () has: the clients are asked to come back at different times.
+ *
+ * @return the digits of the seconds, a constant
+ * @since 2.3
+ */
+CERVER_HIDDEN const char *http_response_unavailable_retry_after (void);
+
+/**
+ * @internal
  * @brief How the file of a static path is sent.
  */
 typedef struct HttpResponseFileOptions {

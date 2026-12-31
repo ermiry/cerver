@@ -59,6 +59,18 @@ static inline bool test_keep_alive (void) {
 
 }
 
+// the milliseconds that a web server of the tests waits between the request to stop it and its stop, 0 by default
+#define TEST_STOP_DELAY_VARIABLE			"CERVER_TEST_STOP_DELAY"
+#define TEST_STOP_DELAY_BASE				10
+
+static inline unsigned int test_stop_delay (void) {
+
+	const char *delay = getenv (TEST_STOP_DELAY_VARIABLE);
+
+	return (delay && delay[0]) ? (unsigned int) strtoul (delay, NULL, TEST_STOP_DELAY_BASE) : 0;
+
+}
+
 // a web server of the tests also serves HTTP/2 when the variable has a value
 #define TEST_HTTP2_VARIABLE					"CERVER_TEST_HTTP2"
 

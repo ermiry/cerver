@@ -34,6 +34,11 @@
 // the poll () of the thread that started the cerver has no timeout: the stop pipe of the cerver or a signal end it
 #define EVENT_LOOP_GROUP_WAIT_FOREVER			(-1)
 
+// the pipes that the thread that started the cerver waits on: the one of its stop and the one of its stop delay
+#define EVENT_LOOP_GROUP_WAIT_STOP			0
+#define EVENT_LOOP_GROUP_WAIT_DELAY			1
+#define EVENT_LOOP_GROUP_WAIT_PIPES			2
+
 #define EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND	1000000L
 
 #pragma region loops
@@ -41,6 +46,8 @@
 static void *event_loop_group_thread (void *loop_ptr) {
 
 	EventLoop *loop = (EventLoop *) loop_ptr;
+
+	(void) cerver_thread_enter (loop->cerver);
 
 	(void) thread_set_name ("events-%u", loop->id);
 
@@ -417,7 +424,10 @@ static void event_loop_group_log_ready (const EventLoopGroup *group) {
 
 // a signal that interrupts the wait stops the cerver,
 // so its handler can run when cerver_start () returns, like an interrupted accept ()
+// with a stop delay (cerver_set_stop_delay ()) it does not stop it yet: the cerver is leaving
 static void event_loop_group_wait_failed (Cerver *cerver, const int error) {
+
+	if ((error == EINTR) && cerver_stop_delay_interrupted (cerver)) return;
 
 	if (error == EINTR) {
 		cerver_log_warning (
@@ -437,20 +447,38 @@ static void event_loop_group_wait_failed (Cerver *cerver, const int error) {
 
 }
 
+static void event_loop_group_wake (const EventLoopGroup *group) {
+
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		event_loop_wake (group->loops[idx]);
+	}
+
+}
+
 // the thread that started the cerver does not run a loop: it waits until the cerver is stopped
 // with its signals unblocked (the threads of the loops block them)
 // cerver_stop_request () clears the running flag before it writes the stop pipe, that stays readable,
 // so a stop that was requested before this wait is seen by its first check
+// a cerver with a stop delay (cerver_set_stop_delay ()) is first told to leave: its loops are woken up once, to
+// tell their connections, and the wait goes on without the pipe of the delay, that stays readable
 static void event_loop_group_wait (Cerver *cerver) {
 
-	struct pollfd descriptor;
-	(void) memset (&descriptor, 0, sizeof (struct pollfd));
-	descriptor.fd = cerver->stop_pipe[CERVER_STOP_PIPE_READ];
-	descriptor.events = POLLIN;
+	struct pollfd descriptors[EVENT_LOOP_GROUP_WAIT_PIPES];
+	(void) memset (descriptors, 0, sizeof (descriptors));
+	descriptors[EVENT_LOOP_GROUP_WAIT_STOP].fd = cerver->stop_pipe[CERVER_STOP_PIPE_READ];
+	descriptors[EVENT_LOOP_GROUP_WAIT_STOP].events = POLLIN;
+	descriptors[EVENT_LOOP_GROUP_WAIT_DELAY].fd = cerver->stop_delay_pipe[CERVER_STOP_PIPE_READ];
+	descriptors[EVENT_LOOP_GROUP_WAIT_DELAY].events = POLLIN;
 
 	while (cerver_is_running (cerver)) {
-		if (poll (&descriptor, 1, EVENT_LOOP_GROUP_WAIT_FOREVER) < 0) {
+		if (poll (descriptors, EVENT_LOOP_GROUP_WAIT_PIPES, EVENT_LOOP_GROUP_WAIT_FOREVER) < 0) {
 			event_loop_group_wait_failed (cerver, errno);
+		}
+
+		if ((descriptors[EVENT_LOOP_GROUP_WAIT_DELAY].fd >= 0) && cerver_is_leaving (cerver)) {
+			descriptors[EVENT_LOOP_GROUP_WAIT_DELAY].fd = -1;
+
+			event_loop_group_wake (cerver->event_loops);
 		}
 	}
 
@@ -503,6 +531,9 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 
 	cerver_event_trigger (CERVER_EVENT_STARTED, cerver, NULL, NULL);
 
+	// each loop ends its own listeners
+	(void) cerver_stop_accept_start (cerver);
+
 	if (!event_loop_group_threads_start (group) && !event_loop_group_idles_start (group)) {
 		event_loop_group_log_ready (group);
 
@@ -511,8 +542,10 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 		retval = 0;
 	}
 
-	// the loops do not accept anymore, they keep their connections until the cerver is drained
+	// the loops accept what waits and nothing more, they keep their connections until the cerver is drained
 	event_loop_group_stop (group, false);
+
+	if (retval) cerver_stop_accept_end (cerver);
 
 	return retval;
 

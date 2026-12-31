@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -25,6 +28,7 @@
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/metrics.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/pool.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/headers/fields.h>
@@ -32,7 +36,12 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include <cerver/utils/log.h>
+
+#include "cerver/http/core/internal.h"
+
 #include "../test.h"
+#include "../websockets/raw.h"
 #include "faults.h"
 #include "http.h"
 #include "sweep.h"
@@ -54,6 +63,22 @@
 // the cerver without its routes, that never listens
 #define FAULTS_HTTP_TREE_PORT			7096
 #define FAULTS_HTTP_TREE_QUEUE			10
+
+// the starts of a cerver with a stop delay, each one without one of its threads: more than the threads that it creates
+#define FAULTS_HTTP_DELAY_PORT			7482
+#define FAULTS_HTTP_DELAY_THREADS		2
+#define FAULTS_HTTP_DELAY				(1 << 16)
+#define FAULTS_HTTP_DELAY_STARTS		(1 << 4)
+#define FAULTS_HTTP_DELAY_INTERVAL		(1 << 11)
+#define FAULTS_HTTP_DELAY_LOOKS			(1 << 4)
+#define FAULTS_HTTP_DELAY_STOP_LOOKS	(1 << 12)
+
+// the microseconds that the threads stop the cerver again and again, once its teardown started
+#define FAULTS_HTTP_STOP_PAUSE			(1 << 19)
+// the seconds of a teardown that waits for nobody
+#define FAULTS_HTTP_STOP_OTHER_SECONDS	(2 * test_time_scale ())
+// more than the calls that are told apart (CERVER_SHUTDOWN_CALLS)
+#define FAULTS_HTTP_STOP_THREADS		80
 
 // a pair without memory for its key is not added (it copied the key into NULL)
 static void faults_http_query_pairs (void) {
@@ -699,6 +724,336 @@ static void faults_http_request (void) {
 
 }
 
+static bool faults_http_delay_ended = false;
+
+typedef struct FaultsHttpDelay {
+
+	Cerver *cerver;
+	FaultsFunction function;
+	size_t size;
+	// the calls to the function of cerver_start () before the one that fails
+	unsigned int passed;
+	bool failed;
+	u8 result;
+	bool ended;
+
+} FaultsHttpDelay;
+
+static void *faults_http_delay_start (void *data) {
+
+	FaultsHttpDelay *start = (FaultsHttpDelay *) data;
+
+	const unsigned int before = faults_triggered (start->function);
+
+	faults_arm_after (start->function, true, start->size, start->passed);
+	start->result = cerver_start (start->cerver);
+	faults_disarm (start->function);
+
+	start->failed = (faults_triggered (start->function) != before);
+	__atomic_store_n (&start->ended, true, __ATOMIC_RELEASE);
+
+	return NULL;
+
+}
+
+static Cerver *faults_http_delay_cerver (const u32 delay) {
+
+	Cerver *cerver = cerver_create_web ("faults-delay", FAULTS_HTTP_DELAY_PORT, FAULTS_HTTP_TREE_QUEUE);
+	test_check_ptr (cerver);
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, FAULTS_HTTP_DELAY_THREADS);
+	cerver_set_stop_delay (cerver, delay);
+
+	return cerver;
+
+}
+
+// a client that got no response: what it received, and the ports of its connection
+static void faults_http_delay_print (const int fd, const int error, const char *response) {
+
+	struct sockaddr_in local, remote;
+	(void) memset (&local, 0, sizeof (struct sockaddr_in));
+	(void) memset (&remote, 0, sizeof (struct sockaddr_in));
+	socklen_t length = sizeof (struct sockaddr_in);
+	(void) getsockname (fd, (struct sockaddr *) &local, &length);
+	length = sizeof (struct sockaddr_in);
+	(void) getpeername (fd, (struct sockaddr *) &remote, &length);
+
+	(void) printf (
+		"\tno response from port %d to port %d: errno %d and %zu bytes: %.32s\n",
+		ntohs (remote.sin_port), ntohs (local.sin_port), error, strlen (response), response
+	);
+
+}
+
+// starts the cerver, that is released, with a call that fails; one that listens gets the request, if there is one
+// returns the status of its response, 0 without one
+static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, faults_http_delay_start, start), 0, NULL);
+
+	// it is stopped when it listens: its last steps are after it, so one of them can still fail
+	int status = 0;
+	bool listens = false;
+	while (!listens && !__atomic_load_n (&start->ended, __ATOMIC_ACQUIRE)) {
+		const int fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT);
+		listens = (fd >= 0);
+		if (listens) {
+			char response[RAW_RESPONSE_SIZE];
+			if (request) {
+				errno = 0;
+				status = raw_request (fd, request, strlen (request), response);
+				if (!status) faults_http_delay_print (fd, errno, response);
+			}
+			(void) close (fd);
+		}
+		else (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	}
+
+	if (listens) {
+		test_check_unsigned_eq (cerver_shutdown (start->cerver), 0, NULL);
+		test_check_unsigned_eq (cerver_shutdown (start->cerver), 0, NULL);
+	}
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check (start->failed || !start->result, "a cerver failed to start without a fault");
+	test_check_unsigned_eq (cerver_teardown (start->cerver), 0, NULL);
+
+	return status;
+
+}
+
+// returns true if cerver_start () failed because of the call to the function that follows the passed ones
+static bool faults_http_delay_failed (const FaultsFunction function, const u32 delay, const unsigned int passed) {
+
+	FaultsHttpDelay start = {
+		faults_http_delay_cerver (delay), function, FAULTS_ANY_SIZE, passed, false, 0, false
+	};
+
+	(void) faults_http_delay_run (&start, NULL);
+
+	return start.failed && start.result;
+
+}
+
+// a cerver without the thread or the pipe of its stop delay does not start, it would stop without its delay
+static void faults_http_delay (void) {
+
+	unsigned int failures[2] = { 0, 0 };
+
+	for (unsigned int passed = 0; passed < FAULTS_HTTP_DELAY_STARTS; passed++) {
+		if (faults_http_delay_failed (FAULTS_FUNCTION_THREAD, 0, passed)) failures[0] += 1;
+		if (faults_http_delay_failed (FAULTS_FUNCTION_THREAD, FAULTS_HTTP_DELAY, passed)) failures[1] += 1;
+	}
+
+	test_check_unsigned_eq (failures[1], failures[0] + 1, "the thread of the stop delay is not needed to start");
+
+	test_check_false (faults_http_delay_failed (FAULTS_FUNCTION_PIPE, 0, 0));
+	test_check (
+		faults_http_delay_failed (FAULTS_FUNCTION_PIPE, FAULTS_HTTP_DELAY, 0),
+		"the pipe of the stop delay is not needed to start"
+	);
+
+}
+
+// waits a moment for the poll () that fails, that is of the thread that was created last when it is the one of the delay
+static void faults_http_delay_polled (void *before) {
+
+	const unsigned int triggered = *((const unsigned int *) before);
+
+	for (
+		unsigned int look = 0;
+		(look < FAULTS_HTTP_DELAY_LOOKS) && (faults_triggered (FAULTS_FUNCTION_POLL) == triggered); look++
+	) {
+		(void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	}
+
+	// what it does after it
+	if (faults_triggered (FAULTS_FUNCTION_POLL) != triggered) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL * FAULTS_HTTP_DELAY_LOOKS);
+
+}
+
+static void *faults_http_delay_poll_start (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	__atomic_store_n (&faults_http_delay_ended, true, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+// the thread of the stop delay can not wait since its first poll (): the first request to stop the cerver stops it
+static void faults_http_delay_poll (void) {
+
+	Cerver *cerver = faults_http_delay_cerver (FAULTS_HTTP_DELAY);
+	unsigned int before = faults_triggered (FAULTS_FUNCTION_POLL);
+
+	__atomic_store_n (&faults_http_delay_ended, false, __ATOMIC_SEQ_CST);
+
+	faults_set_thread_created (faults_http_delay_polled, &before);
+	faults_arm (FAULTS_FUNCTION_POLL, false, FAULTS_ANY_SIZE);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, faults_http_delay_poll_start, cerver), 0, NULL);
+
+	int fd = -1;
+	while ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) < 0) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	(void) close (fd);
+
+	for (
+		unsigned int look = 0;
+		(look < FAULTS_HTTP_DELAY_STOP_LOOKS) && (faults_triggered (FAULTS_FUNCTION_POLL) == before); look++
+	) {
+		(void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	}
+
+	// the thread that starts the cerver goes on after it
+	(void) usleep (FAULTS_HTTP_DELAY_INTERVAL * FAULTS_HTTP_DELAY_LOOKS * 4);
+
+	faults_disarm (FAULTS_FUNCTION_POLL);
+	faults_set_thread_created (NULL, NULL);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_POLL), before + 1, "the poll () of the delay did not fail");
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+
+	for (
+		unsigned int look = 0;
+		(look < FAULTS_HTTP_DELAY_STOP_LOOKS) && !__atomic_load_n (&faults_http_delay_ended, __ATOMIC_SEQ_CST); look++
+	) {
+		(void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	}
+
+	test_check (__atomic_load_n (&faults_http_delay_ended, __ATOMIC_SEQ_CST), "the first request did not stop the cerver");
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+static void *faults_http_stop_start (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+static pthread_t faults_http_stoppers[FAULTS_HTTP_STOP_THREADS];
+static bool faults_http_stop_repeats = false;
+static bool faults_http_stop_handled = false;
+static bool faults_http_stop_returns = false;
+
+static void *faults_http_stop_repeat (void *cerver_ptr) {
+
+	while (__atomic_load_n (&faults_http_stop_repeats, __ATOMIC_SEQ_CST)) (void) cerver_shutdown ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+// keeps the cerver in its drain until the calls end
+static void faults_http_stop_request (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	__atomic_store_n (&faults_http_stop_handled, true, __ATOMIC_SEQ_CST);
+
+	while (!__atomic_load_n (&faults_http_stop_returns, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "stopped");
+
+}
+
+// the threads stop the cerver again and again for a while, also in the middle of its teardown
+static void *faults_http_stop_repeats_end (void *data) {
+
+	(void) usleep (FAULTS_HTTP_STOP_PAUSE);
+
+	__atomic_store_n (&faults_http_stop_repeats, false, __ATOMIC_SEQ_CST);
+	for (unsigned int idx = 0; idx < FAULTS_HTTP_STOP_THREADS; idx++) {
+		test_check_int_eq (pthread_join (faults_http_stoppers[idx], NULL), 0, NULL);
+	}
+
+	__atomic_store_n (&faults_http_stop_returns, true, __ATOMIC_SEQ_CST);
+
+	return data;
+
+}
+
+// more threads than the calls that are told apart stop a cerver that is being torn down: no place is left taken
+static void faults_http_stop_many (void) {
+
+	Cerver *cerver = faults_http_delay_cerver (0);
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_stop_accept_timeout (cerver, 0);
+	HttpGroup *group = http_cerver_group_create ((HttpCerver *) cerver->cerver_data, "stop");
+	test_check_ptr (http_group_get (group, "wait", faults_http_stop_request));
+
+	pthread_t starter;
+	test_check_int_eq (pthread_create (&starter, NULL, faults_http_stop_start, cerver), 0, NULL);
+
+	int fd = -1;
+	while ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) < 0) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+
+	const char *request = "GET /stop/wait HTTP/1.1\r\nHost: faults\r\nConnection: close\r\n\r\n";
+	test_check_true (send (fd, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
+	while (!__atomic_load_n (&faults_http_stop_handled, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+
+	__atomic_store_n (&faults_http_stop_repeats, true, __ATOMIC_SEQ_CST);
+	for (unsigned int idx = 0; idx < FAULTS_HTTP_STOP_THREADS; idx++) {
+		test_check_int_eq (pthread_create (&faults_http_stoppers[idx], NULL, faults_http_stop_repeat, cerver), 0, NULL);
+	}
+
+	test_check_int_eq (pthread_join (starter, NULL), 0, NULL);
+
+	pthread_t ender;
+	test_check_int_eq (pthread_create (&ender, NULL, faults_http_stop_repeats_end, NULL), 0, NULL);
+
+	const double start = test_wait_now ();
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+	test_check (
+		(test_wait_now () - start) < FAULTS_HTTP_STOP_OTHER_SECONDS, "a call that returned held the teardown"
+	);
+
+	test_check_int_eq (pthread_join (ender, NULL), 0, NULL);
+	(void) close (fd);
+
+}
+
+// a cerver without memory for the pool of its admin routes starts, and its default pool answers them
+static void faults_http_admin_pool (void) {
+
+	// what the cerver logs tells why it gave no response
+	cerver_log_init ();
+
+	for (unsigned int fails = 0; fails < 2; fails++) {
+		Cerver *cerver = faults_http_delay_cerver (0);
+		HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+		http_cerver_enable_admin_routes (http_cerver, true);
+
+		// the default pool was created with the cerver, the one of the admin routes is the first of cerver_start ()
+		FaultsHttpDelay start = {
+			cerver, FAULTS_FUNCTION_CALLOC, sizeof (HttpPool), fails ? 0U : (unsigned int) HTTP_CERVER_POOLS_SIZE,
+			false, 0, false
+		};
+
+		const int status = faults_http_delay_run (
+			&start, "GET /cerver/metrics HTTP/1.1\r\nHost: faults\r\nConnection: close\r\n\r\n"
+		);
+
+		const char *start_name = fails ? "without its pool" : "with its pool";
+		test_check_unsigned_eq (start.result, 0, start_name);
+		test_check_int_eq (status, HTTP_STATUS_OK, start_name);
+		test_check_bool_eq (start.failed, fails != 0, NULL);
+	}
+
+	cerver_log_end ();
+
+}
+
 void faults_tests_http (void) {
 
 	(void) printf ("Testing FAULTS http...\n");
@@ -716,6 +1071,14 @@ void faults_tests_http (void) {
 	faults_http_route_listeners ();
 
 	faults_http_tree ();
+
+	faults_http_delay ();
+
+	faults_http_delay_poll ();
+
+	faults_http_stop_many ();
+
+	faults_http_admin_pool ();
 
 	faults_http_after_start ();
 

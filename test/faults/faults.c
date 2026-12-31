@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 #include <cerver/threads/thpool.h>
@@ -50,6 +51,11 @@ typedef int (*FaultsEpollControl) (int epoll_fd, int operation, int fd, struct e
 
 // what epoll_ctl () returns when it fails
 #define FAULTS_EPOLL_FAILED				(-1)
+
+typedef int (*FaultsPipe) (int *fds, int flags);
+
+// what pipe2 () returns when it fails
+#define FAULTS_PIPE_FAILED				(-1)
 
 typedef int (*FaultsThpoolAdd) (Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args);
 
@@ -121,11 +127,16 @@ unsigned int faults_triggered (const FaultsFunction function) {
 
 }
 
+// the thread is inside of the pthread_create () of the system, that asks for memory of its own when it has no stack to
+// use again: a test that names a size waits for the one of the library, and both can be the same
+static __thread bool faults_thread_creates = false;
+
 // a call matches its arm in its thread and its size
 static bool faults_matches (const FaultsArm *arm, const size_t size) {
 
 	const bool thread = !arm->this_thread || pthread_equal (arm->thread, pthread_self ());
-	const bool sized = (arm->size == FAULTS_ANY_SIZE) || (arm->size == size);
+	const bool sized = (arm->size == FAULTS_ANY_SIZE)
+		|| ((arm->size == size) && !faults_thread_creates);
 
 	return thread && sized;
 
@@ -308,7 +319,8 @@ void *faults_watch_alive_first (void) {
 // the watched size, or any size with FAULTS_ANY_SIZE
 static bool faults_watch_sized (const size_t size) {
 
-	return (faults_watch.size == FAULTS_ANY_SIZE) || (size == faults_watch.size);
+	return (faults_watch.size == FAULTS_ANY_SIZE)
+		|| ((size == faults_watch.size) && !faults_thread_creates);
 
 }
 
@@ -430,6 +442,16 @@ void faults_set_thread_failed (void (*work) (void *), void *arguments) {
 
 }
 
+static void (*faults_thread_created_work) (void *) = NULL;
+static void *faults_thread_created_arguments = NULL;
+
+void faults_set_thread_created (void (*work) (void *), void *arguments) {
+
+	faults_thread_created_work = work;
+	faults_thread_created_arguments = arguments;
+
+}
+
 FAULTS_LINKAGE int pthread_create (
 	pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*work) (void *), void *arguments
@@ -439,7 +461,12 @@ FAULTS_LINKAGE int pthread_create (
 
 	if (!faults_fails (FAULTS_FUNCTION_THREAD, FAULTS_ANY_SIZE)) {
 		FaultsThreadCreate next = faults_thread_create_next ();
+
+		faults_thread_creates = true;
 		result = next ? next (thread, attributes, work, arguments) : EAGAIN;
+		faults_thread_creates = false;
+
+		if (!result && faults_thread_created_work) faults_thread_created_work (faults_thread_created_arguments);
 	}
 
 	else if (faults_thread_failed_work) {
@@ -533,6 +560,36 @@ FAULTS_LINKAGE int epoll_ctl (int epoll_fd, int operation, int fd, struct epoll_
 
 }
 
+static FaultsPipe faults_pipe_next (void) {
+
+	static FaultsPipe next = NULL;
+
+	FaultsPipe found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "pipe2");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsPipe));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int pipe2 (int *fds, int flags) FAULTS_NO_THROW {
+
+	FaultsPipe next = faults_pipe_next ();
+
+	int result = FAULTS_PIPE_FAILED;
+
+	if (!next || faults_fails (FAULTS_FUNCTION_PIPE, FAULTS_ANY_SIZE)) errno = EMFILE;
+
+	else result = next (fds, flags);
+
+	return result;
+
+}
+
 void faults_shift_realtime (const time_t seconds) {
 
 	__atomic_store_n (&faults_realtime_shift, seconds, __ATOMIC_RELEASE);
@@ -554,6 +611,42 @@ void faults_set_shutdown_done (void (*work) (void *), void *arguments) {
 
 }
 
+static void (*faults_listener_work) (void) = NULL;
+
+void faults_set_listener_shutdown (void (*work) (void)) {
+
+	__atomic_store_n (&faults_listener_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static bool faults_socket_listens (const int fd) {
+
+	int listens = 0;
+	socklen_t length = sizeof (listens);
+
+	return !getsockopt (fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &length) && listens;
+
+}
+
+// the level of the options of the family of the socket
+static int faults_socket_family (const int fd) {
+
+	int family = 0;
+	socklen_t length = sizeof (family);
+
+	return (!getsockopt (fd, SOL_SOCKET, SO_DOMAIN, &family, &length) && (family == AF_INET6)) ? IPPROTO_IPV6 : IPPROTO_IP;
+
+}
+
+static void faults_listener_shutdown (const int fd) {
+
+	if (__atomic_load_n (&faults_listener_work, __ATOMIC_SEQ_CST) && faults_socket_listens (fd)) {
+		void (*work) (void) = __atomic_exchange_n (&faults_listener_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+	}
+
+}
+
 // the shutdown () of the system, the one after this program
 static FaultsShutdown faults_shutdown_next (void) {
 
@@ -571,9 +664,85 @@ static FaultsShutdown faults_shutdown_next (void) {
 
 }
 
+typedef int (*FaultsSetsockopt) (int fd, int level, int name, const void *value, socklen_t length);
+
+// what setsockopt () returns when it fails
+#define FAULTS_SETSOCKOPT_FAILED		(-1)
+
+static void (*faults_filter_work) (void) = NULL;
+
+void faults_set_listener_filter (void (*work) (void)) {
+
+	__atomic_store_n (&faults_filter_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static void (*faults_hops_work) (void) = NULL;
+
+void faults_set_listener_hops (void (*work) (void)) {
+
+	__atomic_store_n (&faults_hops_work, work, __ATOMIC_SEQ_CST);
+
+}
+
+static bool faults_filter_refused = false;
+
+void faults_set_filter_refused (const bool refused) {
+
+	__atomic_store_n (&faults_filter_refused, refused, __ATOMIC_SEQ_CST);
+
+}
+
+// the setsockopt () of the system, the one after this program
+static FaultsSetsockopt faults_setsockopt_next (void) {
+
+	static FaultsSetsockopt next = NULL;
+
+	FaultsSetsockopt found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "setsockopt");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsSetsockopt));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int setsockopt (
+	int fd, int level, int name, const void *value, socklen_t length
+) FAULTS_NO_THROW {
+
+	FaultsSetsockopt next = faults_setsockopt_next ();
+
+	if ((level == SOL_SOCKET) && (name == SO_ATTACH_FILTER)) {
+		void (*work) (void) = __atomic_exchange_n (&faults_filter_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+
+		if (__atomic_load_n (&faults_filter_refused, __ATOMIC_SEQ_CST)) {
+			errno = EPERM;
+			return FAULTS_SETSOCKOPT_FAILED;
+		}
+	}
+
+	const int result = next ? next (fd, level, name, value, length) : FAULTS_SETSOCKOPT_FAILED;
+
+	const bool hops = (level == IPPROTO_IP) ? (name == IP_MINTTL) : (level == IPPROTO_IPV6) && (name == IPV6_MINHOPCOUNT);
+	if (hops && (faults_socket_family (fd) == level) && faults_socket_listens (fd)) {
+		void (*work) (void) = __atomic_exchange_n (&faults_hops_work, NULL, __ATOMIC_SEQ_CST);
+		if (work) work ();
+	}
+
+	return result;
+
+}
+
 FAULTS_LINKAGE int shutdown (int fd, int how) FAULTS_NO_THROW {
 
 	FaultsShutdown next = faults_shutdown_next ();
+
+	faults_listener_shutdown (fd);
 
 	const int result = next ? next (fd, how) : FAULTS_SHUTDOWN_FAILED;
 

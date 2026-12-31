@@ -21,7 +21,9 @@ typedef enum FaultsFunction {
 	// the work that a thpool does not take
 	FAULTS_FUNCTION_THPOOL = 6,
 
-	FAULTS_FUNCTION_COUNT = 7
+	FAULTS_FUNCTION_PIPE = 7,
+
+	FAULTS_FUNCTION_COUNT = 8
 
 } FaultsFunction;
 
@@ -44,8 +46,23 @@ extern void faults_arm_after (
 // what runs before a pthread_create () that fails returns, once: what another thread does meanwhile. NULL for nothing
 extern void faults_set_thread_failed (void (*work) (void *), void *arguments);
 
+// what runs after each pthread_create () that works, before it returns: what the new thread does first. NULL for nothing
+extern void faults_set_thread_created (void (*work) (void *), void *arguments);
+
 // what runs in this thread after each of its shutdown () of a socket, before it returns. NULL for nothing
 extern void faults_set_shutdown_done (void (*work) (void *), void *arguments);
+
+// what runs before the next shutdown () of a socket that listens, in any thread, once. NULL for nothing
+extern void faults_set_listener_shutdown (void (*work) (void));
+
+// what runs before the next filter of a socket (SO_ATTACH_FILTER), in any thread, once. NULL for nothing
+extern void faults_set_listener_filter (void (*work) (void));
+
+// whether the filters of the sockets fail with EPERM, as where the system does not allow them
+extern void faults_set_filter_refused (const bool refused);
+
+// what runs after the next listener that asks for the most hops (IP_MINTTL or IPV6_MINHOPCOUNT), in any thread, once. NULL for nothing
+extern void faults_set_listener_hops (void (*work) (void));
 
 // the function does not fail, even if it was armed and not called
 extern void faults_disarm (const FaultsFunction function);

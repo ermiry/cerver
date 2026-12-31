@@ -10,6 +10,8 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include "cerver/core/internal.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -26,6 +28,8 @@ struct _PoolThread {
 	pthread_t thread_id;
 	bool started;
 	Thpool *thpool;
+	// the one that waits for the thread in its teardown, NULL for a thpool of the application
+	const Cerver *cerver;
 
 };
 
@@ -39,6 +43,7 @@ static PoolThread *pool_thread_new (void) {
 		thread->thread_id = 0;
 		thread->started = false;
 		thread->thpool = NULL;
+		thread->cerver = NULL;
 	}
 
 	return thread;
@@ -51,12 +56,13 @@ static void pool_thread_delete (void *thread_ptr) {
 
 }
 
-static PoolThread *pool_thread_create (int id, Thpool *thpool) {
+static PoolThread *pool_thread_create (int id, Thpool *thpool, const Cerver *cerver) {
 
 	PoolThread *thread = pool_thread_new ();
 	if (thread) {
 		thread->id = id;
 		thread->thpool = thpool;
+		thread->cerver = cerver;
 	}
 
 	return thread;
@@ -472,6 +478,8 @@ static void *thread_do (void *thread_ptr) {
 	PoolThread *thread = (PoolThread *) thread_ptr;
 	Thpool *thpool = thread->thpool;
 
+	(void) cerver_thread_enter (thread->cerver);
+
 	if (thpool->namelen) {
 		(void) thread_set_name (
 			"thpool-%s-%d",
@@ -540,12 +548,12 @@ static void thpool_threads_stop (Thpool *thpool) {
 
 }
 
-static unsigned int thpool_threads_start (Thpool *thpool) {
+static unsigned int thpool_threads_start (Thpool *thpool, const Cerver *cerver) {
 
 	unsigned int errors = 0;
 
 	for (unsigned int i = 0; i < thpool->n_threads; i++) {
-		thpool->threads[i] = pool_thread_create ((int) i, thpool);
+		thpool->threads[i] = pool_thread_create ((int) i, thpool, cerver);
 		if (!thpool->threads[i] || pool_thread_init (thpool->threads[i])) {
 			errors = 1;
 			break;
@@ -715,6 +723,12 @@ unsigned int thpool_set_queue_size (
 // returns 0 on success, 1 on error
 unsigned int thpool_init (Thpool *thpool) {
 
+	return thpool_init_of (thpool, NULL);
+
+}
+
+unsigned int thpool_init_of (Thpool *thpool, const Cerver *cerver) {
+
 	unsigned int retval = 1;
 
 	if (thpool && thpool->n_threads && !thpool->keep_alive) {
@@ -723,7 +737,7 @@ unsigned int thpool_init (Thpool *thpool) {
 		thpool->accepting = true;
 		(void) pthread_mutex_unlock (thpool->mutex);
 
-		if (!thpool_threads_start (thpool)) {
+		if (!thpool_threads_start (thpool, cerver)) {
 			thpool_threads_wait_alive (thpool);
 			retval = 0;
 		}
@@ -1072,6 +1086,18 @@ static int thpool_wait_space_check (Thpool *thpool, const bool wait) {
 	(void) pthread_mutex_unlock (thpool->mutex);
 
 	return retval;
+
+}
+
+// ends a wait of thpool_wait_space () like its timeout, a signal handler can call it
+// without a wait it ends the next one
+void thpool_wait_space_end (const Thpool *thpool) {
+
+	const uint64_t value = 1;
+
+	// a full counter already ends the wait
+	const ssize_t written = write (thpool->space_fd, &value, sizeof (uint64_t));
+	(void) written;
 
 }
 

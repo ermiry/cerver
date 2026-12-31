@@ -221,6 +221,14 @@ void http_route_stats_update (
 
 }
 
+void http_route_stats_unavailable (
+	HttpRouteStats *route_stats
+) {
+
+	if (route_stats) (void) __atomic_add_fetch (&route_stats->n_unavailable, 1, __ATOMIC_RELAXED);
+
+}
+
 // copies the current values of the stats, the means are computed from the sums
 void http_route_stats_snapshot (
 	const HttpRouteStats *route_stats, HttpRouteStats *snapshot
@@ -229,6 +237,7 @@ void http_route_stats_snapshot (
 	if (route_stats && snapshot) {
 		snapshot->first = __atomic_load_n (&route_stats->first, __ATOMIC_RELAXED);
 		snapshot->n_requests = __atomic_load_n (&route_stats->n_requests, __ATOMIC_RELAXED);
+		snapshot->n_unavailable = __atomic_load_n (&route_stats->n_unavailable, __ATOMIC_RELAXED);
 
 		snapshot->min_process_time = http_route_stats_double_load (&route_stats->min_process_time);
 		snapshot->max_process_time = http_route_stats_double_load (&route_stats->max_process_time);

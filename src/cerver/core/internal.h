@@ -72,12 +72,170 @@ CERVER_HIDDEN bool cerver_is_stopping (const Cerver *cerver);
  * @brief Works as cerver_teardown (), and also tells if the cerver was drained and released.
  *
  * @param[in] cerver the cerver
- * @param[out] drained false when the threads of its connections still use it, so it was not released; it does not change
- * when the return is 1
+ * @param[out] drained true only for the call that released it, false when its threads still use it, or when the
+ * return is 1; it does not change for a NULL cerver
  * @retval 0 the cerver was torn down
  * @retval 1 the errors of cerver_teardown ()
  */
 CERVER_HIDDEN u8 cerver_teardown_drained (Cerver *cerver, bool *drained);
+
+/**
+ * @internal
+ * @brief Returns whether the cerver is leaving, with __atomic: a stop was requested and it waits its delay
+ * (cerver_set_stop_delay ()), or it is already stopping. A web cerver that leaves answers that it is not ready and
+ * does not keep its connections for another request, but it still takes requests.
+ *
+ * @param[in] cerver the cerver
+ * @return true once a stop was requested, with a delay or without one; false for a NULL cerver
+ * @since 2.3
+ */
+CERVER_HIDDEN bool cerver_is_leaving (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Starts the thread that waits the stop delay of a cerver that has one, with its pipe; nothing is done
+ * without a delay.
+ *
+ * @param[in,out] cerver the cerver, in cerver_start ()
+ * @retval 0 the thread runs, or the cerver has no delay
+ * @retval 1 the pipe or the thread could not be created
+ * @since 2.3
+ */
+CERVER_HIDDEN u8 cerver_stop_delay_start (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief A signal interrupted a wait of the thread of cerver_start (): with a stop delay it is the first request to
+ * stop, unless its handler already asked for it, and that thread goes on with its wait until the delay ends. The
+ * second interruption ends the delay.
+ *
+ * @param[in,out] cerver the cerver
+ * @return true when the cerver is leaving with its delay, false when the signal has to stop it now: without a delay,
+ * when it is already stopping, and for the second signal
+ * @note Only the thread of cerver_start () calls it, once for each EINTR.
+ * @since 2.3
+ */
+CERVER_HIDDEN bool cerver_stop_delay_interrupted (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Closes the ends of the pipe of the stop delay of a cerver that is deleted.
+ *
+ * @param[in,out] cerver the cerver
+ * @since 2.3
+ */
+CERVER_HIDDEN void cerver_stop_delay_pipe_close (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The caller ends the listeners by itself when the cerver stops, after it accepted what waits in them
+ * (cerver_set_stop_accept_timeout ()): cerver_stop_request () does not shut them down.
+ *
+ * A stop that was requested before this call could have shut them down already.
+ *
+ * @param[in,out] cerver the cerver
+ * @return false when the cerver closes its port as soon as it stops
+ */
+CERVER_HIDDEN bool cerver_stop_accept_start (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Tells how long what waits in the listeners of a cerver that stops can still be accepted.
+ *
+ * @param[in] cerver the cerver
+ * @return the milliseconds since the stop, 0 when the port is closed at once: the ones of
+ * cerver_set_stop_accept_timeout (), but no more than its drain, or none if another request to stop ended them
+ */
+CERVER_HIDDEN u64 cerver_stop_accept_time (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The times of cerver_stop_accept_time () that a thread that accepts can take: the one of the connections that
+ * still arrive, and the one of what is left when they do not stop coming.
+ */
+#define CERVER_STOP_ACCEPT_TIMES			2
+
+/**
+ * @internal
+ * @brief Shuts the listeners of the cerver down, and leaves them to cerver_stop_request () again.
+ *
+ * It is safe in a signal handler.
+ *
+ * @param[in,out] cerver the cerver
+ */
+CERVER_HIDDEN void cerver_stop_accept_end (Cerver *cerver);
+
+/**
+ * @brief Tells if no connection waits in a listener, without waiting for one.
+ *
+ * @param[in] sock the socket of the listener
+ *
+ * @return true if none waits, also when it can not tell
+ */
+CERVER_HIDDEN bool cerver_stop_listener_is_empty (const i32 sock);
+
+/**
+ * @internal
+ * @brief The listener takes no more connections: the kernel ignores the new ones, that try again a second later. It
+ * waits up to a millisecond for the ones that were connecting.
+ *
+ * It is safe in a signal handler. When no connection waits after it, a shutdown () of the listener can only reset one
+ * whose handshake had started and took longer than that. The wait ends with the first connection: the caller accepts it
+ * and calls this again.
+ *
+ * @param[in] sock the socket of the listener
+ * @return true if a connection waits in the listener
+ * @since 2.3
+ */
+CERVER_HIDDEN bool cerver_stop_listener_settle (const i32 sock);
+
+/**
+ * @internal
+ * @brief A connection that was accepted after its cerver stopped can receive: it takes from its listener what
+ * cerver_stop_listener_settle () did to it. It does nothing while the cerver runs.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock the socket of the connection
+ * @since 2.3
+ */
+CERVER_HIDDEN void cerver_stop_accepted (const Cerver *cerver, const i32 sock);
+
+/**
+ * @brief Ends a wait of thpool_wait_space () like its timeout, or the next one when there is none. A signal handler can
+ * call it.
+ *
+ * @param[in] thpool the thpool that has the wait
+ */
+CERVER_HIDDEN void thpool_wait_space_end (const struct Thpool *thpool);
+
+/**
+ * @internal
+ * @brief Works as thpool_init () for a thpool that the teardown of a cerver waits for, see cerver_thread_enter ().
+ *
+ * @param[in,out] thpool the thpool
+ * @param[in] cerver the cerver, NULL for a thpool of the application
+ * @retval 0 the threads started
+ * @retval 1 the errors of thpool_init ()
+ */
+CERVER_HIDDEN unsigned int thpool_init_of (struct Thpool *thpool, const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The current thread is one that the teardown of a cerver waits for, so it can not wait for that teardown.
+ *
+ * @param[in] cerver the cerver, it is only compared; NULL for none
+ * @return the cerver that the thread had before, NULL when it had none
+ */
+CERVER_HIDDEN const Cerver *cerver_thread_enter (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Whether the current thread is one of a group.
+ *
+ * @param[in] group the group, it is only compared
+ * @return true while the work of the group did not return in this thread
+ */
+CERVER_HIDDEN bool thread_group_is_current (const struct ThreadGroup *group);
 
 /**
  * @internal
@@ -191,12 +349,22 @@ CERVER_HIDDEN u8 cerver_request_handlers_start (Cerver *cerver);
 
 /**
  * @internal
- * @brief Detaches the request handler of the current thread, see cerver_handlers_detach_current ().
+ * @brief Whether the current thread runs a request handler, see cerver_handlers_is_current ().
  *
- * @param[in,out] cerver the cerver
+ * @param[in] cerver the cerver
  * @return true when the thread runs one of them
  */
-CERVER_HIDDEN bool cerver_request_handlers_detach_current (Cerver *cerver);
+CERVER_HIDDEN bool cerver_request_handlers_is_current (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Waits for the threads of the request handlers, see cerver_handlers_wait ().
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] limit the absolute time of the wait, in CLOCK_REALTIME
+ * @return false when one of them did not end
+ */
+CERVER_HIDDEN bool cerver_request_handlers_wait (Cerver *cerver, const struct timespec *limit);
 
 /**
  * @internal
@@ -218,12 +386,21 @@ CERVER_HIDDEN void cerver_request_handlers_delete (Cerver *cerver);
  * @internal
  * @brief Whether the current thread runs an app, app error, custom, multiple or request handler, also a direct one.
  *
- * The thread of one with a queue is detached: it is not joined, and it releases its own resources when it ends.
+ * The thread of one with a queue is still joined by the next teardown, that can release the cerver.
  *
- * @param[in,out] cerver the cerver
+ * @param[in] cerver the cerver
  * @return true when the thread runs one of them
  */
-CERVER_HIDDEN bool cerver_handlers_detach_current (Cerver *cerver);
+CERVER_HIDDEN bool cerver_handlers_is_current (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Waits for the threads of the handlers of the packets, for #CERVER_DRAIN_GRACE_TIMEOUT seconds in total.
+ *
+ * @param[in,out] cerver the cerver, that stopped
+ * @return false when one of them did not end: nothing that it can use can be released
+ */
+CERVER_HIDDEN bool cerver_handlers_wait (Cerver *cerver);
 
 /**
  * @internal

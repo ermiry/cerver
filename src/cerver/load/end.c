@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
+#include "cerver/admin/internal.h"
 #include "cerver/client/client.h"
 #include "cerver/client/connect.h"
 #include "cerver/connection/connection.h"
@@ -19,6 +21,7 @@
 #include "cerver/core/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/load/balancer.h"
 #include "cerver/load/end.h"
 #include "cerver/load/internal.h"
@@ -80,6 +83,25 @@ static void balancer_teardown_release (Balancer *balancer) {
 
 }
 
+// the balancer is not torn down again, so nothing joins the threads of the handlers that still use it
+static void balancer_teardown_keep (Balancer *balancer) {
+
+	Cerver *cerver = balancer->cerver;
+
+	admin_cerver_threads_detach (cerver->admin);
+
+	// a direct handler runs in a thread that is not its own
+	if (cerver_handlers_is_current (cerver) && !handler_direct_is_current (cerver)) {
+		(void) pthread_detach (pthread_self ());
+	}
+
+	cerver_log_warning (
+		"Balancer %s teardown ended without releasing its memory",
+		balancer->name->str
+	);
+
+}
+
 // first ends and destroys the balancer's internal cerver
 // then disconnects from each of the registered services
 // last frees any balancer memory left
@@ -100,12 +122,7 @@ u8 balancer_teardown (Balancer *balancer) {
 
 		if (drained) balancer_teardown_release (balancer);
 
-		else {
-			cerver_log_warning (
-				"Balancer %s teardown ended without releasing its memory",
-				balancer->name->str
-			);
-		}
+		else balancer_teardown_keep (balancer);
 
 		retval = 0;
 	}

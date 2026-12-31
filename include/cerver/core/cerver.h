@@ -149,6 +149,12 @@
 /** @brief The extra seconds that a drain that timed out waits before it reports what is still alive. */
 #define CERVER_DRAIN_GRACE_TIMEOUT					4U
 
+/**
+ * @brief The default milliseconds that a web cerver that stops accepts what already waits in its listeners.
+ * @since 2.3
+ */
+#define CERVER_DEFAULT_STOP_ACCEPT_TIMEOUT			250U
+
 /** @brief The default SO_SNDTIMEO in seconds of the accepted connections, 0 disables it. */
 #define CERVER_DEFAULT_SEND_TIMEOUT					32
 
@@ -332,6 +338,83 @@ struct _Cerver {
 	 * @since 1.9b-2
 	 */
 	i32 stop_pipe[2];
+
+	/**
+	 * @brief The milliseconds between the first request to stop the cerver, when it starts to answer that it is not
+	 * ready, and the stop itself (cerver_set_stop_delay ()); 0 stops at once.
+	 * @since 2.3
+	 */
+	u32 stop_delay;
+	/**
+	 * @brief The cerver is leaving: a stop was requested and it waits its delay, or it is already stopping; read and
+	 * written with __atomic.
+	 * @since 2.3
+	 */
+	bool stop_leaving;
+	/**
+	 * @brief The thread of the stop delay runs, a request to stop is given to it; read and written with __atomic.
+	 * @since 2.3
+	 */
+	bool stop_delay_armed;
+	/**
+	 * @brief A signal already interrupted the thread of cerver_start (), the next one ends the stop delay; only that
+	 * thread uses it.
+	 * @since 2.3
+	 */
+	bool stop_delay_interrupted;
+	/**
+	 * @brief The pipe that tells the thread of the stop delay that a stop was requested, like #stop_pipe; -1 without
+	 * a delay.
+	 * @since 2.3
+	 */
+	i32 stop_delay_pipe[2];
+	/**
+	 * @brief The thread that waits the stop delay, 0 without one.
+	 * @since 2.3
+	 */
+	pthread_t stop_delay_thread_id;
+
+	/**
+	 * @brief The milliseconds that a web cerver that stops accepts the connections that already wait in its
+	 * listeners (cerver_set_stop_accept_timeout ()); 0 resets them.
+	 * @since 2.3
+	 */
+	u32 stop_accept_timeout;
+	/**
+	 * @brief The threads that accept end their listeners by themselves when the cerver stops; read and written with
+	 * __atomic.
+	 * @since 2.3
+	 */
+	bool stop_accepts;
+	/**
+	 * @brief The application already asked for the stop itself, another request ends the accept at once; read and
+	 * written with __atomic.
+	 * @since 2.3
+	 */
+	bool stop_asked;
+	/**
+	 * @brief The thread of cerver_start () that accepts still uses the cerver, the teardown waits for it; read and
+	 * written with __atomic.
+	 * @since 2.3
+	 */
+	bool accept_thread_running;
+	/**
+	 * @brief The thread of #accept_thread_running.
+	 * @since 2.3
+	 */
+	pthread_t accept_thread_id;
+	/**
+	 * @brief The thread of #accept_thread_id accepts from its only listener, that can block it: without connections
+	 * only a shutdown () from another thread ends that wait; read and written with __atomic.
+	 * @since 2.3
+	 */
+	bool accept_thread_waits;
+	/**
+	 * @brief The thread that accepts waits for a place in the thpool, a stop has to wake it up; read and written with
+	 * __atomic.
+	 * @since 2.3
+	 */
+	bool accept_thread_space;
 
 	/** @brief The connected clients. */
 	AVLTree *clients;
@@ -918,6 +1001,57 @@ CERVER_EXPORT void cerver_set_drain_policy (
  */
 CERVER_EXPORT void cerver_set_drain_timeout (
 	Cerver *cerver, u32 drain_timeout
+);
+
+/**
+ * @brief Sets the milliseconds that the cerver waits between a request to stop (cerver_shutdown ()) and the stop
+ * itself, so a balancer takes it out before its port is closed.
+ *
+ * In that time the cerver still accepts connections and handles their requests, but it tells that it is leaving: a
+ * web cerver answers 503 in its ready route (http_cerver_set_ready_route ()), closes each connection of HTTP/1.1
+ * after its response (with "Connection: close") and sends the GOAWAY of each connection of HTTP/2, that ends with
+ * the requests that it has. A second request to stop ends the wait. The drain (cerver_set_drain_timeout ()) starts
+ * after it.
+ *
+ * A signal that interrupts cerver_start () starts the wait too, when its handler does not call cerver_shutdown (),
+ * and a second one ends it.
+ *
+ * A stop requested before cerver_start () and a cerver that stops by itself after an error do not wait.
+ *
+ * @param[in,out] cerver the cerver, before cerver_start ()
+ * @param[in] milliseconds the milliseconds, 0 for none; the default is 0
+ * @since 2.3
+ */
+CERVER_EXPORT void cerver_set_stop_delay (
+	Cerver *cerver, const u32 milliseconds
+);
+
+/**
+ * @brief Sets the most milliseconds that a web cerver that stops accepts the connections that already wait in its
+ * listeners, so their requests are answered instead of reset when the port is closed.
+ *
+ * It ends as soon as no connection waits, so a cerver without them closes its port at once. The connections are
+ * answered like the ones that were in progress, in the time of the drain (cerver_set_drain_timeout ()), that also
+ * limits this one, and they are closed after their response. Before the port is closed the kernel ignores the new
+ * connections, for about a millisecond: they try again a second later, and they find it closed or the next process that
+ * already opened it. A connection whose handshake takes longer than that can still be reset: only a balancer that takes
+ * the cerver out before (cerver_set_stop_delay ()) avoids it.
+ *
+ * Another cerver_shutdown () after the one that stopped the cerver ends it at once; when the cerver stopped by
+ * itself, by a signal or at the end of its stop delay, the first one that comes later does not. It works with
+ * CERVER_HANDLER_TYPE_THREADS and CERVER_HANDLER_TYPE_EVENTS, the other cervers close their port as soon as they
+ * stop.
+ *
+ * When the connections do not stop coming in all that time, CERVER_HANDLER_TYPE_THREADS ignores the new ones and has
+ * the same time again for the ones that wait: the port can be open for up to twice that time.
+ *
+ * @param[in,out] cerver the cerver, before cerver_start ()
+ * @param[in] milliseconds the milliseconds, 0 closes the port as soon as the cerver stops; the default is
+ * #CERVER_DEFAULT_STOP_ACCEPT_TIMEOUT
+ * @since 2.3
+ */
+CERVER_EXPORT void cerver_set_stop_accept_timeout (
+	Cerver *cerver, const u32 milliseconds
 );
 
 /**

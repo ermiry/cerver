@@ -20,6 +20,7 @@
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
+#include "cerver/core/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -608,6 +609,8 @@ void *on_hold_poll (void *cerver_ptr) {
 
 	if (cerver_ptr) {
 		Cerver *cerver = (Cerver *) cerver_ptr;
+
+		(void) cerver_thread_enter (cerver);
 
 		cerver_log (
 			LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,

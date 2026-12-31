@@ -70,6 +70,16 @@
 #define DEFERRED_WRITER_TIMEOUT				(1 << 5)
 #define DEFERRED_NEIGHBORS					(1 << 2)
 
+// each request is answered from the start to after its deadline, and one of each two clients leaves then;
+// an event loop sees a deadline in the next one of its ticks, that do not have the scale of the slow tests
+#define DEFERRED_EDGE_CLIENTS				DEFERRED_WORKERS
+#define DEFERRED_EDGE_ROUNDS				(1 << 5)
+#define DEFERRED_EDGE_TIMEOUT				(1 << 5)
+#define DEFERRED_EDGE_LATE					(1 << 9)
+#define DEFERRED_EDGE_STEP					37
+// at least one of each of these is late, and one of them is in time
+#define DEFERRED_EDGE_LEAST					32
+
 #define DEFERRED_SHORT_TIMEOUT				(1 << 6)
 #define DEFERRED_LATE_MILLISECONDS			(1 << 9)
 #define DEFERRED_SETTLE_MILLISECONDS		(1 << 8)
@@ -103,7 +113,12 @@ typedef enum DeferredWork {
 	// completes without an answer
 	DEFERRED_WORK_NOTHING		= 1,
 	// writes a stream slowly, around the deadline of its request
-	DEFERRED_WORK_STREAM		= 2
+	DEFERRED_WORK_STREAM		= 2,
+	// answer with the functions that write the header without the list of a response
+	DEFERRED_WORK_JSON			= 3,
+	DEFERRED_WORK_TEXT			= 4,
+	// like them, around the deadline of its request
+	DEFERRED_WORK_EDGE			= 5
 
 } DeferredWork;
 
@@ -159,6 +174,9 @@ static pthread_t deferred_workers[DEFERRED_WORKERS];
 // the requests that wait until the test completes them
 static DeferredJob deferred_waiting[DEFERRED_WAITING];
 
+// how the notice of the time answers, only in its test
+static DeferredWork deferred_notice_work = DEFERRED_WORK_NOTHING;
+
 static void deferred_push (const HttpReceive *receive, const unsigned int id, const DeferredWork work) {
 
 	(void) pthread_mutex_lock (&deferred_mutex);
@@ -184,6 +202,16 @@ static void deferred_answer (const HttpReceive *receive, const unsigned int id) 
 	(void) snprintf (json, sizeof (json), "{\"id\": %u}", id);
 
 	(void) http_response_json_custom_send (receive, HTTP_STATUS_OK, json);
+
+}
+
+static void deferred_render (const HttpReceive *receive, const unsigned int id, const DeferredWork work) {
+
+	char json[DEFERRED_PIECE_SIZE];
+	const size_t length = (size_t) snprintf (json, sizeof (json), "{\"id\": %u}", id);
+
+	if (work == DEFERRED_WORK_JSON) (void) http_response_render_json (receive, HTTP_STATUS_OK, json, length);
+	else (void) http_response_render_text (receive, HTTP_STATUS_OK, json, length);
 
 }
 
@@ -214,11 +242,26 @@ static void deferred_stream (const HttpReceive *receive, const unsigned int id) 
 
 }
 
+static void deferred_edge_sleep (const unsigned int id) {
+
+	const unsigned int milliseconds = (id * DEFERRED_EDGE_STEP)
+		% (unsigned int) (test_milliseconds (DEFERRED_EDGE_TIMEOUT) + DEFERRED_EDGE_LATE);
+
+	(void) usleep ((useconds_t) (milliseconds * DEFERRED_MICROSECONDS));
+
+}
+
 static void deferred_job_run (const DeferredJob *job) {
 
 	switch (job->work) {
 		case DEFERRED_WORK_ANSWER: deferred_answer (job->receive, job->id); break;
 		case DEFERRED_WORK_STREAM: deferred_stream (job->receive, job->id); break;
+		case DEFERRED_WORK_JSON:
+		case DEFERRED_WORK_TEXT: deferred_render (job->receive, job->id, job->work); break;
+		case DEFERRED_WORK_EDGE:
+			deferred_edge_sleep (job->id);
+			deferred_render (job->receive, job->id, (job->id % DEFERRED_PIPELINED) ? DEFERRED_WORK_JSON : DEFERRED_WORK_TEXT);
+			break;
 		default: break;
 	}
 
@@ -357,7 +400,8 @@ static void deferred_race (const HttpReceive *receive, const HttpRequest *reques
 	const unsigned int id = deferred_request_id (request);
 
 	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
-	deferred_push (receive, id, DEFERRED_WORK_ANSWER);
+	const DeferredWork works[] = { DEFERRED_WORK_ANSWER, DEFERRED_WORK_JSON, DEFERRED_WORK_TEXT };
+	deferred_push (receive, id, works[(id / DEFERRED_PIPELINED) % (sizeof (works) / sizeof (DeferredWork))]);
 
 	if (id % DEFERRED_PIPELINED) {
 		for (volatile unsigned int spin = 0; spin < ((id * DEFERRED_PIECE_SIZE) % DEFERRED_RESPONSE_SIZE); spin = spin + 1);
@@ -379,9 +423,23 @@ static void deferred_writer (const HttpReceive *receive, const HttpRequest *requ
 
 }
 
+static void deferred_edge (const HttpReceive *receive, const HttpRequest *request) {
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+	deferred_push (receive, deferred_request_id (request), DEFERRED_WORK_EDGE);
+
+}
+
+// cerver already took the output when it tells that the time ended, but its 503 can still wait: with threads it is
+// written after the notice, and with event loops when the socket has place; an answer from here would leave before it
 static void deferred_notice (const HttpDeferredAbandon reason, void *args) {
 
 	test_check_ptr (args);
+
+	if ((reason == HTTP_DEFERRED_ABANDON_TIMEOUT) && (deferred_notice_work != DEFERRED_WORK_NOTHING)) {
+		deferred_render (deferred_waiting[1].receive, 1, deferred_notice_work);
+	}
+
 	test_counter_add (&deferred_notices[reason]);
 
 }
@@ -620,6 +678,7 @@ static HttpCerver *deferred_server_prepare (DeferredServer *server, const Cerver
 	(void) http_group_get (group, "race/:id", deferred_race);
 	(void) http_group_get (group, "nothing/:id", deferred_nothing);
 	(void) http_group_get (group, "writer/:id", deferred_writer);
+	(void) http_group_get (group, "edge/:id", deferred_edge);
 	(void) http_group_get (group, "hold/:id", deferred_hold);
 	(void) http_group_post (group, "hold/:id", deferred_hold);
 	(void) http_group_get (group, "full/:id", deferred_full);
@@ -923,12 +982,14 @@ static void deferred_test_rejected (const CerverHandlerType type) {
 
 // a request that nobody completed in time, also when its deadline comes before its handler returns: its client gets
 // a 503, its notice runs once, and who completes it later is told
-static void deferred_test_timeout (const CerverHandlerType type, const char *path) {
+static void deferred_test_timeout (const CerverHandlerType type, const char *path, const DeferredWork work) {
 
 	DeferredServer server;
 	const HttpCerver *http_cerver = deferred_server_start (&server, type, DEFERRED_SHORT_TIMEOUT);
 
 	const int fd = deferred_connect (server.port);
+
+	deferred_notice_work = (work == DEFERRED_WORK_ANSWER) ? DEFERRED_WORK_NOTHING : work;
 
 	// the pipelined one is not handled
 	deferred_send (fd, path, 1, 2);
@@ -936,10 +997,12 @@ static void deferred_test_timeout (const CerverHandlerType type, const char *pat
 	test_check_unsigned_eq (
 		test_wait_counter (&deferred_notices[HTTP_DEFERRED_ABANDON_TIMEOUT], 1, TEST_WAIT_SECONDS), 1, NULL
 	);
+	deferred_notice_work = DEFERRED_WORK_NOTHING;
 
 	test_check_true (http_receive_is_client_gone (deferred_waiting[1].receive));
 
-	// nothing of the application is sent after the answer of cerver
+	// nothing of the application is sent after the answer of cerver, with any function that answers
+	deferred_waiting[1].work = work;
 	deferred_job_run (&deferred_waiting[1]);
 	deferred_check_closed (fd);
 
@@ -1111,6 +1174,8 @@ static void deferred_test_behind (const CerverHandlerType type, const bool early
 	DeferredServer server;
 	(void) deferred_server_start (&server, type, DEFERRED_SHORT_TIMEOUT);
 
+	deferred_notice_work = early ? DEFERRED_WORK_JSON : DEFERRED_WORK_TEXT;
+
 	const int fd = deferred_connect (server.port);
 	const int buffer = DEFERRED_FULL_BUFFER;
 	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
@@ -1123,6 +1188,7 @@ static void deferred_test_behind (const CerverHandlerType type, const bool early
 	test_check_unsigned_eq (
 		test_wait_counter (&deferred_notices[HTTP_DEFERRED_ABANDON_TIMEOUT], 1, TEST_WAIT_SECONDS), 1, NULL
 	);
+	deferred_notice_work = DEFERRED_WORK_NOTHING;
 	if (early) deferred_complete (deferred_waiting[1].receive);
 	deferred_sleep (DEFERRED_SETTLE_MILLISECONDS);
 
@@ -1561,6 +1627,70 @@ static void deferred_test_stop_behind (const CerverHandlerType type, const bool 
 
 #pragma endregion
 
+static void *deferred_edge_client (void *client_ptr) {
+
+	const DeferredClient *client = (const DeferredClient *) client_ptr;
+
+	for (unsigned int round = 0; round < client->rounds; round++) {
+		const unsigned int id = client->id + round;
+
+		const int fd = deferred_connect (client->port);
+		deferred_send (fd, "deferred/edge", id, 1);
+
+		// the next request waits for the answer of this one, so the workers are never behind
+		deferred_edge_sleep (id);
+
+		if ((id / DEFERRED_EDGE_TIMEOUT + round) % 2) (void) close (fd);
+
+		else {
+			unsigned int answered = 0;
+			const unsigned int status = deferred_read (fd, &answered);
+			if (status == HTTP_STATUS_OK) {
+				test_check_unsigned_eq (answered, id, NULL);
+				(void) close (fd);
+			}
+
+			// nothing follows the answer of cerver
+			else {
+				test_check_unsigned_eq (status, HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+				deferred_check_closed (fd);
+			}
+		}
+	}
+
+	return NULL;
+
+}
+
+// the answer of the application, the one of cerver and a client that leaves, all at the same time: it is for the sanitizers,
+// a response that is written after the one of cerver fails in the tests of the notice and of the full socket
+static void deferred_test_edge (const CerverHandlerType type) {
+
+	DeferredServer server;
+	(void) deferred_server_start (&server, type, DEFERRED_EDGE_TIMEOUT);
+
+	DeferredClient clients[DEFERRED_EDGE_CLIENTS];
+	for (unsigned int idx = 0; idx < DEFERRED_EDGE_CLIENTS; idx++) {
+		clients[idx].port = server.port;
+		clients[idx].id = 1 + (idx * DEFERRED_EDGE_ROUNDS);
+		clients[idx].rounds = DEFERRED_EDGE_ROUNDS;
+		clients[idx].running = NULL;
+	}
+
+	deferred_clients_run (deferred_edge_client, clients, DEFERRED_EDGE_CLIENTS);
+
+	const unsigned int expected = DEFERRED_EDGE_CLIENTS * DEFERRED_EDGE_ROUNDS;
+	deferred_check_total (expected);
+
+	deferred_server_stop (&server);
+
+	const unsigned int late = __atomic_load_n (&deferred_late, __ATOMIC_SEQ_CST);
+	(void) printf ("\t\t%u of %u were answered late\n", late, expected);
+	test_check_unsigned_gt (late, expected / DEFERRED_EDGE_LEAST);
+	test_check_unsigned_gt (expected - late, expected / DEFERRED_EDGE_LEAST);
+
+}
+
 static void deferred_tests_model (const CerverHandlerType type) {
 
 	(void) printf ("\t\trace\n");
@@ -1569,8 +1699,10 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	(void) printf ("\t\tabandoned\n");
 	deferred_test_nothing (type);
 	deferred_test_rejected (type);
-	deferred_test_timeout (type, "deferred/hold");
-	deferred_test_timeout (type, "deferred/slow");
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_ANSWER);
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_JSON);
+	deferred_test_timeout (type, "deferred/hold", DEFERRED_WORK_TEXT);
+	deferred_test_timeout (type, "deferred/slow", DEFERRED_WORK_ANSWER);
 	deferred_test_started (type);
 	deferred_test_behind (type, false);
 	deferred_test_behind (type, true);
@@ -1585,6 +1717,9 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	deferred_test_client (type);
 	deferred_test_half_close (type, true);
 	deferred_test_half_close (type, false);
+
+	(void) printf ("\t\tedge\n");
+	deferred_test_edge (type);
 
 	(void) printf ("\t\twriter\n");
 	deferred_test_writer (type);
@@ -1633,7 +1768,7 @@ void http_tests_deferred (void) {
 	// the connections of a poll are also handled by the threads
 	(void) printf ("\tpoll\n");
 	deferred_test_race (CERVER_HANDLER_TYPE_POLL);
-	deferred_test_timeout (CERVER_HANDLER_TYPE_POLL, "deferred/hold");
+	deferred_test_timeout (CERVER_HANDLER_TYPE_POLL, "deferred/hold", DEFERRED_WORK_TEXT);
 	deferred_test_client (CERVER_HANDLER_TYPE_POLL);
 	deferred_threads = DEFERRED_THREADS;
 

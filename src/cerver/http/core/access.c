@@ -30,6 +30,8 @@ static const char *http_access_unknown_path = { "-" };
 static const char *http_access_id_separator = { " - " };
 static const char *http_access_empty = { "" };
 
+static const char *http_access_client_via = { " via " };
+
 static const char *http_access_outcome_failed = { "failed" };
 static const char *http_access_outcome_unhandled = { "unhandled" };
 static const char *http_access_outcome_rejected = { "rejected" };
@@ -37,22 +39,30 @@ static const char *http_access_outcome_incomplete = { "incomplete" };
 
 #pragma region log
 
-// writes the client's address, with " via <peer>" when a proxy forwarded the request
-static void http_access_client (
-	const HttpReceive *http_receive, char *client
-) {
+// the client's address, with " via <peer>" when a proxy forwarded the request: its three texts,
+// that the line of the request writes one after the other
+typedef struct HttpAccessClient {
+
+	const char *ip;
+	const char *via;
+	const char *peer;
+
+} HttpAccessClient;
+
+static HttpAccessClient http_access_client (const HttpReceive *http_receive) {
 
 	const char *peer = http_receive->cr->connection->ip;
 	const HttpRequest *request = http_receive->request;
 	const char *ip = (request && request->client_ip[0]) ? request->client_ip : peer;
 
-	if (strcmp (ip, peer)) {
-		(void) snprintf (client, HTTP_ACCESS_CLIENT_SIZE, "%s via %s", ip, peer);
-	}
+	const bool forwarded = strcmp (ip, peer) != 0;
+	const HttpAccessClient client = {
+		ip,
+		forwarded ? http_access_client_via : http_access_empty,
+		forwarded ? peer : http_access_empty
+	};
 
-	else {
-		(void) snprintf (client, HTTP_ACCESS_CLIENT_SIZE, "%s", ip);
-	}
+	return client;
 
 }
 
@@ -193,13 +203,12 @@ static void http_access_route_text (
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
-	char client[HTTP_ACCESS_CLIENT_SIZE] = { 0 };
-	http_access_client (http_receive, client);
+	const HttpAccessClient client = http_access_client (http_receive);
 
 	cerver_log_with_date (
 		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> %u - %zu%s%s",
-		client,
+		"%s%s%s -> [%s] %s - %zu -> %fs -> %u - %zu%s%s",
+		client.ip, client.via, client.peer,
 		http_request_method_to_string (http_receive->request->method),
 		endpoint ? endpoint->path->str : http_receive->request->url->str,
 		http_receive->received,
@@ -249,8 +258,10 @@ static void http_access_completed (
 		);
 	}
 
-	else if (file) http_access_file_text (http_receive, process_time);
-	else http_access_route_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) {
+		if (file) http_access_file_text (http_receive, process_time);
+		else http_access_route_text (http_receive, process_time);
+	}
 
 	if (!file) http_access_route_stats (http_receive, process_time);
 
@@ -279,7 +290,7 @@ static void http_access_unhandled (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_unhandled);
-	else http_access_unhandled_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_unhandled_text (http_receive, process_time);
 
 	CERVER_STATS_ADD (http_receive->http_cerver->n_unhandled_requests, 1);
 
@@ -295,15 +306,14 @@ static void http_access_rejected_text (
 	if (http_receive->endpoint) path = http_receive->endpoint->path->str;
 	else if (http_receive->request->url) path = http_receive->request->url->str;
 
-	char client[HTTP_ACCESS_CLIENT_SIZE] = { 0 };
-	http_access_client (http_receive, client);
+	const HttpAccessClient client = http_access_client (http_receive);
 
 	const HttpRequestMethod method = http_access_rejected_method (http_receive);
 
 	cerver_log_with_date (
 		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> %s -> %u - %zu%s%s",
-		client,
+		"%s%s%s -> [%s] %s - %zu -> %fs -> %s -> %u - %zu%s%s",
+		client.ip, client.via, client.peer,
 		http_request_method_to_string (method),
 		path,
 		http_receive->received,
@@ -321,7 +331,7 @@ static void http_access_rejected (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_rejected);
-	else http_access_rejected_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_rejected_text (http_receive, process_time);
 
 }
 
@@ -379,7 +389,7 @@ static void http_access_incomplete (
 ) {
 
 	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_incomplete);
-	else http_access_incomplete_text (http_receive, process_time);
+	else if (!cerver_log_is_quiet ()) http_access_incomplete_text (http_receive, process_time);
 
 	http_access_count_incomplete (http_receive);
 
