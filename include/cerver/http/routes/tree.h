@@ -374,6 +374,9 @@ CERVER_EXPORT void cerver_http_endpoint_set_cors (
  * @brief Sets whether the 200 responses to GET and HEAD of an endpoint have an entity tag, and are answered with
  * 304 when it matches.
  *
+ * A response with its own ETag keeps it. A strong one is sent as a weak one, W/"...", with a body that is compressed
+ * (cerver_http_endpoint_set_compression ()), and in the 304 of a request that accepts the compression.
+ *
  * @param[in,out] endpoint the endpoint
  * @param[in] etag true to enable it
  */
@@ -383,6 +386,8 @@ CERVER_EXPORT void cerver_http_endpoint_set_etag (
 
 /**
  * @brief Sets whether the responses of an endpoint are compressed with gzip when the request accepts it.
+ *
+ * All of its responses have a Vary with Accept-Encoding, in another line when the application sets its own one without it.
  *
  * @param[in,out] endpoint the endpoint
  * @param[in] compression true to enable it
