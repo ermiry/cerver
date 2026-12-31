@@ -543,26 +543,39 @@ static bool http_pressure_wait_starts (HttpPressureWatch *watch) {
 
 // the time between two waits of a thread, when it is more than a part, is not of its client: the handler of its
 // response took it, or its client took all that there was. Its response started that much later, for the waits of
-// its socket and for the ones of its stream: a client that goes from ones to the others makes no time of its own
-static void http_pressure_wait_resumes (const HttpPressureWatch *watch) {
+// its socket and for the ones of its stream: a client that goes from ones to the others makes no time of its own.
+// The wait for the socket that another thread writes is a wait as the others: what the client takes of its whole
+// connection goes on in it
+static void http_pressure_pause_ends (const void *owner, const u64 now) {
 
 	const u64 until = http_pressure_waited_until;
 
-	if (until && (watch->wait_started > until) && ((watch->wait_started - until) > HTTP_PRESSURE_PART)) {
-		const u64 pause = watch->wait_started - until;
+	if (until && (now > until) && ((now - until) > HTTP_PRESSURE_PART)) {
+		const u64 pause = now - until;
 
 		HttpPressureWatch *of_thread[] = { &http_pressure_watch_of_thread, &http_pressure_stream_of_thread };
 		for (unsigned int idx = 0; idx < (sizeof (of_thread) / sizeof (of_thread[0])); idx++) {
 			HttpPressureWatch *other = of_thread[idx];
 
-			// a watch is not with the ones that wait between two waits: nobody else reads it now
-			if ((other->owner == watch->owner) && other->started) {
+			// a watch is not with the ones that wait between two waits: nobody else reads it now. The one of a
+			// first wait did not start yet
+			if ((other->owner == owner) && other->started) {
 				other->started += pause;
 				other->rated += pause;
 				other->window_started += pause;
 			}
 		}
 	}
+
+	// the pause is taken once, whichever of the waits of the thread comes after it
+	http_pressure_waited_until = now;
+
+}
+
+// as a wait starts, also the first one of its watch: the other one of its thread can have waited before the pause
+static void http_pressure_wait_resumes (const HttpPressureWatch *watch) {
+
+	http_pressure_pause_ends (watch->owner, watch->wait_started);
 
 }
 
@@ -823,6 +836,8 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 	const bool starts = http_pressure_wait_starts (watch);
 
 	if (starts) {
+		http_pressure_wait_resumes (watch);
+
 		if (!watch->started) {
 			const bool measured = http_pressure_acked (sock_fd, &acked, &closed);
 
@@ -831,7 +846,6 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 			return false;
 		}
 
-		http_pressure_wait_resumes (watch);
 		http_pressure_wait_returns (watch);
 	}
 
@@ -867,10 +881,8 @@ static void http_pressure_leave (SocketWaitWatch *base) {
 	// when it was looked at and what was seen stay for its next wait
 	watch->wait_started = 0;
 
-	// the waits for its client, not the one for the socket that another thread writes
-	if ((watch == &http_pressure_watch_of_thread) || (watch == &http_pressure_stream_of_thread)) {
-		http_pressure_waited_until = http_pressure_now ();
-	}
+	// any wait of the thread, also the one for the socket that another thread writes
+	http_pressure_waited_until = http_pressure_now ();
 
 }
 
@@ -1009,6 +1021,8 @@ bool http_pressure_stream_wait (
 
 	const bool starts = http_pressure_wait_starts (watch);
 
+	if (starts) http_pressure_wait_resumes (watch);
+
 	if (!watch->started) {
 		http_pressure_starts (watch, known, taken);
 		watch->left = sent;
@@ -1037,10 +1051,7 @@ bool http_pressure_stream_wait (
 		watch->left = sent;
 	}
 
-	if (starts) {
-		http_pressure_wait_resumes (watch);
-		http_pressure_wait_returns (watch);
-	}
+	if (starts) http_pressure_wait_returns (watch);
 
 	// one that was told looks at itself again with what its client took until now
 	const bool told = __atomic_load_n (&watch->ends, __ATOMIC_RELAXED);
@@ -1073,6 +1084,9 @@ void http_pressure_blocked (const HttpReceive *http_receive, const bool blocked)
 	HttpPressureWatch *watch = &http_pressure_blocked_of_thread;
 
 	if (blocked) {
+		// what its handler took before this wait is not of its client, the wait itself is
+		http_pressure_pause_ends (http_receive, http_pressure_now ());
+
 		if (http_pressure_set (watch, http_receive)) {
 			(void) pthread_mutex_lock (&http_pressure_mutex);
 
