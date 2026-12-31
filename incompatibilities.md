@@ -51,6 +51,10 @@ another place, and its size does not change. `Socket` has new fields at its end,
   without compression.
 - **A response with its own `Vary` gets another `Vary` line with what it does not say:** `Accept-Encoding` in an endpoint
   with compression, and `Origin` in one with CORS. Nothing is added when one of its lines already has the name, or `*`.
+- **The header of a part of a `multipart/form-data` request can have up to 16 params** (the `name`, the `filename` and
+  the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it in
+  any of them is answered with 400 and its handler does not run; its connection is closed, and in HTTP/2 only its stream
+  ends.
 
 ## 3.0b-43 (from 3.0b-42)
 
