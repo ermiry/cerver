@@ -11811,11 +11811,6 @@ static void test_server_pressure_toggle (void) {
 // the window of a stream that never has to open again
 #define SERVER_TEST_PRESSURE_DRIP_OPEN			(1 << 24)
 
-// each thread of the pool waits for a client that spends its windows and opens a little of them again and again
-// from the start, each client at its own pace: each time ends the wait of its thread, and the next one is of the same
-// response, also for the other threads, that count the ones that wait. Under the least that is asked, a response
-// ends for the request that waits, whether its client opens the windows of its stream and of its connection or
-// only the one of its connection; over it, none ends
 // waits for the time of a turn since the first one: the pace of the clients is the one of the clock, whatever it took
 // to read them
 static void server_test_pressure_drip_wait (const double first, const unsigned int turn, const int step) {
@@ -11826,6 +11821,11 @@ static void server_test_pressure_drip_wait (const double first, const unsigned i
 
 }
 
+// each thread of the pool waits for a client that spends its windows and opens a little of them again and again
+// from the start, each client at its own pace: each time ends the wait of its thread, and the next one is of the same
+// response, also for the other threads, that count the ones that wait. Under the least that is asked, a response
+// ends for the request that waits, whether its client opens the windows of its stream and of its connection or
+// only the one of its connection; over it, none ends
 static void server_test_pressure_drip (
 	const u32 bytes, const int every, const bool connection_only, const bool ends
 ) {
@@ -11907,13 +11907,13 @@ static void server_test_pressure_drip (
 		if (!answered) server_test_pressure_drip_wait (first, turn, step);
 	}
 
-	// the clients did read what they were sent, and their pace was the one that the test says: the bytes that each
+	// the clients did read what they opened after their first windows, and their pace was the one that the test says: the bytes that each
 	// one opened in a second are on its side of the least
 	const u64 pace = (u64) (((double) bytes * turn) / SERVER_TEST_THREADS / (test_wait_now () - first));
 	const u64 least = http_cerver_get_send_pressure_min_rate (server->http_cerver);
 
 	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
-		test_check (taken[index].n_data_frames > 0, "a client did not read what it was sent");
+		test_check (taken[index].body_size > HTTP2_WINDOW_DEFAULT_SIZE, "a client did not read what it opened");
 	}
 
 	if (ends) test_check (pace < least, "the clients opened their windows faster than the least");
