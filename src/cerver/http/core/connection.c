@@ -2818,10 +2818,7 @@ static void http_connection_abandoned_cut (HttpConnection *connection, const boo
 // as they are, without the request, that is still of who completes it
 static void http_connection_abandoned_answer (HttpConnection *connection, const CerverHttpStatus status) {
 
-	const int fd = http_connection_fd (connection);
-
-	if (status == HTTP_STATUS_GATEWAY_TIMEOUT) (void) http_response_send_gateway_timeout (fd);
-	else (void) http_response_send_service_unavailable (fd);
+	(void) http_response_send_abandoned (&connection->receive, status, http_connection_fd (connection));
 
 }
 
@@ -6108,7 +6105,7 @@ static void http_connection_secure_abandon (
 	) {
 		size_t length = 0;
 		size_t written = 0;
-		const char *answer = http_response_abandoned_bytes (status, &length);
+		const char *answer = http_response_abandoned_bytes (&connection->receive, status, &length);
 
 		connection->secure.whole = (tls_connection_write (connection->tls, answer, length, &written) == TLS_STEP_DONE)
 			&& (written == length);

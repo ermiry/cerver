@@ -4878,10 +4878,25 @@ u8 http_response_send_service_unavailable (const int sock_fd) {
 
 }
 
+static const char http_response_gateway_timeout[] = HTTP_RESPONSE_GATEWAY_TIMEOUT;
+
+// the bytes of a complete response of cerver that its request takes: the one of a HEAD ends with its header
+static size_t http_response_complete_length (
+	const HttpReceive *http_receive, const size_t length, const size_t body_length
+) {
+
+	return http_response_is_head (http_receive) ? (length - body_length) : length;
+
+}
+
 u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 
 	struct iovec part = {
-		(void *) http_response_service_unavailable, sizeof (http_response_service_unavailable) - 1
+		(void *) http_response_service_unavailable,
+		http_response_complete_length (
+			http_receive, sizeof (http_response_service_unavailable) - 1,
+			sizeof (HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY) - 1
+		)
 	};
 
 	return http_response_send_pieces_status (
@@ -4890,39 +4905,42 @@ u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 
 }
 
-static const char http_response_gateway_timeout[] = HTTP_RESPONSE_GATEWAY_TIMEOUT;
+const char *http_response_abandoned_bytes (
+	const HttpReceive *http_receive, const CerverHttpStatus status, size_t *length
+) {
 
-// sends HTTP_RESPONSE_GATEWAY_TIMEOUT without blocking
-// returns 0 on success, 1 on error
-u8 http_response_send_gateway_timeout (const int sock_fd) {
+	const bool timeout = (status == HTTP_STATUS_GATEWAY_TIMEOUT);
+
+	*length = timeout ?
+		http_response_complete_length (
+			http_receive, sizeof (http_response_gateway_timeout) - 1,
+			sizeof (HTTP_RESPONSE_GATEWAY_TIMEOUT_BODY) - 1
+		) :
+		http_response_complete_length (
+			http_receive, sizeof (http_response_service_unavailable) - 1,
+			sizeof (HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY) - 1
+		);
+
+	return timeout ? http_response_gateway_timeout : http_response_service_unavailable;
+
+}
+
+u8 http_response_send_abandoned (
+	const HttpReceive *http_receive, const CerverHttpStatus status, const int sock_fd
+) {
 
 	u8 retval = 1;
 
 	if (sock_fd >= 0) {
-		const size_t length = sizeof (http_response_gateway_timeout) - 1;
+		size_t length = 0;
+		const char *bytes = http_response_abandoned_bytes (http_receive, status, &length);
 
-		const ssize_t sent = send (
-			sock_fd, http_response_gateway_timeout, length, MSG_NOSIGNAL | MSG_DONTWAIT
-		);
+		const ssize_t sent = send (sock_fd, bytes, length, MSG_NOSIGNAL | MSG_DONTWAIT);
 
 		retval = (sent == (ssize_t) length) ? 0 : 1;
 	}
 
 	return retval;
-
-}
-
-const char *http_response_abandoned_bytes (const CerverHttpStatus status, size_t *length) {
-
-	const char *bytes = http_response_service_unavailable;
-	*length = sizeof (http_response_service_unavailable) - 1;
-
-	if (status == HTTP_STATUS_GATEWAY_TIMEOUT) {
-		bytes = http_response_gateway_timeout;
-		*length = sizeof (http_response_gateway_timeout) - 1;
-	}
-
-	return bytes;
 
 }
 
