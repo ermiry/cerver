@@ -11197,6 +11197,99 @@ static void test_server_drain_busy (void) {
 
 #pragma endregion
 
+#pragma region pressure
+
+// a send timeout that no test waits for
+#define SERVER_TEST_PRESSURE_SEND_TIMEOUT		30000
+
+// each thread of the pool waits for a client that never opens the window of its stream: for its turn and its
+// window with a thread for each connection, for room in what its loop sends with event loops. None of them waits
+// for its socket. A request of another client is answered long before the send timeout: one of the streams ends
+static void test_server_pressure (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_run (server);
+	server_counters_reset ();
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		server_events_open_closed (&clients[index], server->port);
+		http2_client_request (&clients[index], 1, "GET", "/counted", NULL, 0, true);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
+	);
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0, "a response ended without pressure"
+	);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (
+		http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT),
+		"a request waited for the send timeout of the streams whose windows are closed"
+	);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	test_check (http_cerver_get_send_pressure_cuts (server->http_cerver) >= 1, "no response ended to free a thread");
+	test_check (test_wait_counter (&server_large_failed, 1, TEST_WAIT_SECONDS) >= 1, "no response failed");
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
+static void server_tests_pressure_model (const CerverHandlerType handler_type, const unsigned int io_threads) {
+
+	server_test_handler_type = handler_type;
+	server_test_io_threads = io_threads;
+
+	(void) printf ("%s - %u I/O threads\n", cerver_handler_type_to_string (handler_type), io_threads);
+
+	test_run (test_server_pressure);
+
+}
+
+void http2_tests_pressure (void) {
+
+	(void) printf ("Testing HTTP/2 pressure relief...\n");
+
+	server_test_large = server_test_body (SERVER_TEST_LARGE_SIZE);
+
+	// the handler keeps a fd for EMFILE from its first cerver until the process ends
+	ServerTest *warm = server_test_start (NULL);
+	server_test_end (warm);
+	free (warm);
+
+	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+	server_tests_pressure_model (CERVER_HANDLER_TYPE_THREADS, 0);
+	server_tests_pressure_model (CERVER_HANDLER_TYPE_EVENTS, 1);
+	server_tests_pressure_model (CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS);
+
+	(void) alarm (0);
+
+	free (server_test_large);
+	server_test_large = NULL;
+
+	(void) printf ("Done!\n");
+
+}
+
+#pragma endregion
+
 #pragma region run
 
 static void server_tests_events (void) {
@@ -11264,6 +11357,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_interleaved);
 	test_run (test_server_response_flow);
 	test_run (test_server_window_negative);
+	test_run (test_server_pressure);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
 	test_run (test_server_buffered);
