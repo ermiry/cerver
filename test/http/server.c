@@ -1439,6 +1439,9 @@ typedef struct ServerTestOptions {
 	// the milliseconds that a request can wait for a thread, 0 for no time
 	u32 queue_timeout;
 
+	// the bytes per second that a client has to take in a pool under pressure, 0 keeps the default
+	u64 send_min_rate;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -1472,7 +1475,7 @@ static ServerTestOptions server_test_options_default (void) {
 		false,
 		false,
 		0,
-		0
+		0, 0
 	};
 
 	return options;
@@ -1702,6 +1705,78 @@ static void server_test_before_handler (
 
 }
 
+// a connection that is kept: the thread of the pool answers its first request, whose client is slow; the response of
+// the second one is deferred, a thread of the test starts it as a stream, and the handler of another request, in the
+// same thread of the pool, sends a large piece of it
+#define SERVER_TEST_KEPT_FIRST_SIZE				((size_t) 1 << 17)
+#define SERVER_TEST_KEPT_PIECE_SIZE				((size_t) 1 << 22)
+#define SERVER_TEST_KEPT_SMALL_BUFFER			8192
+#define SERVER_TEST_KEPT_BUFFER					(1 << 17)
+
+static const HttpReceive *kept_first = NULL;
+static const HttpReceive *kept_stream = NULL;
+static unsigned int kept_started = 0;
+static unsigned int kept_done = 0;
+static unsigned int kept_failed = 0;
+
+static void server_test_kept_buffer (const HttpReceive *http_receive, const int size) {
+
+	(void) setsockopt (http_receive->cr->connection->socket->sock_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+
+}
+
+// GET /kept/first: little of its response is left for the kernel when its last wait ends
+static void server_test_kept_first_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	__atomic_store_n (&kept_first, http_receive, __ATOMIC_SEQ_CST);
+
+	server_test_kept_buffer (http_receive, SERVER_TEST_KEPT_SMALL_BUFFER);
+
+	if (http_response_render_text (http_receive, HTTP_STATUS_OK, big_response, SERVER_TEST_KEPT_FIRST_SIZE)) {
+		(void) __atomic_add_fetch (&kept_failed, 1, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+// GET /kept/stream: its response is deferred
+static void server_test_kept_stream_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_kept_buffer (http_receive, SERVER_TEST_KEPT_BUFFER);
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+
+	__atomic_store_n (&kept_stream, http_receive, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /kept/piece: a piece of the stream of the other request
+static void server_test_kept_piece_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) __atomic_add_fetch (&kept_started, 1, __ATOMIC_SEQ_CST);
+
+	const HttpReceive *stream = __atomic_load_n (&kept_stream, __ATOMIC_SEQ_CST);
+	if (http_response_stream_write (stream, big_response, SERVER_TEST_KEPT_PIECE_SIZE)) {
+		(void) __atomic_add_fetch (&kept_failed, 1, __ATOMIC_SEQ_CST);
+	}
+
+	(void) __atomic_add_fetch (&kept_done, 1, __ATOMIC_SEQ_CST);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void server_test_pieces_routes (HttpCerver *http_cerver) {
 
 	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
@@ -1891,6 +1966,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (nonblocking, "file", server_test_nonblocking_file_handler));
 	test_check_ptr (http_group_get (nonblocking, "video", server_test_nonblocking_video_handler));
 
+	HttpGroup *kept = http_cerver_group_create (http_cerver, "kept");
+	test_check_ptr (http_group_get (kept, "first", server_test_kept_first_handler));
+	test_check_ptr (http_group_get (kept, "stream", server_test_kept_stream_handler));
+	test_check_ptr (http_group_get (kept, "piece", server_test_kept_piece_handler));
+
 	HttpGroup *stream = http_cerver_group_create (http_cerver, "stream");
 	test_check_ptr (http_group_get (stream, "failed", server_test_stream_failed_handler));
 	test_check_ptr (http_group_get (stream, "aborted", server_test_stream_aborted_handler));
@@ -1937,6 +2017,8 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_headers_timeout (http_cerver, options->headers_timeout);
 	http_cerver_set_request_timeout (http_cerver, options->request_timeout);
 	http_cerver_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
+
+	if (options->send_min_rate) http_cerver_set_send_pressure_min_rate (http_cerver, options->send_min_rate);
 
 	if (options->max_body_size) http_cerver_set_max_body_size (http_cerver, options->max_body_size);
 
@@ -8221,6 +8303,185 @@ static void server_tests_children_model (const CerverHandlerType handler_type) {
 
 }
 
+// a thread of a pool sends a piece of a stream that another thread started, in a connection whose request before it
+// answered: what the client took of that response, that was slow, is not what it takes of the piece. Its client takes
+// four times the least rate, a request waits for the only thread of the pool, and the piece arrives whole
+#define SERVER_TEST_KEPT_MIN_RATE				((u64) 1 << 18)
+#define SERVER_TEST_KEPT_SLOW_PACE				((size_t) 819)
+#define SERVER_TEST_KEPT_PACE					((size_t) 52429)
+#define SERVER_TEST_KEPT_READS					20
+#define SERVER_TEST_KEPT_PATIENCE				30.0
+#define SERVER_TEST_KEPT_HEAD					(1 << 9)
+
+static const char *kept_first_request = { "GET /kept/first HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *kept_stream_request = { "GET /kept/stream HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *kept_piece_request = { "GET /kept/piece HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+// takes some bytes some times in a second, until it has all of them or the flag, that can be NULL, is set
+static size_t server_test_kept_take (const int fd, const size_t pace, const size_t total, const unsigned int *done) {
+
+	char *buffer = (char *) malloc (pace);
+	test_check_ptr (buffer);
+
+	size_t taken = 0;
+	const double start = test_wait_now ();
+	const double patience = SERVER_TEST_KEPT_PATIENCE * (double) test_time_scale ();
+
+	bool ended = false;
+	while (!ended && (taken < total) && ((test_wait_now () - start) < patience)) {
+		size_t left = ((total - taken) < pace) ? (total - taken) : pace;
+		while (left && !ended) {
+			const ssize_t bytes = recv (fd, buffer, left, MSG_DONTWAIT);
+			if (bytes > 0) {
+				taken += (size_t) bytes;
+				left -= (size_t) bytes;
+			}
+
+			else {
+				if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) ended = true;
+				left = 0;
+			}
+		}
+
+		if (done && __atomic_load_n (done, __ATOMIC_SEQ_CST)) ended = true;
+
+		if (!ended && (taken < total)) {
+			server_test_sleep ((1000000000L / SERVER_TEST_KEPT_READS) * (long) test_time_scale ());
+		}
+	}
+
+	free (buffer);
+
+	return taken;
+
+}
+
+static void server_test_pressure_kept_stream (const bool reads) {
+
+	// with threads, the one of a request that was deferred waits for its response: it can not send the piece
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	__atomic_store_n (&kept_first, NULL, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&kept_stream, NULL, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&kept_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&kept_done, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&kept_failed, 0, __ATOMIC_SEQ_CST);
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = 1;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	// the client of the first response takes as many seconds more as the scale
+	options.send_timeout = SERVER_TEST_PRESSURE_SEND_TIMEOUT * test_time_scale ();
+	options.keep_alive = true;
+	options.send_min_rate = SERVER_TEST_KEPT_MIN_RATE / (u64) test_time_scale ();
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	ServerTest *server = server_test_start (&options);
+
+	// the first response, slow, without a request that waits
+	const int client = server_test_pressure_connect (
+		server->port, "127.0.0.2", kept_first_request, SERVER_TEST_PRESSURE_BUFFER
+	);
+
+	test_check (
+		server_test_kept_take (client, SERVER_TEST_KEPT_SLOW_PACE, SERVER_TEST_KEPT_FIRST_SIZE, NULL)
+			== SERVER_TEST_KEPT_FIRST_SIZE,
+		"the first response did not arrive"
+	);
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+	test_check_unsigned_eq (
+		__atomic_load_n (&kept_failed, __ATOMIC_SEQ_CST), 0, "the first response ended before its client took it"
+	);
+
+	// the head of that response is in what was taken: as many bytes of its body are left
+	char rest[SERVER_TEST_KEPT_HEAD];
+	struct timeval wait = { 1, 0 };
+	(void) setsockopt (client, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof (struct timeval));
+	while (recv (client, rest, sizeof (rest), 0) > 0);
+
+	const int size = SERVER_TEST_KEPT_BUFFER;
+	(void) setsockopt (client, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	server_test_send (client, kept_stream_request);
+
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
+	while (!__atomic_load_n (&kept_stream, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const HttpReceive *stream = __atomic_load_n (&kept_stream, __ATOMIC_SEQ_CST);
+	test_check_ptr (stream);
+	test_check (
+		stream == __atomic_load_n (&kept_first, __ATOMIC_SEQ_CST),
+		"the two requests do not have the same receive: the test does not show anything"
+	);
+
+	// this thread, that is not one of the pool, starts the stream
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_unsigned_eq (http_response_stream_begin (stream, response), 0, NULL);
+	http_response_delete (response);
+
+	const int piece = server_test_connect (server->port);
+	server_test_send (piece, kept_piece_request);
+	test_check_unsigned_eq (test_wait_counter (&kept_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const int waiting = server_test_connect (server->port);
+	server_test_send (waiting, ok_request);
+
+	const double start = test_wait_now ();
+	if (reads) {
+		(void) server_test_kept_take (client, SERVER_TEST_KEPT_PACE, SERVER_TEST_KEPT_PIECE_SIZE * 2, &kept_done);
+	}
+
+	// a connection that ended is not the end of the piece: its handler says it
+	test_check_unsigned_eq (test_wait_counter (&kept_done, 1, TEST_WAIT_SECONDS), 1, "the piece did not end");
+	const double seconds = test_wait_now () - start;
+
+	const u64 cuts = server_test_pressure_cuts (server);
+	const unsigned int failed = __atomic_load_n (&kept_failed, __ATOMIC_SEQ_CST);
+
+	if (reads) {
+		test_check_unsigned_eq (
+			cuts, 0, "a client that takes four times the least rate was judged by the response before"
+		);
+		test_check_unsigned_eq (failed, 0, NULL);
+	}
+
+	else {
+		test_check_unsigned_eq (cuts, 1, "a client that does not read kept the only thread of its pool");
+		test_check_unsigned_eq (failed, 1, NULL);
+		test_check (
+			seconds < (SERVER_TEST_PRESSURE_SOON * (double) test_time_scale ()), "its thread was not given back soon"
+		);
+	}
+
+	(void) http_response_stream_end (stream);
+	(void) http_receive_complete (stream);
+
+	(void) close (client);
+	(void) close (piece);
+	(void) close (waiting);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_kept_stream (void) {
+
+	server_test_pressure_kept_stream (true);
+
+}
+
+// the same connection with a client that does not read the piece: its thread goes back to its pool
+static void test_server_pressure_kept_stream_stopped (void) {
+
+	server_test_pressure_kept_stream (false);
+
+}
+
 // the relief of the pools is a group of its own, with its own alarm for each way of handling the connections: its
 // tests are long, and with the other ones of a cerver they would leave no time for a hang to be told from them. It
 // also runs alone, to be repeated
@@ -8290,6 +8551,8 @@ void http_tests_pressure (void) {
 		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
 		test_run (test_server_pressure_next);
+		test_run (test_server_pressure_kept_stream);
+		test_run (test_server_pressure_kept_stream_stopped);
 		test_run (test_server_pressure_far);
 		test_run (test_server_pressure_far_unknown);
 		test_run (test_server_pressure_far_stopped);

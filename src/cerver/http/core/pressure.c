@@ -47,8 +47,10 @@ typedef struct HttpPressureWatch {
 	struct HttpPressureWatch *next;
 	bool listed;
 
-	// the response, only to tell it from the next one of its thread
+	// the response, only to tell it from the next one of its thread: the receive of a connection that is kept is the
+	// one of all its requests, so when its request started tells one from the other
 	const HttpReceive *owner;
+	double request_started;
 
 	HttpCerver *http_cerver;
 	Thpool *thpool;
@@ -189,6 +191,25 @@ static __thread u64 http_pressure_waited_until = 0;
 
 // the response of its thread that ended to relieve its pool, if the last one did
 static __thread const HttpReceive *http_pressure_cut_of_thread = NULL;
+static __thread double http_pressure_cut_request_started = 0;
+
+// the times come from the same variable: neither one is before the other
+static bool http_pressure_is_of_request (
+	const HttpReceive *owner, const double owner_started, const HttpReceive *http_receive, const double started
+) {
+
+	return (owner == http_receive) && !(owner_started < started) && !(owner_started > started);
+
+}
+
+// each thread that sends the pieces of a response has its own watch of it, with what its client took in its waits
+static bool http_pressure_watches (const HttpPressureWatch *watch, const HttpReceive *http_receive) {
+
+	return http_receive && http_pressure_is_of_request (
+		watch->owner, watch->request_started, http_receive, http_receive->start_time
+	);
+
+}
 
 static u64 http_pressure_now (void) {
 
@@ -484,6 +505,7 @@ static void http_pressure_untold (HttpPressureWatch *watch) {
 static void http_pressure_ended (HttpPressureWatch *watch, const u64 now) {
 
 	http_pressure_cut_of_thread = watch->owner;
+	http_pressure_cut_request_started = watch->request_started;
 
 	http_pressure_untold (watch);
 
@@ -573,7 +595,7 @@ static bool http_pressure_wait_starts (HttpPressureWatch *watch) {
 // its socket and for the ones of its stream: a client that goes from ones to the others makes no time of its own.
 // The wait for the socket that another thread writes is a wait as the others: what the client takes of its whole
 // connection goes on in it
-static void http_pressure_pause_ends (const void *owner, const u64 now) {
+static void http_pressure_pause_ends (const HttpReceive *http_receive, const u64 now) {
 
 	const u64 until = http_pressure_waited_until;
 
@@ -586,7 +608,7 @@ static void http_pressure_pause_ends (const void *owner, const u64 now) {
 
 			// a watch is not with the ones that wait between two waits: nobody else reads it now. The one of a
 			// first wait did not start yet
-			if ((other->owner == owner) && other->started) {
+			if (http_pressure_watches (other, http_receive) && other->started) {
 				other->started += pause;
 				other->rated += pause;
 				other->window_started += pause;
@@ -966,6 +988,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	if (!thpool_is_of_thread (thpool)) return false;
 
 	watch->owner = http_receive;
+	watch->request_started = http_receive->start_time;
 	watch->http_cerver = http_receive->http_cerver;
 	watch->thpool = thpool;
 
@@ -1043,7 +1066,7 @@ void http_pressure_watch (
 	if (due && (http_pressure_now () >= due)) http_pressure_log ();
 
 	// the same response goes on: what its client took so far counts
-	if (!starts && http_receive && deadline && (watch->owner == http_receive) && (watch->base.deadline == deadline)) {
+	if (!starts && deadline && http_pressure_watches (watch, http_receive) && (watch->base.deadline == deadline)) {
 		socket_wait_watch_set (&watch->base);
 		return;
 	}
@@ -1066,6 +1089,7 @@ void http_pressure_watch (
 
 	// what the other waits of the thread ask of a response that did not wait for its socket yet
 	watch->owner = http_receive;
+	watch->request_started = http_receive->start_time;
 	watch->began = starts ? http_pressure_began (deadline, timeout) : http_pressure_now ();
 	watch->started = 0;
 
@@ -1085,7 +1109,7 @@ bool http_pressure_stream_wait (
 
 	if (!http_receive) return false;
 
-	if (watch->owner != http_receive) {
+	if (!http_pressure_watches (watch, http_receive)) {
 		if (!http_pressure_set (watch, http_receive, http_pressure_now ())) {
 			watch->owner = NULL;
 			return false;
@@ -1095,7 +1119,7 @@ bool http_pressure_stream_wait (
 
 		// its response started when its sends did, not in its first wait for something that is not its socket
 		const HttpPressureWatch *sends = &http_pressure_watch_of_thread;
-		if (sends->owner == http_receive) watch->began = sends->began;
+		if (http_pressure_watches (sends, http_receive)) watch->began = sends->began;
 	}
 
 	// with its window open, what the client takes of its whole connection: a stream that waits for its turn behind
@@ -1181,7 +1205,9 @@ void http_pressure_stream_leave (void) {
 
 bool http_pressure_was_cut (const HttpReceive *http_receive) {
 
-	return http_receive && (http_pressure_cut_of_thread == http_receive);
+	return http_receive && http_pressure_is_of_request (
+		http_pressure_cut_of_thread, http_pressure_cut_request_started, http_receive, http_receive->start_time
+	);
 
 }
 
