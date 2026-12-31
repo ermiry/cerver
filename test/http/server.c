@@ -7263,26 +7263,6 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
 	test_run (test_server_send_timeout_ends);
-	test_run (test_server_pressure_relief);
-	test_run (test_server_pressure_off);
-	test_run (test_server_pressure_address);
-	test_run (test_server_pressure_shared);
-	test_run (test_server_pressure_reader);
-	test_run (test_server_pressure_fast);
-	test_run (test_server_pressure_one);
-	test_run (test_server_pressure_stream);
-	test_run (test_server_pressure_stream_first_wait);
-	test_run (test_server_pressure_turns);
-	test_run (test_server_pressure_started_fast);
-	test_run (test_server_pressure_large_buffer);
-	test_run (test_server_pressure_buffered);
-	test_run (test_server_pressure_buffered_reader);
-	test_run (test_server_pressure_idle);
-	test_run (test_server_pressure_kept);
-	test_run (test_server_pressure_late);
-	test_run (test_server_pressure_pause);
-	test_run (test_server_pressure_pause_stopped);
-	test_run (test_server_pressure_single);
 
 	test_run (test_server_pieces);
 	test_run (test_server_pieces_kept);
@@ -7351,7 +7331,9 @@ static void server_tests_children_model (const CerverHandlerType handler_type) {
 
 // the cervers that run in a child of the process: they are the first ones, because a child that is created while a
 // thread of another test still ends can not create its own with TSan
-// the relief of the pools runs alone to be repeated, with each way of handling the connections
+// the relief of the pools is a group of its own, with its own alarm for each way of handling the connections: its
+// tests are long, and with the other ones of a cerver they would leave no time for a hang to be told from them. It
+// also runs alone, to be repeated
 void http_tests_pressure (void) {
 
 	(void) printf ("Testing HTTP pressure relief...\n");

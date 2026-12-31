@@ -954,6 +954,9 @@ int main (void) {
 	// a real cerver: deadlines, overload policies, drain and signals
 	http_tests_server ();
 
+	// the relief of its pools when their clients do not read
+	http_tests_pressure ();
+
 	// the connections that are kept between requests
 	http_tests_keepalive ();
 
