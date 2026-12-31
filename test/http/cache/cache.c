@@ -202,9 +202,18 @@ static void cache_no_tag (const HttpReceive *receive, const HttpRequest *request
 // a second response is not an answer
 static void cache_twice (const HttpReceive *receive, const HttpRequest *request) {
 
+	static const char second[] = { "second" };
+
 	cache_answer (receive, request);
 
-	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "cache");
+	// another whole one, that could be kept as the first one was
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_content_length_header (response, sizeof (second) - 1);
+	(void) http_response_set_data_ref (response, (void *) second, sizeof (second) - 1);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
 
 }
 
