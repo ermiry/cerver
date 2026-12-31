@@ -28,6 +28,13 @@
 #define ZSTD_TEST_PIECES_SIZE				20000
 // each one would move 256 KB: 50 GB
 #define ZSTD_TEST_SMALL_BLOCKS				((size_t) 200000)
+// a block whose first bytes are of each one of the blocks before it, so the compressor finds the offsets of both
+#define ZSTD_TEST_BLOCK_SIZE				((size_t) 1 << 17)
+#define ZSTD_TEST_TURNS_START				((size_t) 64)
+// the magic, the descriptor and the size of a content of 384 KB, and what comes before each block
+#define ZSTD_TEST_TURNS_HEADER				((size_t) 9)
+#define ZSTD_TEST_BLOCK_HEADER				((size_t) 3)
+
 // what a clock can miss
 #define ZSTD_TEST_SMALL_SECONDS				0.05
 
@@ -449,6 +456,45 @@ static void compression_test_zstd_literals (void) {
 
 }
 
+// the compressor writes the three bytes of a number of sequences: it takes 4 bytes of each one of two offsets in turns, that
+// it does not look for, and the blocks they come from have no byte in common, so none of them is longer
+static void compression_test_zstd_turns (void) {
+
+	const size_t size = 3 * ZSTD_TEST_BLOCK_SIZE;
+	u8 *data = (u8 *) malloc (size);
+	test_check_ptr (data);
+
+	u64 state = COMPRESSION_TEST_SEED;
+	u8 *second = data + ZSTD_TEST_BLOCK_SIZE;
+	u8 *third = second + ZSTD_TEST_BLOCK_SIZE;
+	for (size_t idx = 0; idx < ZSTD_TEST_BLOCK_SIZE; idx++) {
+		data[idx] = (u8) compression_test_below (&state, 256);
+		second[idx] = (u8) (data[idx] + 1 + compression_test_below (&state, 255));
+
+		const size_t turn = (idx < (2 * ZSTD_TEST_TURNS_START)) ? (idx / ZSTD_TEST_TURNS_START) : (idx / sizeof (u32));
+		third[idx] = (turn & 1) ? data[idx] : second[idx];
+	}
+
+	(void) zstd_test_round_trip (data, size);
+
+	u8 *frame = NULL;
+	const size_t length = zstd_test_compress (data, size, &frame);
+
+	// the first two blocks are not compressed, and the third one has only a few literals, as they are
+	const size_t block = ZSTD_TEST_TURNS_HEADER + (2 * (ZSTD_TEST_BLOCK_HEADER + ZSTD_TEST_BLOCK_SIZE));
+	test_check (length > (block + ZSTD_TEST_BLOCK_HEADER + 1), "the blocks that do not repeat were compressed");
+	const u8 *literals = frame + block + ZSTD_TEST_BLOCK_HEADER;
+	test_check_unsigned_eq (literals[0] & 7, 0, NULL);
+
+	const size_t count = block + ZSTD_TEST_BLOCK_HEADER + 1 + (literals[0] >> 3);
+	test_check (count < length, "the third block has no sequences");
+	test_check_unsigned_eq (frame[count], 0xFF, "the number of sequences does not take three bytes");
+
+	free (frame);
+	free (data);
+
+}
+
 // more than a window: its header has one, and the content of the decompressor moves
 static void compression_test_zstd_large (void) {
 
@@ -842,6 +888,7 @@ void compression_tests_zstd (void) {
 	test_run (compression_test_zstd_many_sequences);
 	test_run (compression_test_zstd_content);
 	test_run (compression_test_zstd_literals);
+	test_run (compression_test_zstd_turns);
 	test_run (compression_test_zstd_large);
 	test_run (compression_test_zstd_pieces);
 	test_run (compression_test_zstd_cut);
