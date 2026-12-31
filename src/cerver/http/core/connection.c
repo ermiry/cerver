@@ -4109,6 +4109,12 @@ static void http_connection_multiplexed_settle (HttpConnection *connection) {
 		// its client had the chance to take the answers to its frames that were written until now
 		http2_connection_answers_settled (connection->http2);
 
+		// one without streams waits as an idle one of HTTP/1.1: it gives its place at the limit of connections
+		if (
+			http2_connection_is_idle (connection->http2) && !http_connection_output_is_pending (connection)
+		) event_loop_idle_add (connection->loop, connection);
+		else event_loop_idle_remove (connection->loop, connection);
+
 		http_connection_deadline_clear (connection);
 
 		(void) http_connection_read_ask (connection, http2_connection_deadline (connection->http2, idle));
@@ -4210,6 +4216,9 @@ static void http_connection_received_bytes (
 	CERVER_STATS_ADD (loop->cerver->stats->total_bytes_received, (u64) length);
 
 	if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) {
+		// what it sent can open a stream: it gives its place again only when it is settled without one
+		event_loop_idle_remove (loop, connection);
+
 		http2_connection_received (connection, bytes, length);
 
 		event_loop_settle_add (loop, connection);
@@ -4324,9 +4333,15 @@ static void http_connection_idle_close (HttpConnection *connection) {
 
 }
 
+bool http_connection_gives_place (const HttpConnection *connection) {
+
+	return !connection->http2 || http2_connection_gives_place (connection->http2, http_connection_fd (connection));
+
+}
+
 void http_connection_evict (HttpConnection *connection) {
 
-	if ((connection->state == HTTP_CONNECTION_STATE_IDLE) || connection->tail) http_connection_close (connection);
+	if (connection->idle || connection->tail) http_connection_close (connection);
 
 }
 

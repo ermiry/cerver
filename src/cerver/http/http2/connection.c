@@ -726,6 +726,9 @@ void http2_connection_settle (Http2Connection *connection) {
 
 	http2_connection_windows_run (connection);
 
+	// a client that said that it is leaving opens no more streams: its connection ends with the last one
+	if (connection->closing && !connection->opened_first) http2_connection_drain_last (connection);
+
 	http2_connection_drain_check (connection);
 
 }
@@ -2020,18 +2023,36 @@ static u64 http2_connection_tail_deadline (const Http2Connection *connection, co
 
 }
 
+bool http2_connection_is_idle (const Http2Connection *connection) {
+
+	return !connection->failed && connection->last_stream_id && !connection->opened_first;
+
+}
+
 // what it did not read can be in the socket of the cerver or in its own one, where only a client that sent something a
-// short time ago is known to be reading. The last frames of the connection alone are not waited for, and neither is the
-// client of a connection that failed
+// short time ago is known to be reading. The last frames of the connection alone are not waited for
+static bool http2_connection_client_reads (const Http2Connection *connection, const int queued) {
+
+	return ((connection->framed - connection->read) >= SOCKET_RECEIVES_MIN_SIZE) && (
+		(queued >= SOCKET_RECEIVES_MIN_SIZE)
+		|| ((http2_connection_now (connection) - connection->heard) < HTTP2_CONNECTION_TAIL_TIMEOUT)
+	);
+
+}
+
+bool http2_connection_gives_place (const Http2Connection *connection, const int sock_fd) {
+
+	return !http2_connection_client_reads (connection, socket_get_queued (sock_fd));
+
+}
+
+// the client of a connection that failed is not waited for
 u64 http2_connection_tail_start (Http2Connection *connection, const int sock_fd, const u64 limit) {
 
 	const int queued = socket_get_queued (sock_fd);
 	const u64 now = http2_connection_now (connection);
 
-	const bool unread = (connection->framed - connection->read) >= SOCKET_RECEIVES_MIN_SIZE;
-	const bool waits = unread && (connection->error == HTTP2_ERROR_NO_ERROR) && (
-		(queued >= SOCKET_RECEIVES_MIN_SIZE) || ((now - connection->heard) < HTTP2_CONNECTION_TAIL_TIMEOUT)
-	);
+	const bool waits = (connection->error == HTTP2_ERROR_NO_ERROR) && http2_connection_client_reads (connection, queued);
 
 	connection->tail_started = now;
 	connection->tail_queued = queued;

@@ -593,6 +593,9 @@ void event_loop_connection_recycle (EventLoop *loop, struct HttpConnection *conn
 
 #pragma region idle
 
+// the idle connections that are looked at to find one whose client reads nothing
+#define EVENT_LOOP_EVICT_LOOKS			(1 << 4)
+
 // the idle connections are kept in the order that they became idle: the first one is the one that has waited
 // the longest for its next request, the one that gives its place to a new connection at the limit of the cerver.
 // Only the loop uses the list, and each idle connection has its timer
@@ -669,11 +672,18 @@ void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection)
 }
 
 // at the limit of connections of the cerver, the one that has been idle the longest gives its place to a new one,
-// and without an idle one, the one that ends and has waited the longest for its client
+// among the first ones whose clients are not reading a response; without it, the one that ends and has waited the
+// longest for its client, and then the first idle one
 static void event_loop_idle_evict (EventLoop *loop) {
 
-	if (loop->idle_head) http_connection_evict (loop->idle_head);
-	else if (loop->tail_head) http_connection_evict (loop->tail_head);
+	HttpConnection *connection = loop->idle_head;
+	for (unsigned int index = 0; connection && !http_connection_gives_place (connection); index++) {
+		connection = (index < EVENT_LOOP_EVICT_LOOKS) ? connection->idle_next : NULL;
+	}
+
+	if (!connection) connection = loop->tail_head ? loop->tail_head : loop->idle_head;
+
+	if (connection) http_connection_evict (connection);
 
 }
 

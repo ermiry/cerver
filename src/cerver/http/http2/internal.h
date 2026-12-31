@@ -1175,6 +1175,25 @@ CERVER_HIDDEN bool http2_connection_has_streams (const Http2Connection *connecti
 
 /**
  * @internal
+ * @brief Whether a connection of HTTP/2 had streams and has none now: it only waits for the next one of its client.
+ *
+ * @param[in] connection the connection
+ * @return true when it waits idle
+ */
+CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Whether an idle connection of HTTP/2 can be closed without losing the end of a response that its client reads.
+ *
+ * @param[in] connection the connection
+ * @param[in] sock_fd its socket
+ * @return true when it can be closed at once
+ */
+CERVER_HIDDEN bool http2_connection_gives_place (const Http2Connection *connection, const int sock_fd);
+
+/**
+ * @internal
  * @brief The requests that a connection of HTTP/2 took since it started, one for each stream that it opened: the
  * requests of a connection are counted with it, when it ends.
  *

@@ -1515,6 +1515,15 @@ CERVER_HIDDEN void http_connection_evict (HttpConnection *connection);
 
 /**
  * @internal
+ * @brief Whether an idle connection can be closed now without losing the end of a response that its client still reads.
+ *
+ * @param[in] connection the connection, owned by its loop
+ * @return true when it can give its place
+ */
+CERVER_HIDDEN bool http_connection_gives_place (const HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Returns whether the caller is in the loop of the connection and it owns its request.
  *
  * @param[in] connection the connection
