@@ -11805,6 +11805,14 @@ static void test_server_pressure_toggle (void) {
 // the times that each client opens its windows before a request waits
 #define SERVER_TEST_PRESSURE_DRIP_BEFORE		2
 
+// one client under the least with the other ones well over it: the milliseconds between the first window of each
+// one, the seconds before the request waits, and the milliseconds of each turn of the test
+#define SERVER_TEST_PRESSURE_MIXED_APART		62
+#define SERVER_TEST_PRESSURE_MIXED_BEFORE		4.0
+#define SERVER_TEST_PRESSURE_MIXED_TURN			2
+#define SERVER_TEST_PRESSURE_MIXED_SLOW			3
+#define SERVER_TEST_PRESSURE_MIXED_HEALTHY		32
+
 // the bytes that a client opens each time to take so many KiB in a second, at a pace in milliseconds
 #define SERVER_TEST_PRESSURE_DRIP_BYTES(kib, every)		((u32) (((kib) * 1024 * (every)) / 1000))
 
@@ -11984,6 +11992,147 @@ static void test_server_pressure_drip_often (void) {
 static void test_server_pressure_drip_often_enough (void) {
 
 	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_OFTEN_ENOUGH, SERVER_TEST_PRESSURE_DRIP_OFTEN, false, false);
+
+}
+
+// what the clients of the mixed test did, when it fails
+static void server_test_pressure_mixed_print (
+	const ServerTest *server, const Http2TestResponse *taken, const u64 *opened, const double *last, const double first
+) {
+
+	(void) fprintf (
+		stderr, "MIXED cuts %u after %.3f s\n",
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), test_wait_now () - first
+	);
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		(void) fprintf (
+			stderr, "MIXED client %u reset %d error %u ended %d opened %lu read %zu frames %u last window at %.3f s\n",
+			index, taken[index].reset, taken[index].reset_error, taken[index].ended,
+			(unsigned long) opened[index], taken[index].body_size, taken[index].n_data_frames, last[index] - first
+		);
+	}
+
+}
+
+// the first client opens its windows under the least and the other ones well over it, each one at its own time, and
+// they do it for a while before a request waits: the response that ends for it is the one of the slow client, and
+// the ones of the other clients go on
+static void test_server_pressure_drip_mixed (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_run (server);
+	server_counters_reset ();
+
+	// its connection is there before the threads of the pool are taken: only its request waits for one
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	Http2TestResponse taken[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], NULL, NULL, 0);
+
+		http2_client_request (&clients[index], 1, "GET", "/whole", NULL, 0, true);
+		http2_client_response_init (&taken[index], 1);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
+	);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+
+	const double every = (double) SERVER_TEST_PRESSURE_DRIP_EVERY / SERVER_TEST_MILLISECONDS_PER_SECOND;
+	const double first = test_wait_now ();
+
+	u32 bytes[SERVER_TEST_THREADS];
+	u64 opened[SERVER_TEST_THREADS];
+	double next[SERVER_TEST_THREADS];
+	double last[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		bytes[index] = SERVER_TEST_PRESSURE_DRIP_BYTES (
+			index ? SERVER_TEST_PRESSURE_MIXED_HEALTHY : SERVER_TEST_PRESSURE_MIXED_SLOW, SERVER_TEST_PRESSURE_DRIP_EVERY
+		);
+
+		opened[index] = 0;
+		next[index] = first
+			+ (((double) index * SERVER_TEST_PRESSURE_MIXED_APART) / SERVER_TEST_MILLISECONDS_PER_SECOND);
+		last[index] = first;
+	}
+
+	bool asked = false;
+	bool answered = false;
+	const double most = SERVER_TEST_PRESSURE_MIXED_BEFORE + SERVER_TEST_PRESSURE_DRIP_SECONDS;
+	while (!answered && ((test_wait_now () - first) < most)) {
+		const double now = test_wait_now ();
+
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			if (!taken[index].reset && (now >= next[index])) {
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes[index]);
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes[index]);
+
+				opened[index] += bytes[index];
+				next[index] += every;
+				last[index] = now;
+			}
+
+			(void) http2_client_collect_arrived (&clients[index], &taken[index], 1);
+		}
+
+		if (!asked && ((now - first) >= SERVER_TEST_PRESSURE_MIXED_BEFORE)) {
+			test_check_unsigned_eq (
+				(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0,
+				"a response ended without pressure"
+			);
+
+			http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+			asked = true;
+		}
+
+		answered = http2_client_collect_arrived (&client, &response, 1);
+
+		if (!answered) (void) usleep ((useconds_t) (SERVER_TEST_PRESSURE_MIXED_TURN * SERVER_TEST_MICROSECONDS));
+	}
+
+	// what is left on its way to them is read: a stream that ended to free a thread was reset. The relief is off
+	// first: they do not open their windows while they are read
+	http_cerver_set_send_pressure_relief (server->http_cerver, false);
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		(void) http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET);
+	}
+
+	bool healthy = true;
+	for (unsigned int index = 1; index < SERVER_TEST_THREADS; index++) {
+		if (taken[index].reset) healthy = false;
+	}
+
+	if (!answered || !taken[0].reset || !healthy) server_test_pressure_mixed_print (server, taken, opened, last, first);
+
+	test_check (answered, "a request waited for a client that opens its windows a little at a time");
+	test_check_unsigned_eq (response.status, 200, NULL);
+
+	test_check (taken[0].reset, "the response of the slow client did not end");
+	test_check (healthy, "the response of a client that takes more than the least ended");
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 1,
+		"more than the response of the slow client ended"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_response_end (&taken[index]);
+		http2_client_close (&clients[index]);
+	}
+
+	server_test_stop (server);
 
 }
 
@@ -12438,6 +12587,7 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	test_run (test_server_pressure_drip_often_enough);
 	test_run (test_server_pressure_drip_paces);
 	test_run (test_server_pressure_drip_paces_enough);
+	test_run (test_server_pressure_drip_mixed);
 	test_run (test_server_pressure_pause);
 	test_run (test_server_pressure_pause_stopped);
 	test_run (test_server_pressure_pause_socket);
@@ -12555,6 +12705,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_pressure_drip_often_enough);
 	test_run (test_server_pressure_drip_paces);
 	test_run (test_server_pressure_drip_paces_enough);
+	test_run (test_server_pressure_drip_mixed);
 	test_run (test_server_pressure_pause);
 	test_run (test_server_pressure_pause_stopped);
 	test_run (test_server_pressure_pause_socket);
