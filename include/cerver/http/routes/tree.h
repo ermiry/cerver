@@ -204,6 +204,13 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_TIMEOUT					(1 << 16)
 
 /**
+ * @brief Whether the cerver answers the requests whose time ended was set.
+ *
+ * @since 2.4
+ */
+#define HTTP_ROUTE_SETTING_TIMEOUT_ANSWER			(1 << 18)
+
+/**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
  * the description of each one.
  *
@@ -350,6 +357,13 @@ struct _HttpRouteSettings {
 	 * @since 2.3
 	 */
 	u32 timeout;
+
+	/**
+	 * @brief The cerver answers a request with 503 when its time ends, also while its handler runs.
+	 *
+	 * @since 2.4
+	 */
+	bool timeout_answer;
 
 };
 
@@ -605,6 +619,29 @@ CERVER_EXPORT void http_endpoint_set_body_streaming (
  */
 CERVER_EXPORT void http_endpoint_set_timeout (
 	HttpEndpoint *endpoint, const u32 milliseconds
+);
+
+/**
+ * @brief Sets whether the client of a request gets a 503 when its time ends (http_endpoint_set_timeout ()), also while
+ * its middlewares or its handler run.
+ *
+ * The handler is not interrupted: it keeps its thread, and its request, until it returns. What it sends after the time
+ * ended is discarded, its sends return an error, http_receive_get_time_left () returns 0 and
+ * http_receive_is_client_gone () returns true. A response that already started when the time ends is not cut.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] answer true to answer it, the default is false
+ * @warning When every thread of the pool is held by a handler that does not return, the next requests wait like
+ * before: this answers the clients, it does not free the threads.
+ * @note It works with CERVER_HANDLER_TYPE_EVENTS and HTTP/1.1. It is ignored without a time, with the other handler
+ * types, and for a WebSocket or a body that is read by pieces. The connection of a request that was answered this way is
+ * closed. The handler of an endpoint with it can not defer its response (http_receive_defer ()) nor open live events.
+ * @note Each request costs two more steps of its event loop, and its thread does not follow its connection to the next
+ * request.
+ * @since 2.4
+ */
+CERVER_EXPORT void http_endpoint_set_timeout_answer (
+	HttpEndpoint *endpoint, const bool answer
 );
 
 /**
@@ -1010,6 +1047,18 @@ CERVER_EXPORT void http_group_set_max_body_size (
  */
 CERVER_EXPORT void http_group_set_timeout (
 	HttpGroup *group, const u32 milliseconds
+);
+
+/**
+ * @brief Sets whether the endpoints of a group answer the requests whose time ended, like
+ * http_endpoint_set_timeout_answer ().
+ *
+ * @param[in,out] group the group
+ * @param[in] answer true to answer them
+ * @since 2.4
+ */
+CERVER_EXPORT void http_group_set_timeout_answer (
+	HttpGroup *group, const bool answer
 );
 
 /**

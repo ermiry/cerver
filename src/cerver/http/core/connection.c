@@ -2445,6 +2445,7 @@ static bool http_connection_work_handled (HttpConnection *connection) {
 	bool handles = false;
 
 	if (http_remote_is_waiting (&connection->receive)) http_connection_remote_give (connection, HTTP_REMOTE_STAGE_DISPATCH);
+	else if (http_receive_is_guarded (&connection->receive)) http_receive_guard_end (&connection->receive);
 	else if (http_receive_is_deferred (&connection->receive)) handles = http_connection_work_deferred (connection);
 	else handles = http_connection_work_end (connection);
 
@@ -2896,8 +2897,14 @@ static void http_connection_deferred_complete (HttpDeferred *deferred) {
 
 }
 
+static void http_connection_deferred_guard (HttpDeferred *deferred) {
+
+	event_loop_task_push (((const HttpConnection *) deferred->owner)->loop, &deferred->wait_task);
+
+}
+
 static const HttpDeferredTransport http_connection_deferred_transport = {
-	http_connection_deferred_now, http_connection_deferred_complete
+	http_connection_deferred_now, http_connection_deferred_complete, http_connection_deferred_guard
 };
 
 static HttpCerver *http_connection_deferred_cerver (const HttpConnection *connection) {
@@ -3117,15 +3124,38 @@ static void http_connection_deferred_give_up (HttpConnection *connection, const 
 
 }
 
+// the time of a request ended while its handler runs: its client gets the 503 if nobody started the response, that is
+// decided once; the connection, its request and its thread are of the handler until it returns
+static void http_connection_guard_expired (HttpConnection *connection) {
+
+	HttpDeferred *deferred = &connection->deferred;
+
+	http_connection_deadline_clear (connection);
+
+	if (http_deferred_output_claim (deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
+		// it fails when the handler has just returned, that sees who has the response
+		(void) http_deferred_abandon (deferred);
+
+		if (http_connection_deferred_answer (connection)) {
+			CERVER_STATS_ADD (
+				http_connection_deferred_cerver (connection)->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1
+			);
+		}
+	}
+
+}
+
 static void http_connection_deferred_expired (HttpConnection *connection) {
+
+	const bool stops = http_cerver_drain_is_expired (http_connection_deferred_cerver (connection));
 
 	if (connection->deferred_answering) http_connection_deferred_answer_expired (connection);
 
+	else if (connection->deferred.guarded && !stops) http_connection_guard_expired (connection);
+
 	else {
 		http_connection_deferred_give_up (
-			connection,
-			http_cerver_drain_is_expired (http_connection_deferred_cerver (connection)) ?
-				HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT
+			connection, stops ? HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT
 		);
 	}
 

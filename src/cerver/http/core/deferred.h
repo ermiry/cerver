@@ -138,6 +138,14 @@ typedef struct HttpDeferredTransport {
 	u64 (*now) (const struct HttpDeferred *deferred);
 	/** @internal @brief Ends a request, in the thread that completed it. */
 	void (*complete) (struct HttpDeferred *deferred);
+	/**
+	 * @internal
+	 * @brief Gives the time of a request to its loop, in the thread that is going to run its handler; NULL without a
+	 * loop that can answer it meanwhile.
+	 *
+	 * @since 2.4
+	 */
+	void (*guard) (struct HttpDeferred *deferred);
 
 } HttpDeferredTransport;
 
@@ -160,6 +168,15 @@ typedef struct HttpDeferred {
 	bool abandoned;
 	/** @internal @brief Its response is a stream that only ends with its connection; atomic. */
 	bool open_ended;
+
+	/**
+	 * @internal
+	 * @brief Cerver deferred the request, not its handler: its loop has the time of its endpoint while the handler runs
+	 * (http_endpoint_set_timeout_answer ()), whose thread completes it when it returns. Written before the loop has it.
+	 *
+	 * @since 2.4
+	 */
+	bool guarded;
 
 	/** @internal @brief The request is a HEAD, written before another thread has the deferral. */
 	bool head;
@@ -275,6 +292,30 @@ CERVER_HIDDEN bool http_deferred_has_events (const HttpDeferred *deferred);
  * @since 2.2
  */
 CERVER_HIDDEN u8 http_receive_deferred_complete (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Leaves the time of a request to its loop before its middlewares and its handler run, when its endpoint answers
+ * the ones whose time ended (http_endpoint_set_timeout_answer ()).
+ *
+ * @param[in] http_receive the receive, in the thread that handles it
+ * The thread ends a request that is guarded (http_receive_is_guarded ()) with http_receive_guard_end (), in place of the
+ * end of any other one.
+ * @since 2.4
+ */
+CERVER_HIDDEN void http_receive_guard_start (const HttpReceive *http_receive);
+
+/** @internal @brief Returns whether the loop has the time of the request while its handler runs. */
+CERVER_HIDDEN bool http_receive_is_guarded (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The handler of a guarded request returned: its thread ends the request, that is of its loop after this.
+ *
+ * @param[in] http_receive the receive
+ * @since 2.4
+ */
+CERVER_HIDDEN void http_receive_guard_end (const HttpReceive *http_receive);
 
 /** @internal @brief Returns whether nobody completed the request nor gave up on it. */
 CERVER_HIDDEN bool http_deferred_is_pending (const HttpDeferred *deferred);

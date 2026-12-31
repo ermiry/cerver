@@ -1862,7 +1862,7 @@ static void http2_loop_deferred_complete (HttpDeferred *deferred) {
 }
 
 static const HttpDeferredTransport http2_loop_deferred_transport = {
-	http2_loop_deferred_now, http2_loop_deferred_complete
+	http2_loop_deferred_now, http2_loop_deferred_complete, NULL
 };
 
 static void http2_loop_deferred_init (Http2Stream *stream) {

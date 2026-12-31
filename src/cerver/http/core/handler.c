@@ -1214,6 +1214,9 @@ static void http_receive_handle_endpoint (
 	const bool keep_files = request->keep_files;
 	request->keep_files = false;
 
+	// the middlewares have the time of the request too
+	http_receive_guard_start (http_receive);
+
 	if (http_middlewares_run_before (&endpoint->resolved.middlewares, http_receive, request)) {
 		request->keep_files = request->keep_files || keep_files;
 

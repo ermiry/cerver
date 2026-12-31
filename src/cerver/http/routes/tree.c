@@ -137,6 +137,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->limiter_exempt = false;
 
 	settings->timeout = 0;
+	settings->timeout_answer = false;
 
 	http_middlewares_init (&settings->middlewares);
 
@@ -254,6 +255,7 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
 
 	if (missing & HTTP_ROUTE_SETTING_TIMEOUT) resolved->timeout = source->timeout;
+	if (missing & HTTP_ROUTE_SETTING_TIMEOUT_ANSWER) resolved->timeout_answer = source->timeout_answer;
 
 	resolved->set |= missing;
 
@@ -489,6 +491,17 @@ void http_endpoint_set_timeout (
 	if (endpoint) {
 		endpoint->settings.timeout = milliseconds;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT;
+	}
+
+}
+
+void http_endpoint_set_timeout_answer (
+	HttpEndpoint *endpoint, const bool answer
+) {
+
+	if (endpoint) {
+		endpoint->settings.timeout_answer = answer;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT_ANSWER;
 	}
 
 }
@@ -1151,6 +1164,17 @@ void http_group_set_timeout (
 	if (group) {
 		group->settings.timeout = milliseconds;
 		group->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT;
+	}
+
+}
+
+void http_group_set_timeout_answer (
+	HttpGroup *group, const bool answer
+) {
+
+	if (group) {
+		group->settings.timeout_answer = answer;
+		group->settings.set |= HTTP_ROUTE_SETTING_TIMEOUT_ANSWER;
 	}
 
 }

@@ -14,6 +14,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
@@ -62,6 +63,7 @@ void http_deferred_init (
 void http_deferred_clear (HttpDeferred *deferred) {
 
 	deferred->deadline = 0;
+	deferred->guarded = false;
 	deferred->head = false;
 	deferred->events = NULL;
 
@@ -136,9 +138,11 @@ bool http_receive_is_abandoned (const HttpReceive *http_receive) {
 
 	const HttpDeferred *deferred = http_receive->deferred;
 
+	// a guarded request is abandoned by who takes its response, its state follows
 	return deferred && (
 		(http_deferred_get_state (deferred) == HTTP_DEFERRED_STATE_ABANDONED)
 		|| __atomic_load_n (&deferred->abandoned, __ATOMIC_SEQ_CST)
+		|| (deferred->guarded && (__atomic_load_n (&deferred->output, __ATOMIC_SEQ_CST) == HTTP_DEFERRED_OUTPUT_CERVER))
 	);
 
 }
@@ -374,6 +378,9 @@ u8 http_receive_deferred_complete (const HttpReceive *http_receive) {
 
 			HttpCerver *http_cerver = http_receive->http_cerver;
 
+			// the thpool already counts the job of a guarded request
+			const bool guarded = deferred->guarded;
+
 			// a handler can complete the request of another one, whose lines in the log have their own ids
 			LogContext context;
 			const HttpRequest *request = http_receive->request;
@@ -385,7 +392,7 @@ u8 http_receive_deferred_complete (const HttpReceive *http_receive) {
 
 			cerver_log_context_restore (&context);
 
-			http_deferred_ended (http_cerver);
+			if (!guarded) http_deferred_ended (http_cerver);
 		}
 
 		retval = ((completion == HTTP_DEFERRED_COMPLETION_EARLY) || (completion == HTTP_DEFERRED_COMPLETION_TAKEN)) ? 0 : 1;
@@ -399,7 +406,54 @@ u8 http_receive_complete (const HttpReceive *http_receive) {
 
 	const HttpDeferred *deferred = http_receive ? http_receive->deferred : NULL;
 
-	return (deferred && !http_deferred_has_events (deferred)) ? http_receive_deferred_complete (http_receive) : 1;
+	return (deferred && !deferred->guarded && !http_deferred_has_events (deferred)) ?
+		http_receive_deferred_complete (http_receive) : 1;
+
+}
+
+#pragma endregion
+
+#pragma region guard
+
+// a request that its loop still has is handled in the thread that would answer it
+static bool http_receive_can_guard (const HttpReceive *http_receive) {
+
+	return http_receive->endpoint && http_receive->endpoint->resolved.timeout_answer && http_receive->deadline
+		&& http_receive->deferred && http_receive->deferred->transport->guard
+		&& !(http_receive->connection && http_connection_is_loop_owned (http_receive->connection))
+		&& !http_receive->web_socket && !http_receive->body_streaming && !http_receive->responded
+		&& (http_deferred_get_state (http_receive->deferred) == HTTP_DEFERRED_STATE_NONE);
+
+}
+
+void http_receive_guard_start (const HttpReceive *http_receive) {
+
+	if (http_receive_can_guard (http_receive)) {
+		HttpDeferred *deferred = http_receive->deferred;
+
+		deferred->guarded = true;
+		deferred->deadline = http_receive->deadline;
+		deferred->head = http_response_is_head (http_receive);
+
+		__atomic_store_n (&deferred->state, HTTP_DEFERRED_STATE_WAITING, __ATOMIC_SEQ_CST);
+
+		deferred->transport->guard (deferred);
+	}
+
+}
+
+bool http_receive_is_guarded (const HttpReceive *http_receive) {
+
+	return http_receive->deferred && http_receive->deferred->guarded;
+
+}
+
+void http_receive_guard_end (const HttpReceive *http_receive) {
+
+	// its loop does not answer it anymore, if it has not done it
+	(void) http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+
+	(void) http_receive_deferred_complete (http_receive);
 
 }
 
@@ -449,7 +503,7 @@ static void http_deferred_waiter_complete (HttpDeferred *deferred) {
 }
 
 static const HttpDeferredTransport http_deferred_waiter_transport = {
-	http_deferred_waiter_now, http_deferred_waiter_complete
+	http_deferred_waiter_now, http_deferred_waiter_complete, NULL
 };
 
 void http_deferred_waiter_begin (HttpDeferredWaiter *waiter, HttpReceive *http_receive) {
