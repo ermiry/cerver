@@ -326,7 +326,8 @@ static u8 http_cache_block_copy_headers (HttpResponse *response, const HttpHeade
 
 }
 
-// a copy of some bytes that a response owns
+// a copy of some bytes that a response owns: it is one that was just created, without data of its own, and the
+// copy is deleted with it
 static u8 http_cache_block_set_data (HttpResponse *response, const void *data, const size_t data_len) {
 
 	u8 retval = 1;
@@ -335,7 +336,9 @@ static u8 http_cache_block_set_data (HttpResponse *response, const void *data, c
 	if (copy) {
 		if (data_len) (void) memcpy (copy, data, data_len);
 
-		http_response_set_data (response, copy, data_len);
+		response->data = copy;
+		response->data_len = data_len;
+		response->data_ref = false;
 
 		retval = 0;
 	}
