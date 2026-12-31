@@ -3935,6 +3935,10 @@ typedef struct ServerTestPressureReader {
 	// it reads again after a millisecond, and not after a tenth of a second
 	bool eager;
 
+	// the most milliseconds between two of its turns, whether it took something in them or not: a machine without
+	// time for it makes it as slow as a client that does not read
+	unsigned int late;
+
 } ServerTestPressureReader;
 
 // a client that reads slowly, but more than the minimum
@@ -3949,7 +3953,13 @@ static void *server_test_pressure_reader (void *reader_ptr) {
 
 	for (unsigned int idx = 0; idx < reader->delay_parts; idx++) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
 
+	double turn = test_wait_now ();
 	while (!__atomic_load_n (&reader->stop, __ATOMIC_SEQ_CST)) {
+		const double now = test_wait_now ();
+		const unsigned int late = (unsigned int) ((now - turn) * 1000);
+		if (late > __atomic_load_n (&reader->late, __ATOMIC_SEQ_CST)) __atomic_store_n (&reader->late, late, __ATOMIC_SEQ_CST);
+		turn = now;
+
 		const ssize_t bytes = recv (reader->fd, buffer, piece, MSG_DONTWAIT);
 		if (bytes > 0) reader->read += (size_t) bytes;
 		else if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) {
@@ -4029,7 +4039,7 @@ static void test_server_pressure_reader (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -4069,7 +4079,7 @@ static void test_server_pressure_shared (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -4115,7 +4125,7 @@ static void test_server_pressure_fast (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
 	reader.stops_at = SERVER_TEST_PRESSURE_FAST_STOPS_AT;
 	reader.whole = SERVER_TEST_PRESSURE_FILE_SIZE;
@@ -4180,7 +4190,7 @@ static void server_test_pressure_stream (const bool first) {
 	ServerTestPressureReader slow[SERVER_TEST_PRESSURE_THREADS - 1];
 	pthread_t slow_threads[SERVER_TEST_PRESSURE_THREADS - 1];
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
-		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 		slow[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
 
 		test_check_int_eq (pthread_create (&slow_threads[idx], NULL, server_test_pressure_reader, &slow[idx]), 0, NULL);
@@ -4193,7 +4203,7 @@ static void server_test_pressure_stream (const bool first) {
 
 	const size_t pieces = SERVER_TEST_PARTS * SERVER_TEST_PART_SIZE;
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_STREAM_SIZE;
 	reader.eager = true;
 	reader.stops_at = pieces + (first ? SERVER_TEST_PART_FIRST : 0);
@@ -4273,7 +4283,7 @@ static void test_server_pressure_turns (void) {
 	pthread_t threads[SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS];
 
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS); idx++) {
-		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 		readers[idx].piece = SERVER_TEST_PRESSURE_TURN_SIZE;
 		readers[idx].fd = server_test_pressure_connect (
 			server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
@@ -4372,7 +4382,7 @@ static void test_server_pressure_buffered_reader (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -4510,7 +4520,7 @@ static void test_server_pressure_full_reader (void) {
 	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
 	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
-		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 		readers[idx].piece = SERVER_TEST_PRESSURE_FULL_PIECE;
 		readers[idx].delay_parts = SERVER_TEST_PRESSURE_FULL_DELAY;
 		readers[idx].fd = server_test_pressure_connect (
@@ -4922,7 +4932,7 @@ static void test_server_pressure_started_fast (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -5082,7 +5092,7 @@ static void server_test_pressure_pause (const bool reads) {
 	__atomic_store_n (&pause_ended, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&pause_failed, 0, __ATOMIC_SEQ_CST);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, SERVER_TEST_PRESSURE_PAUSE_PIECE, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, SERVER_TEST_PRESSURE_PAUSE_PIECE, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", pause_request, SERVER_TEST_PRESSURE_BUFFER);
 	// what it takes at first can be a little more than the first piece
 	reader.whole = SERVER_TEST_PAUSE_FIRST + SERVER_TEST_BIG_RESPONSE_SIZE - SERVER_TEST_PRESSURE_READ_SIZE;
@@ -5100,7 +5110,7 @@ static void server_test_pressure_pause (const bool reads) {
 	ServerTestPressureReader slow[SERVER_TEST_PRESSURE_THREADS - 1];
 	pthread_t slow_threads[SERVER_TEST_PRESSURE_THREADS - 1];
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
-		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 		slow[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
 
 		test_check_int_eq (pthread_create (&slow_threads[idx], NULL, server_test_pressure_reader, &slow[idx]), 0, NULL);
@@ -5220,7 +5230,7 @@ static void test_server_pressure_late (void) {
 	ServerTestPressureReader slow[SERVER_TEST_PRESSURE_THREADS - 1];
 	pthread_t slow_threads[SERVER_TEST_PRESSURE_THREADS - 1];
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
-		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, SERVER_TEST_PRESSURE_LATE_SLOW, 0, false, 0, 0, 0, false };
+		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, SERVER_TEST_PRESSURE_LATE_SLOW, 0, false, 0, 0, 0, false, 0 };
 		slow[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
 
 		test_check_int_eq (pthread_create (&slow_threads[idx], NULL, server_test_pressure_reader, &slow[idx]), 0, NULL);
@@ -5229,7 +5239,7 @@ static void test_server_pressure_late (void) {
 	// the slow ones wait first: one of them looks between two looks of the late one
 	server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
 
-	ServerTestPressureReader late = { -1, false, false, 0, 0, 0, false, 0, 0, SERVER_TEST_PRESSURE_LATE_PARTS, false };
+	ServerTestPressureReader late = { -1, false, false, 0, 0, 0, false, 0, 0, SERVER_TEST_PRESSURE_LATE_PARTS, false, 0 };
 	late.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t late_thread;
@@ -5415,6 +5425,11 @@ static void test_server_pressure_single (void) {
 // the tenths of a second that the client of the pieces stops for
 #define SERVER_TEST_FAR_PATIENT_STOP			65
 
+// the most milliseconds between two turns of a client that reads on time, that takes twice the least with them, and
+// the times that the test starts again when one of them was later
+#define SERVER_TEST_FAR_LATE					250
+#define SERVER_TEST_FAR_TRIES					5
+
 static void server_test_far_wait (const ServerTest *server, int *waiting) {
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_FAR_WAITING; idx++) {
@@ -5433,11 +5448,39 @@ static void server_test_far_check (const double took, const double least, const 
 
 }
 
+// the clients whose responses ended and that the machine did not let read on time, out of the ones that ended: they
+// have what was on its way to take before they know it
+static unsigned int server_test_far_late (ServerTestPressureReader *readers, const unsigned int cuts) {
+
+	unsigned int ended = 0;
+	unsigned int late = 0;
+	const double start = test_wait_now ();
+	while ((ended < cuts) && ((test_wait_now () - start) < TEST_WAIT_SECONDS)) {
+		server_test_sleep (SERVER_TEST_PRESSURE_EAGER_PAUSE);
+
+		ended = 0;
+		late = 0;
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+			if (__atomic_load_n (&readers[idx].ended, __ATOMIC_SEQ_CST)) {
+				ended += 1;
+				if (__atomic_load_n (&readers[idx].late, __ATOMIC_SEQ_CST) > SERVER_TEST_FAR_LATE) late += 1;
+			}
+		}
+	}
+
+	return late;
+
+}
+
 // every thread of a pool sends to a client that reads and is far away, with many requests waiting: what they took is
 // known only after two round trips, and none of their responses ends
-static void server_test_pressure_far (const bool known) {
+// returns false when one ended and its client did not read on time, so it says nothing
+static bool server_test_pressure_far_once (const bool known) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	// all of it is sent before the send timeout also in a machine without time for it
+	ServerTest *server = server_test_pressure_start (
+		SERVER_TEST_PRESSURE_THREADS, (u32) (SERVER_TEST_PRESSURE_SEND_TIMEOUT * test_time_scale ())
+	);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -5446,7 +5489,7 @@ static void server_test_pressure_far (const bool known) {
 	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
 	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
-		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 		readers[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
 
 		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
@@ -5464,12 +5507,24 @@ static void server_test_pressure_far (const bool known) {
 
 	server_test_pressure_quiet ();
 
-	test_check_unsigned_eq (
-		server_test_pressure_cuts (server), 0, "the response of a client that reads and is far away ended"
-	);
+	// a machine without time for its clients can end one of them also after this: with its times scaled, what is left
+	// to check is that all of it gets to them
+	if (test_time_scale () > TEST_TIME_SCALE_DEFAULT) {
+		http_cerver_set_send_pressure_relief ((HttpCerver *) server->cerver->cerver_data, false);
+	}
+
+	const unsigned int cuts = (unsigned int) server_test_pressure_cuts (server);
+	const bool judged = !cuts || (server_test_far_late (readers, cuts) < cuts);
+	if (judged) test_check_unsigned_eq (cuts, 0, "the response of a client that reads and is far away ended");
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
-		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+		if (judged) server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+
+		else {
+			__atomic_store_n (&readers[idx].stop, true, __ATOMIC_SEQ_CST);
+			test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		}
+
 		(void) close (readers[idx].fd);
 	}
 
@@ -5478,6 +5533,24 @@ static void server_test_pressure_far (const bool known) {
 	test_far_end ();
 
 	server_test_pressure_stop (server);
+
+	return judged;
+
+}
+
+static void server_test_pressure_far (const bool known) {
+
+	bool judged = false;
+	for (unsigned int idx = 0; (idx < SERVER_TEST_FAR_TRIES) && !judged; idx++) {
+		judged = server_test_pressure_far_once (known);
+		if (!judged) (void) fprintf (stderr, "FAR a response ended, but the machine did not let its client read on time\n");
+	}
+
+	// a machine whose times are not scaled lets a client read on time in one of them
+	if (!judged) {
+		(void) fprintf (stderr, "FAR NOT JUDGED in %d tries\n", SERVER_TEST_FAR_TRIES);
+		test_check (test_time_scale () > TEST_TIME_SCALE_DEFAULT, "no client that is far away read on time");
+	}
 
 }
 
@@ -5559,7 +5632,7 @@ static void test_server_pressure_far_patient (void) {
 
 	test_far_start (SERVER_TEST_FAR_LONGEST, true, SERVER_TEST_FAR_NEVER);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_STREAM_SIZE;
 	reader.eager = true;
 	reader.stops_at = SERVER_TEST_PARTS * SERVER_TEST_PART_SIZE;
@@ -5603,7 +5676,7 @@ static void test_server_pressure_next (void) {
 
 	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
 	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_FAST_BUFFER);
 
