@@ -1,4 +1,4 @@
-ARG CERVER_VERSION=3.0b-44
+ARG CERVER_VERSION=3.0b-45
 
 FROM gcc:16.2 as builder
 
