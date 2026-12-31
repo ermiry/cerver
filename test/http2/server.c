@@ -1364,7 +1364,12 @@ static void server_test_narrow (const HttpReceive *http_receive) {
 
 }
 
-// GET /narrow, the response of /whole through a socket with a small buffer to send
+// the pieces of the stream of /narrow: each one is a turn of its stream in the socket of its connection
+#define SERVER_TEST_NARROW_PIECES				256
+#define SERVER_TEST_NARROW_PIECE				(1 << 12)
+
+// GET /narrow, a stream of small pieces through a socket with a small buffer to send: two of them in a connection
+// take turns in its socket
 static void server_test_narrow_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -1375,9 +1380,19 @@ static void server_test_narrow_handler (
 
 	test_counter_add (&server_large_started);
 
-	if (http_response_render_text (http_receive, HTTP_STATUS_OK, (const char *) server_test_whole, SERVER_TEST_WHOLE_SIZE)) {
-		test_counter_add (&server_large_failed);
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	http_response_return (response);
+
+	for (unsigned int index = 0; !result && (index < SERVER_TEST_NARROW_PIECES); index++) {
+		result = http_response_stream_write (http_receive, server_test_whole, SERVER_TEST_NARROW_PIECE);
 	}
+
+	if (!result) result = http_response_stream_end (http_receive);
+
+	if (result) test_counter_add (&server_large_failed);
 
 	test_counter_add (&server_large_ended);
 
@@ -12083,6 +12098,9 @@ static void server_test_pressure_pause (const bool takes, const bool in_socket) 
 	bool opened = false;
 	bool gone = false;
 
+	// what is read of its socket once its windows are open, some times the least that is asked, without its frames
+	static u8 drained[SERVER_TEST_PRESSURE_PAUSE_BYTES];
+
 	while (test_wait_now () < ends) {
 		const double now = test_wait_now ();
 
@@ -12123,11 +12141,19 @@ static void server_test_pressure_pause (const bool takes, const bool in_socket) 
 			opened = true;
 		}
 
+		if (opened && (now >= opens)) {
+			(void) recv (taker.fd, drained, SERVER_TEST_PRESSURE_PAUSE_BYTES, MSG_DONTWAIT);
+
+			opens += SERVER_TEST_PRESSURE_PAUSE_EVERY;
+		}
+
 		for (unsigned int index = 0; index < (SERVER_TEST_THREADS - 1); index++) {
 			(void) http2_client_collect (&clients[index], taken[index], 2, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
 		}
 
-		(void) http2_client_collect (&taker, &stream, 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
+		// the frames of the stream are read until its socket is what is taken slowly
+		if (!opened) (void) http2_client_collect (&taker, &stream, 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
+		else (void) poll (NULL, 0, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
 	}
 
 	test_check_true (gone);
@@ -12135,7 +12161,7 @@ static void server_test_pressure_pause (const bool takes, const bool in_socket) 
 	for (unsigned int index = 0; index < (SERVER_TEST_THREADS - 1); index++) test_check_false (taken[index][0].reset);
 
 	if (takes) {
-		test_check_false (stream.reset);
+		if (!in_socket) test_check_false (stream.reset);
 		test_check_unsigned_eq (
 			(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0,
 			"a stream ended for the time that its handler took"
