@@ -255,6 +255,7 @@ static const char secure_order_request[] = "GET /secure/order HTTP/1.1\r\nHost: 
 static const char secure_loop_gate_request[] = "GET /secure/gate HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_file_request[] = "GET /secure/file HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_deferred_request[] = "GET /secure/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n";
+static const char secure_deferred_head_request[] = "HEAD /secure/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_stream_request[] = "GET /secure/stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_aborted_request[] = "GET /secure/aborted HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_aborted_old_request[] = "GET /secure/aborted HTTP/1.0\r\n\r\n";
@@ -2135,6 +2136,25 @@ static void test_secure_deferred_unanswered (void) {
 
 	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
 
+	secure_client_delete (client);
+
+	// the one of a HEAD ends with its header
+	client = secure_client_connect (server);
+	secure_client_send (client, secure_deferred_head_request);
+	context = secure_deferred_take (handlers + 2);
+
+	test_check_int_eq (secure_client_end (client), SECURE_END_CLOSED, "no close_notify after the 503 of a HEAD");
+
+	const size_t status_size = sizeof (SECURE_HEAD_UNAVAILABLE) - 1;
+	const size_t end_size = sizeof (SECURE_HEAD_END) - 1;
+	test_check (
+		(client->length > (status_size + end_size))
+		&& !memcmp (client->plain, SECURE_HEAD_UNAVAILABLE, status_size)
+		&& !memcmp (client->plain + client->length - end_size, SECURE_HEAD_END, end_size),
+		"the 503 of a HEAD has a body"
+	);
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
 	secure_client_delete (client);
 
 	// the cerver goes on

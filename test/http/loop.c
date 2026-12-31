@@ -290,6 +290,8 @@ static const char *loop_behind_requests = {
 static const char *loop_continue_status = { "HTTP/1.1 100 " };
 static const char *loop_continue_body = { "body" };
 static const char *loop_deferred_early_request = { "GET /loop/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_deferred_head_request = { "HEAD /loop/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pool_deferred_head_request = { "HEAD /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_request = { "GET /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_early_request = { "GET /loop/pool/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
@@ -398,6 +400,7 @@ static const char *loop_parts_forbidden_request = {
 
 // the requests of the endpoints whose authentication defers its verdict, in the event loops and in the pool
 static const char *loop_verdict_request = { "GET /loop/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_verdict_head_request = { "HEAD /loop/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_verdict_request = { "GET /loop/pool/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *loop_verdict_body_request = {
@@ -3963,6 +3966,92 @@ static void test_loop_verdict_request (void) {
 
 }
 
+// the answer to a HEAD that nobody completed ends with its header, that says the length of the body of a GET,
+// and then its connection ends
+static void loop_client_expect_head (LoopClient *client, const char *status) {
+
+	client->length = 0;
+
+	ssize_t received = 0;
+	while (
+		(client->length < (LOOP_BUFFER_SIZE - 1))
+		&& ((received = recv (client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - 1 - client->length, 0)) > 0)
+	) {
+		client->length += (size_t) received;
+	}
+
+	test_check_int_eq ((int) received, 0, "the connection did not end");
+
+	client->buffer[client->length] = '\0';
+
+	const size_t end = strlen (loop_header_end);
+
+	test_check (!strncmp (client->buffer, status, strlen (status)), "it is not the status of the answer");
+	test_check_ptr (strstr (client->buffer, "\r\nContent-Length: "));
+	test_check (
+		(client->length > end) && !strcmp (client->buffer + client->length - end, loop_header_end),
+		"the answer to a HEAD has a body"
+	);
+
+	client->length = 0;
+
+}
+
+static void loop_deferred_head_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	loop_client_expect_head (client, "HTTP/1.1 503 ");
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	loop_client_close (client);
+
+}
+
+static void loop_verdict_head_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = __atomic_load_n (&loop_verdict_count, __ATOMIC_SEQ_CST);
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_verdict_take (handlers + 1);
+
+	loop_client_expect_head (client, "HTTP/1.1 504 ");
+
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 1, NULL);
+
+	loop_client_close (client);
+
+}
+
+static void test_loop_head_timeout (void) {
+
+	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_deferred_head_exchange (server, loop_deferred_head_request);
+	loop_deferred_head_exchange (server, loop_pool_deferred_head_request);
+
+	loop_verdict_head_exchange (server, loop_verdict_head_request);
+
+	loop_server_wait (server, loop_server_connections, 0);
+
+	loop_server_stop (server);
+
+	loop_request_timeout = 0;
+
+}
+
 // a verdict that is not given before the request timeout loses its client: it is answered with 504 and its
 // connection is shut down, and the request is rejected when its verdict arrives late, whatever it is: its handler
 // never runs (since the 3.0b-14, the client had nothing)
@@ -5095,6 +5184,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_stream_drained);
 	test_run (test_loop_stream_drained_gone);
 	test_run (test_loop_deferred_timeout);
+	test_run (test_loop_head_timeout);
 	test_run (test_loop_deferred_timeout_late);
 	test_run (test_loop_deferred_stop);
 	test_run (test_loop_deferred_stream);
