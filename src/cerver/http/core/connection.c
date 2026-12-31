@@ -5726,10 +5726,15 @@ static bool http_connection_secure_output_fail (HttpConnection *connection, cons
 	// what could not be sent is only what its session wrote by itself, and no response waits: a client that sent
 	// its request and left with a reset has it in the socket of the connection, with the bytes that arrived before
 	// the reset. The connection goes on reading: its read tells that its client left, after those bytes, and a
-	// response that it gets before that fails here, once
+	// response that it gets before that fails here, once.
+	// Not one whose client already ended its session (its close_notify arrived while this send was in the backend):
+	// nothing is left to read, and its end waited for this send, so it ends here as any other.
+	// A connection that chose HTTP/2 and still waits for its preface is one of these too: the first frame that it
+	// writes, once it carries streams, fails with the error that is kept
 	if (
 		((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_IDLE))
 		&& !connection->output_head && !connection->secure.flushing && !connection->secure.write_error
+		&& !connection->secure.peer_closed
 	) {
 		connection->secure.write_error = error;
 
