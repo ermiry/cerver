@@ -2707,6 +2707,19 @@ static void server_test_completed_wait (const ServerTest *server, const u64 comp
 
 }
 
+static void server_test_working_wait (const ServerTest *server, const unsigned int working) {
+
+	const struct timespec pause = { 0, 1000000L };
+
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while ((thpool_get_num_threads_working (server->cerver->thpool) != working) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&pause, NULL);
+	}
+
+	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), working, NULL);
+
+}
+
 // more clients than threads do not open their windows for a response that is whole: their threads are free for the other
 // requests. The responses of one connection keep a part of the memory: over it, the thread of the next one waits
 static void test_server_readers (void) {
@@ -2735,7 +2748,9 @@ static void test_server_readers (void) {
 	http2_client_close (&other);
 	server_test_completed_wait (server, SERVER_TEST_READERS + 1);
 
+	// a thread takes it, and it does not end
 	http2_client_request (&clients[0], 3, "GET", "/http2/huge", NULL, 0, true);
+	server_test_working_wait (server, 1);
 	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L };
 	(void) nanosleep (&pause, NULL);
 	server_test_completed_wait (server, SERVER_TEST_READERS + 1);
