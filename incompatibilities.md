@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-46 (from 3.0b-45)
+
+The memory of the connections without activity, and which one gives its place at the limit of connections. The API does
+not change, and neither does any public struct.
+
+- **At the limit of connections, an idle connection of HTTP/2 gives its place to a new one,** as the ones of HTTP/1.1
+  already did: the one that has been idle the longest is closed. Before, the idle connections of HTTP/2 kept the new
+  clients out until their idle timeout ended.
+- **An idle connection of HTTP/2 whose client still reads its last response is passed over,** and the next one gives its
+  place. Only the sixteen that have been idle the longest are looked at: when all of them are in that case, a connection
+  that ends and waits for its client gives its place, and without one, the first of them.
+- **A client of HTTP/2 that sends a `GOAWAY` has its connection ended with its last stream.** Before, it could stay
+  open until its idle timeout.
+- **A connection without activity has less memory:** in x86-64, from 55 to 33 KiB with TLS and from 10 to 4 KiB without
+  it in HTTP/1.1, from 80 to 39 KiB and from 34 to 10 KiB in HTTP/2, and from 42 to 32 KiB and from 7 to 3 KiB in a
+  WebSocket. What a connection does not need while it waits goes back to its event loop, that wipes the data of requests
+  and messages before the next one uses it.
+- **Each request has a small cost for it:** up to 2 % more instructions of cerver in HTTP/1.1 and HTTP/2 without TLS,
+  and up to 1 % with it. A new connection without TLS takes 7 % less.
+
 ## 3.0b-45 (from 3.0b-44)
 
 How the connections of HTTP/2 end when their clients are slow, and what an HTTP gateway refuses. The API does not
