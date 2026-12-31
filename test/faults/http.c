@@ -22,6 +22,8 @@
 #include <cerver/core/start.h>
 #include <cerver/handler/handler.h>
 
+#include <cerver/http/cache/cache.h>
+#include "cerver/http/cache/internal.h"
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/after.h>
 #include <cerver/http/core/handler.h>
@@ -665,6 +667,141 @@ static void faults_http_after_pool (void) {
 
 }
 
+#define FAULTS_HTTP_CACHE_NAME			"faults"
+#define FAULTS_HTTP_CACHE_BYTES			((size_t) 1 << 20)
+#define FAULTS_HTTP_CACHE_SECONDS		60
+#define FAULTS_HTTP_CACHE_ROUTE			"cached"
+#define FAULTS_HTTP_CACHE_TAG			"faults"
+#define FAULTS_HTTP_CACHE_REQUEST		"GET /" FAULTS_HTTP_CACHE_ROUTE " HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+// an allocation that is never reached: the request has all its memory
+#define FAULTS_HTTP_CACHE_NEVER			(1u << 30)
+
+static unsigned int faults_http_cache_runs = 0;
+
+static void faults_http_cache_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	faults_http_cache_runs += 1;
+
+	http_receive_add_cache_tag (http_receive, FAULTS_HTTP_CACHE_TAG);
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, FAULTS_HTTP_CACHE_ROUTE);
+
+}
+
+// a cache that has no memory for one of its parts is not created, and its cerver has nothing of it
+static void faults_http_cache_create (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	for (size_t index = 0; index < FAULTS_HTTP_N_ALLOCATORS; index++) {
+		const FaultsFunction function = faults_http_allocators[index];
+
+		bool failed = true;
+		for (unsigned int passed = 0; failed; passed++) {
+			const unsigned int before = faults_triggered (function);
+			faults_arm_after (function, true, FAULTS_ANY_SIZE, passed);
+			HttpCache *cache = http_cerver_create_cache (http_cerver, FAULTS_HTTP_CACHE_NAME, FAULTS_HTTP_CACHE_BYTES);
+			faults_disarm (function);
+
+			failed = (faults_triggered (function) != before);
+
+			if (failed) {
+				test_check_ptr_eq (cache, NULL);
+				test_check_ptr_eq (http_cerver->caches, NULL);
+			}
+
+			else {
+				test_check_ptr (cache);
+				http_cerver_caches_delete (http_cerver);
+			}
+		}
+	}
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+// every allocation of a request whose answer is kept fails once: its answer is kept whole or it is not kept, and
+// the requests after it are answered
+static void faults_http_cache_store (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	// only a cerver with event loops keeps answers
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_EVENTS);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	HttpCache *cache = http_cerver_create_cache (http_cerver, FAULTS_HTTP_CACHE_NAME, FAULTS_HTTP_CACHE_BYTES);
+	test_check_ptr (cache);
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	HttpEndpoint *endpoint = http_group_get (root, FAULTS_HTTP_CACHE_ROUTE, faults_http_cache_handler);
+	test_check_ptr (endpoint);
+	test_check_unsigned_eq (
+		http_endpoint_set_cache (endpoint, cache, FAULTS_HTTP_CACHE_SECONDS, http_cache_scope_public), 0, NULL
+	);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	faults_http_cache_runs = 0;
+
+	HttpCacheStats stats;
+
+	for (size_t index = 0; index < FAULTS_HTTP_N_ALLOCATORS; index++) {
+		bool failed = true;
+		for (unsigned int passed = 0; failed; passed++) {
+			// each request computes its answer
+			http_cache_invalidate_all (cache);
+
+			failed = faults_http_request_failed (cerver, FAULTS_HTTP_CACHE_REQUEST, faults_http_allocators[index], passed);
+
+			// what was kept is a whole answer: the next request gets it or computes its own
+			const unsigned int runs = faults_http_cache_runs;
+			http_cache_get_stats (cache, &stats);
+			const size_t hits = stats.hits;
+
+			(void) faults_http_request_failed (
+				cerver, FAULTS_HTTP_CACHE_REQUEST, FAULTS_FUNCTION_MALLOC, FAULTS_HTTP_CACHE_NEVER
+			);
+
+			http_cache_get_stats (cache, &stats);
+			test_check_unsigned_eq ((faults_http_cache_runs - runs) + (stats.hits - hits), 1, NULL);
+		}
+	}
+
+	// with all its memory an answer is kept and given
+	http_cache_invalidate_all (cache);
+	const unsigned int runs = faults_http_cache_runs;
+
+	(void) faults_http_request_failed (cerver, FAULTS_HTTP_CACHE_REQUEST, FAULTS_FUNCTION_MALLOC, FAULTS_HTTP_CACHE_NEVER);
+	(void) faults_http_request_failed (cerver, FAULTS_HTTP_CACHE_REQUEST, FAULTS_FUNCTION_MALLOC, FAULTS_HTTP_CACHE_NEVER);
+
+	test_check_unsigned_eq (faults_http_cache_runs, runs + 1, NULL);
+
+	http_cache_get_stats (cache, &stats);
+	test_check_unsigned_gt (stats.hits, 0);
+	test_check_unsigned_eq (stats.entries, 1, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 // every allocation of a request of HTTP/1.1 fails once: a request that lost its url, its query or one of its headers
 // is never handled, it would be another one
 static void faults_http_request (void) {
@@ -1083,6 +1220,10 @@ void faults_tests_http (void) {
 	faults_http_after_start ();
 
 	faults_http_after_pool ();
+
+	faults_http_cache_create ();
+
+	faults_http_cache_store ();
 
 	faults_http_request ();
 
