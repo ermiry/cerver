@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -161,12 +162,9 @@
 // the descriptors of the process
 #define SERVER_TEST_DESCRIPTORS_DIRECTORY	"/proc/self/fd"
 
-// the frames with a file that can wait in the output of a connection (HTTP2_OUTPUT_CARRIER_FILES)
-#define SERVER_TEST_FILES_WAITING			(1 << 5)
-
-// a client that does not read files: the bytes that its socket keeps, the streams that ask for a byte of their
-// file at a time, and the times that each one asks: all their frames are far more than the ones that can wait
-#define SERVER_TEST_FILES_RECEIVE_BUFFER	(1 << 16)
+// a client that does not read files: the bytes that the sockets of both sides keep, the streams that ask for a byte
+// of their file at a time, and the times that each one asks: all their frames are far more than the ones that can wait
+#define SERVER_TEST_FILES_SOCKET_BUFFER		(1 << 16)
 #define SERVER_TEST_FILES_STREAMS			(1 << 5)
 #define SERVER_TEST_FILES_ROUNDS			(1 << 4)
 
@@ -4494,7 +4492,7 @@ static void test_server_order_threads (void) {
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = HTTP2_WINDOW_MAX_SIZE;
-	const int buffer = SERVER_TEST_FILES_RECEIVE_BUFFER;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
 
 	Http2TestClient client;
 	http2_client_open (&client, server->port);
@@ -4676,7 +4674,10 @@ typedef struct ServerTestFiles {
 	// the stream of its next request
 	u32 next_id;
 
-	// the descriptors of its file with its streams open, and none of their frames waiting
+	// the socket of the cerver for it
+	int socket;
+
+	// the descriptors of its file with its streams open: the frames that wait have no other ones
 	size_t descriptors;
 
 	// the last stream that fills the sockets, and the frames that it was asked for
@@ -4801,13 +4802,72 @@ static void server_test_files_fill_frame (ServerTestFiles *files) {
 
 }
 
-// true when a frame of a file does not leave: its descriptor stays open, look after look
-static bool server_test_files_waiting (const ServerTestFiles *files) {
+// the port of an end of a connection, 0 for a descriptor that is not one
+static u16 server_test_socket_port (const int fd, int (*name) (int, struct sockaddr *, socklen_t *)) {
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (address));
+	socklen_t length = sizeof (address);
+
+	u16 port = 0;
+	if (!name (fd, (struct sockaddr *) &address, &length)) {
+		if (address.ss_family == AF_INET) port = ntohs (((struct sockaddr_in *) &address)->sin_port);
+		else if (address.ss_family == AF_INET6) port = ntohs (((struct sockaddr_in6 *) &address)->sin6_port);
+	}
+
+	return port;
+
+}
+
+// the cerver runs in the process of the test: its socket for a client is the one whose peer has the port of it
+static int server_test_socket_of (const Http2TestClient *client) {
+
+	const u16 port = server_test_socket_port (client->fd, getsockname);
+	test_check_true (port > 0);
+
+	int found = -1;
+
+	DIR *directory = opendir (SERVER_TEST_DESCRIPTORS_DIRECTORY);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((found < 0) && (entry = readdir (directory))) {
+		const int fd = atoi (entry->d_name);
+
+		if ((entry->d_name[0] != '.') && (server_test_socket_port (fd, getpeername) == port)) found = fd;
+	}
+
+	(void) closedir (directory);
+
+	test_check_true (found >= 0);
+
+	return found;
+
+}
+
+// the bytes that the socket of the cerver took and that the client did not read, in the sockets of both sides:
+// the ones that arrived without their ACK are counted twice for a moment
+static size_t server_test_files_taken (const ServerTestFiles *files) {
+
+	int unsent = 0;
+	int unread = 0;
+	test_check_int_eq (ioctl (files->socket, TIOCOUTQ, &unsent), 0, NULL);
+	test_check_int_eq (ioctl (files->client.fd, FIONREAD, &unread), 0, NULL);
+
+	return (size_t) unsent + (size_t) unread;
+
+}
+
+// true when the socket of the cerver did not take some bytes, look after look: a part of them waits in the output
+static bool server_test_files_waiting (const ServerTestFiles *files, const size_t bytes) {
 
 	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_CHECK * 1000000L };
 
 	unsigned int looks = 0;
-	while ((looks < SERVER_TEST_UNREAD_CHECKS) && (server_test_descriptors () > files->descriptors)) {
+	while (
+		(looks < SERVER_TEST_UNREAD_CHECKS)
+		&& (server_test_files_taken (files) < bytes)
+	) {
 		(void) nanosleep (&pause, NULL);
 
 		looks += 1;
@@ -4827,10 +4887,9 @@ static void server_test_files_fill (ServerTestFiles *files) {
 	bool full = false;
 	while (!full && (frames < most)) {
 		server_test_files_fill_frame (files);
-
-		full = server_test_files_waiting (files);
-
 		frames += 1;
+
+		full = server_test_files_waiting (files, (size_t) frames * HTTP2_FRAME_DEFAULT_MAX_SIZE);
 	}
 
 	test_check (full, "the sockets of a client that does not read never filled");
@@ -4854,7 +4913,7 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 closed = 0;
-	const int buffer = SERVER_TEST_FILES_RECEIVE_BUFFER;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
 
 	(void) memset (files, 0, sizeof (ServerTestFiles));
 	files->next_id = 1;
@@ -4862,6 +4921,11 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 	http2_client_open (&files->client, server->port);
 	test_check_int_eq (setsockopt (files->client.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
 	http2_client_start (&files->client, &setting, &closed, 1);
+
+	files->socket = server_test_socket_of (&files->client);
+
+	// a size that is set does not grow, so once it is full it stays so
+	test_check_int_eq (setsockopt (files->socket, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (buffer)), 0, NULL);
 
 	// only the windows of the streams stop them
 	http2_client_send_word (
@@ -4956,33 +5020,29 @@ static void test_server_files_waiting (void) {
 
 }
 
-// each frame of a file that waits in the output of its connection holds a descriptor, however few bytes it has:
-// a client that does not read and that asks for its files a byte at a time makes only some of them wait, and all
-// their descriptors are closed when it leaves
+// the frames of a file that wait in the output of their connection send it from the descriptor of its response: a
+// client that does not read and that asks for its files a byte at a time takes no more than one for each stream,
+// and all of them are closed when it leaves
 static void test_server_files_unread (void) {
 
 	ServerTestFiles files;
 	u32 streams[SERVER_TEST_FILES_STREAMS];
 	ServerTest *server = server_test_files_hold (&files, streams);
 
-	const size_t limit = files.descriptors + SERVER_TEST_FILES_WAITING;
-
-	test_check (server_test_descriptors_wait (limit, true) >= limit, "the frames of the files did not wait");
-
-	// a handler that did not return yet has its file open twice for a moment
-	const size_t waiting = server_test_descriptors_wait (limit, false);
-	if (waiting > limit) {
+	const size_t waiting = server_test_descriptors_wait (files.descriptors, false);
+	if (waiting != files.descriptors) {
 		(void) fprintf (
 			stderr, "\t\tdescriptors %zu with the streams open, %zu with their frames waiting\n",
 			files.descriptors, waiting
 		);
 	}
 
-	test_check (waiting <= limit, "too many descriptors wait for a client");
+	test_check (waiting == files.descriptors, "the frames that wait have descriptors of their own");
 
 	// the connection is still open, with its frames waiting: they are not the ones of one that ended
 	server_test_files_handled (&files);
-	test_check (server_test_descriptors_wait (limit, true) >= limit, "the frames of the files did not wait");
+	test_check_true (server_test_files_waiting (&files, server_test_files_taken (&files) + 1));
+	test_check_true (server_test_descriptors () == files.descriptors);
 
 	http2_client_close (&files.client);
 
@@ -4990,6 +5050,90 @@ static void test_server_files_unread (void) {
 
 	// the cerver goes on
 	server_test_request_ok (server);
+
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// the client cancels streams whose frames wait: each file stays open until the last one of its frames left, so they
+// have its bytes and never the ones of another file that took its descriptor, and then it is closed
+static void test_server_files_canceled (void) {
+
+	ServerTestFiles files;
+	u32 streams[SERVER_TEST_FILES_STREAMS];
+	ServerTest *server = server_test_files_hold (&files, streams);
+
+	for (unsigned int index = 0; index < SERVER_TEST_FILES_STREAMS; index++) {
+		http2_client_send_word (&files.client, HTTP2_FRAME_TYPE_RST_STREAM, streams[index], HTTP2_ERROR_CANCEL);
+	}
+
+	http2_client_send_word (&files.client, HTTP2_FRAME_TYPE_RST_STREAM, files.fill_id, HTTP2_ERROR_CANCEL);
+
+	server_test_files_handled (&files);
+
+	const size_t left = files.descriptors - SERVER_TEST_FILES_STREAMS - 1;
+	test_check (server_test_descriptors () > left, "no frame of a canceled stream waited with its file");
+
+	// the descriptors that are free are taken by files that have no bytes
+	int others[SERVER_TEST_FILES_STREAMS * 2];
+	const size_t n_others = sizeof (others) / sizeof (others[0]);
+	for (size_t index = 0; index < n_others; index++) {
+		others[index] = open ("/dev/null", O_RDONLY | O_CLOEXEC);
+		test_check_true (others[index] >= 0);
+	}
+
+	char *content = (char *) malloc (SERVER_TEST_LARGE_SIZE);
+	test_check_ptr (content);
+	server_test_body_fill (content, SERVER_TEST_LARGE_SIZE);
+
+	size_t *offsets = (size_t *) calloc (files.next_id, sizeof (size_t));
+	test_check_ptr (offsets);
+
+	// the answer to a PING leaves after all the frames that waited
+	http2_client_send_frame (&files.client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping, sizeof (server_test_ping));
+
+	size_t canceled = 0;
+	bool answered = false;
+	while (!answered) {
+		Http2TestFrame frame;
+		http2_client_expect (&files.client, &frame);
+
+		test_check (frame.header.type != HTTP2_FRAME_TYPE_GOAWAY, "the connection ended with its canceled streams");
+
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			const u32 stream_id = frame.header.stream_id;
+			test_check_true (stream_id < files.next_id);
+			test_check_true ((offsets[stream_id] + frame.header.length) <= SERVER_TEST_LARGE_SIZE);
+
+			test_check (
+				!memcmp (frame.payload, content + offsets[stream_id], frame.header.length),
+				"a frame does not have the bytes of its file"
+			);
+
+			offsets[stream_id] += frame.header.length;
+
+			if (server_test_files_is_small (&frame, streams)) canceled += frame.header.length;
+		}
+
+		answered = (frame.header.type == HTTP2_FRAME_TYPE_PING);
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (canceled > 0, "no frame of a canceled stream left");
+
+	test_check (server_test_descriptors_wait (left, false) == left, "the file of a canceled stream is open");
+
+	for (size_t index = 0; index < n_others; index++) (void) close (others[index]);
+
+	free (offsets);
+	free (content);
+
+	http2_client_close (&files.client);
+
+	test_check (server_test_descriptors_wait (0, false) == 0, "the descriptors of a client that left are open");
 
 	server_test_stop (server);
 
@@ -8165,6 +8309,7 @@ void http2_tests_server (void) {
 	test_run (test_server_order_threads);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
+	test_run (test_server_files_canceled);
 	test_run (test_server_files_waiting);
 
 	test_run (test_server_stop);
