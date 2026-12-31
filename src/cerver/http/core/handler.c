@@ -624,7 +624,7 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 	http_receive_limit_release (http_receive);
 
 	// what the request kept of its cache never reaches the next request of its connection
-	http_cache_receive_clear (http_receive);
+	if (http_receive->cache) http_cache_receive_clear (http_receive);
 
 	http_receive_uploads_release (http_receive);
 
@@ -1191,7 +1191,7 @@ static void http_receive_handle_endpoint_end (
 ) {
 
 	// the answer of the handler is kept before anything else is sent for its request
-	http_cache_receive_end (http_receive);
+	if (http_receive->cache) http_cache_receive_end (http_receive);
 
 	http_middlewares_run_after (&endpoint->resolved.middlewares, http_receive, http_receive->request);
 
@@ -1234,7 +1234,7 @@ static void http_receive_handle_endpoint (
 		request->keep_files = request->keep_files || keep_files;
 
 		// an answer that the cache of the endpoint has is sent in the place of the handler
-		if (!http_cache_receive_answer (http_receive, request, endpoint)) {
+		if (!endpoint->resolved.cache || !http_cache_receive_answer (http_receive, request, endpoint)) {
 			http_receive_handler_run (http_receive, request, endpoint);
 		}
 	}

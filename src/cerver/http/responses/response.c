@@ -2120,6 +2120,9 @@ static void http_response_extra_cache (
 	const HttpReceive *http_receive, HttpResponseMessage *message
 ) {
 
+	// a cerver without a cache does not ask for the answer that its thread sends
+	if (!http_receive->http_cerver->caches) return;
+
 	const HttpCacheHit *hit = http_cache_receive_hit (http_receive);
 
 	if (hit) {
@@ -3240,14 +3243,16 @@ u8 http_response_send_message (
 	if (no_body && data && data_len) http_response_body_ignored (sent);
 
 	// the cache of the endpoint only keeps a whole response of its handler, with the status & the body that are sent
-	http_cache_receive_capture (
-		http_receive, sent, headers, body, body_len,
-		(options & HTTP_RESPONSE_SEND_OPTION_TRANSFORM)
-		&& http_receive->endpoint && http_receive->request
-		&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT)
-		&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE)
-		&& http_response_header_is_complete (header, header_len)
-	);
+	if (http_receive->cache) {
+		http_cache_receive_capture (
+			http_receive, sent, headers, body, body_len,
+			(options & HTTP_RESPONSE_SEND_OPTION_TRANSFORM)
+			&& http_receive->endpoint && http_receive->request
+			&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT)
+			&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE)
+			&& http_response_header_is_complete (header, header_len)
+		);
+	}
 
 	// the request is still not answered, so the client gets a 500
 	if (!header) {
