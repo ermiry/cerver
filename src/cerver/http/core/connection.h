@@ -69,7 +69,7 @@ struct _TlsConnection;
 #define HTTP_CONNECTION_OUTPUT_FILES_PART			(1 << 2)
 
 /** @internal @brief The same for the ones of the streams of one connection, so one client does not use the ones of all. */
-#define HTTP_CONNECTION_OUTPUT_CARRIER_FILES		(1 << 5)
+#define HTTP_CONNECTION_OUTPUT_CARRIER_FILES		(1 << 6)
 
 /** @internal @brief The bytes to be sent that a thread that waited for the client of its connection goes on with. */
 #define HTTP_CONNECTION_OUTPUT_RESUME				(1 << 19)
