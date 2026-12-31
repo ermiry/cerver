@@ -264,9 +264,9 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  *
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four
  * seconds at any moment, so one that takes its response in bursts needs around twice as much, and when it took some
- * of its response in the first second that it waited for it, half a second with twice as many requests waiting as the pool has threads: a pool with
- * more downloads than threads serves them in turns, as without the relief. The address of a client is never looked
- * at, as the clients behind a proxy, or behind the same operator, share one.
+ * of its response in the first second that it waited for it, half a second with twice as many requests waiting as
+ * the pool has threads: a pool with more downloads than threads serves them in turns, as without the relief. The
+ * address of a client is never looked at, as the clients behind a proxy, or behind the same operator, share one.
  *
  * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread
  * was sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one
@@ -298,10 +298,10 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * no thread could take it, and its client can have sent its next request. With every thread taken, an idle
  * connection that waited that long counts although its client sent nothing.
  *
- * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for half a second at
- * least before its response can end. With a pool of 4 threads and 1,000 clients that do not read and come back, a
- * short request waited around 10 seconds, and 31 without the relief; with 64 of them, under a second most of the
- * time. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
+ * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for around two seconds
+ * and a half before its response can end. With a pool of 4 threads, over HTTP/1.1, and clients that do not read and
+ * come back every 3 seconds, a short request waited around 2.5 seconds, and a little over 3 at most, with 64 of them
+ * and with 1,000. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
