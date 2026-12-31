@@ -248,6 +248,18 @@ static void files_test_body_handler (CerverHttpContext *context) {
 		(void) cerver_http_response_send (context, NULL, 0);
 	}
 
+	// two lengths, and one that is not a number
+	else if (!strcmp (kind, "twice")) {
+		(void) cerver_http_response_add_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_add_header (context, HTTP_HEADER_CONTENT_LENGTH, "5");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	else if (!strcmp (kind, "letters")) {
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4, 4");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
 	// a body with the length of another one
 	else if (!strcmp (kind, "wrong")) {
 		char body[FILES_TEST_WRONG_SIZE + 1];
@@ -528,7 +540,9 @@ static void files_test_no_body (
 	test_check (!strcmp (response.content + received - 5, "route"), "the next request was not answered");
 
 	files_test_check_header (&response, "Transfer-Encoding", NULL);
-	if (status != HTTP_STATUS_NOT_MODIFIED) files_test_check_header (&response, "Content-Length", NULL);
+	if ((status != HTTP_STATUS_NOT_MODIFIED) && (status != HTTP_STATUS_OK)) {
+		files_test_check_header (&response, "Content-Length", NULL);
+	}
 
 }
 
@@ -588,6 +602,16 @@ static void test_files_own_length (void) {
 	files_test_request ("HEAD", "/api/bodies/200/length", "", &response);
 	test_check_unsigned_eq (response.body_length, 0, NULL);
 	files_test_check_one_length (&response, "4");
+
+	// its connection is kept
+	files_test_no_body ("HEAD", 1, HTTP_STATUS_OK, "length");
+
+	// a length that its client could not read is the one of cerver
+	files_test_request ("HEAD", "/api/bodies/200/twice", "", &response);
+	files_test_check_one_length (&response, "0");
+
+	files_test_request ("HEAD", "/api/bodies/200/letters", "", &response);
+	files_test_check_one_length (&response, "0");
 
 	// the body of the handler says the length better than its header, and without any of them it is 0
 	files_test_request ("HEAD", "/api/bodies/200/wrong", "", &response);
