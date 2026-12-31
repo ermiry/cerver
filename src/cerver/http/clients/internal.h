@@ -936,7 +936,13 @@ struct _CerverHttpClientRequest {
 	 * @since 3.0b-19
 	 */
 	HttpClientDestination *queue;
-	/** @internal @brief Its time ended while it waited in #queue: it was never of a connection. @since 3.0b-43 */
+	/**
+	 * @internal
+	 * @brief Its time ended while it waited in #queue for a connection of the ones that its client allows, and in HTTP/2
+	 * none was being opened.
+	 *
+	 * @since 3.0b-43
+	 */
 	bool only_waited;
 	/**
 	 * @internal

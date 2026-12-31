@@ -55,6 +55,10 @@
 #define TRANSFERS_URL_SIZE					128
 #define TRANSFERS_THREADS					2
 
+// the requests that take a server out when they are its failures, and the milliseconds that each one waits
+#define TRANSFERS_FULL						3
+#define TRANSFERS_FULL_TIMEOUT				500
+
 // a run by hand can ask for bodies of many megabytes: "TRANSFERS_MEGABYTES=4097", with the seconds that each one has
 #define TRANSFERS_MEGABYTES_VARIABLE		"TRANSFERS_MEGABYTES"
 #define TRANSFERS_LONG_SECONDS				900
@@ -102,6 +106,9 @@ static size_t transfers_uploaded = 0;
 static bool transfers_upload_wrong = false;
 
 static u16 transfers_port = TRANSFERS_PORT_BASE;
+
+// the responses that do not end wait for it
+static bool transfers_released = false;
 
 static const char *transfers_bytes (const size_t position) {
 
@@ -192,6 +199,21 @@ static void transfers_up_handler (CerverHttpContext *context) {
 
 }
 
+// GET /transfers/hold: a response that goes on until the test releases it
+static void transfers_hold_handler (CerverHttpContext *context) {
+
+	bool written = !cerver_http_response_stream_begin (context);
+
+	do {
+		if (written) written = !cerver_http_response_stream_write (context, ".", 1);
+
+		transfers_wait ();
+	} while (written && !__atomic_load_n (&transfers_released, __ATOMIC_SEQ_CST));
+
+	if (written) (void) cerver_http_response_stream_end (context);
+
+}
+
 static void *transfers_cerver_thread (void *cerver_ptr) {
 
 	test_check_start (cerver_start ((Cerver *) cerver_ptr));
@@ -237,11 +259,14 @@ static Cerver *transfers_origin_create (const u16 port, const TransfersOrigin *k
 
 	CerverHttpEndpoint *down = cerver_http_group_get (group, "down", transfers_down_handler);
 	CerverHttpEndpoint *up = cerver_http_group_route_add (group, REQUEST_METHOD_POST, "up", transfers_up_handler);
+	CerverHttpEndpoint *hold = cerver_http_group_get (group, "hold", transfers_hold_handler);
 	test_check_ptr (down);
 	test_check_ptr (up);
+	test_check_ptr (hold);
 
 	cerver_http_endpoint_set_pool (down, HTTP_POOL_DEFAULT_NAME);
 	cerver_http_endpoint_set_pool (up, HTTP_POOL_DEFAULT_NAME);
+	cerver_http_endpoint_set_pool (hold, HTTP_POOL_DEFAULT_NAME);
 	cerver_http_endpoint_set_body_streaming (up, true);
 
 	return cerver;
@@ -261,7 +286,9 @@ static void transfers_gateway_tls (CerverHttpGateway *gateway) {
 
 }
 
-static Cerver *transfers_gateway_create (const u16 port, const u16 origin_port, const TransfersOrigin *kind) {
+static Cerver *transfers_gateway_create (
+	const u16 port, const u16 origin_port, const TransfersOrigin *kind, const unsigned int max_connections
+) {
 
 	Cerver *cerver = transfers_cerver_create (port);
 
@@ -278,6 +305,11 @@ static Cerver *transfers_gateway_create (const u16 port, const u16 origin_port, 
 
 	cerver_http_group_set_max_body_size (cerver_http_gateway_get_group (gateway), transfers_size * 2);
 	cerver_http_gateway_set_http2 (gateway, kind->http2);
+
+	if (max_connections) {
+		cerver_http_gateway_set_max_connections (gateway, max_connections);
+		cerver_http_gateway_set_idle_timeout (gateway, TRANSFERS_FULL_TIMEOUT * test_time_scale ());
+	}
 
 	return cerver;
 
@@ -443,7 +475,7 @@ static void transfers_with (const TransfersOrigin *kind) {
 	const u16 port = transfers_port++;
 
 	Cerver *origin = transfers_origin_create (origin_port, kind);
-	Cerver *gateway = transfers_gateway_create (port, origin_port, kind);
+	Cerver *gateway = transfers_gateway_create (port, origin_port, kind, 0);
 
 	pthread_t threads[2];
 	test_check_int_eq (pthread_create (&threads[0], NULL, transfers_cerver_thread, origin), 0, NULL);
@@ -461,6 +493,96 @@ static void transfers_with (const TransfersOrigin *kind) {
 		transfers_do (port, http2, up);
 		(void) printf ("\n");
 	}
+
+	test_check_unsigned_eq (cerver_shutdown (gateway), 0, NULL);
+	test_check_int_eq (pthread_join (threads[1], NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (gateway), 0, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (origin), 0, NULL);
+	test_check_int_eq (pthread_join (threads[0], NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (origin), 0, NULL);
+
+}
+
+static bool transfers_count (
+	const CerverHttpClientResponse *response, const void *piece, const size_t length, void *data
+) {
+
+	(void) response;
+	(void) piece;
+
+	(void) __atomic_add_fetch (&((Transfer *) data)->received, length, __ATOMIC_SEQ_CST);
+
+	return true;
+
+}
+
+static void transfers_hold (CerverHttpClient *client, const u16 port, Transfer *transfer) {
+
+	char url[TRANSFERS_URL_SIZE] = { 0 };
+	(void) snprintf (url, TRANSFERS_URL_SIZE, "http://%s:%u/transfers/hold", TEST_DEFAULT_ADDRESS, port);
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, url);
+	test_check_ptr (request);
+	cerver_http_client_request_set_body_handler (request, transfers_count);
+	test_check_unsigned_eq (cerver_http_client_request_send (request, transfers_ended, transfer), 0, NULL);
+
+}
+
+static void transfers_hold_ended (Transfer *transfer, const unsigned int status) {
+
+	test_check_unsigned_eq (test_wait_counter (&transfer->ended, 1, TEST_WAIT_SECONDS), 1, "a request did not end");
+	test_check_unsigned_eq (transfer->status, status, NULL);
+
+}
+
+// the only connection is of a response that goes on: the requests that wait for it say nothing of their server, that
+// takes the next one
+static void transfers_full (void) {
+
+	const TransfersOrigin kind = { "HTTP/1.1 that is chosen", CERVER_HTTP_CLIENT_HTTP2_NEGOTIATE, true };
+
+	const u16 origin_port = transfers_port++;
+	const u16 port = transfers_port++;
+
+	Cerver *origin = transfers_origin_create (origin_port, &kind);
+	test_check_unsigned_eq (cerver_http_set_http2 (cerver_http_get (origin), false), 0, NULL);
+	Cerver *gateway = transfers_gateway_create (port, origin_port, &kind, 1);
+
+	pthread_t threads[2];
+	test_check_int_eq (pthread_create (&threads[0], NULL, transfers_cerver_thread, origin), 0, NULL);
+	test_check_int_eq (pthread_create (&threads[1], NULL, transfers_cerver_thread, gateway), 0, NULL);
+
+	transfers_wait_listen (origin_port);
+	transfers_wait_listen (port);
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (test_events_backend ());
+	test_check_ptr (client);
+
+	__atomic_store_n (&transfers_released, false, __ATOMIC_SEQ_CST);
+
+	Transfer first = CERVER_ZERO_INITIALIZER;
+	transfers_hold (client, port, &first);
+
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while (!__atomic_load_n (&first.received, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) transfers_wait ();
+	test_check (__atomic_load_n (&first.received, __ATOMIC_SEQ_CST) > 0, "the first response did not start");
+
+	Transfer waiting[TRANSFERS_FULL];
+	(void) memset (waiting, 0, sizeof (waiting));
+	for (unsigned int idx = 0; idx < TRANSFERS_FULL; idx++) transfers_hold (client, port, &waiting[idx]);
+	for (unsigned int idx = 0; idx < TRANSFERS_FULL; idx++) {
+		transfers_hold_ended (&waiting[idx], HTTP_STATUS_SERVICE_UNAVAILABLE);
+	}
+
+	__atomic_store_n (&transfers_released, true, __ATOMIC_SEQ_CST);
+	transfers_hold_ended (&first, HTTP_STATUS_OK);
+
+	Transfer next = CERVER_ZERO_INITIALIZER;
+	transfers_hold (client, port, &next);
+	transfers_hold_ended (&next, HTTP_STATUS_OK);
+
+	cerver_http_client_delete (client);
 
 	test_check_unsigned_eq (cerver_shutdown (gateway), 0, NULL);
 	test_check_int_eq (pthread_join (threads[1], NULL), 0, NULL);
@@ -497,6 +619,8 @@ void http_tests_gateway_transfers (void) {
 	for (unsigned int idx = 0; idx < (sizeof (transfers_origins) / sizeof (transfers_origins[0])); idx++) {
 		if (!kind || (strtoul (kind, NULL, 10) == idx)) transfers_with (&transfers_origins[idx]);
 	}
+
+	if (!megabytes && !kind) test_run (transfers_full);
 
 	test_certificates_delete (&transfers_certificates);
 
