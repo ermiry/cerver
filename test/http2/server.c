@@ -5053,6 +5053,11 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 	// the frames of the last round were given to the connection before this one is handled
 	server_test_files_handled (files);
 
+	// a file is counted once for its response, not for each one of its frames that waits
+	test_check_unsigned_eq (
+		__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), files->descriptors, NULL
+	);
+
 	return server;
 
 }

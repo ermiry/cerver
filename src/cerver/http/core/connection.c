@@ -582,14 +582,15 @@ static void http_connection_request_rest (HttpConnection *connection) {
 
 }
 
-// what a part of the output keeps until its client reads it: the memory of a large one, and its file
+// what a part of the output keeps until its client reads it: the memory of a large one, and its file. The frames that a
+// carrier has on their way are not counted: they are of responses that are, and each connection has its own limit of them
 static void http_connection_output_hold (HttpConnectionOutput *output) {
 
 	const HttpConnection *connection = output->connection;
 
 	const bool large = (output->capacity > HTTP_CONNECTION_OUTPUT_COUNTED);
 
-	if (connection->receive.http_cerver && (large || (output->file >= 0))) {
+	if (connection->receive.http_cerver && !connection->http2 && (large || (output->file >= 0))) {
 		output->held = &((HttpCerver *) connection->receive.http_cerver)->output;
 
 		if (output->file >= 0) {
@@ -1312,6 +1313,7 @@ static bool http_connection_output_keeps_thread (
 
 	if (!keeps) {
 		const HttpOutputHeld *held = &connection->receive.http_cerver->output;
+		const HttpConnection *carrier = connection->carrier;
 
 		if (output->file >= 0) {
 			keeps = (__atomic_load_n (&held->files, __ATOMIC_SEQ_CST) >= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED));
@@ -1319,10 +1321,7 @@ static bool http_connection_output_keeps_thread (
 
 		else {
 			keeps = (held->max_memory && (__atomic_load_n (&held->memory, __ATOMIC_SEQ_CST) >= held->max_memory))
-				|| (
-					connection->carrier
-					&& (__atomic_load_n (&connection->carrier->output_held, __ATOMIC_SEQ_CST) >= HTTP_CONNECTION_OUTPUT_LIMIT)
-				);
+				|| (carrier && (__atomic_load_n (&carrier->output_held, __ATOMIC_SEQ_CST) >= HTTP_CONNECTION_OUTPUT_LIMIT));
 		}
 	}
 
