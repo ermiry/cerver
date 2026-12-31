@@ -11910,7 +11910,12 @@ static void server_test_pressure_drip (
 			"the response of a client that takes more than the least ended"
 		);
 
-		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) test_check_false (taken[index].reset);
+		// what is left on its way to them is read: a stream that ended to free its thread was reset
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			(void) http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET);
+
+			test_check_false (taken[index].reset);
+		}
 	}
 
 	http2_client_response_end (&response);
