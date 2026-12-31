@@ -11802,6 +11802,10 @@ static void test_server_pressure_toggle (void) {
 #define SERVER_TEST_PRESSURE_DRIP_SECONDS		10.0
 #define SERVER_TEST_PRESSURE_DRIP_HEALTHY		6.0
 
+// the milliseconds in which a client reads what arrived, each time that it opens its windows: with one, nothing is
+// left of them when its frames are asked for, and it would never read
+#define SERVER_TEST_PRESSURE_DRIP_TAKE			2
+
 // the times that each client opens its windows before a request waits
 #define SERVER_TEST_PRESSURE_DRIP_BEFORE		2
 
@@ -11865,8 +11869,8 @@ static void server_test_pressure_drip (
 		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
 		if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
 
-		(void) http2_client_collect (&clients[index], &taken[index], 1, 1);
-		(void) http2_client_collect (&client, &response, 1, step - 1);
+		(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_TEST_PRESSURE_DRIP_TAKE);
+		(void) http2_client_collect (&client, &response, 1, step - SERVER_TEST_PRESSURE_DRIP_TAKE);
 	}
 
 	test_check_unsigned_eq (
@@ -11886,10 +11890,10 @@ static void server_test_pressure_drip (
 			http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
 			if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
 
-			(void) http2_client_collect (&clients[index], &taken[index], 1, 1);
+			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_TEST_PRESSURE_DRIP_TAKE);
 		}
 
-		answered = http2_client_collect (&client, &response, 1, step - 1);
+		answered = http2_client_collect (&client, &response, 1, step - SERVER_TEST_PRESSURE_DRIP_TAKE);
 	}
 
 	if (ends) {
