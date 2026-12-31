@@ -982,11 +982,49 @@ static void http2_connection_blocked_release (Http2Connection *connection) {
 
 #pragma region blocks
 
+void http2_buffers_delete (Http2Buffers *buffers) {
+
+	if (buffers) {
+		http2_hpack_buffer_rest (&buffers->literal, false);
+		http2_hpack_buffer_rest (&buffers->block, false);
+		http2_request_head_rest (&buffers->head, false);
+
+		free (buffers);
+	}
+
+}
+
+// the buffers of a loop for the blocks of its connections, asked for with the first one. The limits of the head of a
+// request are the ones of the requests of HTTP/1.1 of its cerver
+static Http2Buffers *http2_buffers_get (EventLoop *loop, const HttpCerver *http_cerver) {
+
+	if (!loop->http2_buffers) {
+		Http2Buffers *buffers = (Http2Buffers *) calloc (1, sizeof (Http2Buffers));
+		if (buffers) {
+			CerverHttpParserLimits limits;
+			limits.target_size = http_cerver->max_url_size;
+			limits.fields_size = http_cerver->max_header_size;
+			limits.fields = http_cerver->max_headers;
+
+			http2_request_head_init (&buffers->head, &limits);
+
+			buffers->keep = (loop->recycle_limit > 0);
+		}
+
+		loop->http2_buffers = buffers;
+	}
+
+	return loop->http2_buffers;
+
+}
+
 static void http2_block_clear (Http2Block *block) {
 
 	free (block->bytes);
 
-	(void) memset (block, 0, sizeof (Http2Block));
+	block->bytes = NULL;
+	block->size = 0;
+	block->used = 0;
 
 }
 
@@ -1053,7 +1091,7 @@ static int http2_connection_block_field (void *data, const Http2HpackField *fiel
 
 	Http2Connection *connection = (Http2Connection *) data;
 
-	(void) http2_request_head_add (&connection->head, field);
+	(void) http2_request_head_add (&connection->buffers->head, field);
 
 	http2_connection_block_priority (connection, field);
 
@@ -1114,7 +1152,7 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 	// the fields of a list that is larger than the one that the client was told were not kept: it is answered
 	// as the request with too many headers that it is
 	const Http2RequestError error = oversized ?
-		HTTP2_REQUEST_ERROR_FIELDS_SIZE : http2_request_head_complete (&connection->head, &parsed);
+		HTTP2_REQUEST_ERROR_FIELDS_SIZE : http2_request_head_complete (&connection->buffers->head, &parsed);
 
 	if (http2_connection_request_is_malformed (error)) {
 		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, false);
@@ -1275,8 +1313,10 @@ static u64 http2_connection_block_ends (const Http2Connection *connection) {
 }
 
 // the whole block arrived: it is always decoded, also the one of a stream that is not taken, because the table
-// of its client changes with every block
-static Http2Error http2_connection_block_complete (Http2Connection *connection) {
+// of its client changes with every block. Its bytes are only read until it is decoded
+static Http2Error http2_connection_block_complete (
+	Http2Connection *connection, const u8 *bytes, const size_t length
+) {
 
 	Http2Block *block = &connection->block;
 
@@ -1290,7 +1330,7 @@ static Http2Error http2_connection_block_complete (Http2Connection *connection) 
 	const bool head = block->opens && !stream;
 
 	if (head) {
-		http2_request_head_begin (&connection->head);
+		http2_request_head_begin (&connection->buffers->head);
 
 		http2_priority_init (&connection->block_priority);
 		connection->block_prioritized = false;
@@ -1298,24 +1338,36 @@ static Http2Error http2_connection_block_complete (Http2Connection *connection) 
 
 	const Http2HpackError decoded = !head ?
 		http2_hpack_decode (
-			connection->decoder, block->bytes, block->used, connection->local.max_header_list_size,
+			connection->decoder, bytes, length, connection->local.max_header_list_size,
 			http2_connection_trailer_field, &trailers
 		) :
 		http2_hpack_decode (
-			connection->decoder, block->bytes, block->used, connection->local.max_header_list_size,
+			connection->decoder, bytes, length, connection->local.max_header_list_size,
 			http2_connection_block_field, connection
 		);
 
-	block->used = 0;
+	Http2Buffers *buffers = connection->buffers;
+
+	// a string that is not valid leaves bytes that are not counted
+	http2_hpack_buffer_rest (&buffers->literal, buffers->keep && http2_hpack_error_keeps_table (decoded));
 
 	if ((decoded != HTTP2_HPACK_ERROR_NONE) && !http2_hpack_error_keeps_table (decoded)) {
+		if (head) http2_request_head_rest (&buffers->head, buffers->keep);
+
 		return HTTP2_ERROR_COMPRESSION_ERROR;
 	}
 
 	// a block that is larger than the list of headers that the client was told was decoded whole, without its fields
 	const bool oversized = (decoded != HTTP2_HPACK_ERROR_NONE);
 
-	if (head) return http2_connection_request (connection, oversized);
+	// the request has a copy of its head
+	if (head) {
+		const Http2Error error = http2_connection_request (connection, oversized);
+
+		http2_request_head_rest (&buffers->head, buffers->keep);
+
+		return error;
+	}
 
 	// its stream ended and its memory went back: nothing of it is taken
 	if (!stream) {
@@ -1392,13 +1444,13 @@ static Http2Error http2_connection_on_headers (
 	connection->block_deadline = connection->frame_deadline ?
 		connection->frame_deadline : http2_connection_block_until (connection);
 
-	Http2Error error = http2_connection_block_append (connection, fragment, length);
-
-	if ((error == HTTP2_ERROR_NO_ERROR) && (frame->flags & HTTP2_FRAME_FLAG_END_HEADERS)) {
-		error = http2_connection_block_complete (connection);
+	if (!(frame->flags & HTTP2_FRAME_FLAG_END_HEADERS)) {
+		return http2_connection_block_append (connection, fragment, length);
 	}
 
-	return error;
+	// a whole block is decoded from its frame
+	return (length > http2_connection_block_limit (connection)) ?
+		HTTP2_ERROR_ENHANCE_YOUR_CALM : http2_connection_block_complete (connection, fragment, length);
 
 }
 
@@ -1417,7 +1469,11 @@ static Http2Error http2_connection_on_continuation (
 
 	if (error == HTTP2_ERROR_NO_ERROR) error = http2_connection_block_append (connection, payload, frame->length);
 
-	if ((error == HTTP2_ERROR_NO_ERROR) && end) error = http2_connection_block_complete (connection);
+	if ((error == HTTP2_ERROR_NO_ERROR) && end) {
+		error = http2_connection_block_complete (connection, connection->block.bytes, connection->block.used);
+
+		http2_block_clear (&connection->block);
+	}
 
 	return error;
 
@@ -1875,7 +1931,6 @@ void http2_connection_delete (Http2Connection *connection) {
 	http2_hpack_encoder_delete (connection->encoder);
 
 	http2_block_clear (&connection->block);
-	http2_request_head_end (&connection->head);
 
 	free (connection->closed);
 	free (connection->closed_how);
@@ -1897,14 +1952,7 @@ static Http2Connection *http2_connection_create (HttpConnection *carrier) {
 	connection->local = connection->server->settings;
 	connection->received = HTTP2_CLIENT_PREFACE_SIZE;
 
-	// the limits of the head of a request are the ones of the requests of HTTP/1.1 of its cerver
-	const HttpCerver *http_cerver = carrier->receive.http_cerver;
-	CerverHttpParserLimits limits;
-	limits.target_size = http_cerver->max_url_size;
-	limits.fields_size = http_cerver->max_header_size;
-	limits.fields = http_cerver->max_headers;
-
-	http2_request_head_init (&connection->head, &limits);
+	connection->buffers = http2_buffers_get (carrier->loop, carrier->receive.http_cerver);
 
 	connection->decoder = http2_hpack_decoder_create (connection->local.header_table_size);
 	connection->encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
@@ -1921,12 +1969,15 @@ static Http2Connection *http2_connection_create (HttpConnection *carrier) {
 	CERVER_STATS_ADD (connection->server->stats.n_active_connections, 1);
 
 	if (
-		!connection->decoder || !connection->encoder
+		!connection->buffers || !connection->decoder || !connection->encoder
 		|| !connection->closed || !connection->closed_how || !connection->closed_end_sent
 	) {
 		http2_connection_delete (connection);
 		return NULL;
 	}
+
+	http2_hpack_decoder_share (connection->decoder, &connection->buffers->literal);
+	http2_hpack_encoder_share (connection->encoder, &connection->buffers->block);
 
 	http2_frame_parser_init (
 		&connection->parser, http2_connection_on_frame, connection, connection->local.max_frame_size

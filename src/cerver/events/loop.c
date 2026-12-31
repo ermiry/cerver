@@ -28,6 +28,7 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/http2/internal.h"
 
 #include "cerver/tls/internal.h"
 
@@ -121,6 +122,9 @@ void event_loop_delete (EventLoop *loop) {
 		free (loop->secure_buffer);
 		free (loop->secure_file_buffer);
 		tls_blocks_delete (loop->secure_blocks);
+
+		http2_buffers_delete (loop->http2_buffers);
+		free (loop->web_socket_message);
 
 		(void) pthread_cond_destroy (&loop->output_condition);
 		(void) pthread_mutex_destroy (&loop->output_mutex);

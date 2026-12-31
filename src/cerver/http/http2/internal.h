@@ -287,7 +287,7 @@ typedef struct Http2RequestBytes {
  * @internal
  * @brief The head of a request that is built from the fields of its header block, as the parser of HTTP/1.1
  * gives the one of its requests: the bytes of the target and of each name and value, each one followed by a
- * byte of its own, and the spans of the fields. A connection has one, used again for each block.
+ * byte of its own, and the spans of the fields. The connections of a loop share one, used again for each block.
  */
 typedef struct Http2RequestHead {
 
@@ -334,6 +334,87 @@ typedef struct Http2RequestHead {
 	bool has_host;
 
 } Http2RequestHead;
+
+/** @internal @brief The most bytes of a buffer for the header blocks that is kept without use. */
+#define HTTP2_BUFFER_KEEP_SIZE					(1 << 14)
+
+/** @internal @brief The bytes of a literal that is decoded, or of a block that is encoded: they grow with what they need. */
+typedef struct Http2HpackBuffer {
+
+	u8 *bytes;
+	size_t size;
+	size_t used;
+
+	/** @internal @brief The most bytes that were used since the buffer was cleansed, without the ones of #used. */
+	size_t written;
+
+} Http2HpackBuffer;
+
+/**
+ * @internal
+ * @brief Gives a decoder the buffer of its literals, that other decoders of its thread can also use: it is only used
+ * inside of http2_hpack_decode (). Its owner cleanses it with http2_hpack_buffer_rest ().
+ *
+ * @param[in,out] decoder the decoder, before its first block
+ * @param[in] buffer the buffer, that lives longer than the decoder
+ */
+CERVER_PRIVATE void http2_hpack_decoder_share (Http2HpackDecoder *decoder, Http2HpackBuffer *buffer);
+
+/**
+ * @internal
+ * @brief Gives an encoder the buffer of its block, that other encoders of its thread can also use: it has the block
+ * from http2_hpack_encoder_begin () until its owner cleanses it with http2_hpack_buffer_rest ().
+ *
+ * @param[in,out] encoder the encoder, before its first block
+ * @param[in] buffer the buffer, that lives longer than the encoder
+ */
+CERVER_PRIVATE void http2_hpack_encoder_share (Http2HpackEncoder *encoder, Http2HpackBuffer *buffer);
+
+/**
+ * @internal
+ * @brief Cleanses the bytes that a buffer had, for who uses it next.
+ *
+ * @param[in,out] buffer the buffer
+ * @param[in] keep whether its memory is kept, never more than #HTTP2_BUFFER_KEEP_SIZE; without it, it is released
+ */
+CERVER_PRIVATE void http2_hpack_buffer_rest (Http2HpackBuffer *buffer, const bool keep);
+
+/**
+ * @internal
+ * @brief Cleanses the bytes that a head had, for the block of another connection.
+ *
+ * @param[in,out] head the head; http2_request_head_begin () starts the next one
+ * @param[in] keep whether its memory is kept, never more than #HTTP2_BUFFER_KEEP_SIZE for each buffer; without it,
+ * it is released
+ */
+CERVER_PRIVATE void http2_request_head_rest (Http2RequestHead *head, const bool keep);
+
+/**
+ * @internal
+ * @brief What a connection of HTTP/2 uses only while it handles a header block, that its loop does without a stop:
+ * the connections of a loop share them, and one that waits idle has none of it.
+ */
+typedef struct Http2Buffers {
+
+	/** @internal @brief The literal that is decoded. */
+	Http2HpackBuffer literal;
+	/** @internal @brief The block that is encoded. */
+	Http2HpackBuffer block;
+	/** @internal @brief The head of the request of the block that was decoded. */
+	Http2RequestHead head;
+
+	/** @internal @brief Their memory is kept between two blocks: not in a loop that does not recycle. */
+	bool keep;
+
+} Http2Buffers;
+
+/**
+ * @internal
+ * @brief Deletes the buffers of a loop.
+ *
+ * @param[in] buffers the buffers; they can be NULL
+ */
+CERVER_PRIVATE void http2_buffers_delete (Http2Buffers *buffers);
 
 /**
  * @internal
@@ -805,7 +886,7 @@ typedef enum Http2Closed {
 /** @internal @brief The header block that a connection is receiving: the fragments of its HEADERS frame and of its CONTINUATION ones. */
 typedef struct Http2Block {
 
-	/** @internal @brief Its fragments, together. */
+	/** @internal @brief Its fragments, together, only of a block with CONTINUATION frames: one that came whole is decoded from its frame. */
 	u8 *bytes;
 	size_t size;
 	size_t used;
@@ -893,8 +974,8 @@ typedef struct Http2Connection {
 
 	/** @internal @brief The header block that is being received. */
 	Http2Block block;
-	/** @internal @brief The head of the request of the block that was decoded last, used again for each block. */
-	Http2RequestHead head;
+	/** @internal @brief The buffers of its loop for the blocks, that are only its own ones while it handles one. */
+	Http2Buffers *buffers;
 
 	/** @internal @brief The bytes of DATA of all its streams that are in frames. */
 	u64 framed;

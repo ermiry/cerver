@@ -140,6 +140,8 @@ typedef struct CerverHttpWebSocketReceiver {
 	size_t message_size;
 	/** @brief The size of the buffer. */
 	size_t message_capacity;
+	/** @brief The most bytes that a message had in the buffer. */
+	size_t message_written;
 
 	/** @brief The payload of the control frame in progress. */
 	u8 control[CERVER_HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
@@ -180,6 +182,23 @@ CERVER_PRIVATE void cerver_http_web_socket_receiver_init (
  * @param[in,out] receiver the receiver, it can be NULL
  */
 CERVER_PRIVATE void cerver_http_web_socket_receiver_end (CerverHttpWebSocketReceiver *receiver);
+
+/**
+ * @brief Gives a buffer without use to a receiver that has none, for its next message.
+ *
+ * @param[in,out] receiver the receiver
+ * @param[in] buffer #CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE bytes of malloc (), the ones of the receiver from now on
+ */
+CERVER_PRIVATE void cerver_http_web_socket_receiver_lend (CerverHttpWebSocketReceiver *receiver, u8 *buffer);
+
+/**
+ * @brief Takes the buffer of a receiver that is not in the middle of a message, without the data of the ones that
+ * it had. One that grew is of a connection with large messages: it stays in it, so they do not allocate.
+ *
+ * @param[in,out] receiver the receiver
+ * @return #CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE bytes, released with free (); NULL when it has nothing to give
+ */
+CERVER_PRIVATE u8 *cerver_http_web_socket_receiver_rest (CerverHttpWebSocketReceiver *receiver);
 
 /**
  * @brief Parses some bytes, that are unmasked in place, and calls the methods with the messages.

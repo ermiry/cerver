@@ -108,6 +108,10 @@
 #define LOOP_TEST_HOLD_PART					2100
 #define LOOP_TEST_HOLD_PAUSE				4000
 
+// a header that is told apart from what the buffers of a loop had
+#define LOOP_TEST_MARK						'M'
+#define LOOP_TEST_MARK_SIZE					200
+
 #define LOOP_TEST_STATUS_OK					200
 #define LOOP_TEST_STATUS_TIMEOUT			408
 #define LOOP_TEST_STATUS_UNAVAILABLE		503
@@ -979,6 +983,148 @@ static void test_loop_tunnel_rest (void) {
 
 }
 
+// a request with a header full of a mark, in one frame or with the last byte of its block in a CONTINUATION frame. Its
+// values are the ones of its stream, so none of them is in the table of the connection
+static void loop_test_mark_request (Http2TestClient *client, const u32 stream_id, const bool pieces) {
+
+	char mark[LOOP_TEST_MARK_SIZE + 1];
+	(void) memset (mark, LOOP_TEST_MARK, LOOP_TEST_MARK_SIZE);
+	mark[LOOP_TEST_MARK_SIZE] = '\0';
+
+	char last[] = "0";
+	last[0] = (char) (last[0] + stream_id);
+	mark[0] = last[0];
+
+	const Http2TestField fields[] = {
+		{ ":method", "GET" }, { ":scheme", "http" }, { ":path", "/loop/text" }, { ":authority", "localhost" },
+		{ "cookie", mark }, { "cookie", "last=1" }, { "x-mark", mark }, { "x-last", last }
+	};
+	const unsigned int count = sizeof (fields) / sizeof (Http2TestField);
+
+	if (pieces) {
+		size_t size = 0;
+		const u8 *block = http2_client_block (client, fields, count, &size);
+
+		http2_client_send_frame (
+			client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, stream_id, block, size - 1
+		);
+		http2_client_send_frame (
+			client, HTTP2_FRAME_TYPE_CONTINUATION, HTTP2_FRAME_FLAG_END_HEADERS, stream_id, block + size - 1, 1
+		);
+	}
+
+	else http2_client_send_headers (client, stream_id, fields, count, true);
+
+	loop_test_settle ();
+	loop_test_status_check (client, stream_id, LOOP_TEST_STATUS_OK);
+
+}
+
+// a connection and a WebSocket that wait idle have no memory of the last thing that they received
+static void test_loop_idle_received (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	Http2Stream *stream = loop_test_socket_open (&client);
+	const Http2Connection *connection = stream->connection->carrier->http2;
+	test_check_null_ptr (connection->block.bytes);
+
+	loop_test_mark_request (&client, 3, false);
+	test_check_null_ptr (connection->block.bytes);
+
+	loop_test_mark_request (&client, 5, true);
+	test_check_null_ptr (connection->block.bytes);
+
+	const CerverHttpWebSocket *web_socket = stream->tunnel.web_socket;
+	loop_test_socket_send (&client, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, sizeof (loop_test_text) - 1);
+	(void) loop_test_job_check ();
+	test_check_unsigned_eq (loop_test_socket_events, 2, NULL);
+	test_check_null_ptr (web_socket->receiver.message);
+
+	(void) loop_test_socket_end (&client);
+
+	loop_test_end (&client);
+
+}
+
+// a buffer of a loop that nobody uses has nothing of who used it; a loop that does not recycle has no buffer
+static void loop_test_buffer_check (const void *bytes, const size_t size) {
+
+	if (loop_events->recycle_limit) {
+		test_check_ptr (bytes);
+
+		bool clean = true;
+		for (size_t idx = 0; clean && (idx < size); idx++) clean = !((const u8 *) bytes)[idx];
+		test_check (clean, "the buffer of the loop has data of a connection");
+	}
+
+	else test_check_null_ptr (bytes);
+
+}
+
+static void loop_test_buffers_check (const Http2Buffers *buffers) {
+
+	loop_test_buffer_check (buffers->literal.bytes, buffers->literal.size);
+	loop_test_buffer_check (buffers->block.bytes, buffers->block.size);
+	loop_test_buffer_check (buffers->head.bytes.bytes, buffers->head.bytes.size);
+	loop_test_buffer_check (buffers->head.cookie.bytes, buffers->head.cookie.size);
+
+}
+
+static void loop_test_buffer_start (void *bytes, const size_t size) {
+
+	if (bytes) (void) memset (bytes, 0, size);
+
+}
+
+// the buffers of the header blocks and of the messages go from a connection to another without their data
+static void test_loop_buffers_clean (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	(void) loop_test_socket_open (&client);
+
+	// the first ones ask for the buffers: from here all their bytes are known
+	loop_test_mark_request (&client, 3, false);
+	loop_test_socket_send (&client, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, 1);
+	(void) loop_test_job_check ();
+
+	Http2Buffers *buffers = loop_events->http2_buffers;
+	test_check_ptr (buffers);
+	loop_test_buffer_start (buffers->literal.bytes, buffers->literal.size);
+	loop_test_buffer_start (buffers->block.bytes, buffers->block.size);
+	loop_test_buffer_start (buffers->head.bytes.bytes, buffers->head.bytes.size);
+	loop_test_buffer_start (buffers->head.cookie.bytes, buffers->head.cookie.size);
+	loop_test_buffer_start (loop_events->web_socket_message, CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE);
+
+	loop_test_mark_request (&client, 5, false);
+	loop_test_buffers_check (buffers);
+
+	loop_test_mark_request (&client, 7, true);
+	loop_test_buffers_check (buffers);
+
+	// a long message and a short one in the same read
+	u8 bytes[(2 * CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE) + sizeof (loop_test_text)];
+	size_t length = raw_frame (
+		bytes, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, sizeof (loop_test_text) - 1, true
+	);
+	length += raw_frame (bytes + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, 1, true);
+	http2_client_send_data (&client, 1, bytes, length, false);
+	(void) loop_test_job_check ();
+	loop_test_buffer_check (loop_events->web_socket_message, CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE);
+
+	(void) loop_test_socket_end (&client);
+
+	loop_test_end (&client);
+
+}
+
 // a client that sends its close frame and leaves is not waited for, also when a handler still had a message of it
 static void test_loop_tunnel_left (void) {
 
@@ -1412,6 +1558,8 @@ void http2_tests_loop (void) {
 	test_run (test_loop_turns_tunnel);
 	test_run (test_loop_tunnel_output);
 	test_run (test_loop_tunnel_rest);
+	test_run (test_loop_idle_received);
+	test_run (test_loop_buffers_clean);
 	test_run (test_loop_tunnel_left);
 	test_run (test_loop_buffered_hold);
 	test_run (test_loop_body_pieces);

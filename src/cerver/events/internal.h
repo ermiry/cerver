@@ -381,6 +381,7 @@ struct _HttpReceive;
 struct HttpConnection;
 struct EventLoopGroup;
 struct TlsBlocks;
+struct Http2Buffers;
 struct Arena;
 
 /** @internal @brief Gives the jobs of the connections to the threads that run them. */
@@ -650,6 +651,14 @@ typedef struct EventLoop {
 	char *secure_file_buffer;
 	/** @internal @brief The blocks of the outputs of its connections with TLS, NULL until the first one. */
 	struct TlsBlocks *secure_blocks;
+	/** @internal @brief What its connections of HTTP/2 use only while they handle a header block, NULL until the first one. */
+	struct Http2Buffers *http2_buffers;
+	/**
+	 * @internal
+	 * @brief A buffer of a message of a WebSocket without use, of #CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE bytes
+	 * and without the data of the messages that it had: a connection has one only while it receives. NULL without one.
+	 */
+	u8 *web_socket_message;
 	/** @internal @brief The connections whose request has not been given to the pool to be handled; atomic. */
 	unsigned int n_pending;
 	/**

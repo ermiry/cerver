@@ -5,8 +5,11 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/crypto/memory.h"
+
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/huffman.h"
+#include "cerver/http/http2/internal.h"
 
 // the representations of a field (RFC 7541 section 6): the bits of the first byte that tell each one,
 // and the bits of the prefix of its integer
@@ -628,15 +631,6 @@ static void http2_hpack_table_match (
 
 #pragma region buffer
 
-// bytes that grow when they are needed
-typedef struct Http2HpackBuffer {
-
-	u8 *bytes;
-	size_t size;
-	size_t used;
-
-} Http2HpackBuffer;
-
 // the size that holds what is used and some more bytes, doubling
 static size_t http2_hpack_buffer_next_size (const Http2HpackBuffer *buffer, const size_t more) {
 
@@ -676,6 +670,26 @@ static void http2_hpack_buffer_end (Http2HpackBuffer *buffer) {
 
 }
 
+// what the buffer has is not used anymore: its bytes are written again from the first one
+static void http2_hpack_buffer_restart (Http2HpackBuffer *buffer) {
+
+	if (buffer->used > buffer->written) buffer->written = buffer->used;
+
+	buffer->used = 0;
+
+}
+
+void http2_hpack_buffer_rest (Http2HpackBuffer *buffer, const bool keep) {
+
+	http2_hpack_buffer_restart (buffer);
+
+	if (buffer->written) cerver_crypto_cleanse (buffer->bytes, buffer->written);
+	buffer->written = 0;
+
+	if (!keep || (buffer->size > HTTP2_BUFFER_KEEP_SIZE)) http2_hpack_buffer_end (buffer);
+
+}
+
 #pragma endregion
 
 #pragma region decoder
@@ -693,8 +707,9 @@ struct Http2HpackDecoder {
 	// the limit went below the size of the table: the next block starts with a table size update
 	bool update_needed;
 
-	// the name and the value of the literal that is decoded
-	Http2HpackBuffer scratch;
+	// the name and the value of the literal that is decoded, in its own buffer or in one that is shared
+	Http2HpackBuffer own;
+	Http2HpackBuffer *scratch;
 
 };
 
@@ -710,6 +725,8 @@ Http2HpackDecoder *http2_hpack_decoder_create (
 
 	Http2HpackDecoder *decoder = (Http2HpackDecoder *) calloc (1, sizeof (Http2HpackDecoder));
 	if (decoder) {
+		decoder->scratch = &decoder->own;
+
 		// before the peer reads the settings its table has the default size
 		const size_t bounded = http2_hpack_size_bounded (max_table_size);
 		decoder->largest_size = (bounded > HTTP2_HPACK_DEFAULT_TABLE_SIZE) ? bounded : HTTP2_HPACK_DEFAULT_TABLE_SIZE;
@@ -727,10 +744,16 @@ void http2_hpack_decoder_delete (Http2HpackDecoder *decoder) {
 
 	if (decoder) {
 		http2_hpack_table_end (&decoder->table);
-		http2_hpack_buffer_end (&decoder->scratch);
+		http2_hpack_buffer_end (&decoder->own);
 
 		free (decoder);
 	}
+
+}
+
+void http2_hpack_decoder_share (Http2HpackDecoder *decoder, Http2HpackBuffer *buffer) {
+
+	decoder->scratch = buffer;
 
 }
 
@@ -835,7 +858,7 @@ static Http2HpackError http2_hpack_reader_huffman (
 	Http2HpackReader *reader, const size_t length, size_t *decoded
 ) {
 
-	Http2HpackBuffer *scratch = &reader->decoder->scratch;
+	Http2HpackBuffer *scratch = reader->decoder->scratch;
 
 	const size_t most = ((length * HTTP2_HPACK_BITS_PER_BYTE) / HTTP2_HUFFMAN_CODE_MIN_BITS) + 1;
 	if (!http2_hpack_buffer_reserve (scratch, most)) return HTTP2_HPACK_ERROR_MEMORY;
@@ -852,7 +875,7 @@ static Http2HpackError http2_hpack_reader_raw (
 	Http2HpackReader *reader, const size_t length, size_t *decoded
 ) {
 
-	Http2HpackBuffer *scratch = &reader->decoder->scratch;
+	Http2HpackBuffer *scratch = reader->decoder->scratch;
 
 	// one byte at least, so the buffer exists for an empty string too
 	if (!http2_hpack_buffer_reserve (scratch, length + 1)) return HTTP2_HPACK_ERROR_MEMORY;
@@ -889,7 +912,7 @@ static Http2HpackError http2_hpack_reader_string (
 
 	if (error == HTTP2_HPACK_ERROR_NONE) {
 		reader->position += encoded_length;
-		reader->decoder->scratch.used += *length;
+		reader->decoder->scratch->used += *length;
 	}
 
 	return error;
@@ -908,7 +931,7 @@ static Http2HpackError http2_hpack_reader_name (
 	Http2HpackError error = http2_hpack_reader_indexed (reader, index, &entry);
 
 	if (error == HTTP2_HPACK_ERROR_NONE) {
-		Http2HpackBuffer *scratch = &reader->decoder->scratch;
+		Http2HpackBuffer *scratch = reader->decoder->scratch;
 
 		if (http2_hpack_buffer_reserve (scratch, entry.name_length + 1)) {
 			// the reserve can move the bytes of the buffer, never the ones of a table
@@ -930,7 +953,7 @@ static Http2HpackError http2_hpack_reader_literal (
 	Http2HpackReader *reader, const unsigned int prefix_bits, Http2HpackField *field
 ) {
 
-	reader->decoder->scratch.used = 0;
+	http2_hpack_buffer_restart (reader->decoder->scratch);
 
 	u32 index = 0;
 	Http2HpackError error = http2_hpack_reader_integer (reader, prefix_bits, &index);
@@ -941,7 +964,7 @@ static Http2HpackError http2_hpack_reader_literal (
 
 	if (error == HTTP2_HPACK_ERROR_NONE) {
 		// the buffer does not move anymore
-		field->name = (const char *) reader->decoder->scratch.bytes;
+		field->name = (const char *) reader->decoder->scratch->bytes;
 		field->value = field->name + field->name_length;
 	}
 
@@ -1128,7 +1151,9 @@ struct Http2HpackEncoder {
 	size_t update_smallest;
 	size_t update_last;
 
-	Http2HpackBuffer block;
+	// the block that is written, in its own buffer or in one that is shared
+	Http2HpackBuffer own;
+	Http2HpackBuffer *block;
 
 	// a field could not be written after it changed the table
 	bool failed;
@@ -1170,6 +1195,8 @@ Http2HpackEncoder *http2_hpack_encoder_create (
 
 	Http2HpackEncoder *encoder = (Http2HpackEncoder *) calloc (1, sizeof (Http2HpackEncoder));
 	if (encoder) {
+		encoder->block = &encoder->own;
+
 		encoder->largest_size = http2_hpack_size_bounded (max_table_size);
 		encoder->told_size = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 
@@ -1189,10 +1216,16 @@ void http2_hpack_encoder_delete (Http2HpackEncoder *encoder) {
 
 	if (encoder) {
 		http2_hpack_table_end (&encoder->table);
-		http2_hpack_buffer_end (&encoder->block);
+		http2_hpack_buffer_end (&encoder->own);
 
 		free (encoder);
 	}
+
+}
+
+void http2_hpack_encoder_share (Http2HpackEncoder *encoder, Http2HpackBuffer *buffer) {
+
+	encoder->block = buffer;
 
 }
 
@@ -1222,10 +1255,10 @@ static bool http2_hpack_encoder_integer (
 	Http2HpackEncoder *encoder, const u32 value, const unsigned int prefix_bits, const u8 first_bits
 ) {
 
-	const bool reserved = http2_hpack_buffer_reserve (&encoder->block, HTTP2_HPACK_INTEGER_MAX_SIZE);
+	const bool reserved = http2_hpack_buffer_reserve (encoder->block, HTTP2_HPACK_INTEGER_MAX_SIZE);
 	if (reserved) {
-		encoder->block.used += http2_hpack_integer_encode (
-			value, prefix_bits, first_bits, encoder->block.bytes + encoder->block.used
+		encoder->block->used += http2_hpack_integer_encode (
+			value, prefix_bits, first_bits, encoder->block->bytes + encoder->block->used
 		);
 	}
 
@@ -1258,7 +1291,7 @@ static bool http2_hpack_encoder_updates (Http2HpackEncoder *encoder) {
 void http2_hpack_encoder_begin (Http2HpackEncoder *encoder) {
 
 	if (encoder) {
-		encoder->block.used = 0;
+		http2_hpack_buffer_restart (encoder->block);
 
 		if (encoder->update_pending) {
 			if (!http2_hpack_encoder_updates (encoder)) encoder->failed = true;
@@ -1283,15 +1316,15 @@ static bool http2_hpack_encoder_string (
 		encoder, (u32) size, HTTP2_HPACK_STRING_PREFIX, huffman ? HTTP2_HPACK_HUFFMAN_BIT : 0
 	);
 
-	written = written && http2_hpack_buffer_reserve (&encoder->block, size + 1);
+	written = written && http2_hpack_buffer_reserve (encoder->block, size + 1);
 	if (written) {
-		u8 *output = encoder->block.bytes + encoder->block.used;
+		u8 *output = encoder->block->bytes + encoder->block->used;
 
 		if (huffman) (void) http2_huffman_encode ((const u8 *) string, length, output, size);
 
 		else if (length) (void) memcpy (output, string, length);
 
-		encoder->block.used += size;
+		encoder->block->used += size;
 	}
 
 	return written;
@@ -1393,11 +1426,11 @@ const u8 *http2_hpack_encoder_block (
 	const Http2HpackEncoder *encoder, size_t *size
 ) {
 
-	const bool block = encoder && !encoder->failed && encoder->block.used;
+	const bool block = encoder && !encoder->failed && encoder->block->used;
 
-	if (size) *size = block ? encoder->block.used : 0;
+	if (size) *size = block ? encoder->block->used : 0;
 
-	return block ? encoder->block.bytes : NULL;
+	return block ? encoder->block->bytes : NULL;
 
 }
 

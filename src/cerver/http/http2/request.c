@@ -6,6 +6,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/crypto/memory.h"
+
 #include "cerver/http/headers/types.h"
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
@@ -200,6 +202,15 @@ static void http2_request_bytes_end (Http2RequestBytes *buffer) {
 	free (buffer->bytes);
 
 	(void) memset (buffer, 0, sizeof (Http2RequestBytes));
+
+}
+
+static void http2_request_bytes_rest (Http2RequestBytes *buffer, const bool keep) {
+
+	if (buffer->used) cerver_crypto_cleanse (buffer->bytes, buffer->used);
+	buffer->used = 0;
+
+	if (!keep || (buffer->size > HTTP2_BUFFER_KEEP_SIZE)) http2_request_bytes_end (buffer);
 
 }
 
@@ -485,6 +496,16 @@ void http2_request_head_end (Http2RequestHead *head) {
 	head->list = NULL;
 	head->count = 0;
 	head->capacity = 0;
+
+}
+
+// the fields only have where the bytes were
+void http2_request_head_rest (Http2RequestHead *head, const bool keep) {
+
+	http2_request_bytes_rest (&head->bytes, keep);
+	http2_request_bytes_rest (&head->cookie, keep);
+
+	if (!keep || ((head->capacity * sizeof (CerverHttpField)) > HTTP2_BUFFER_KEEP_SIZE)) http2_request_head_end (head);
 
 }
 

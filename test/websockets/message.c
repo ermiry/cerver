@@ -542,6 +542,49 @@ static void test_message_buffer (void) {
 
 }
 
+// a receiver only gives its buffer between two messages and while it has its first size, without the data of any
+static void test_message_rest (void) {
+
+	u8 *buffer = (u8 *) malloc (MESSAGE_TEST_BUFFER_SIZE);
+	test_check_ptr (buffer);
+
+	MessageTestEvents events;
+	(void) memset (&events, 0, sizeof (MessageTestEvents));
+
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, 0, 0, NULL, &message_test_handlers, &events
+	);
+	test_check_null_ptr (cerver_http_web_socket_receiver_rest (&receiver));
+
+	u8 *lent = (u8 *) calloc (CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE, sizeof (u8));
+	test_check_ptr (lent);
+	cerver_http_web_socket_receiver_lend (&receiver, lent);
+
+	size_t size = message_test_frame (buffer, 0, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "first", 5);
+	(void) cerver_http_web_socket_receiver_execute (&receiver, buffer, size, NULL);
+	test_check_null_ptr (cerver_http_web_socket_receiver_rest (&receiver));
+	test_check_ptr_eq (receiver.message, lent);
+
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "last", 4);
+	(void) cerver_http_web_socket_receiver_execute (&receiver, buffer, size, NULL);
+	test_check_unsigned_eq (events.n_events, 1, NULL);
+	test_check (!memcmp (events.events[0].data, "firstlast", 9), "the message is wrong");
+
+	test_check_ptr_eq (cerver_http_web_socket_receiver_rest (&receiver), lent);
+	test_check_null_ptr (receiver.message);
+	test_check_unsigned_eq (receiver.message_capacity, 0, NULL);
+
+	bool clean = true;
+	for (size_t idx = 0; clean && (idx < CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE); idx++) clean = !lent[idx];
+	test_check (clean, "the buffer has data of a message");
+
+	free (lent);
+	cerver_http_web_socket_receiver_end (&receiver);
+	free (buffer);
+
+}
+
 // an empty text and an empty binary are messages too
 static void test_message_empty (void) {
 
@@ -575,6 +618,7 @@ void web_socket_tests_message (void) {
 	test_run (test_message_close);
 	test_run (test_message_stop);
 	test_run (test_message_buffer);
+	test_run (test_message_rest);
 	test_run (test_message_empty);
 
 	(void) printf ("Done!\n");

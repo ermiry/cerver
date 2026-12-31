@@ -623,9 +623,35 @@ static const CerverHttpWebSocketReceiverHandlers cerver_http_web_socket_loop_rec
 	cerver_http_web_socket_loop_on_close
 };
 
+// a connection has the buffer of its messages while it parses, or while one of them did not end: its loop keeps one
+// for the next connection that receives
+static void cerver_http_web_socket_loop_buffer_take (EventLoop *loop, CerverHttpWebSocketReceiver *receiver) {
+
+	if (loop->web_socket_message && !receiver->message) {
+		cerver_http_web_socket_receiver_lend (receiver, loop->web_socket_message);
+
+		loop->web_socket_message = NULL;
+	}
+
+}
+
+static void cerver_http_web_socket_loop_buffer_give (EventLoop *loop, CerverHttpWebSocketReceiver *receiver) {
+
+	u8 *buffer = cerver_http_web_socket_receiver_rest (receiver);
+
+	if (!loop->web_socket_message && loop->recycle_limit) loop->web_socket_message = buffer;
+
+	else free (buffer);
+
+}
+
 // parses the bytes of a read, that are unmasked in place
 // returns the bytes that were parsed: all of them, unless the connection ended or its turn did
 static size_t cerver_http_web_socket_loop_parse (CerverHttpWebSocket *web_socket, u8 *data, const size_t size) {
+
+	EventLoop *loop = cerver_http_web_socket_loop_get (web_socket);
+
+	cerver_http_web_socket_loop_buffer_take (loop, &web_socket->receiver);
 
 	size_t offset = 0;
 	bool parsing = true;
@@ -655,6 +681,8 @@ static size_t cerver_http_web_socket_loop_parse (CerverHttpWebSocket *web_socket
 			default: parsing = false; break;
 		}
 	}
+
+	cerver_http_web_socket_loop_buffer_give (loop, &web_socket->receiver);
 
 	return offset;
 
