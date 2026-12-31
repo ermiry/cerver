@@ -111,6 +111,7 @@
 #define STREAM_TURNS_SIZE			(1 << 16)
 // with poll the handler runs in the thread of cerver_start (), that returns after its send timeout
 #define STREAM_UNREAD_POLL_TIMEOUT	2
+#define STREAM_UNREAD_DRAIN_TIMEOUT	1
 // the microseconds in which the buffers of the client get full
 #define STREAM_UNREAD_FULL			300000
 
@@ -2630,12 +2631,16 @@ static void test_stream_closed_disconnect (void) {
 }
 
 // the cerver ends while a handler sends to a client that does not read: with threads it does not wait for its send
-// timeout, and with poll only for it
-static void stream_teardown_unread (const CerverHandlerType handler_type, const u32 send_timeout) {
+// timeout, and with poll only for it, or for the drain timeout when it is less
+static void stream_teardown_unread (
+	const CerverHandlerType handler_type, const u32 send_timeout, const u32 drain_timeout
+) {
 
 	const u16 port = stream_port++;
 	Cerver *cerver = stream_cerver_create (port, handler_type);
 	cerver_set_send_timeout (cerver, send_timeout);
+	cerver_set_poll_send_timeout_milliseconds (cerver, 0);
+	cerver_set_drain_timeout (cerver, drain_timeout);
 
 	StreamCerver stream;
 	stream_cerver_start (&stream, cerver, port);
@@ -2679,13 +2684,23 @@ static void stream_teardown_unread (const CerverHandlerType handler_type, const 
 
 static void test_stream_teardown_unread_poll (void) {
 
-	stream_teardown_unread (CERVER_HANDLER_TYPE_POLL, STREAM_UNREAD_POLL_TIMEOUT);
+	stream_teardown_unread (
+		CERVER_HANDLER_TYPE_POLL, STREAM_UNREAD_POLL_TIMEOUT, CERVER_DEFAULT_DRAIN_TIMEOUT
+	);
+
+}
+
+static void test_stream_teardown_unread_drain (void) {
+
+	stream_teardown_unread (CERVER_HANDLER_TYPE_POLL, STREAM_UNREAD_SEND_TIMEOUT, STREAM_UNREAD_DRAIN_TIMEOUT);
 
 }
 
 static void test_stream_teardown_unread_threads (void) {
 
-	stream_teardown_unread (CERVER_HANDLER_TYPE_THREADS, STREAM_UNREAD_SEND_TIMEOUT);
+	stream_teardown_unread (
+		CERVER_HANDLER_TYPE_THREADS, STREAM_UNREAD_SEND_TIMEOUT, CERVER_DEFAULT_DRAIN_TIMEOUT
+	);
 
 }
 
@@ -4106,6 +4121,7 @@ static const StreamTest stream_tests[] = {
 	{ "closed-disconnect", test_stream_closed_disconnect },
 	{ "teardown-disconnect", test_stream_teardown_disconnect },
 	{ "teardown-unread-poll", test_stream_teardown_unread_poll },
+	{ "teardown-unread-drain", test_stream_teardown_unread_drain },
 	{ "teardown-unread-threads", test_stream_teardown_unread_threads },
 	{ "teardown-event", test_stream_teardown_event },
 	{ "teardown-event-token", test_stream_teardown_event_token },
