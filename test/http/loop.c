@@ -205,6 +205,12 @@
 #define LOOP_PIPELINE_JOINED_ANSWERS		4
 #define LOOP_PIPELINE_JOINED_SENDS			2
 
+// the request of the client of the cerver, its response, and the one with the pieces
+#define LOOP_PIECES_SENDS					3
+// more than the part that a response starts with
+#define LOOP_PIECES_LARGE_SIZE				(1 << 15)
+#define LOOP_PIECES_LEFT					32
+
 // two pipelines of one connection, that together have more requests than a batch: a send for each one
 #define LOOP_PIPELINE_AGAIN_REQUESTS		20
 #define LOOP_PIPELINE_AGAIN_SENDS			2
@@ -447,6 +453,9 @@ static const char *loop_pool_checked_bad_request = {
 static const char *loop_static_request = { "GET /secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_static_content = { "the file of a private static path" };
 
+static const char *loop_pieces_request = { "GET /loop/pieces HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pieces_file_request = { "GET /loop/pieces/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pieces_large_request = { "GET /loop/pieces/large HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_client_request = { "GET /loop/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_client_request = { "GET /loop/pool/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_limit_request = { "GET /loop/limit HTTP/1.1\r\nHost: localhost\r\n\r\n" };
@@ -712,6 +721,80 @@ static void loop_client_probe (void) {
 	);
 
 	cerver_http_client_request_delete (probe);
+
+}
+
+// a response in pieces that is written after its handler returned, in the thread of its loop
+static void loop_pieces_send (CerverHttpContext *context, const char *middle, const size_t length) {
+
+	(void) cerver_http_response_stream_begin (context);
+	(void) cerver_http_response_stream_write (context, "one", 3);
+	(void) cerver_http_response_stream_write (context, middle, length);
+	(void) cerver_http_response_stream_write (context, "end", 3);
+	(void) cerver_http_response_stream_end (context);
+
+	(void) cerver_http_context_complete (context);
+
+}
+
+static void loop_pieces_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	loop_pieces_send ((CerverHttpContext *) context_ptr, "two", 3);
+
+}
+
+static void loop_pieces_large_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	char large[LOOP_PIECES_LARGE_SIZE];
+	(void) memset (large, 'x', LOOP_PIECES_LARGE_SIZE);
+
+	loop_pieces_send ((CerverHttpContext *) context_ptr, large, LOOP_PIECES_LARGE_SIZE);
+
+}
+
+static void loop_pieces_file_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	(void) cerver_http_response_send_file (context, loop_file_path);
+	(void) cerver_http_context_complete (context);
+
+}
+
+static void loop_pieces_ask (CerverHttpContext *context, const CerverHttpClientHandler handler) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		loop_http_client, REQUEST_METHOD_GET, loop_client_url
+	);
+
+	if (request && !cerver_http_context_defer (context)) {
+		// a cerver that stops takes no more of them
+		if (cerver_http_client_request_send (request, handler, context)) (void) cerver_http_context_complete (context);
+	}
+
+}
+
+static void loop_pieces_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_response_handler);
+
+}
+
+static void loop_pieces_file_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_file_response_handler);
+
+}
+
+static void loop_pieces_large_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_large_response_handler);
 
 }
 
@@ -1519,6 +1602,9 @@ static void loop_routes (CerverHttp *http_cerver) {
 
 	// the handlers that ask another endpoint for their response, with the HTTP client of the cerver
 	test_check_ptr (cerver_http_group_get (group, "client", loop_client_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces", loop_pieces_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces/file", loop_pieces_file_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces/large", loop_pieces_large_handler));
 	test_check_ptr (cerver_http_group_get (pool, "client", loop_client_waiting_handler));
 	test_check_ptr (cerver_http_group_get (group, "limit", loop_limit_handler));
 
@@ -3466,6 +3552,101 @@ static void test_loop_client (void) {
 
 }
 
+static bool loop_client_wait_text (LoopClient *client, const char *text);
+
+// the head and the pieces that the loop writes one after another leave in one send
+static void test_loop_pieces (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_request);
+	test_check_true (loop_client_wait_text (client, "\r\n\r\n3\r\none\r\n3\r\ntwo\r\n3\r\nend\r\n0\r\n\r\n"));
+
+	loop_client_close (client);
+
+	loop_server_stop_with_sends (server, LOOP_PIECES_SENDS);
+
+}
+
+// a piece that does not fit with the head goes after it, and before the ones that follow
+static void test_loop_pieces_large (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_large_request);
+
+	char *bytes = (char *) calloc (1, LOOP_PIECES_LARGE_SIZE * 2);
+	test_check_ptr (bytes);
+
+	size_t length = 0;
+	ssize_t received = 1;
+	while ((received > 0) && !strstr (bytes, "\r\n0\r\n\r\n")) {
+		received = recv (client->fd, bytes + length, (LOOP_PIECES_LARGE_SIZE * 2) - length - 1, 0);
+		if (received > 0) length += (size_t) received;
+	}
+
+	const char *large = strstr (bytes, "\r\n\r\n3\r\none\r\n8000\r\nx");
+	test_check_ptr (large);
+
+	large = strchr (large, 'x');
+	test_check_unsigned_eq ((unsigned int) strspn (large, "x"), LOOP_PIECES_LARGE_SIZE, NULL);
+	test_check_str_eq (large + LOOP_PIECES_LARGE_SIZE, "\r\n3\r\nend\r\n0\r\n\r\n", NULL);
+
+	free (bytes);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+}
+
+// the bytes of a file go after the head that the loop gave with it
+static void test_loop_pieces_file (void) {
+
+	loop_file_create ();
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_file_request);
+
+	LoopAnswer answer;
+	test_check_true (loop_client_answer (client, &answer));
+	test_check_true (answer.body_length == LOOP_FILE_SIZE);
+	test_check_int_eq (memcmp (answer.body, loop_big_body, LOOP_FILE_SIZE), 0, NULL);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
+// clients that leave while the loop writes the pieces of their responses
+static void test_loop_pieces_left (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	for (unsigned int idx = 0; idx < LOOP_PIECES_LEFT; idx++) {
+		LoopClient *left = loop_client_connect (server);
+		loop_client_send (left, loop_pieces_large_request);
+		loop_client_reset (left);
+	}
+
+	LoopClient *client = loop_client_connect (server);
+	loop_client_thread (client, loop_client_request, loop_events_thread);
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+}
+
 // requests that a handler sends together with a client of its cerver that has a limit of one connection to
 // each destination: they go out one after the other in the connection of the loop of the handler, that is kept
 // between them, and the client is deleted with it
@@ -5202,6 +5383,10 @@ void http_tests_loop (void) {
 	test_run (test_loop_deferred_refused);
 	test_run (test_loop_client);
 	test_run (test_loop_client_limit);
+	test_run (test_loop_pieces);
+	test_run (test_loop_pieces_large);
+	test_run (test_loop_pieces_file);
+	test_run (test_loop_pieces_left);
 	test_run (test_loop_verdict);
 	test_run (test_loop_verdict_early);
 	test_run (test_loop_verdict_request);

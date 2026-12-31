@@ -76,6 +76,9 @@
 // bytes that its client reads at once, more than what waits in the output and in the sockets
 #define LOOP_TEST_STARVED_WINDOW			(1 << 15)
 #define LOOP_TEST_STARVED_FEW				100
+
+// less than the room that a loop keeps for the next parts of a response that are joined
+#define LOOP_TEST_SMALL_CAPACITY			(1 << 13)
 #define LOOP_TEST_STARVED_READ				(1 << 20)
 #define LOOP_TEST_STARVED_OPEN				(1 << 30)
 
@@ -837,6 +840,39 @@ static const EventTurn *loop_test_socket_end (Http2TestClient *client) {
 
 }
 
+// a stream whose client does not open its window holds the bytes of its response, not room for more of them
+static void test_loop_output_deferred_small (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { 0 };
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, ids, values, 1);
+
+	http2_client_request (&client, 1, "GET", "/loop/deferred", NULL, 0, true);
+	loop_test_settle ();
+	test_check_ptr (loop_context);
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (loop_context), 0, NULL);
+	loop_test_settle ();
+
+	test_check_unsigned_eq (cerver_http_response_stream_write (loop_context, loop_test_text, 1), 0, NULL);
+	loop_test_settle ();
+
+	const HttpConnectionOutput *output = loop_context->connection->output_head;
+	test_check_ptr (output);
+	test_check_true (output->capacity < LOOP_TEST_SMALL_CAPACITY);
+
+	(void) cerver_http_context_complete (loop_context);
+	loop_context = NULL;
+	loop_test_settle ();
+
+	loop_test_end (&client);
+
+}
+
 // the handlers of a WebSocket of a stream are of the part of its connection while they run in a pool
 static void test_loop_turns_tunnel (void) {
 
@@ -1363,6 +1399,7 @@ void http2_tests_loop (void) {
 	test_run (test_loop_failed_unread);
 	test_run (test_loop_output_deferred);
 	test_run (test_loop_client_gone);
+	test_run (test_loop_output_deferred_small);
 	test_run (test_loop_turns_count);
 	test_run (test_loop_turns_tunnel);
 	test_run (test_loop_tunnel_output);
