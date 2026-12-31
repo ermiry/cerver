@@ -70,6 +70,9 @@ typedef struct HttpPressureWatch {
 	// requests waited for a thread in the part before this one of its wait
 	bool busy;
 
+	// it was with the ones that wait when its last wait ended: its next wait goes back with them as it starts
+	bool returns;
+
 	// of a stream: its client closed its window, so what it takes is counted for the stream and not for its connection
 	bool own;
 
@@ -447,6 +450,24 @@ static bool http_pressure_wait_starts (HttpPressureWatch *watch) {
 
 }
 
+// a wait that just started is with the ones of its pool again when the one before it was, a moment ago: the waits
+// of a client that wakes up its thread many times in a second are one for the others, that count the threads that
+// wait. A response that was never looked at does not take the mutex
+static void http_pressure_wait_returns (HttpPressureWatch *watch) {
+
+	if (
+		watch->returns && (watch->wait_started >= watch->looked)
+		&& ((watch->wait_started - watch->looked) <= HTTP_PRESSURE_FOLLOWS)
+	) {
+		(void) pthread_mutex_lock (&http_pressure_mutex);
+		http_pressure_list_add (watch);
+		(void) pthread_mutex_unlock (&http_pressure_mutex);
+	}
+
+	watch->returns = false;
+
+}
+
 // a wait that just started asks for nothing but the time when its response was looked at a moment ago: most waits
 // end before the next look
 static bool http_pressure_looked_lately (const HttpPressureWatch *watch) {
@@ -659,6 +680,8 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 			return false;
 		}
 
+		http_pressure_wait_returns (watch);
+
 		if (http_pressure_looked_lately (watch)) return false;
 	}
 
@@ -675,6 +698,8 @@ static void http_pressure_leave (SocketWaitWatch *base) {
 	HttpPressureWatch *watch = (HttpPressureWatch *) base;
 
 	// only its thread adds it and removes it
+	watch->returns = watch->listed;
+
 	if (watch->listed) {
 		(void) pthread_mutex_lock (&http_pressure_mutex);
 		http_pressure_list_remove (watch);
@@ -722,6 +747,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->looked = 0;
 	watch->patience = 0;
 	watch->busy = false;
+	watch->returns = false;
 	watch->own = false;
 	watch->counted = 0;
 	watch->total = 0;
@@ -847,7 +873,11 @@ bool http_pressure_stream_wait (
 		watch->left = sent;
 	}
 
-	if (starts && http_pressure_looked_lately (watch)) return false;
+	if (starts) {
+		http_pressure_wait_returns (watch);
+
+		if (http_pressure_looked_lately (watch)) return false;
+	}
 
 	const bool measured = watch->measured && known && (taken >= watch->first);
 
