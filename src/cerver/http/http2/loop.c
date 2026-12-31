@@ -30,6 +30,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/connection.h"
@@ -702,13 +703,17 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 
 			connection->n_senders += 1;
 
-			const int waited = http2_connection_wait_part (connection, &connection->condition, stream->send_until);
+			// a pool that needs the thread ends the wait, as the time of the send does
+			const int waited = http_pressure_stream_wait (stream->receive, stream->response_sent) ?
+				ETIMEDOUT : http2_connection_wait_part (connection, &connection->condition, stream->send_until);
 
 			stream->send_error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 
 			connection->n_senders -= 1;
 		}
 	}
+
+	if (!current) http_pressure_stream_leave ();
 
 	return (space < wanted) ? space : wanted;
 

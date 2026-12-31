@@ -37,6 +37,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/works.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/connection.h"
@@ -244,6 +245,28 @@ static void http2_output_lock (Http2Output *output) {
 
 	if (!output->locked) {
 		(void) pthread_mutex_lock (output->connection->socket->write_mutex);
+		output->locked = true;
+	}
+
+}
+
+// the same for the frames of a stream, whose thread is one of a pool: while it waits for the socket that another
+// thread writes, it is counted with the ones of its pool that wait for their clients
+static void http2_stream_output_lock (const Http2Stream *stream) {
+
+	Http2Output *output = stream->output;
+
+	if (!output->locked) {
+		pthread_mutex_t *write_mutex = output->connection->socket->write_mutex;
+
+		if (pthread_mutex_trylock (write_mutex)) {
+			http_pressure_blocked (stream->receive, true);
+
+			(void) pthread_mutex_lock (write_mutex);
+
+			http_pressure_blocked (stream->receive, false);
+		}
+
 		output->locked = true;
 	}
 
@@ -2804,7 +2827,7 @@ static int http2_threads_send_head (
 
 	// the socket is taken before the stream is looked at: the reset of a stream that is cancelled after that
 	// waits for the socket, and leaves after the head, never before it
-	http2_output_lock (output);
+	http2_stream_output_lock (stream);
 
 	const bool sends = interim ?
 		!http2_stream_is_cancelled (stream) : http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS);
@@ -2897,7 +2920,9 @@ static int http2_stream_turn_wait (Http2Stream *stream) {
 
 	connection->turn_waits = &wait;
 
-	const int error = http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
+	// a pool that needs the thread ends the wait, as the time of the send does
+	const int error = http_pressure_stream_wait (stream->receive, stream->response_sent) ?
+		ETIMEDOUT : http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
 
 	Http2TurnWait **link = &connection->turn_waits;
 	while (*link != &wait) link = &(*link)->next;
@@ -3047,6 +3072,8 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
+	http_pressure_stream_leave ();
+
 	return taken;
 
 }
@@ -3085,7 +3112,7 @@ static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
 // returns 0 on success, 1 on error
 static int http2_threads_send_frame (Http2Stream *stream, const u8 *bytes, const u32 length) {
 
-	http2_output_lock (stream->output);
+	http2_stream_output_lock (stream);
 
 	if (http2_stream_is_cancelled (stream)) {
 		http2_stream_window_return (stream, length);
@@ -3149,7 +3176,7 @@ static int http2_threads_send_trailers (Http2Stream *stream, const HttpHeaders *
 	Http2Output *output = stream->output;
 
 	// the socket is taken before the stream is looked at, like for its head
-	http2_output_lock (output);
+	http2_stream_output_lock (stream);
 
 	if (!http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS_END)) {
 		return http2_stream_stop (stream, ECONNRESET);
@@ -3185,7 +3212,7 @@ static int http2_stream_end (Http2Stream *stream) {
 	stream->ended = true;
 
 	// the socket is taken before the stream is looked at, like for its head
-	http2_output_lock (output);
+	http2_stream_output_lock (stream);
 
 	if (!http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_DATA_END)) {
 		return http2_stream_stop (stream, ECONNRESET);
