@@ -11724,8 +11724,8 @@ static void test_server_pressure_toggle (void) {
 // the window of a stream that never has to open again
 #define SERVER_TEST_PRESSURE_DRIP_OPEN			(1 << 24)
 
-// each thread of the pool waits for a client that spent its windows and opens a little of them several times in a
-// second, each client at its own pace: each time ends the wait of its thread, and the next one is of the same
+// each thread of the pool waits for a client that spends its windows and opens a little of them again and again
+// from the start, each client at its own pace: each time ends the wait of its thread, and the next one is of the same
 // response, also for the other threads, that count the ones that wait. Under the least that is asked, a response
 // ends for the request that waits, whether its client opens the windows of its stream and of its connection or
 // only the one of its connection; over it, none ends
@@ -11760,12 +11760,6 @@ static void server_test_pressure_drip (
 	test_check_unsigned_eq (
 		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
 	);
-
-	// all that their windows had
-	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
-		test_check_false (http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET));
-		test_check_unsigned_eq ((unsigned int) taken[index].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
-	}
 
 	Http2TestResponse response;
 	http2_client_response_init (&response, 1);
@@ -11870,7 +11864,9 @@ static void test_server_pressure_drip_often_enough (void) {
 }
 
 // at any pace, faster and slower than the looks at a response and than what makes two of them follow each other:
-// under the least that is asked no client keeps its thread, and over it none loses it
+// under the least that is asked no client keeps its thread, and over it none loses it. What a client takes at
+// once every second and a half is counted in windows of two seconds: it is over the least in all of them with
+// four times as much
 static void test_server_pressure_drip_paces (void) {
 
 	static const int paces[] = { 100, 400, 600, 750, 900, 1500 };
@@ -11886,7 +11882,7 @@ static void test_server_pressure_drip_paces_enough (void) {
 	static const int paces[] = { 100, 600, 1500 };
 
 	for (unsigned int index = 0; index < (sizeof (paces) / sizeof (paces[0])); index++) {
-		server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_BYTES (12, paces[index]), paces[index], false, false);
+		server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_BYTES (32, paces[index]), paces[index], false, false);
 	}
 
 }
