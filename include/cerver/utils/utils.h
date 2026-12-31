@@ -286,7 +286,7 @@ CERVER_PUBLIC size_t c_string_count_tokens (
 /**
  * @brief Splits a string into the tokens between the appearances of a delimiter.
  *
- * It uses __strtok_r (), so it is safe from many threads; consecutive delimiters do not make empty tokens.
+ * It uses strtok_r (), so it is safe from many threads; consecutive delimiters do not make empty tokens.
  *
  * @param[in] original the string, it is not changed
  * @param[in] delim the delimiter
