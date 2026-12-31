@@ -719,7 +719,10 @@ static bool cerver_clean (Cerver *cerver) {
 
 		// the handlers of the admins use the clients, the lobbies and the data of the cerver
 		admins_ended = admin_cerver_threads_wait (cerver->admin);
-		if (!admins_ended) {
+
+		// a handler that tears its cerver down uses it when its method returns
+		const bool called_by_handler = cerver_handlers_detach_current (cerver);
+		if (!admins_ended || called_by_handler) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services

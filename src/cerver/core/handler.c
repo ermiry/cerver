@@ -32,6 +32,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
@@ -150,6 +151,29 @@ static void cerver_multiple_app_handlers_destroy (Cerver *cerver) {
 			handler_stop (cerver->handlers[i]);
 		}
 	}
+
+}
+
+static bool cerver_multiple_handlers_detach_current (Cerver *cerver) {
+
+	bool current = false;
+
+	for (unsigned int i = 0; cerver->handlers && !current && (i < cerver->n_handlers); i++) {
+		current = handler_detach_current (cerver->handlers[i]);
+	}
+
+	return current;
+
+}
+
+bool cerver_handlers_detach_current (Cerver *cerver) {
+
+	return handler_direct_is_current (cerver)
+		|| handler_detach_current (cerver->app_packet_handler)
+		|| handler_detach_current (cerver->app_error_packet_handler)
+		|| handler_detach_current (cerver->custom_packet_handler)
+		|| cerver_multiple_handlers_detach_current (cerver)
+		|| cerver_request_handlers_detach_current (cerver);
 
 }
 

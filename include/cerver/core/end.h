@@ -85,6 +85,9 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * drained, the memory of the cerver is not released. It is so when one of those handlers calls it: it stops the cerver
  * with cerver_shutdown () instead, and another thread tears it down.
  *
+ * The memory is not released either when a handler of the packets calls it (an app, app error, custom, multiple or
+ * request one), because the cerver is used when that handler returns: it also uses cerver_shutdown () instead.
+ *
  * A game cerver also waits, without a timeout, for the threads of its lobbies and for the lobbies that are ending in
  * any thread: cerver_set_drain_timeout () does not limit it. So the handler of a lobby returns when
  * lobby_is_running () is false, and its update and the end of its game type always return. Those can not call it, nor
