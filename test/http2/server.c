@@ -11707,6 +11707,11 @@ static void test_server_pressure_toggle (void) {
 #define SERVER_TEST_PRESSURE_DRIP_EVERY			250
 #define SERVER_TEST_PRESSURE_DRIP_SLOW			768
 #define SERVER_TEST_PRESSURE_DRIP_ENOUGH		3072
+
+// the same for one that opens them many times between two looks at its response
+#define SERVER_TEST_PRESSURE_DRIP_OFTEN			20
+#define SERVER_TEST_PRESSURE_DRIP_OFTEN_SLOW	61
+#define SERVER_TEST_PRESSURE_DRIP_OFTEN_ENOUGH	246
 #define SERVER_TEST_PRESSURE_DRIP_SECONDS		10.0
 #define SERVER_TEST_PRESSURE_DRIP_HEALTHY		6.0
 
@@ -11714,10 +11719,13 @@ static void test_server_pressure_toggle (void) {
 #define SERVER_TEST_PRESSURE_DRIP_OPEN			(1 << 24)
 
 // each thread of the pool waits for a client that spent its windows and opens a little of them several times in a
-// second: each time ends the wait of its thread, and the next one is of the same response. Under the least that is
-// asked, a response ends for the request that waits, whether its client opens the windows of its stream and of its
-// connection or only the one of its connection; over it, none ends
-static void server_test_pressure_drip (const u32 bytes, const bool connection_only, const bool ends) {
+// second, each client at its own pace: each time ends the wait of its thread, and the next one is of the same
+// response, also for the other threads, that count the ones that wait. Under the least that is asked, a response
+// ends for the request that waits, whether its client opens the windows of its stream and of its connection or
+// only the one of its connection; over it, none ends
+static void server_test_pressure_drip (
+	const u32 bytes, const int every, const bool connection_only, const bool ends
+) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
@@ -11761,20 +11769,21 @@ static void server_test_pressure_drip (const u32 bytes, const bool connection_on
 	const double start = test_wait_now ();
 	const double seconds = ends ? SERVER_TEST_PRESSURE_DRIP_SECONDS : SERVER_TEST_PRESSURE_DRIP_HEALTHY;
 
-	bool answered = false;
-	while (!answered && ((test_wait_now () - start) < seconds)) {
-		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
-			if (taken[index].reset) continue;
+	// one client in each step, so none of them opens its windows with another
+	const int step = every / SERVER_TEST_THREADS;
 
+	bool answered = false;
+	for (unsigned int turn = 0; !answered && ((test_wait_now () - start) < seconds); turn++) {
+		const unsigned int index = turn % SERVER_TEST_THREADS;
+
+		if (!taken[index].reset) {
 			http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
 			if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
 
-			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_TEST_PRESSURE_TOGGLE_TAKE);
+			(void) http2_client_collect (&clients[index], &taken[index], 1, 1);
 		}
 
-		answered = http2_client_collect (
-			&client, &response, 1, SERVER_TEST_PRESSURE_DRIP_EVERY - (SERVER_TEST_THREADS * SERVER_TEST_PRESSURE_TOGGLE_TAKE)
-		);
+		answered = http2_client_collect (&client, &response, 1, step - 1);
 	}
 
 	if (ends) {
@@ -11807,19 +11816,31 @@ static void server_test_pressure_drip (const u32 bytes, const bool connection_on
 
 static void test_server_pressure_drip (void) {
 
-	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_SLOW, false, true);
+	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_SLOW, SERVER_TEST_PRESSURE_DRIP_EVERY, false, true);
 
 }
 
 static void test_server_pressure_drip_connection (void) {
 
-	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_SLOW, true, true);
+	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_SLOW, SERVER_TEST_PRESSURE_DRIP_EVERY, true, true);
 
 }
 
 static void test_server_pressure_drip_enough (void) {
 
-	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_ENOUGH, false, false);
+	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_ENOUGH, SERVER_TEST_PRESSURE_DRIP_EVERY, false, false);
+
+}
+
+static void test_server_pressure_drip_often (void) {
+
+	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_OFTEN_SLOW, SERVER_TEST_PRESSURE_DRIP_OFTEN, false, true);
+
+}
+
+static void test_server_pressure_drip_often_enough (void) {
+
+	server_test_pressure_drip (SERVER_TEST_PRESSURE_DRIP_OFTEN_ENOUGH, SERVER_TEST_PRESSURE_DRIP_OFTEN, false, false);
 
 }
 
@@ -11903,6 +11924,8 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	test_run (test_server_pressure_drip);
 	test_run (test_server_pressure_drip_connection);
 	test_run (test_server_pressure_drip_enough);
+	test_run (test_server_pressure_drip_often);
+	test_run (test_server_pressure_drip_often_enough);
 
 }
 
@@ -12012,6 +12035,8 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_pressure_drip);
 	test_run (test_server_pressure_drip_connection);
 	test_run (test_server_pressure_drip_enough);
+	test_run (test_server_pressure_drip_often);
+	test_run (test_server_pressure_drip_often_enough);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
 	test_run (test_server_buffered);
