@@ -563,9 +563,30 @@ static void http_connection_arena_reset (HttpConnection *connection) {
 
 }
 
+// a part whose file is still sent by a frame of its carrier stays until the last one of them,
+// with its stream ended or not
+static void http_connection_output_release (HttpConnectionOutput *output) {
+
+	if (output->frames) {
+		output->frames -= 1;
+	}
+
+	else {
+		if (output->file >= 0) (void) close (output->file);
+
+		http_recycle_buffer_give_back (output, output->capacity);
+	}
+
+}
+
 static void http_connection_output_delete (HttpConnectionOutput *output) {
 
-	if (output->file >= 0) (void) close (output->file);
+	if (output->source) {
+		http_connection_output_release (output->source);
+
+		output->source = NULL;
+		output->file = -1;
+	}
 
 	if (output->framed) {
 		HttpConnection *carrier = output->connection;
@@ -575,7 +596,7 @@ static void http_connection_output_delete (HttpConnectionOutput *output) {
 		if (carrier->http2) http2_connection_file_left (carrier->http2);
 	}
 
-	http_recycle_buffer_give_back (output, output->capacity);
+	http_connection_output_release (output);
 
 }
 
@@ -1454,21 +1475,22 @@ u8 http_connection_send_head (
 // of the carrier, so nothing can be sent between them
 u8 http_connection_send_frame_file (
 	HttpConnection *carrier, const u8 *header, const size_t header_length,
-	const int file, const off_t offset, const size_t length
+	HttpConnectionOutput *source, const size_t length
 ) {
 
 	u8 retval = 1;
 
 	if (!http_connection_output_is_failed (carrier)) {
-		const int own = fcntl (file, F_DUPFD_CLOEXEC, 0);
-
-		HttpConnectionOutput *output = (own >= 0) ? http_connection_output_new (carrier, header_length, 0) : NULL;
+		HttpConnectionOutput *output = http_connection_output_new (carrier, header_length, 0);
 		if (output) {
 			(void) memcpy (http_connection_output_data (output), header, header_length);
 
-			output->file = own;
-			output->file_offset = offset;
+			output->file = source->file;
+			output->file_offset = source->file_offset;
 			output->file_length = length;
+
+			output->source = source;
+			source->frames += 1;
 
 			output->framed = true;
 			(void) __atomic_add_fetch (&carrier->output_files, 1, __ATOMIC_SEQ_CST);
@@ -1479,8 +1501,6 @@ u8 http_connection_send_frame_file (
 		}
 
 		else {
-			if (own >= 0) (void) close (own);
-
 			http_connection_output_refuse (carrier, ENOMEM);
 		}
 	}

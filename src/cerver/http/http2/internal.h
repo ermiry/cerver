@@ -435,7 +435,7 @@ CERVER_PRIVATE Http2PrefaceMatch http2_preface_match (
 /**
  * @internal
  * @brief The frames whose payload is a file that wait in the output of a carrier with which its streams stop
- * giving it more: each one holds a descriptor, however few bytes it has.
+ * giving it more: each one keeps the file of its stream open, however few bytes it has.
  */
 #define HTTP2_OUTPUT_CARRIER_FILES				(1 << 5)
 

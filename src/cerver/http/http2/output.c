@@ -664,7 +664,7 @@ static Http2OutputTurn http2_output_data (
 		http2_frame_header_write (header, &frame);
 
 		if (http_connection_send_frame_file (
-			connection->carrier, header, sizeof (header), output->file, output->file_offset, size
+			connection->carrier, header, sizeof (header), output, size
 		)) {
 			http2_connection_error (connection, HTTP2_ERROR_INTERNAL_ERROR);
 		}
@@ -745,7 +745,7 @@ static Http2OutputTurn http2_output_turn (Http2Connection *connection, Http2Stre
 
 }
 
-// the next part of a stream is a file, that keeps its descriptor until its frame leaves
+// the next part of a stream is a file, that keeps its descriptor until all of its frames leave
 static bool http2_output_has_file (const Http2Stream *stream) {
 
 	const HttpConnectionOutput *output = http_connection_stream_output (stream->connection);

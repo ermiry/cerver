@@ -364,6 +364,11 @@ typedef struct HttpConnectionOutput {
 	/** @internal @brief Its file is the payload of a frame of a carrier, that counts the ones that it holds. */
 	bool framed;
 
+	/** @internal @brief The part that owns the file of the frame, NULL when the file is its own. */
+	struct HttpConnectionOutput *source;
+	/** @internal @brief The frames that send a range of its file, only used by its loop: it stays until they end. */
+	size_t frames;
+
 } HttpConnectionOutput;
 
 /**
@@ -1795,7 +1800,7 @@ CERVER_HIDDEN void http_connection_stream_recycle (HttpConnection *stream);
 
 /**
  * @internal
- * @brief The frames whose payload is a file that wait in the output of a carrier: each one holds a descriptor.
+ * @brief The frames whose payload is a file that wait in the output of a carrier.
  *
  * @param[in] carrier the connection that has the socket
  * @return the frames that were queued with http_connection_send_frame_file () and did not leave yet
@@ -1811,16 +1816,16 @@ CERVER_HIDDEN size_t http_connection_output_files (const HttpConnection *carrier
  * @param[in,out] carrier the connection that has the socket
  * @param[in] header the header of the frame
  * @param[in] header_length its size
- * @param[in] file the file, that the carrier duplicates
- * @param[in] offset where the range starts
- * @param[in] length its size
+ * @param[in,out] source the part of the stream with the file, that stays open until the frame leaves or is
+ * dropped, also when its stream ends before; the range starts at its next byte
+ * @param[in] length the size of the range
  * @retval 0 on success
  * @retval 1 the output of the carrier failed, or without memory
  * @since 3.0b-22
  */
 CERVER_HIDDEN u8 http_connection_send_frame_file (
 	HttpConnection *carrier, const u8 *header, const size_t header_length,
-	const int file, const off_t offset, const size_t length
+	HttpConnectionOutput *source, const size_t length
 );
 
 /**
