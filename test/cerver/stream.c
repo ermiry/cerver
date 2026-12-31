@@ -188,6 +188,11 @@ static Connection *stream_token_connection = NULL;
 static unsigned int stream_token_entered = 0;
 static unsigned int stream_token_gate = 0;
 
+static PacketType stream_welcome_waits = PACKET_TYPE_NONE;
+static Socket *stream_welcome_socket = NULL;
+static unsigned int stream_welcome_entered = 0;
+static unsigned int stream_welcome_gate = 0;
+
 // the actions that wait return when it is not 0
 static unsigned int stream_gate = 0;
 
@@ -477,6 +482,20 @@ unsigned int thpool_drain_until (Thpool *thpool, bool run_queued, const struct t
 
 }
 
+// the client is already in the cerver, and the packet that tells it was not sent
+static void stream_welcome_wait (const Packet *packet) {
+
+	const bool welcome = (packet->packet_type == PACKET_TYPE_CERVER)
+		|| ((packet->packet_type == PACKET_TYPE_AUTH) && (packet->header.request_type == AUTH_PACKET_TYPE_SUCCESS));
+
+	if (welcome && (packet->packet_type == __atomic_load_n (&stream_welcome_waits, __ATOMIC_SEQ_CST))) {
+		__atomic_store_n (&stream_welcome_socket, packet->connection->socket, __ATOMIC_SEQ_CST);
+		test_counter_add (&stream_welcome_entered);
+		(void) test_wait_counter (&stream_welcome_gate, 1, TEST_WAIT_SECONDS);
+	}
+
+}
+
 // the thread that accepts a token sends its answer after it got the client, and before the events of the connection
 u8 packet_send (const Packet *packet, int flags, size_t *total_sent, bool raw) {
 
@@ -488,6 +507,8 @@ u8 packet_send (const Packet *packet, int flags, size_t *total_sent, bool raw) {
 	const bool waits = __atomic_load_n (&stream_token_waits, __ATOMIC_SEQ_CST)
 		&& (packet->packet_type == PACKET_TYPE_AUTH) && (packet->header.request_type == AUTH_PACKET_TYPE_SUCCESS);
 	Connection *connection = packet->connection;
+
+	stream_welcome_wait (packet);
 
 	const u8 retval = next (packet, flags, total_sent, raw);
 
@@ -3364,6 +3385,7 @@ typedef struct StreamBroadcast {
 	Packet *packet;
 	u8 result;
 	size_t sent;
+	unsigned int ended;
 
 } StreamBroadcast;
 
@@ -3372,6 +3394,7 @@ static void *stream_broadcast_thread (void *broadcast_ptr) {
 	StreamBroadcast *broadcast = (StreamBroadcast *) broadcast_ptr;
 
 	broadcast->result = cerver_broadcast_to_all_clients (broadcast->cerver, broadcast->packet, &broadcast->sent);
+	test_counter_add (&broadcast->ended);
 
 	return NULL;
 
@@ -3433,7 +3456,7 @@ static void test_stream_broadcast_slow (void) {
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
-	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
 	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
 	test_check_ptr (broadcast.packet);
 
@@ -3461,6 +3484,170 @@ static void test_stream_broadcast_slow (void) {
 	free (data);
 	stream_expect_clients (cerver, 0);
 	stream_cerver_stop (&stream);
+
+}
+
+// the thread of the packet waits for a client that does not read, or it already ended
+static void stream_broadcast_wait (StreamBroadcast *broadcast, Socket *socket) {
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	bool done = false;
+	while (!done && (test_wait_now () < deadline)) {
+		done = __atomic_load_n (&broadcast->ended, __ATOMIC_SEQ_CST) || pthread_mutex_trylock (socket->write_mutex);
+		if (!done) {
+			(void) pthread_mutex_unlock (socket->write_mutex);
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+	test_check_true (done);
+
+}
+
+// the next packet of the type is sent when the gate opens
+static void stream_welcome_stop (const PacketType packet_type) {
+
+	__atomic_store_n (&stream_welcome_entered, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_welcome_gate, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_welcome_waits, packet_type, __ATOMIC_SEQ_CST);
+
+}
+
+static void stream_welcome_expect (void) {
+
+	test_check_unsigned_eq (test_wait_counter (&stream_welcome_entered, 1, TEST_WAIT_SECONDS), 1, NULL);
+	__atomic_store_n (&stream_welcome_waits, PACKET_TYPE_NONE, __ATOMIC_SEQ_CST);
+
+}
+
+// a packet to every client while the cerver has one that did not get its information, and that does not read: the
+// thread that accepts goes on with the other ones
+static void test_stream_broadcast_welcome (void) {
+
+	stream_welcome_stop (PACKET_TYPE_CERVER);
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int slow = stream_connect (port);
+	stream_welcome_expect ();
+
+	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
+	test_check_ptr (data);
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0, 0 };
+	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
+	test_check_ptr (broadcast.packet);
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, stream_broadcast_thread, &broadcast), 0, NULL);
+	stream_broadcast_wait (&broadcast, __atomic_load_n (&stream_welcome_socket, __ATOMIC_SEQ_CST));
+	test_counter_add (&stream_welcome_gate);
+
+	const int fd = stream_connect (port);
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "a client that does not read stopped the cerver"
+	);
+
+	stream_thread_join (thread, "cerver_broadcast_to_all_clients () did not return");
+	test_check_unsigned_eq (broadcast.result, 0, NULL);
+	test_check_unsigned_eq (broadcast.sent, 0, NULL);
+
+	// the next ones get to it
+	stream_wait_packet (slow, PACKET_TYPE_CERVER);
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, NULL, 0);
+	test_check_ptr (packet);
+	stream_expect_clients (cerver, 2);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &broadcast.sent), 0, NULL);
+	test_check_unsigned_eq (broadcast.sent, 2, NULL);
+	stream_wait_packet (slow, PACKET_TYPE_APP);
+
+	packet_delete (packet);
+	packet_delete (broadcast.packet);
+	free (data);
+	(void) close (fd);
+	(void) close (slow);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+static void stream_broadcast_expect (Cerver *cerver, const size_t clients) {
+
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, NULL, 0);
+	test_check_ptr (packet);
+
+	size_t sent = 0;
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &sent), 0, NULL);
+	test_check_unsigned_eq (sent, clients, "the packet was sent to other clients");
+
+	packet_delete (packet);
+
+}
+
+// a packet to every client while one waits for the answer of its authentication: it gets the ones that go after it
+static void stream_broadcast_authenticated (const bool token) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	// the token is the one of a client that is in the cerver
+	const int first = token ? stream_connect (port) : -1;
+	if (token) {
+		stream_authenticate (first);
+		stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	}
+
+	stream_welcome_stop (PACKET_TYPE_AUTH);
+
+	const int second = stream_connect (port);
+	if (token) stream_send_token (second);
+	else stream_authenticate (second);
+	stream_welcome_expect ();
+
+	const size_t others = token ? 1 : 0;
+	stream_broadcast_expect (cerver, others);
+	test_counter_add (&stream_welcome_gate);
+
+	stream_event_expect (token ? CERVER_EVENT_CLIENT_NEW_CONNECTION : CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_broadcast_expect (cerver, others + 1);
+	stream_wait_packet (second, PACKET_TYPE_APP);
+
+	if (token) (void) close (first);
+	(void) close (second);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_broadcast_authenticated (void) {
+
+	stream_broadcast_authenticated (false);
+	stream_broadcast_authenticated (true);
+
+}
+
+// a connection that ended before its first packet leaves nothing to the next one that takes its memory
+static void test_stream_broadcast_recycled (void) {
+
+	Connection *connection = connection_new ();
+	test_check_ptr (connection);
+	connection->welcoming = true;
+	connection_delete (connection);
+
+	Connection *next = connection_new ();
+	test_check_ptr (next);
+	if (CONNECTION_RECYCLE_LIMIT > 0) test_check_ptr_eq (next, connection);
+	test_check_false (next->welcoming);
+	connection_delete (next);
 
 }
 
@@ -3603,6 +3790,9 @@ static const StreamTest stream_tests[] = {
 	{ "closed-by-other-threads", test_stream_closed_by_other_threads },
 	{ "broadcast", test_stream_broadcast },
 	{ "broadcast-slow", test_stream_broadcast_slow },
+	{ "broadcast-welcome", test_stream_broadcast_welcome },
+	{ "broadcast-authenticated", test_stream_broadcast_authenticated },
+	{ "broadcast-recycled", test_stream_broadcast_recycled },
 	{ "disconnect-accepted", test_stream_disconnect_accepted },
 	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
 	{ "disconnect-race", test_stream_disconnect_race },
