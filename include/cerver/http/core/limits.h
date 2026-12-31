@@ -299,9 +299,10 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * connection that waited that long counts although its client sent nothing.
  *
  * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for around two seconds
- * and a half before its response can end. With a pool of 4 threads, over HTTP/1.1, and clients that do not read and
- * come back every 3 seconds, a short request waited around 2.5 seconds, and a little over 3 at most, with 64 of them
- * and with 1,000. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
+ * and a half before its response can end, so a pool frees as many of them as it has threads in that time. A request
+ * that arrives behind many of them waits that long for each group of them as large as the pool: around 40 seconds
+ * behind 64 in a pool of 4 threads. Without the relief each of those groups keeps the pool for a send timeout. And
+ * a client that takes just over the minimum keeps its thread: the minimum can be raised.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
