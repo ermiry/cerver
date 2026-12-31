@@ -530,7 +530,7 @@ static bool http_pressure_part (
 				kept->cuts += 1;
 				kept->unlogged += 1;
 
-				(void) strncpy (kept->pool, watch->thpool->name, THPOOL_NAME_SIZE - 1);
+				(void) memcpy (kept->pool, watch->thpool->name, THPOOL_NAME_SIZE);
 				kept->pool[THPOOL_NAME_SIZE - 1] = '\0';
 
 				// its thread can hold the mutex of a connection here: the log is of the next one that holds nothing
