@@ -1031,6 +1031,7 @@ CERVER_EXPORT void cerver_set_poll_time_out (
  * @param[in,out] cerver the cerver, before cerver_start ()
  * @param[in] timeout the milliseconds, 0 uses only the send timeout; the default is
  * #CERVER_DEFAULT_POLL_SEND_TIMEOUT
+ * @note The poll of the connections that wait to authenticate has it too, with any handler type.
  * @note The threads of a cerver of another type, the handlers with their own queue, the lobbies, the load balancer
  * and the connections that a handler makes as a client do not have it.
  * @note The responses of HTTP have their own timeouts and not this one, also when the thread of the poll sends them. A
