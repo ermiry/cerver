@@ -263,19 +263,22 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * at a time, and never more of them than requests wait. In HTTP/1.x its connection is reset, so the system keeps
  * nothing of what its client did not read, the responses before it included; in HTTP/2 only its stream ends.
  *
- * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four
- * seconds at any moment, so one that takes its response in bursts needs around twice as much, and when it took some
- * of its response in the first second that it waited for it, half a second with twice as many requests waiting as
- * the pool has threads: a pool with more downloads than threads serves them in turns, as without the relief. The
- * address of a client is never looked at, as the clients behind a proxy, or behind the same operator, share one.
+ * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
+ * at any moment and since the response first waited for it, so one that takes its response in bursts needs around
+ * twice as much, and when it took some of its response in the first second that it waited for it, half a second with
+ * twice as many requests waiting as the pool has threads: a pool with more downloads than threads serves them in
+ * turns, as without the relief. The address of a client is never looked at, as the clients behind a proxy, or behind
+ * the same operator, share one.
  *
- * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread
- * was sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one
- * since then and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither
- * does a fast start. A response is looked at after a second of waiting, a quarter of a second with twice as many
+ * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread was
+ * sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since
+ * then and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither does a
+ * fast start. A client that stopped for a while and reads again is slow until its speed since the first wait is over
+ * the minimum too, however fast it reads now: after 30 seconds without reading, at twice the minimum, that is around
+ * 20 seconds more. A response is looked at after a second of waiting, a quarter of a second with twice as many
  * requests waiting as the pool has threads; one that went on for a while before it first waited has that long more,
- * four seconds at most. A request has to wait through two looks in a row, a quarter of a second apart. A pool that
- * is not under pressure changes nothing: a slow client has its whole send timeout.
+ * four seconds at most. A request has to wait through two looks in a row, a quarter of a second apart. A pool that is
+ * not under pressure changes nothing: a slow client has its whole send timeout.
  *
  * What the kernel of a client takes by itself is not what the client reads: the start of the response of a client
  * that never reads is confirmed, as much as its buffer holds, and then its kernel says that it has no room. A response
