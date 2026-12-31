@@ -43,6 +43,9 @@ extern "C" {
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
 #define HTTP_PRESSURE_LOG_INTERVAL					5000
 
+/** @internal @brief The HTTP cervers that a line of the log is written for at a time. */
+#define HTTP_PRESSURE_LOG_LINES						4
+
 /** @internal @brief The HTTP cervers of a process whose relief is told apart. */
 #define HTTP_PRESSURE_CERVERS						32
 
@@ -52,10 +55,8 @@ extern "C" {
  *
  * While all the threads of its pool but one wait for their clients and a request keeps waiting for a thread, one
  * response at a time ends as one whose deadline passed: the one whose client takes the least, when that is less than
- * #HTTP_PRESSURE_MIN_RATE; with every thread waiting and none that slow, the slowest of an address whose clients
- * keep more than half of the threads, or the slowest of all. The address of a client is never a reason to end its
- * response. What a client takes is what its kernel confirmed since the first wait of the response, also while the
- * thread sent.
+ * the minimum of its cerver. A client that takes more keeps its thread. What a client takes is what its kernel
+ * confirmed since the first wait of the response, also while the thread sent.
  *
  * @param[in] http_receive the request of the response
  * @param[in] deadline the deadline of its sends
@@ -70,13 +71,14 @@ CERVER_HIDDEN void http_pressure_watch (
  * @brief Before each part of a wait of the thread of a stream for something that is not its socket: the window of
  * its client, its turn, or room in what its event loop sends.
  *
- * The wait is counted with the ones of the pool of the thread, and it ends as any of them.
+ * The wait is counted with the ones of the pool of the thread, and it ends as any of them. What its client takes is
+ * what its kernel confirmed of its whole connection: a stream that waits behind the other ones of a client that reads
+ * them is not one of a client that does not read.
  *
  * @param[in] http_receive the request of the stream
- * @param[in] sent the bytes of the response that left the stream so far
  * @return true to end the wait as one whose deadline passed
  */
-CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive, const u64 sent);
+CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive);
 
 /** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */
 CERVER_HIDDEN void http_pressure_stream_leave (void);

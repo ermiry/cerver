@@ -2921,7 +2921,7 @@ static int http2_stream_turn_wait (Http2Stream *stream) {
 	connection->turn_waits = &wait;
 
 	// a pool that needs the thread ends the wait, as the time of the send does
-	const int error = http_pressure_stream_wait (stream->receive, stream->response_sent) ?
+	const int error = http_pressure_stream_wait (stream->receive) ?
 		ETIMEDOUT : http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
 
 	Http2TurnWait **link = &connection->turn_waits;
