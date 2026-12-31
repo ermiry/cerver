@@ -21,6 +21,7 @@
 #include "cerver/client/client.h"
 #include "cerver/core/cerver.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #include "cerver/tls/internal.h"
@@ -815,6 +816,17 @@ static bool socket_send_file_limit (
 	}
 
 	return remaining > 0;
+
+}
+
+bool socket_still_receives (const int sock_fd, int *before) {
+
+	const int queued = socket_get_queued (sock_fd);
+
+	const bool receives = (queued > 0) && (!*before || ((*before - queued) >= SOCKET_RECEIVES_MIN_SIZE));
+	if (receives) *before = queued;
+
+	return receives;
 
 }
 
