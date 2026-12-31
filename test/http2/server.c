@@ -11802,10 +11802,6 @@ static void test_server_pressure_toggle (void) {
 #define SERVER_TEST_PRESSURE_DRIP_SECONDS		10.0
 #define SERVER_TEST_PRESSURE_DRIP_HEALTHY		6.0
 
-// the milliseconds in which a client reads what arrived, each time that it opens its windows: with one, nothing is
-// left of them when its frames are asked for, and it would never read
-#define SERVER_TEST_PRESSURE_DRIP_TAKE			2
-
 // the times that each client opens its windows before a request waits
 #define SERVER_TEST_PRESSURE_DRIP_BEFORE		2
 
@@ -11820,6 +11816,16 @@ static void test_server_pressure_toggle (void) {
 // response, also for the other threads, that count the ones that wait. Under the least that is asked, a response
 // ends for the request that waits, whether its client opens the windows of its stream and of its connection or
 // only the one of its connection; over it, none ends
+// waits for the time of a turn since the first one: the pace of the clients is the one of the clock, whatever it took
+// to read them
+static void server_test_pressure_drip_wait (const double first, const unsigned int turn, const int step) {
+
+	const double left = first + (((double) (turn + 1) * step) / SERVER_TEST_MILLISECONDS_PER_SECOND) - test_wait_now ();
+
+	if (left > 0) (void) usleep ((useconds_t) (left * SERVER_TEST_MILLISECONDS_PER_SECOND * SERVER_TEST_MILLISECONDS_PER_SECOND));
+
+}
+
 static void server_test_pressure_drip (
 	const u32 bytes, const int every, const bool connection_only, const bool ends
 ) {
@@ -11862,15 +11868,18 @@ static void server_test_pressure_drip (
 	// already the client that it is, and none of their responses ended without it
 	unsigned int turn = 0;
 
-	const double before = test_wait_now () + (((double) every * SERVER_TEST_PRESSURE_DRIP_BEFORE) / SERVER_TEST_MILLISECONDS_PER_SECOND);
+	const double first = test_wait_now ();
+	const double before = first + (((double) every * SERVER_TEST_PRESSURE_DRIP_BEFORE) / SERVER_TEST_MILLISECONDS_PER_SECOND);
 	for (; test_wait_now () < before; turn++) {
 		const unsigned int index = turn % SERVER_TEST_THREADS;
 
 		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
 		if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
 
-		(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_TEST_PRESSURE_DRIP_TAKE);
-		(void) http2_client_collect (&client, &response, 1, step - SERVER_TEST_PRESSURE_DRIP_TAKE);
+		(void) http2_client_collect_arrived (&clients[index], &taken[index], 1);
+		(void) http2_client_collect_arrived (&client, &response, 1);
+
+		server_test_pressure_drip_wait (first, turn, step);
 	}
 
 	test_check_unsigned_eq (
@@ -11890,11 +11899,25 @@ static void server_test_pressure_drip (
 			http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
 			if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
 
-			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_TEST_PRESSURE_DRIP_TAKE);
+			(void) http2_client_collect_arrived (&clients[index], &taken[index], 1);
 		}
 
-		answered = http2_client_collect (&client, &response, 1, step - SERVER_TEST_PRESSURE_DRIP_TAKE);
+		answered = http2_client_collect_arrived (&client, &response, 1);
+
+		if (!answered) server_test_pressure_drip_wait (first, turn, step);
 	}
+
+	// the clients did read what they were sent, and their pace was the one that the test says: the bytes that each
+	// one opened in a second are on its side of the least
+	const u64 pace = (u64) (((double) bytes * turn) / SERVER_TEST_THREADS / (test_wait_now () - first));
+	const u64 least = http_cerver_get_send_pressure_min_rate (server->http_cerver);
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		test_check (taken[index].n_data_frames > 0, "a client did not read what it was sent");
+	}
+
+	if (ends) test_check (pace < least, "the clients opened their windows faster than the least");
+	else test_check (pace > least, "the clients opened their windows slower than the least");
 
 	if (ends) {
 		test_check (answered, "a request waited for the clients that open their windows a little at a time");
