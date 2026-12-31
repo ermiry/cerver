@@ -32,83 +32,21 @@
 
 #include "../../test.h"
 #include "../http.h"
+#include "cache.h"
 
 // the responses cache with a real cerver: a request only gets an answer that was computed for its own scope, the
 // headers of each request are its own, and who invalidates never gets what was computed before
 
-// the ports after the ones of the works after the responses
-#define CACHE_PORT_BASE						((1 << 13) + (1 << 12) + (1 << 11) + (1 << 9))
-
-#define CACHE_THREADS						(1 << 3)
-#define CACHE_CONNECTIONS					(1 << 7)
-#define CACHE_DRAIN_TIMEOUT					1
-
-#define CACHE_BYTES							((size_t) 1 << 22)
-#define CACHE_SMALL_BYTES					((size_t) 1 << 16)
-#define CACHE_SECONDS						60
-#define CACHE_SHORT_SECONDS					1
-#define CACHE_SHORT_MICROSECONDS			1200000
-
-#define CACHE_BODY_SIZE						(1 << 9)
-#define CACHE_LARGE_SIZE					(1 << 13)
-#define CACHE_REQUEST_SIZE					(1 << 11)
-#define CACHE_RESPONSE_SIZE					(1 << 14)
-#define CACHE_TARGET_SIZE					(1 << 7)
-#define CACHE_LISTEN_ATTEMPTS				(1 << 9)
-#define CACHE_LISTEN_INTERVAL				(1 << 12)
-#define CACHE_STATUS_OFFSET					9
-
-// the requests of each client of the test that decides, and the entries that fill a small cache
-#define CACHE_ROUNDS						(1 << 8)
-#define CACHE_WRITES						(1 << 6)
-#define CACHE_FILL							(1 << 6)
-#define CACHE_HANDLER_MICROSECONDS			200
-
-#define CACHE_TAG							"boards"
-#define CACHE_OTHER_TAG						"reports"
-
-#define CACHE_FIRST_ADMIN					"first:admin"
-#define CACHE_FIRST_VIEWER					"first:viewer"
-#define CACHE_SECOND_ADMIN					"second:admin"
-#define CACHE_SECOND_VIEWER					"second:viewer"
-#define CACHE_WRITER						"first:writer"
-
-typedef struct CacheServer {
-
-	Cerver *cerver;
-	pthread_t thread;
-	u16 port;
-
-	HttpCache *cache;
-	HttpCache *small;
-
-} CacheServer;
-
-typedef struct CacheResponse {
-
-	unsigned int status;
-	char text[CACHE_RESPONSE_SIZE];
-	const char *body;
-
-} CacheResponse;
-
-typedef struct CacheClient {
-
-	const CacheServer *server;
-	const char *identity;
-
-} CacheClient;
-
-static u16 cache_port = CACHE_PORT_BASE;
+u16 cache_port = CACHE_PORT_BASE;
 
 // how many times the handlers ran, and the version of the data that they answer with
-static unsigned int cache_runs = 0;
+unsigned int cache_runs = 0;
 static unsigned int cache_version = 0;
 
 #pragma region application
 
 // who asks is the value of its Authorization: an organization and a role
-static const char *cache_identity (const HttpRequest *request) {
+const char *cache_identity (const HttpRequest *request) {
 
 	const String *authorization = http_request_get_header (request, HTTP_HEADER_AUTHORIZATION);
 
@@ -117,7 +55,7 @@ static const char *cache_identity (const HttpRequest *request) {
 }
 
 // the organization and the role of who asks are what the handler answers with
-static bool cache_scope (const HttpReceive *receive, const HttpRequest *request, HttpCacheKey *key) {
+bool cache_scope (const HttpReceive *receive, const HttpRequest *request, HttpCacheKey *key) {
 
 	(void) receive;
 
@@ -153,7 +91,7 @@ static bool cache_scope_large (const HttpReceive *receive, const HttpRequest *re
 }
 
 // the answer says who it was computed for, with which data and in which run of the handler
-static void cache_answer_with (
+void cache_answer_with (
 	const HttpReceive *receive, const HttpRequest *request,
 	const http_header header, const char *name, const char *value, const size_t size
 ) {
@@ -187,7 +125,7 @@ static void cache_answer_with (
 
 }
 
-static void cache_answer (const HttpReceive *receive, const HttpRequest *request) {
+void cache_answer (const HttpReceive *receive, const HttpRequest *request) {
 
 	cache_answer_with (receive, request, HTTP_HEADER_UNDEFINED, NULL, NULL, 0);
 
@@ -324,7 +262,7 @@ static int cache_connect_try (const u16 port) {
 
 }
 
-static int cache_connect (const u16 port) {
+int cache_connect (const u16 port) {
 
 	int fd = -1;
 	for (unsigned int attempt = 0; (fd < 0) && (attempt < CACHE_LISTEN_ATTEMPTS); attempt++) {
@@ -338,7 +276,7 @@ static int cache_connect (const u16 port) {
 
 }
 
-static HttpEndpoint *cache_route (
+HttpEndpoint *cache_route (
 	HttpGroup *root, const char *path, const HttpHandler handler,
 	HttpCache *cache, const u32 seconds, const HttpCacheScope scope
 ) {
@@ -352,7 +290,8 @@ static HttpEndpoint *cache_route (
 
 }
 
-static HttpCerver *cache_server_prepare (CacheServer *server, const CerverHandlerType type) {
+// a cerver with its two caches and without routes
+HttpCerver *cache_server_create (CacheServer *server, const CerverHandlerType type) {
 
 	__atomic_store_n (&cache_runs, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&cache_version, 0, __ATOMIC_SEQ_CST);
@@ -376,6 +315,14 @@ static HttpCerver *cache_server_prepare (CacheServer *server, const CerverHandle
 
 	server->small = http_cerver_create_cache (http_cerver, "small", CACHE_SMALL_BYTES);
 	test_check_ptr (server->small);
+
+	return http_cerver;
+
+}
+
+static HttpCerver *cache_server_prepare (CacheServer *server, const CerverHandlerType type) {
+
+	HttpCerver *http_cerver = cache_server_create (server, type);
 
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 
@@ -411,16 +358,23 @@ static HttpCerver *cache_server_prepare (CacheServer *server, const CerverHandle
 
 }
 
-static void cache_server_start (CacheServer *server, const CerverHandlerType type) {
-
-	(void) cache_server_prepare (server, type);
+// the cerver is started in its thread, and the first connection says that it listens
+void cache_server_run (CacheServer *server) {
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, cache_server_thread, server), 0, NULL);
 	(void) close (cache_connect (server->port));
 
 }
 
-static void cache_server_stop (CacheServer *server) {
+static void cache_server_start (CacheServer *server, const CerverHandlerType type) {
+
+	(void) cache_server_prepare (server, type);
+
+	cache_server_run (server);
+
+}
+
+void cache_server_stop (CacheServer *server) {
 
 	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
 	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
@@ -433,7 +387,7 @@ static void cache_server_stop (CacheServer *server) {
 #pragma region client
 
 // reads a response with a Content-Length, byte by byte: what follows it is of the next one
-static void cache_read (const int fd, const bool head, CacheResponse *response) {
+void cache_read (const int fd, const bool head, CacheResponse *response) {
 
 	size_t size = 0;
 	size_t expected = sizeof (response->text) - 1;
@@ -464,7 +418,7 @@ static void cache_read (const int fd, const bool head, CacheResponse *response) 
 }
 
 // a request of someone, with more lines of headers when it has them
-static void cache_exchange (
+void cache_exchange (
 	const int fd, const char *method, const char *target,
 	const char *identity, const char *more, const char *body, CacheResponse *response
 ) {
@@ -487,7 +441,7 @@ static void cache_exchange (
 
 }
 
-static void cache_get (const int fd, const char *target, const char *identity, CacheResponse *response) {
+void cache_get (const int fd, const char *target, const char *identity, CacheResponse *response) {
 
 	cache_exchange (fd, "GET", target, identity, NULL, NULL, response);
 
@@ -495,20 +449,20 @@ static void cache_get (const int fd, const char *target, const char *identity, C
 
 }
 
-static unsigned int cache_count (void) {
+unsigned int cache_count (void) {
 
 	return __atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST);
 
 }
 
-static bool cache_has (const CacheResponse *response, const char *text) {
+bool cache_has (const CacheResponse *response, const char *text) {
 
 	return strstr (response->text, text) != NULL;
 
 }
 
 // the answer was computed for who asks
-static void cache_check_identity (const CacheResponse *response, const char *identity) {
+void cache_check_identity (const CacheResponse *response, const char *identity) {
 
 	char expected[CACHE_TARGET_SIZE];
 	(void) snprintf (expected, sizeof (expected), "identity=%s;", identity ? identity : "");
@@ -517,7 +471,7 @@ static void cache_check_identity (const CacheResponse *response, const char *ide
 
 }
 
-static unsigned int cache_body_number (const CacheResponse *response, const char *name) {
+unsigned int cache_body_number (const CacheResponse *response, const char *name) {
 
 	const char *found = response->body ? strstr (response->body, name) : NULL;
 
@@ -526,7 +480,7 @@ static unsigned int cache_body_number (const CacheResponse *response, const char
 }
 
 // a route whose answers are never kept: its handler runs for each request
-static void cache_check_never (const int fd, const char *target, const char *identity, const unsigned int status) {
+void cache_check_never (const int fd, const char *target, const char *identity, const unsigned int status) {
 
 	CacheResponse response;
 
