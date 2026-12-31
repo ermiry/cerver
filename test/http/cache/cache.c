@@ -24,6 +24,7 @@
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
+#include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/types.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
@@ -638,6 +639,116 @@ static void cache_test_scopes (void) {
 
 }
 
+// the files that the handler of the uploads got, and where they were saved
+#define CACHE_FILES							(1 << 1)
+#define CACHE_FILE_SIZE						(1 << 9)
+
+static unsigned int cache_files = 0;
+static char cache_files_saved[CACHE_FILES][CACHE_FILE_SIZE];
+
+// answers like the others, and takes note of the file of its request
+static void cache_files_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	const char *saved = http_request_multi_parts_get_saved_filename (request, "file");
+	if (saved) {
+		const unsigned int idx = __atomic_add_fetch (&cache_files, 1, __ATOMIC_SEQ_CST);
+		if (idx <= CACHE_FILES) (void) snprintf (cache_files_saved[idx - 1], CACHE_FILE_SIZE, "%s", saved);
+	}
+
+	cache_answer (receive, request);
+
+}
+
+// a request with the file of an upload is never answered from the cache, also when the answer of the same request
+// without a body is kept: its handler runs and gets its file, with a length and in chunks
+static void cache_test_files (void) {
+
+	static const char *file = "--parts\r\nContent-Disposition: form-data; name=\"file\"; filename=\"one.txt\"\r\n\r\n"
+		"the file\r\n--parts--\r\n";
+
+	CacheServer server;
+	CacheResponse response;
+	HttpCacheStats stats;
+
+	char uploads[] = "/tmp/cerver-cache-files-XXXXXX";
+	char more[CACHE_TARGET_SIZE * 2];
+	char chunked[CACHE_BODY_SIZE];
+
+	__atomic_store_n (&cache_files, 0, __ATOMIC_SEQ_CST);
+	(void) memset (cache_files_saved, 0, sizeof (cache_files_saved));
+
+	HttpCerver *http_cerver = cache_server_create (&server, CERVER_HANDLER_TYPE_EVENTS);
+
+	// the cerver keeps the files of its uploads
+	test_check_ptr (mkdtemp (uploads));
+	http_cerver_set_uploads_path (http_cerver, uploads);
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	HttpEndpoint *files = cache_route (root, "files", cache_files_handler, server.cache, CACHE_SECONDS, cache_scope);
+	http_endpoint_set_modifier (files, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	cache_server_run (&server);
+
+	const int fd = cache_connect (server.port);
+
+	// the answer of the request without a body is kept
+	cache_get (fd, "files", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: miss"));
+	cache_wait_stored (server.cache, 1);
+
+	cache_get (fd, "files", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: hit"));
+	test_check_unsigned_eq (cache_count (), 1, NULL);
+
+	(void) memset (&stats, 0, sizeof (HttpCacheStats));
+	http_cache_get_stats (server.cache, &stats);
+	const u64 hits = stats.hits;
+
+	// the same request with a file and its length
+	(void) snprintf (
+		more, sizeof (more),
+		"Content-Type: multipart/form-data; boundary=parts\r\nContent-Length: %zu\r\n", strlen (file)
+	);
+	cache_exchange (fd, "GET", "files", CACHE_FIRST_ADMIN, more, file, &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_false (cache_has (&response, "X-Cache: hit"));
+	test_check_unsigned_eq (cache_count (), 2, "the handler of a request with a file did not run");
+	test_check_unsigned_eq (__atomic_load_n (&cache_files, __ATOMIC_SEQ_CST), 1, "it did not get its file");
+
+	// and with its file in chunks
+	(void) snprintf (chunked, sizeof (chunked), "%zx\r\n%s\r\n0\r\n\r\n", strlen (file), file);
+	cache_exchange (
+		fd, "GET", "files", CACHE_FIRST_ADMIN,
+		"Content-Type: multipart/form-data; boundary=parts\r\nTransfer-Encoding: chunked\r\n", chunked, &response
+	);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_false (cache_has (&response, "X-Cache: hit"));
+	test_check_unsigned_eq (cache_count (), 3, "the handler of a request with a file in chunks did not run");
+	test_check_unsigned_eq (__atomic_load_n (&cache_files, __ATOMIC_SEQ_CST), 2, "it did not get its file");
+
+	// none of them was answered from the cache
+	http_cache_get_stats (server.cache, &stats);
+	test_check_true (stats.hits == hits);
+
+	// and the one without a body still is
+	cache_get (fd, "files", CACHE_FIRST_ADMIN, &response);
+	test_check_true (cache_has (&response, "X-Cache: hit"));
+	test_check_unsigned_eq (cache_count (), 3, NULL);
+
+	(void) close (fd);
+
+	cache_server_stop (&server);
+
+	// the files that the cerver kept, and their folder
+	for (unsigned int idx = 0; idx < CACHE_FILES; idx++) {
+		test_check_true (cache_files_saved[idx][0] != '\0');
+		test_check_int_eq (unlink (cache_files_saved[idx]), 0, "the file of the request was not kept");
+	}
+
+	test_check_int_eq (rmdir (uploads), 0, NULL);
+
+}
+
 // the query as it came, a body, a HEAD and a 304
 static void cache_test_requests (void) {
 
@@ -1078,6 +1189,7 @@ void http_tests_cache (void) {
 	test_run (cache_test_settings);
 	test_run (cache_test_hit);
 	test_run (cache_test_scopes);
+	test_run (cache_test_files);
 	test_run (cache_test_requests);
 	test_run (cache_test_refused);
 	test_run (cache_test_invalidate);
