@@ -775,6 +775,11 @@ static void test_http_response_managed_headers (void) {
 		test_check_unsigned_eq (cerver_http_prepared_set_header_with_name (prepared, managed[idx], "7"), 1, managed[idx]);
 	}
 
+	// neither with their types
+	test_check_unsigned_eq (cerver_http_add_responses_header (cerver, HTTP_HEADER_CONTENT_LENGTH, "7"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_add_responses_header (cerver, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_prepared_set_header (prepared, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL);
+
 	test_check_unsigned_eq (cerver->response_headers.count, 0, NULL);
 
 	// the prepared response is still the same

@@ -367,6 +367,14 @@ static void features_named_handler (CerverHttpContext *context) {
 		);
 	}
 
+	// the encoding of the body is not set with its type either: the response would have it with its Content-Length
+	test_check_unsigned_eq (
+		cerver_http_response_set_header (context, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_response_add_header (context, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL
+	);
+
 	(void) cerver_http_response_send (context, "named", 5);
 
 }
