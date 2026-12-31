@@ -55,6 +55,11 @@ another place, and its size does not change. `Socket` has new fields at its end,
   the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it in
   any of them is answered with 400 and its handler does not run; its connection is closed, and in HTTP/2 only its stream
   ends.
+- **A client of HTTP/2 that takes a long response slowly gets it whole when an event loop writes it:** a deferred one, as
+  the ones of a gateway and of `cerver_http_response_stream_on_drained ()`, or one that was already complete. It gets
+  its send timeout again when at least 16 KB of its body left in it, also when the window of its client is closed at its
+  end. Before, it was reset with `CANCEL`. A client that takes less, or a thread that waits for its client, keep the
+  limit of before, and so does a WebSocket.
 
 ## 3.0b-43 (from 3.0b-42)
 
