@@ -4444,6 +4444,9 @@ static void server_test_pressure_pause (const bool reads) {
 
 		server_test_pressure_reader_finish (&reader, thread);
 
+		// the little that is left of it does not fit in the small buffer of its socket: its client takes it too
+		(void) server_test_drain (reader.fd);
+
 		test_check_unsigned_eq (test_wait_counter (&pause_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
 		test_check_unsigned_eq (__atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST), 0, "the stream was cut");
 	}
