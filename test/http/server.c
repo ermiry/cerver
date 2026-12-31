@@ -7819,7 +7819,11 @@ void http_tests_pressure (void) {
 
 		(void) printf ("%s\n", cerver_handler_type_to_string (types[idx]));
 
-		(void) alarm (SERVER_TEST_ALARM);
+		// each part of the group has an alarm of its own, with the scale of the times of a slow machine: a test that
+		// hangs still falls soon, and the ones that take long do not use the time of the other ones
+		const double started = test_wait_now ();
+
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
 		test_run (test_server_send_timeout);
 		test_run (test_server_send_timeout_ends);
@@ -7840,6 +7844,12 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_full_reader);
 		test_run (test_server_pressure_watched);
 		test_run (test_server_pressure_watched_queued);
+
+		const double waited = test_wait_now ();
+
+		// the ones of a cerver that stops, and of the time of its queue
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
 		test_run (test_server_pressure_queued);
 		test_run (test_server_pressure_queued_late);
 		test_run (test_server_pressure_stop_late);
@@ -7847,11 +7857,22 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
+
+		const double stopped = test_wait_now ();
+
+		// the ones of the pause of a handler, whose client reads a whole large response
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
 		test_run (test_server_pressure_pause);
 		test_run (test_server_pressure_pause_stopped);
 		test_run (test_server_pressure_single);
 
 		(void) alarm (0);
+
+		(void) printf (
+			"the parts of the group took %.0f, %.0f and %.0f seconds, with an alarm of %u\n",
+			waited - started, stopped - waited, test_wait_now () - stopped, SERVER_TEST_ALARM * test_time_scale ()
+		);
 	}
 
 	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
