@@ -323,6 +323,9 @@ static void cache_tls_test_certificates (const TestCertificates *certificates) {
 		test_check_unsigned_eq (cache_tls_get (&server, certificates, NULL, NULL, targets[idx], body), refused[idx], NULL);
 		test_check_null_ptr (strstr (body, "subject="));
 
+		// its handler did not run for it
+		test_check_unsigned_eq (cache_tls_count (), before + 2, targets[idx]);
+
 		// and what was kept is still the one of each client
 		test_check_unsigned_eq (cache_tls_get (&server, certificates, client, client_key, targets[idx], body), 200, NULL);
 		test_check_str_eq (body, first, targets[idx]);
