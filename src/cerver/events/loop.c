@@ -677,8 +677,8 @@ void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection)
 static void event_loop_idle_evict (EventLoop *loop) {
 
 	HttpConnection *connection = loop->idle_head;
-	for (unsigned int index = 0; connection && !http_connection_gives_place (connection); index++) {
-		connection = (index < EVENT_LOOP_EVICT_LOOKS) ? connection->idle_next : NULL;
+	for (unsigned int looked = 1; connection && !http_connection_gives_place (connection); looked++) {
+		connection = (looked < EVENT_LOOP_EVICT_LOOKS) ? connection->idle_next : NULL;
 	}
 
 	if (!connection) connection = loop->tail_head ? loop->tail_head : loop->idle_head;
