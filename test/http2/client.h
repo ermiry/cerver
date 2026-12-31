@@ -158,6 +158,9 @@ typedef struct Http2TestClient {
 // connects to the cerver over TCP, nothing is sent
 extern void http2_client_open (Http2TestClient *client, const u16 port);
 
+// works over a connection that the test opened, with the options of its socket that it needs
+extern void http2_client_open_fd (Http2TestClient *client, const int fd);
+
 // works over a connection of TLS that was already negotiated
 extern void http2_client_open_tls (Http2TestClient *client, RawTls *tls);
 
@@ -252,6 +255,10 @@ extern const char *http2_client_response_field (const Http2TestResponse *respons
 // reads frames until every response ended (their END_STREAM or their RST_STREAM)
 // returns false on a timeout, a GOAWAY or when the connection ended before
 extern bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count, const int timeout);
+
+// reads the frames that already arrived, without waiting for more of them
+// returns true when every response ended
+extern bool http2_client_collect_arrived (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count);
 
 // reads only the head of a response. Its fields are decoded, although the test does not use them: a block can add some to
 // the dynamic table, and the next ones have their indexes

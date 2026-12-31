@@ -427,10 +427,19 @@ static bool socket_wait_is_cancelled (const bool *cancelled) {
 
 }
 
-// a wait without a flag sleeps until its deadline
-static int socket_wait_part (const int remaining, const bool *cancelled) {
+// a wait without a flag and without a watch sleeps until its deadline
+static int socket_wait_part (const int remaining, const bool interrupted) {
 
-	return (cancelled && (remaining > SOCKET_WAIT_CANCEL_INTERVAL)) ? SOCKET_WAIT_CANCEL_INTERVAL : remaining;
+	return (interrupted && (remaining > SOCKET_WAIT_CANCEL_INTERVAL)) ? SOCKET_WAIT_CANCEL_INTERVAL : remaining;
+
+}
+
+// the watch of the waits of each thread
+static __thread SocketWaitWatch *socket_wait_watch = NULL;
+
+void socket_wait_watch_set (SocketWaitWatch *watch) {
+
+	socket_wait_watch = watch;
 
 }
 
@@ -443,14 +452,35 @@ bool socket_wait_writable_or_cancelled (
 
 	bool writable = false;
 
+	// only the waits of the sends that its thread asked to watch
+	SocketWaitWatch *watch = socket_wait_watch;
+	if (watch && (watch->deadline != deadline)) watch = NULL;
+
+	bool watched = false;
+
 	bool is_cancelled = false;
 	int remaining = socket_deadline_remaining (deadline);
 	while ((remaining > 0) && !is_cancelled && !socket_send_stop_expired ()) {
 		is_cancelled = socket_wait_is_cancelled (cancelled);
 
+		// a wait that its watch ends is one whose deadline passed, also when the socket could take more by now: its
+		// thread is the one that was needed
+		if (watch && !is_cancelled) {
+			watched = true;
+			if (watch->tick (watch, sock_fd)) break;
+
+			// it found that this wait is not one of its own: it goes on as one without a watch
+			if (watch->deadline != deadline) {
+				watch = NULL;
+				watched = false;
+			}
+		}
+
 		struct pollfd poll_fd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };
 
-		const int part = socket_wait_part (socket_wait_milliseconds (remaining), cancelled);
+		const int part = socket_wait_part (
+			socket_wait_milliseconds (remaining), (cancelled != NULL) || (watch != NULL)
+		);
 		const int ready = poll (&poll_fd, 1, is_cancelled ? 0 : part);
 		if (ready > 0) {
 			writable = true;
@@ -461,6 +491,8 @@ bool socket_wait_writable_or_cancelled (
 
 		remaining = socket_deadline_remaining (deadline);
 	}
+
+	if (watched) watch->leave (watch);
 
 	return writable;
 

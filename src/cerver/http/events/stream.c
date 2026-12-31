@@ -281,7 +281,7 @@ static void http_event_stream_start (HttpEventStream *stream, HttpResponse *resp
 
 static bool http_receive_can_have_events (const HttpReceive *http_receive) {
 
-	return http_receive_can_defer (http_receive)
+	return http_receive_can_defer (http_receive) && !http_receive_is_guarded (http_receive)
 		&& http_receive->http_cerver->events && http_receive->request
 		&& (http_receive->request->method != REQUEST_METHOD_HEAD) && !http_receive->head
 		&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE) && !http_receive->responded

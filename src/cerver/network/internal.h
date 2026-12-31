@@ -86,6 +86,38 @@ CERVER_HIDDEN bool socket_wait_writable_idle (
 	const int sock_fd, const u32 idle, const struct timespec *deadline, const bool *cancelled
 );
 
+/**
+ * @internal
+ * @brief Someone that looks at the waits of a thread for a full socket, and can end them.
+ *
+ * A thread sets one for the sends that share a deadline: while it waits for its client in one of them, its watch is
+ * asked before each part of the wait, and told when the wait ends. The wait is ended by the thread that waits, never
+ * from another one.
+ */
+typedef struct SocketWaitWatch {
+
+	/** @brief The deadline of the sends that are watched: the waits with any other one are not. */
+	const struct timespec *deadline;
+
+	/**
+	 * @brief Called before each part of a wait; true ends the wait, as a deadline that passed. A watch that finds in
+	 * the first one that the wait is not its own sets its #deadline to NULL, and it is not called for it any more.
+	 */
+	bool (*tick) (struct SocketWaitWatch *watch, const int sock_fd);
+
+	/** @brief Called once when a wait that was asked about ends, however it ended. */
+	void (*leave) (struct SocketWaitWatch *watch);
+
+} SocketWaitWatch;
+
+/**
+ * @internal
+ * @brief Sets the watch of the waits of the thread that calls, NULL for none.
+ *
+ * @param[in] watch the watch, that must outlive the waits of the thread; it is never released here
+ */
+CERVER_HIDDEN void socket_wait_watch_set (SocketWaitWatch *watch);
+
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {
 

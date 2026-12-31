@@ -36,6 +36,8 @@
 
 #include "cerver/crypto/memory.h"
 
+#include "cerver/http/cache/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/health.h"
@@ -283,6 +285,8 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->after = NULL;
 
+		http_cerver->caches = NULL;
+
 		http_cerver->health_route = NULL;
 		http_cerver->ready_route = NULL;
 
@@ -393,6 +397,7 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		// the works that still run in a cerver that was not torn down can use what follows
 		http_cerver_after_end (http_cerver);
+		http_pressure_forget (http_cerver);
 
 		http_health_delete (http_cerver->health);
 
@@ -450,6 +455,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 		http_cerver_pools_delete (http_cerver);
 
 		http_cerver_after_delete (http_cerver);
+
+		http_cerver_caches_delete (http_cerver);
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
@@ -1053,6 +1060,8 @@ static unsigned int http_cerver_init_internal (
 
 	errors |= http_cerver_after_start (http_cerver);
 
+	http_cerver_caches_start (http_cerver);
+
 	http_cerver_init_health (http_cerver);
 
 	// the jwt pool, the responses and the multi-parts pool
@@ -1115,6 +1124,10 @@ static u8 http_cerver_init_routes (
 	const u8 retval = http_tree_compile (http_cerver->tree);
 
 	if (!retval) {
+		(void) http_tree_check_timeout_answer (
+			http_cerver->tree, http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS
+		);
+
 		http_tree_print (http_cerver->tree);
 
 		#ifdef HTTP_DEBUG

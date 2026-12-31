@@ -388,6 +388,17 @@ CERVER_PRIVATE unsigned int thpool_set_waiter (Thpool *thpool, const ThpoolWaite
 CERVER_PRIVATE unsigned int thpool_get_num_threads_waiting (const Thpool *thpool);
 
 /**
+ * @brief Returns whether the thread that calls is one of the threads of the thpool.
+ *
+ * @param[in] thpool the thpool
+ * @return false for a NULL thpool, and in any thread that the thpool did not create
+ * @threadsafety Safe from any thread, it reads a value of the thread.
+ * @note For the internal methods of cerver.
+ * @since 2.4
+ */
+CERVER_PRIVATE bool thpool_is_of_thread (const Thpool *thpool);
+
+/**
  * @brief Returns how many jobs can wait in the queue.
  *
  * @param[in] thpool the thpool
@@ -494,6 +505,25 @@ CERVER_PRIVATE int thpool_return_work (
  * @since 2.1.4
  */
 CERVER_PRIVATE bool thpool_is_accepting (Thpool *thpool);
+
+/**
+ * @brief Returns how many jobs of the queue wait for a thread that none of the thpool can give them: the ones that
+ * no thread gave back, and the ones that a thread gave back (thpool_return_work ()) and that waited since then for
+ * longer than a free thread takes to reach them.
+ *
+ * A thread that is free takes the jobs that were given back one after the other, each one for a moment: none of
+ * them waits for long. The time that they have to wait to be counted grows with how many of them the queue has.
+ *
+ * @param[in] thpool the thpool
+ * @param[in] age the milliseconds that a job that was given back waits, at least, to be counted
+ * @param[in] each the milliseconds that are added to that for each job of the queue that was given back
+ * @param[in] most the most milliseconds that a job that was given back waits to be counted
+ * @return the jobs, 0 for a NULL thpool
+ * @since 2.1.4
+ */
+CERVER_PRIVATE unsigned int thpool_get_queued_waiting (
+	Thpool *thpool, const unsigned int age, const unsigned int each, const unsigned int most
+);
 
 /**
  * @brief Adds a work like thpool_add_work_with_reject (), blocking while the queue is full until there is space.

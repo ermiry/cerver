@@ -380,6 +380,14 @@ struct HttpConnection {
 	bool deferred_cut;
 	/** @internal @brief The 503 of its deferred request waits for a client that has not read what is before it. */
 	bool deferred_answering;
+	/**
+	 * @internal
+	 * @brief The handler of its request runs and its loop has the time of the endpoint (http_receive_guard_start ()):
+	 * the rest of its deferral is of the thread of the handler. Of the loop.
+	 *
+	 * @since 2.4
+	 */
+	bool guarding;
 
 	/** @internal @brief The next connection of the list where it is: the completed ones, the parked ones or the recycled ones. */
 	struct HttpConnection *list_next;

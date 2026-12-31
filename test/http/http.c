@@ -829,6 +829,12 @@ static void http_tests_main (void) {
 // the limits of a cerver with more requests than it can handle run alone to be repeated, they depend on their times
 #define LOAD_ONLY_VARIABLE					"LOAD_ONLY"
 
+// the responses cache runs alone to be repeated, its requests race with its invalidations
+#define CACHE_ONLY_VARIABLE					"CACHE_ONLY"
+
+// the relief of the pools whose clients do not read runs alone to be repeated
+#define PRESSURE_ONLY_VARIABLE				"PRESSURE_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -846,6 +852,11 @@ int main (void) {
 
 	if (getenv (POOLS_ONLY_VARIABLE)) {
 		http_tests_pools ();
+		return 0;
+	}
+
+	if (getenv (PRESSURE_ONLY_VARIABLE)) {
+		http_tests_pressure ();
 		return 0;
 	}
 
@@ -876,6 +887,17 @@ int main (void) {
 
 	if (getenv (LOAD_ONLY_VARIABLE)) {
 		http_tests_load ();
+		return 0;
+	}
+
+	if (getenv (CACHE_ONLY_VARIABLE)) {
+		http_tests_cache_key ();
+		http_tests_cache ();
+		http_tests_cache_rules ();
+		http_tests_cache_times ();
+		http_tests_cache_people ();
+		http_tests_cache_variants ();
+		http_tests_cache_routes ();
 		return 0;
 	}
 
@@ -932,6 +954,9 @@ int main (void) {
 	// a real cerver: deadlines, overload policies, drain and signals
 	http_tests_server ();
 
+	// the relief of its pools when their clients do not read
+	http_tests_pressure ();
+
 	// the connections that are kept between requests
 	http_tests_keepalive ();
 
@@ -971,6 +996,20 @@ int main (void) {
 
 	// the time of the requests in the queues of the pools and in their endpoints, and the pool of the admin routes
 	http_tests_load ();
+
+	// the requests whose time ends while their handlers run
+	http_tests_answer ();
+
+	// the keys of the responses cache
+
+	// the responses cache: its keys, and a real cerver whose answers are kept by the scope of who asks
+	http_tests_cache_key ();
+	http_tests_cache ();
+	http_tests_cache_rules ();
+	http_tests_cache_times ();
+	http_tests_cache_people ();
+	http_tests_cache_variants ();
+	http_tests_cache_routes ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();

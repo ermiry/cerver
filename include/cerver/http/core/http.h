@@ -765,6 +765,13 @@ struct _HttpCerver {
 	struct HttpAfterPool *after;
 
 	/**
+	 * @brief The caches of responses of the cerver (http/cache/cache.h). Only cerver reads them.
+	 *
+	 * @since 2.4
+	 */
+	struct HttpCache *caches;
+
+	/**
 	 * @brief The path of the health route (http_cerver_set_health_route ()), NULL without one.
 	 *
 	 * @since 2.1b-17

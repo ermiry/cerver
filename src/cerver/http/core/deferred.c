@@ -14,6 +14,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
@@ -23,6 +24,7 @@
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/responses/status.h"
+#include "cerver/http/routes/route.h"
 
 #include "cerver/utils/internal.h"
 
@@ -55,6 +57,7 @@ void http_deferred_init (
 	deferred->owner = owner;
 
 	deferred->wait_task.owner = owner;
+	deferred->guard_task.owner = owner;
 	deferred->complete_task.owner = owner;
 
 }
@@ -62,6 +65,11 @@ void http_deferred_init (
 void http_deferred_clear (HttpDeferred *deferred) {
 
 	deferred->deadline = 0;
+	deferred->guarded = false;
+	deferred->attached = false;
+	deferred->guard_deadline = 0;
+	deferred->stats = NULL;
+	deferred->guard_stopped = false;
 	deferred->head = false;
 	deferred->events = NULL;
 
@@ -136,9 +144,11 @@ bool http_receive_is_abandoned (const HttpReceive *http_receive) {
 
 	const HttpDeferred *deferred = http_receive->deferred;
 
+	// a guarded request is abandoned by who takes its response, its state follows
 	return deferred && (
 		(http_deferred_get_state (deferred) == HTTP_DEFERRED_STATE_ABANDONED)
 		|| __atomic_load_n (&deferred->abandoned, __ATOMIC_SEQ_CST)
+		|| (deferred->guarded && (__atomic_load_n (&deferred->output, __ATOMIC_SEQ_CST) == HTTP_DEFERRED_OUTPUT_CERVER))
 	);
 
 }
@@ -147,9 +157,13 @@ bool http_deferred_output_claim (HttpDeferred *deferred, const HttpDeferredOutpu
 
 	unsigned int expected = HTTP_DEFERRED_OUTPUT_FREE;
 
-	const bool claimed = __atomic_compare_exchange_n (
-		&deferred->output, &expected, (unsigned int) output, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
-	);
+	// a guarded one can become free between two exchanges, nothing else changes back
+	bool claimed = false;
+	do {
+		claimed = __atomic_compare_exchange_n (
+			&deferred->output, &expected, (unsigned int) output, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+		);
+	} while (!claimed && ((expected == HTTP_DEFERRED_OUTPUT_GUARDED) || (expected == HTTP_DEFERRED_OUTPUT_FREE)));
 
 	return claimed || (expected == (unsigned int) output);
 
@@ -267,7 +281,32 @@ bool http_receive_can_defer (const HttpReceive *http_receive) {
 
 	return http_receive && (http_receive == http_deferred_handled) && http_receive->deferred
 		&& !http_receive->web_socket && !http_receive->body_streaming
-		&& (http_deferred_get_state (http_receive->deferred) == HTTP_DEFERRED_STATE_NONE);
+		&& (
+			(http_deferred_get_state (http_receive->deferred) == HTTP_DEFERRED_STATE_NONE)
+			|| (http_receive->deferred->guarded && !http_receive_is_abandoned (http_receive))
+		);
+
+}
+
+// the request of the handler is deferred, a guarded one leaves the time of its endpoint: its loop does not answer it
+// returns false when that time, or the one of a cerver that stops, already ended
+static bool http_deferred_ask (HttpDeferred *deferred) {
+
+	bool asked = true;
+
+	if (deferred->guarded) {
+		// a response that started is already out of that time
+		asked = (
+			http_deferred_exchange (&deferred->output, HTTP_DEFERRED_OUTPUT_GUARDED, HTTP_DEFERRED_OUTPUT_FREE)
+			|| (__atomic_load_n (&deferred->output, __ATOMIC_SEQ_CST) == HTTP_DEFERRED_OUTPUT_WRITER)
+		) && http_deferred_exchange (&deferred->state, HTTP_DEFERRED_STATE_WAITING, HTTP_DEFERRED_STATE_ASKED);
+
+		if (asked) deferred->guarded = false;
+	}
+
+	else __atomic_store_n (&deferred->state, HTTP_DEFERRED_STATE_ASKED, __ATOMIC_SEQ_CST);
+
+	return asked;
 
 }
 
@@ -282,31 +321,37 @@ u8 http_receive_defer_with (
 		HttpDeferred *deferred = http_receive->deferred;
 		const u32 timeout = http_receive->http_cerver->deferred_timeout;
 
-		deferred->callback = abandoned;
-		deferred->args = args;
-		deferred->delete_args = delete_args;
-
-		deferred->deadline = timeout ? (deferred->transport->now (deferred) + timeout) : 0;
-		deferred->head = http_response_is_head (http_receive);
+		const u64 deadline = timeout ? (deferred->transport->now (deferred) + timeout) : 0;
 
 		// a response that already started is of who writes it: cerver does not answer in the middle of it
-		__atomic_store_n (
-			&deferred->output,
-			http_receive->responded ? HTTP_DEFERRED_OUTPUT_WRITER : HTTP_DEFERRED_OUTPUT_FREE, __ATOMIC_SEQ_CST
-		);
+		if (!deferred->guarded) {
+			deferred->head = http_response_is_head (http_receive);
 
-		__atomic_store_n (&deferred->open_ended, http_deferred_is_open_ended (http_receive), __ATOMIC_SEQ_CST);
+			__atomic_store_n (
+				&deferred->output,
+				http_receive->responded ? HTTP_DEFERRED_OUTPUT_WRITER : HTTP_DEFERRED_OUTPUT_FREE, __ATOMIC_SEQ_CST
+			);
+		}
 
-		__atomic_store_n (
-			&deferred->notice,
-			(abandoned || delete_args) ? HTTP_DEFERRED_NOTICE_ARMED : HTTP_DEFERRED_NOTICE_NONE, __ATOMIC_SEQ_CST
-		);
+		if (http_deferred_ask (deferred)) {
+			// no other thread looks at them until the handler returns, or gives the request to who completes it
+			deferred->callback = abandoned;
+			deferred->args = args;
+			deferred->delete_args = delete_args;
 
-		http_deferred_started (http_receive->http_cerver);
+			deferred->deadline = deadline;
 
-		__atomic_store_n (&deferred->state, HTTP_DEFERRED_STATE_ASKED, __ATOMIC_SEQ_CST);
+			__atomic_store_n (&deferred->open_ended, http_deferred_is_open_ended (http_receive), __ATOMIC_SEQ_CST);
 
-		retval = 0;
+			__atomic_store_n (
+				&deferred->notice,
+				(abandoned || delete_args) ? HTTP_DEFERRED_NOTICE_ARMED : HTTP_DEFERRED_NOTICE_NONE, __ATOMIC_SEQ_CST
+			);
+
+			http_deferred_started (http_receive->http_cerver);
+
+			retval = 0;
+		}
 	}
 
 	return retval;
@@ -374,6 +419,9 @@ u8 http_receive_deferred_complete (const HttpReceive *http_receive) {
 
 			HttpCerver *http_cerver = http_receive->http_cerver;
 
+			// the thpool already counts the job of a guarded request
+			const bool guarded = deferred->guarded;
+
 			// a handler can complete the request of another one, whose lines in the log have their own ids
 			LogContext context;
 			const HttpRequest *request = http_receive->request;
@@ -385,7 +433,7 @@ u8 http_receive_deferred_complete (const HttpReceive *http_receive) {
 
 			cerver_log_context_restore (&context);
 
-			http_deferred_ended (http_cerver);
+			if (!guarded) http_deferred_ended (http_cerver);
 		}
 
 		retval = ((completion == HTTP_DEFERRED_COMPLETION_EARLY) || (completion == HTTP_DEFERRED_COMPLETION_TAKEN)) ? 0 : 1;
@@ -399,7 +447,80 @@ u8 http_receive_complete (const HttpReceive *http_receive) {
 
 	const HttpDeferred *deferred = http_receive ? http_receive->deferred : NULL;
 
-	return (deferred && !http_deferred_has_events (deferred)) ? http_receive_deferred_complete (http_receive) : 1;
+	return (deferred && !deferred->guarded && !http_deferred_has_events (deferred)) ?
+		http_receive_deferred_complete (http_receive) : 1;
+
+}
+
+#pragma endregion
+
+#pragma region guard
+
+// a request that its loop still has is handled in the thread that would answer it
+static bool http_receive_can_guard (const HttpReceive *http_receive) {
+
+	return http_receive->endpoint && http_receive->endpoint->resolved.timeout_answer && http_receive->deadline
+		&& http_receive->deferred && http_receive->deferred->transport->guard
+		&& !(http_receive->connection && http_connection_is_loop_owned (http_receive->connection))
+		&& !http_receive->web_socket && !http_receive->body_streaming && !http_receive->responded
+		&& (http_deferred_get_state (http_receive->deferred) == HTTP_DEFERRED_STATE_NONE);
+
+}
+
+void http_receive_guard_start (const HttpReceive *http_receive) {
+
+	if (http_receive_can_guard (http_receive)) {
+		HttpDeferred *deferred = http_receive->deferred;
+
+		deferred->guarded = true;
+		deferred->attached = true;
+		deferred->stats = http_receive->endpoint->stats;
+		deferred->guard_deadline = http_receive->deadline;
+		deferred->head = http_response_is_head (http_receive);
+
+		__atomic_store_n (&deferred->output, HTTP_DEFERRED_OUTPUT_GUARDED, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&deferred->state, HTTP_DEFERRED_STATE_WAITING, __ATOMIC_SEQ_CST);
+
+		deferred->transport->guard (deferred);
+	}
+
+}
+
+bool http_deferred_guard_expired (HttpDeferred *deferred) {
+
+	// the handler can return as soon as the response is taken
+	HttpRouteStats *stats = deferred->stats;
+
+	// a response that started is not cut, and one that was deferred has another time
+	const bool answers = http_deferred_exchange (
+		&deferred->output, HTTP_DEFERRED_OUTPUT_GUARDED, HTTP_DEFERRED_OUTPUT_CERVER
+	);
+	if (answers) {
+		// it fails when the handler has just returned, that sees who has the response
+		(void) http_deferred_abandon (deferred);
+
+		http_route_stats_timed_out (stats);
+	}
+
+	return answers;
+
+}
+
+bool http_receive_is_guarded (const HttpReceive *http_receive) {
+
+	return http_receive->deferred && http_receive->deferred->guarded;
+
+}
+
+void http_receive_guard_end (const HttpReceive *http_receive) {
+
+	// its loop does not answer it anymore, if it has not done it
+	const bool claimed = http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+	if (!claimed && !http_receive->deferred->guard_stopped) {
+		http_route_stats_timed_out_end (http_receive->deferred->stats);
+	}
+
+	(void) http_receive_deferred_complete (http_receive);
 
 }
 
@@ -449,7 +570,7 @@ static void http_deferred_waiter_complete (HttpDeferred *deferred) {
 }
 
 static const HttpDeferredTransport http_deferred_waiter_transport = {
-	http_deferred_waiter_now, http_deferred_waiter_complete
+	http_deferred_waiter_now, http_deferred_waiter_complete, NULL
 };
 
 void http_deferred_waiter_begin (HttpDeferredWaiter *waiter, HttpReceive *http_receive) {

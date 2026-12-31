@@ -78,6 +78,8 @@ extern void http_tests_compressed (void);
 
 extern void http_tests_pools (void);
 
+extern void http_tests_pressure (void);
+
 extern void http_tests_remote (void);
 
 extern void http_tests_limiter (void);
@@ -97,6 +99,22 @@ extern void http_tests_after (void);
 extern void http_tests_leave (void);
 
 extern void http_tests_load (void);
+
+extern void http_tests_answer (void);
+
+extern void http_tests_cache_key (void);
+
+extern void http_tests_cache (void);
+
+extern void http_tests_cache_rules (void);
+
+extern void http_tests_cache_times (void);
+
+extern void http_tests_cache_people (void);
+
+extern void http_tests_cache_variants (void);
+
+extern void http_tests_cache_routes (void);
 
 extern void http_tests_listeners (void);
 

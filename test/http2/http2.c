@@ -41,6 +41,18 @@ int main (int argc, char **argv) {
 		return 0;
 	}
 
+	// the responses cache runs alone to be repeated
+	if (getenv ("CACHE_ONLY")) {
+		http2_tests_cache ();
+		return 0;
+	}
+
+	// the relief of the pools whose streams wait for their clients runs alone to be repeated
+	if (getenv ("PRESSURE_ONLY")) {
+		http2_tests_pressure ();
+		return 0;
+	}
+
 	(void) printf ("Testing HTTP/2...\n");
 
 	http2_tests_huffman ();
@@ -78,6 +90,8 @@ int main (int argc, char **argv) {
 	http2_tests_leave ();
 
 	http2_tests_load ();
+
+	http2_tests_cache ();
 
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 

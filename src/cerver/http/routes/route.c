@@ -229,6 +229,22 @@ void http_route_stats_unavailable (
 
 }
 
+void http_route_stats_timed_out (
+	HttpRouteStats *route_stats
+) {
+
+	if (route_stats) (void) __atomic_add_fetch (&route_stats->n_timed_out, 1, __ATOMIC_RELAXED);
+
+}
+
+void http_route_stats_timed_out_end (
+	HttpRouteStats *route_stats
+) {
+
+	if (route_stats) (void) __atomic_add_fetch (&route_stats->n_timed_out_ended, 1, __ATOMIC_RELAXED);
+
+}
+
 // copies the current values of the stats, the means are computed from the sums
 void http_route_stats_snapshot (
 	const HttpRouteStats *route_stats, HttpRouteStats *snapshot
@@ -238,6 +254,8 @@ void http_route_stats_snapshot (
 		snapshot->first = __atomic_load_n (&route_stats->first, __ATOMIC_RELAXED);
 		snapshot->n_requests = __atomic_load_n (&route_stats->n_requests, __ATOMIC_RELAXED);
 		snapshot->n_unavailable = __atomic_load_n (&route_stats->n_unavailable, __ATOMIC_RELAXED);
+		snapshot->n_timed_out = __atomic_load_n (&route_stats->n_timed_out, __ATOMIC_RELAXED);
+		snapshot->n_timed_out_ended = __atomic_load_n (&route_stats->n_timed_out_ended, __ATOMIC_RELAXED);
 
 		snapshot->min_process_time = http_route_stats_double_load (&route_stats->min_process_time);
 		snapshot->max_process_time = http_route_stats_double_load (&route_stats->max_process_time);

@@ -8,6 +8,7 @@
 
 #include "cerver/cerver.h"
 
+#include "cerver/http/cache/cache.h"
 #include "cerver/http/core/admin.h"
 #include "cerver/http/core/after.h"
 #include "cerver/http/core/custom.h"

@@ -31,6 +31,10 @@
 
 static const char *const balancer_services_unavailable = { "Services unavailable" };
 
+// the milliseconds of a second, and the nanoseconds of a millisecond
+#define BALANCER_ROUTE_SECOND				1000
+#define BALANCER_ROUTE_MILLISECOND			1000000
+
 #pragma region route
 
 typedef enum BalancerReceiveResult {
@@ -426,7 +430,50 @@ static bool balancer_routes_grow (Balancer *balancer) {
 
 }
 
-// takes the free slot that was released last, or one that was never used,
+static u64 balancer_route_now (void) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((u64) now.tv_sec * BALANCER_ROUTE_SECOND) + ((u64) now.tv_nsec / BALANCER_ROUTE_MILLISECOND);
+
+}
+
+// the slot that used its last generation goes to the end of the resting ones, that end their rest in order,
+// with the balancer's mutex
+static void balancer_route_rest (Balancer *balancer, const u32 slot) {
+
+	balancer->routes[slot].rest_end = balancer_route_now () + balancer->route_rest;
+	balancer->routes[slot].next_free = BALANCER_ROUTE_NONE;
+
+	if (balancer->last_resting_route == BALANCER_ROUTE_NONE) balancer->first_resting_route = slot;
+	else balancer->routes[balancer->last_resting_route].next_free = slot;
+
+	balancer->last_resting_route = slot;
+
+}
+
+// takes the slot that rests since the longest if its rest ended, with the balancer's mutex
+static u32 balancer_route_take_rested (Balancer *balancer) {
+
+	u32 slot = balancer->first_resting_route;
+
+	if (slot != BALANCER_ROUTE_NONE) {
+		if (balancer_route_now () >= balancer->routes[slot].rest_end) {
+			balancer->first_resting_route = balancer->routes[slot].next_free;
+			balancer->routes[slot].next_free = BALANCER_ROUTE_NONE;
+
+			if (balancer->first_resting_route == BALANCER_ROUTE_NONE) balancer->last_resting_route = BALANCER_ROUTE_NONE;
+		}
+
+		else slot = BALANCER_ROUTE_NONE;
+	}
+
+	return slot;
+
+}
+
+// takes the free slot that was released last, the first one that ended its rest, or one that was never used,
 // with the balancer's mutex
 // returns the slot, or BALANCER_ROUTE_NONE when every slot is taken
 static u32 balancer_route_take_slot (Balancer *balancer) {
@@ -438,8 +485,14 @@ static u32 balancer_route_take_slot (Balancer *balancer) {
 		balancer->routes[slot].next_free = BALANCER_ROUTE_NONE;
 	}
 
-	else if ((balancer->routes_used < balancer->routes_size) || balancer_routes_grow (balancer)) {
-		slot = balancer->routes_used++;
+	else {
+		slot = balancer_route_take_rested (balancer);
+		if (
+			(slot == BALANCER_ROUTE_NONE)
+			&& ((balancer->routes_used < balancer->routes_size) || balancer_routes_grow (balancer))
+		) {
+			slot = balancer->routes_used++;
+		}
 	}
 
 	return slot;
@@ -511,8 +564,14 @@ void balancer_connection_end (
 			route->socket = NULL;
 			route->generation = balancer_route_next_generation (route->generation);
 
-			route->next_free = balancer->free_route;
-			balancer->free_route = balancer_route_id_slot (route_id);
+			// the ids of the slot start again, the ones of its connections can still have responses
+			const u32 slot = balancer_route_id_slot (route_id);
+			if (route->generation == BALANCER_ROUTE_FIRST_GENERATION) balancer_route_rest (balancer, slot);
+
+			else {
+				route->next_free = balancer->free_route;
+				balancer->free_route = slot;
+			}
 		}
 
 		(void) pthread_mutex_unlock (balancer->mutex);

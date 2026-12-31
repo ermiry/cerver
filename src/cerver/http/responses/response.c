@@ -30,6 +30,8 @@
 #include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/cache/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
@@ -1299,10 +1301,21 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 
 	HttpReceive *receive = (HttpReceive *) http_receive;
 
-	if (!receive->send_deadline_set || (receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		socket_deadline_create_milliseconds (&receive->send_deadline, http_response_send_timeout (http_receive));
+	// the pieces of a stream renew its deadline, and what its client took so far still counts
+	const bool starts = !receive->send_deadline_set;
+
+	u32 timeout = 0;
+
+	const bool fresh = starts || (receive->stream.state == HTTP_STREAM_STATE_STARTED);
+	if (fresh) {
+		timeout = http_response_send_timeout (http_receive);
+		socket_deadline_create_milliseconds (&receive->send_deadline, timeout);
 		receive->send_deadline_set = true;
 	}
+
+	// the waits of its thread for the client of this response are compared with the ones of the other threads of
+	// its pool: one that does not read does not keep its thread when the pool has no more of them
+	http_pressure_watch (http_receive, &receive->send_deadline, timeout, starts);
 
 	return &receive->send_deadline;
 
@@ -1625,6 +1638,10 @@ static const char http_response_vary_any[] = { "*" };
 static const char http_response_etag_weak_prefix[] = { "W/" };
 
 static const char http_response_etag_quote = '"';
+
+static const char http_response_cache_name[] = { "X-Cache" };
+static const char http_response_cache_hit[] = { "hit" };
+static const char http_response_cache_miss[] = { "miss" };
 
 static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
 
@@ -2097,6 +2114,40 @@ static void http_response_extra_hsts (
 
 }
 
+// what the cache of the endpoint says of the response, when it was asked to: an answer that was kept and its age,
+// or one that its handler computed
+static void http_response_extra_cache (
+	const HttpReceive *http_receive, HttpResponseMessage *message
+) {
+
+	// a cerver without a cache does not ask for the answer that its thread sends
+	if (!http_receive->http_cerver->caches) return;
+
+	const HttpCacheHit *hit = http_cache_receive_hit (http_receive);
+
+	if (hit) {
+		char age[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
+		const size_t age_length = http_response_content_length_value ((size_t) hit->age, age);
+
+		http_response_extra_add_header (&message->extra, HTTP_HEADER_AGE, age, age_length);
+
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_cache_name, sizeof (http_response_cache_name) - 1,
+			http_response_cache_hit, sizeof (http_response_cache_hit) - 1
+		);
+	}
+
+	else if (http_cache_receive_missed (http_receive)) {
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_cache_name, sizeof (http_response_cache_name) - 1,
+			http_response_cache_miss, sizeof (http_response_cache_miss) - 1
+		);
+	}
+
+}
+
 // the headers that every response of the request has
 static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
@@ -2121,6 +2172,8 @@ static void http_response_extra_common (
 	http_response_extra_request_id (http_receive, message);
 
 	http_response_extra_hsts (http_receive, message);
+
+	http_response_extra_cache (http_receive, message);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	const bool cors = endpoint && endpoint->resolved.cors;
@@ -3189,6 +3242,18 @@ u8 http_response_send_message (
 
 	if (no_body && data && data_len) http_response_body_ignored (sent);
 
+	// the cache of the endpoint only keeps a whole response of its handler, with the status & the body that are sent
+	if (http_receive->cache) {
+		http_cache_receive_capture (
+			http_receive, sent, headers, body, body_len,
+			(options & HTTP_RESPONSE_SEND_OPTION_TRANSFORM)
+			&& http_receive->endpoint && http_receive->request
+			&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT)
+			&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE)
+			&& http_response_header_is_complete (header, header_len)
+		);
+	}
+
 	// the request is still not answered, so the client gets a 500
 	if (!header) {
 		cerver_log_error ("http_response_send () - The response does not have a header");
@@ -3869,6 +3934,8 @@ static const HttpHeaders http_response_without_headers = {
 // the only headers of the response are the ones that cerver writes, and nothing changes its body,
 // so its header can be written without the list of a response; the one of a deferred request too: its output is
 // taken where the bytes leave, in http_response_send_vector ()
+// not the one of a request that the cache of its endpoint waits for: the cache takes the response, or knows that the
+// request was already answered, in http_response_send_message ()
 static bool http_response_renders_directly (
 	const HttpReceive *http_receive, const http_status status
 ) {
@@ -3882,7 +3949,10 @@ static bool http_response_renders_directly (
 		&& (status <= HTTP_RESPONSE_STATUS_MAX) && !http_response_status_has_no_body (status)
 		&& !(
 			endpoint
-			&& (endpoint->resolved.etag || endpoint->resolved.compression || endpoint->resolved.cors)
+			&& (
+				endpoint->resolved.etag || endpoint->resolved.compression || endpoint->resolved.cors
+				|| http_receive->cache
+			)
 		);
 
 }

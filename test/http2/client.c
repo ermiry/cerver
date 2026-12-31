@@ -165,6 +165,16 @@ void http2_client_open (Http2TestClient *client, const u16 port) {
 
 }
 
+void http2_client_open_fd (Http2TestClient *client, const int fd) {
+
+	(void) memset (client, 0, sizeof (Http2TestClient));
+
+	client->fd = fd;
+
+	http2_client_init (client);
+
+}
+
 void http2_client_open_tls (Http2TestClient *client, RawTls *tls) {
 
 	(void) memset (client, 0, sizeof (Http2TestClient));
@@ -995,6 +1005,28 @@ bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses
 			goes_on = http2_client_on_frame (client, responses, count, &frame);
 			http2_client_frame_delete (&frame);
 		}
+
+		else goes_on = false;
+	}
+
+	return http2_client_all_ended (responses, count);
+
+}
+
+bool http2_client_collect_arrived (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count) {
+
+	bool goes_on = true;
+	while (goes_on && !http2_client_all_ended (responses, count)) {
+		Http2TestFrame frame;
+		(void) memset (&frame, 0, sizeof (Http2TestFrame));
+
+		if (http2_client_take (client, &frame)) {
+			if (!http2_client_handles (client, &frame)) goes_on = http2_client_on_frame (client, responses, count, &frame);
+
+			http2_client_frame_delete (&frame);
+		}
+
+		else if (!client->closed && http2_client_readable (client, 0)) http2_client_read_once (client, 0);
 
 		else goes_on = false;
 	}

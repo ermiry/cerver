@@ -3,6 +3,87 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.4 (from 2.3)
+
+- **`Balancer` and `BalancerRoute` have new fields:** everything that reads them has to be built again.
+- **A slot of the routes of a load balancer rests for one hour after its last generation,** so the route id of a
+  connection that ended is not used again before. A response that a service sends more than one hour after its
+  connection ended is the only one that is not known to be late.
+- **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
+  them has to be built again.
+- **A cerver can end the response of a client that does not read before its send timeout, and it is off by default.**
+  Without it nothing changes from the 2.3: with as many clients that do not read their responses as a pool has
+  threads, its other requests wait until a send timeout ends. Three things help, with the relief or without it: a pool
+  of its own for the large responses (`http_cerver_pool_create ()` and `http_group_set_pool ()`), more threads
+  (`cerver_set_thpool_n_threads ()`), and fewer of those responses at a time (`http_limiter_set_max_concurrent ()`).
+  `http_cerver_set_send_pressure_relief ()` turns the relief on, `http_cerver_set_send_pressure_min_rate ()` changes
+  its minimum, and `http_cerver_get_send_pressure_cuts ()` has the responses that ended by it. The next six entries
+  are only for a cerver that turns it on.
+- **With the relief, a response whose client takes less than 8 KiB per second can end.** It only happens while
+  all the threads of a pool but one wait for their clients and a request waits for a thread: then the response whose
+  client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
+  kept its thread until the send timeout.
+- **That client sees its connection reset in HTTP/1.x,** so the system keeps nothing of what it did not read, the
+  responses before it included; in HTTP/2 only its stream ends, except without event loops when its thread was writing
+  in the socket that the streams share: then the connection ends, as with a send timeout.
+- **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
+  four seconds, and since its response first waited for it, so one that stopped for a while stays slow for some time
+  after it reads again, and one that takes its response in bursts needs around twice the minimum, and one that reads
+  less than around 50 KiB per second from a buffer of its own can be taken for one that does not read, while the pool
+  is under pressure.
+- **A client that reads faster than that can lose its response too.** In HTTP/2, one that only tells what it read
+  every few megabytes looks like one that does not read until it tells it, also at some hundreds of KiB per second.
+  One that started fast and then slowed down can be cut in both versions of HTTP, and one that stopped for some
+  seconds in HTTP/1.x. And in a machine without CPU left, one that reads near the minimum.
+- **The relief bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two
+  seconds and a half, and one that is far away for around four and a half, or longer when it takes some of its
+  response before it stops, so a request that arrives behind many of them still waits.
+- **A client that reads and is far away is judged only after two round trips to it**, two seconds and a half at most:
+  with a round trip of more than around 1.1 seconds it can still be taken for one that does not read.
+- **An endpoint can keep its answers** with `http_cerver_create_cache ()` and `http_endpoint_set_cache ()`. Without
+  them nothing changes: no answer is kept by default.
+- **A kept answer skips the handler of its endpoint,** so a permission that the handler checks is not checked for the
+  requests that get it. What separates the answer of a request from the one of another is the scope of the endpoint
+  (`HttpCacheScope`), that is mandatory: it has to add to the key everything that the handler reads to answer or to
+  allow the answer (the organization, the user, the role). The authentication and the before and after middlewares
+  of the endpoint do run for every request.
+- **`http_cache_scope_public ()` only sees the credentials that cerver knows** (an `Authorization`, a `Cookie`, a
+  certificate). An endpoint that tells its clients apart by anything else, like a key in a header of its own that a
+  middleware checks, needs a scope of its own: with the public one every client that the middleware lets through
+  gets the same answer.
+- **A cerver does not start** when an endpoint with a cache reads its body by pieces, is a WebSocket or has the cache
+  of another cerver; when its scope is `http_cache_scope_public ()` and it has an authentication or requires the
+  certificate of its clients; or when its scope is `http_cache_scope_credentials ()` and its authentication is a
+  custom one (`HTTP_ROUTE_AUTH_TYPE_CUSTOM`) or the certificate of its clients. `http_cerver_routes_compile ()` says
+  which route it is.
+- **Only a `GET` with a 200 is kept,** and only a whole response: never a file, a stream, live events, a response
+  that was deferred and abandoned, the second response of a handler, or one with a `Set-Cookie`, a `Vary`, a
+  `Cache-Control` with `no-store`, `private` or `no-cache`, a `Pragma` with `no-cache`, or a header that belongs to
+  one request. An answer is never kept longer than what its own response says: its `max-age`, its `s-maxage` and its
+  `Expires` shorten the seconds of the endpoint, and a response that is already stale is not kept.
+- **The requests that ask for the same answer at the same time do not wait for the first one:** with nothing kept,
+  each one runs its handler.
+- **`Age` and `X-Cache` are only sent with `http_cache_set_header ()`,** off by default.
+- **Only the endpoints of the routes tree (`HttpEndpoint`) can keep their answers,** not the routes of the first API
+  (`HttpRoute`), and only with event loops (`CERVER_HANDLER_TYPE_EVENTS`): with another handler type the cerver
+  starts, says it in its log, and every request runs its handler.
+- **Each process has its own cache:** with two copies of a service, what one invalidates is still served by the
+  other until its seconds end.
+- **The metrics have new series,** one of each for every cache: `cerver_http_cache_hits_total`,
+  `cerver_http_cache_misses_total`, `cerver_http_cache_stored_total`, `cerver_http_cache_evictions_total`,
+  `cerver_http_cache_bytes` and `cerver_http_cache_entries`.
+- **The client of a handler that takes too long can get a 503** with `http_endpoint_set_timeout_answer ()` and
+  `http_group_set_timeout_answer ()`, off by default. Without them nothing changes. With them, when the time of the
+  endpoint ends (`http_endpoint_set_timeout ()`) and nobody started the response, cerver answers. The handler is not
+  interrupted and keeps its thread: what it sends later is discarded, and its sends return an error.
+- **It only works with event loops,** and not for WebSockets nor for the bodies that are read by pieces. The cerver
+  warns when it starts of the routes that ignore it.
+- **A connection of HTTP/1.1 is closed after that 503;** one of HTTP/2 goes on, and only its stream ends.
+- **A handler that defers its response in its time leaves that time:** the one of the deferred requests starts then.
+  It can not open live events in an endpoint with the option.
+- **The metrics have new series** for each endpoint: `cerver_http_requests_timed_out_total`, and
+  `cerver_http_requests_timed_out_running` with the ones whose handler has not returned.
+
 ## 2.3 (from 2.2.3)
 
 - **`Cerver` has new fields:** everything that reads it has to be built again.

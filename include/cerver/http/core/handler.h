@@ -586,6 +586,14 @@ struct _HttpReceive {
 	 */
 	u64 deadline;
 
+	/**
+	 * @brief What the request keeps of the cache of its endpoint while its handler computes an answer that can be
+	 * kept, NULL without it; a value of each request. Only cerver reads it.
+	 *
+	 * @since 2.4
+	 */
+	struct HttpCacheRequest *cache;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */

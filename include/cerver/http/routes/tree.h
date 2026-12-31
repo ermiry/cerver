@@ -71,6 +71,9 @@ extern "C" {
 struct _HttpCerver;
 struct _HttpReceive;
 
+struct HttpCache;
+struct HttpCacheKey;
+
 struct _HttpGroup;
 struct _HttpLimiter;
 struct _HttpTree;
@@ -202,6 +205,20 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
  * @since 2.3
  */
 #define HTTP_ROUTE_SETTING_TIMEOUT					(1 << 16)
+
+/**
+ * @brief The cache of the responses was set (http_endpoint_set_cache ()).
+ *
+ * @since 2.4
+ */
+#define HTTP_ROUTE_SETTING_CACHE					(1 << 17)
+
+/**
+ * @brief Whether the cerver answers the requests whose time ended was set.
+ *
+ * @since 2.4
+ */
+#define HTTP_ROUTE_SETTING_TIMEOUT_ANSWER			(1 << 18)
 
 /**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
@@ -350,6 +367,34 @@ struct _HttpRouteSettings {
 	 * @since 2.3
 	 */
 	u32 timeout;
+
+	/**
+	 * @brief The cache that keeps the answers of the endpoint (http_endpoint_set_cache ()), NULL without one.
+	 *
+	 * @since 2.4
+	 */
+	struct HttpCache *cache;
+	/**
+	 * @brief The seconds that an answer is kept.
+	 *
+	 * @since 2.4
+	 */
+	u32 cache_seconds;
+	/**
+	 * @brief What separates the answer of a request from the one of another (HttpCacheScope).
+	 *
+	 * @since 2.4
+	 */
+	bool (*cache_scope) (
+		const struct _HttpReceive *http_receive, const struct _HttpRequest *request, struct HttpCacheKey *key
+	);
+
+	/**
+	 * @brief The cerver answers a request with 503 when its time ends, also while its handler runs.
+	 *
+	 * @since 2.4
+	 */
+	bool timeout_answer;
 
 };
 
@@ -605,6 +650,33 @@ CERVER_EXPORT void http_endpoint_set_body_streaming (
  */
 CERVER_EXPORT void http_endpoint_set_timeout (
 	HttpEndpoint *endpoint, const u32 milliseconds
+);
+
+/**
+ * @brief Sets whether the client of a request gets a 503 when its time ends (http_endpoint_set_timeout ()), also while
+ * its middlewares or its handler run.
+ *
+ * The handler is not interrupted: it keeps its thread, and its request, until it returns. What it sends after the time
+ * ended is discarded, its sends return an error, http_receive_get_time_left () returns 0 and
+ * http_receive_is_client_gone () returns true. A response that already started when the time ends is not cut.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] answer true to answer it, the default is false
+ * @warning When every thread of the pool is held by a handler that does not return, the next requests wait like
+ * before: this answers the clients, it does not free the threads.
+ * @note It works with CERVER_HANDLER_TYPE_EVENTS. It is ignored without a time, with the other handler types, and for a
+ * WebSocket or a body that is read by pieces. A connection of HTTP/1.1 is closed after it; one of HTTP/2 goes on, and
+ * the stream keeps its place in it until its handler returns.
+ * @note A handler that defers its response before the time ends (http_receive_defer ()) leaves this time: the one of the
+ * deferred requests starts then. A handler can not open live events in an endpoint with it.
+ * @note Its event loop looks at the time every 256 milliseconds, so the 503 can leave that much later.
+ * @note Each request costs two more steps of its event loop, also the ones that end in time, and its thread does not
+ * follow its connection to the next request, so each one costs more CPU. It is for the routes that can take long, not
+ * for the ones that answer at once.
+ * @since 2.4
+ */
+CERVER_EXPORT void http_endpoint_set_timeout_answer (
+	HttpEndpoint *endpoint, const bool answer
 );
 
 /**
@@ -1013,6 +1085,18 @@ CERVER_EXPORT void http_group_set_timeout (
 );
 
 /**
+ * @brief Sets whether the endpoints of a group answer the requests whose time ended, like
+ * http_endpoint_set_timeout_answer ().
+ *
+ * @param[in,out] group the group
+ * @param[in] answer true to answer them
+ * @since 2.4
+ */
+CERVER_EXPORT void http_group_set_timeout_answer (
+	HttpGroup *group, const bool answer
+);
+
+/**
  * @brief Sets whether the handlers of the endpoints of a group read the body of their requests by pieces, like
  * http_endpoint_set_body_streaming (); the endpoints of the group inherit it.
  *
@@ -1380,6 +1464,23 @@ CERVER_PRIVATE void http_tree_error (
 CERVER_PRIVATE void http_tree_warning (
 	const char *format, ...
 ) CERVER_PRINTF_FORMAT (1, 2);
+
+/**
+ * @brief Warns of the endpoints whose http_endpoint_set_timeout_answer () does nothing.
+ *
+ * The ones that only inherit it from a group are not told, it is for the endpoints of the group that can have it: the
+ * group is told when there are none.
+ * With a handler type that never answers them, any endpoint with it is told.
+ *
+ * @param[in] tree the tree, with its settings resolved
+ * @param[in] events true when the cerver has event loops
+ * @return the endpoints, and the groups with event loops, that ignore it
+ * @note For the internal methods of cerver.
+ * @since 2.4
+ */
+CERVER_PRIVATE size_t http_tree_check_timeout_answer (
+	const HttpTree *tree, const bool events
+);
 
 /**
  * @brief Checks the syntax of a path relative to a group.

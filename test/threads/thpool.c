@@ -12,6 +12,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include "../fork.h"
 #include "../test.h"
 #include "threads.h"
 
@@ -1096,10 +1097,7 @@ static void test_thpool_init_failure (void) {
 	#ifndef THPOOL_TEST_SANITIZER
 	if (!thpool_test_memory_limit_is_valid ()) return;
 
-	(void) fflush (stdout);
-
-	pid_t pid = fork ();
-	test_check (pid >= 0, "fork () failed");
+	pid_t pid = test_fork ();
 
 	if (pid == 0) thpool_test_failure_child ();
 

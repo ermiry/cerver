@@ -25,6 +25,9 @@ extern void http2_tests_queue (void);
 
 extern void http2_tests_server (void);
 
+// the relief of the pools whose streams wait for their clients, alone
+extern void http2_tests_pressure (void);
+
 extern void http2_tests_log (void);
 
 extern void http2_tests_auth (void);
@@ -40,5 +43,7 @@ extern void http2_tests_after (void);
 extern void http2_tests_leave (void);
 
 extern void http2_tests_load (void);
+
+extern void http2_tests_cache (void);
 
 #endif

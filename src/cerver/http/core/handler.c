@@ -40,6 +40,7 @@
 
 #include "cerver/events/internal.h"
 
+#include "cerver/http/cache/internal.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/deferred.h"
@@ -47,6 +48,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -304,6 +306,8 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->completed = 0;
 	http_receive->deadline = 0;
+
+	http_receive->cache = NULL;
 
 }
 
@@ -619,6 +623,9 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 	// a connection that is kept does not keep the place of the request that ended
 	http_receive_limit_release (http_receive);
 
+	// what the request kept of its cache never reaches the next request of its connection
+	if (http_receive->cache) http_cache_receive_clear (http_receive);
+
 	http_receive_uploads_release (http_receive);
 
 	http_receive_web_socket_release (http_receive);
@@ -870,11 +877,14 @@ static void http_receive_count_gone (
 
 }
 
-// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset
+// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset.
+// The one of a response that ended to relieve its pool is a reset too: what its client did not take would stay in
+// the kernel until it did, while the thread that it freed sends to the next one
 static void http_receive_response_cut (HttpReceive *http_receive) {
 
-	http_receive->reset_connection = (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
-		&& !http_receive->stream.chunked && !http_receive->http2;
+	const bool stream = (http_receive->stream.state != HTTP_STREAM_STATE_NONE) && !http_receive->stream.chunked;
+
+	http_receive->reset_connection = !http_receive->http2 && (stream || http_pressure_was_cut (http_receive));
 
 }
 
@@ -1180,6 +1190,9 @@ static void http_receive_handle_endpoint_end (
 	HttpReceive *http_receive, const HttpEndpoint *endpoint
 ) {
 
+	// the answer of the handler is kept before anything else is sent for its request
+	if (http_receive->cache) http_cache_receive_end (http_receive);
+
 	http_middlewares_run_after (&endpoint->resolved.middlewares, http_receive, http_receive->request);
 
 	if (http_response_stream_is_active (http_receive)) {
@@ -1214,10 +1227,16 @@ static void http_receive_handle_endpoint (
 	const bool keep_files = request->keep_files;
 	request->keep_files = false;
 
+	// the middlewares have the time of the request too
+	http_receive_guard_start (http_receive);
+
 	if (http_middlewares_run_before (&endpoint->resolved.middlewares, http_receive, request)) {
 		request->keep_files = request->keep_files || keep_files;
 
-		http_receive_handler_run (http_receive, request, endpoint);
+		// an answer that the cache of the endpoint has is sent in the place of the handler
+		if (!endpoint->resolved.cache || !http_cache_receive_answer (http_receive, request, endpoint)) {
+			http_receive_handler_run (http_receive, request, endpoint);
+		}
 	}
 
 	if (!http_receive_is_deferred (http_receive)) http_receive_handle_endpoint_end (http_receive, endpoint);
