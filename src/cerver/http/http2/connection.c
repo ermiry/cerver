@@ -2021,13 +2021,15 @@ static u64 http2_connection_tail_deadline (const Http2Connection *connection, co
 }
 
 // what it did not read can be in the socket of the cerver or in its own one, where only a client that sent something a
-// short time ago is known to be reading. The last frames of the connection alone are not waited for
+// short time ago is known to be reading. The last frames of the connection alone are not waited for, and neither is the
+// client of a connection that failed
 u64 http2_connection_tail_start (Http2Connection *connection, const int sock_fd, const u64 limit) {
 
 	const int queued = socket_get_queued (sock_fd);
 	const u64 now = http2_connection_now (connection);
 
-	const bool waits = ((connection->framed - connection->read) >= SOCKET_RECEIVES_MIN_SIZE) && (
+	const bool unread = (connection->framed - connection->read) >= SOCKET_RECEIVES_MIN_SIZE;
+	const bool waits = unread && (connection->error == HTTP2_ERROR_NO_ERROR) && (
 		(queued >= SOCKET_RECEIVES_MIN_SIZE) || ((now - connection->heard) < HTTP2_CONNECTION_TAIL_TIMEOUT)
 	);
 

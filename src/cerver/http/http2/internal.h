@@ -1096,7 +1096,7 @@ CERVER_HIDDEN bool http2_connection_output_blocked (const Http2Connection *conne
  * @param[in] sock_fd the socket of its carrier
  * @param[in] limit the most milliseconds of the whole wait
  * @return the milliseconds of the loop when http2_connection_tail_next () is called, 0 when its client has nothing to
- * read or it is not reading
+ * read, when it is not reading or when the connection ended because of an error
  */
 CERVER_HIDDEN u64 http2_connection_tail_start (Http2Connection *connection, const int sock_fd, const u64 limit);
 
