@@ -3,6 +3,21 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.4 (from 2.3)
+
+- **`HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads them has to be built again.
+- **The client of a handler that takes too long can get a 503** with `http_endpoint_set_timeout_answer ()` and
+  `http_group_set_timeout_answer ()`, off by default. Without them nothing changes. With them, when the time of the
+  endpoint ends (`http_endpoint_set_timeout ()`) and nobody started the response, cerver answers. The handler is not
+  interrupted and keeps its thread: what it sends later is discarded, and its sends return an error.
+- **It only works with event loops,** and not for WebSockets nor for the bodies that are read by pieces. The cerver
+  warns when it starts of the routes that ignore it.
+- **A connection of HTTP/1.1 is closed after that 503;** one of HTTP/2 goes on, and only its stream ends.
+- **A handler that defers its response in its time leaves that time:** the one of the deferred requests starts then.
+  It can not open live events in an endpoint with the option.
+- **The metrics have new series** for each endpoint: `cerver_http_requests_timed_out_total`, and
+  `cerver_http_requests_timed_out_running` with the ones whose handler has not returned.
+
 ## 2.3 (from 2.2.3)
 
 - **`Cerver` has new fields:** everything that reads it has to be built again.
