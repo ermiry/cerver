@@ -13,6 +13,9 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/collections/arena.h"
+#include "cerver/collections/internal.h"
+
 #include "cerver/config.h"
 
 #include "cerver/connection/connection.h"
@@ -25,6 +28,9 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/http2/internal.h"
+
+#include "cerver/tls/internal.h"
 
 #include "cerver/utils/log.h"
 
@@ -99,6 +105,11 @@ void event_loop_delete (EventLoop *loop) {
 
 		event_loop_recycled_delete (loop);
 
+		while (loop->n_arenas) {
+			loop->n_arenas -= 1;
+			arena_delete (loop->arenas[loop->n_arenas]);
+		}
+
 		event_loop_held_close (loop);
 
 		event_loop_listens_close (loop);
@@ -110,6 +121,10 @@ void event_loop_delete (EventLoop *loop) {
 
 		free (loop->secure_buffer);
 		free (loop->secure_file_buffer);
+		tls_blocks_delete (loop->secure_blocks);
+
+		http2_buffers_delete (loop->http2_buffers);
+		free (loop->web_socket_message);
 
 		(void) pthread_cond_destroy (&loop->output_condition);
 		(void) pthread_mutex_destroy (&loop->output_mutex);
@@ -589,9 +604,43 @@ void event_loop_connection_recycle (EventLoop *loop, struct HttpConnection *conn
 
 }
 
+struct Arena *event_loop_arena_take (EventLoop *loop) {
+
+	Arena *arena = NULL;
+
+	if (loop->n_arenas) {
+		loop->n_arenas -= 1;
+		arena = loop->arenas[loop->n_arenas];
+	}
+
+	else arena = arena_create (ARENA_DEFAULT_CHUNK_SIZE);
+
+	return arena;
+
+}
+
+// only its first chunk is kept, so the loop never has the memory of its biggest requests
+void event_loop_arena_give (EventLoop *loop, struct Arena *arena) {
+
+	arena_wipe (arena);
+
+	if (arena && (loop->n_arenas < EVENT_LOOP_ARENAS_KEPT) && (loop->n_arenas < loop->recycle_limit)) {
+		arena_trim (arena);
+
+		loop->arenas[loop->n_arenas] = arena;
+		loop->n_arenas += 1;
+	}
+
+	else arena_delete (arena);
+
+}
+
 #pragma endregion
 
 #pragma region idle
+
+// the idle connections that are looked at to find one whose client reads nothing
+#define EVENT_LOOP_EVICT_LOOKS			(1 << 4)
 
 // the idle connections are kept in the order that they became idle: the first one is the one that has waited
 // the longest for its next request, the one that gives its place to a new connection at the limit of the cerver.
@@ -669,11 +718,18 @@ void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection)
 }
 
 // at the limit of connections of the cerver, the one that has been idle the longest gives its place to a new one,
-// and without an idle one, the one that ends and has waited the longest for its client
+// among the first ones whose clients are not reading a response; without it, the one that ends and has waited the
+// longest for its client, and then the first idle one
 static void event_loop_idle_evict (EventLoop *loop) {
 
-	if (loop->idle_head) http_connection_evict (loop->idle_head);
-	else if (loop->tail_head) http_connection_evict (loop->tail_head);
+	HttpConnection *connection = loop->idle_head;
+	for (unsigned int looked = 1; connection && !http_connection_gives_place (connection); looked++) {
+		connection = (looked < EVENT_LOOP_EVICT_LOOKS) ? connection->idle_next : NULL;
+	}
+
+	if (!connection) connection = loop->tail_head ? loop->tail_head : loop->idle_head;
+
+	if (connection) http_connection_evict (connection);
 
 }
 

@@ -600,6 +600,8 @@ static Http2OutputTurn http2_output_head (
 				http2_output_head_priority (connection, stream, lists, used);
 			}
 		}
+
+		http2_hpack_buffer_rest (&connection->buffers->block, connection->buffers->keep);
 	}
 
 	for (unsigned int index = 0; index < HTTP2_OUTPUT_HEAD_LISTS; index++) http_headers_reset (&lists[index]);
@@ -859,6 +861,8 @@ void http2_output_status_send (Http2Connection *connection, Http2Stream *stream,
 		stream->head_sent = true;
 		stream->end_sent = true;
 	}
+
+	http2_hpack_buffer_rest (&connection->buffers->block, connection->buffers->keep);
 
 }
 

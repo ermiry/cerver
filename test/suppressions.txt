@@ -23,3 +23,9 @@ gcc src/cerver/tls/settings.c analyzer-malloc-leak
 
 # the analyzer of gcc 16.2 can crash in socket_reader_next (), and then it analyzes nothing of that file
 gcc src/cerver/network/socket.c internal-compiler-error
+
+# an arena always has its first chunk: arena_create () fails without it, and nothing releases it before arena_delete ()
+scan-build src/cerver/collections/arena.c core.NullDereference
+
+# the entries of a table are only used after it has room for one: its limit is of 1 at least, and its count is not over its size
+scan-build src/cerver/http/http2/hpack.c core.DivideZero

@@ -1193,6 +1193,38 @@ CERVER_HIDDEN void http_receive_request_arrived (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Ends the request of a prepared receive as http_receive_reset (), without creating the next one: the receive
+ * does not use its arena anymore, and it can only be woken or deleted.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_rest (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Works as http_receive_prepare (), but the receive rests: its first request is not created.
+ *
+ * @param[out] http_receive the receive
+ * @param[in] cerver_receive the cerver receive of the connection
+ * @param[in] head_buffer the buffer of the heads of its requests
+ */
+CERVER_HIDDEN void http_receive_prepare_resting (
+	HttpReceive *http_receive, CerverReceive *cerver_receive, String *head_buffer
+);
+
+/**
+ * @internal
+ * @brief Creates the next request of a receive that rests. Its clock is the one of http_receive_request_arrived ().
+ *
+ * @param[in,out] http_receive the receive, after http_receive_rest () or http_receive_prepare_resting ()
+ * @param[in] arena the arena of the request, empty
+ * @retval 0 the receive is ready for the request
+ * @retval 1 the request could not be created
+ */
+CERVER_HIDDEN u8 http_receive_wake (HttpReceive *http_receive, struct Arena *arena);
+
+/**
+ * @internal
  * @brief Returns whether the connection of a receive is between two requests: it handled one and nothing of
  * the next one has arrived. A connection that ends there has no request to log or to count.
  *

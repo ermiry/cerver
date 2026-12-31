@@ -5,6 +5,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/crypto/memory.h"
+
 #include "cerver/http/websockets/deflate.h"
 #include "cerver/http/websockets/frame.h"
 #include "cerver/http/websockets/message.h"
@@ -132,6 +134,8 @@ static int cerver_http_web_socket_receiver_sink (void *receiver_ptr, const u8 *b
 	else if (cerver_http_web_socket_receiver_reserve (receiver, size)) {
 		(void) memcpy (receiver->message + receiver->message_size, bytes, size);
 		receiver->message_size += size;
+
+		if (receiver->message_size > receiver->message_written) receiver->message_written = receiver->message_size;
 	}
 
 	else {
@@ -470,7 +474,34 @@ void cerver_http_web_socket_receiver_end (CerverHttpWebSocketReceiver *receiver)
 		receiver->message = NULL;
 		receiver->message_size = 0;
 		receiver->message_capacity = 0;
+		receiver->message_written = 0;
 	}
+
+}
+
+void cerver_http_web_socket_receiver_lend (CerverHttpWebSocketReceiver *receiver, u8 *buffer) {
+
+	receiver->message = buffer;
+	receiver->message_size = 0;
+	receiver->message_capacity = CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE;
+	receiver->message_written = 0;
+
+}
+
+u8 *cerver_http_web_socket_receiver_rest (CerverHttpWebSocketReceiver *receiver) {
+
+	if (receiver->in_message || (receiver->message_capacity != CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE)) return NULL;
+
+	u8 *buffer = receiver->message;
+
+	if (receiver->message_written) cerver_crypto_cleanse (buffer, receiver->message_written);
+
+	receiver->message = NULL;
+	receiver->message_size = 0;
+	receiver->message_capacity = 0;
+	receiver->message_written = 0;
+
+	return buffer;
 
 }
 

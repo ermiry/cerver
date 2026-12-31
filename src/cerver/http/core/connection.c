@@ -243,10 +243,9 @@ HttpConnection *http_connection_new (void) {
 
 		connection->transport = http_connection_transport_socket ();
 
-		connection->arena = arena_create (ARENA_DEFAULT_CHUNK_SIZE);
 		connection->head_buffer = str_new (NULL);
 
-		if (!connection->arena || !connection->head_buffer) {
+		if (!connection->head_buffer) {
 			http_connection_delete (connection);
 			connection = NULL;
 		}
@@ -549,18 +548,37 @@ static void http_connection_request_release (HttpConnection *connection) {
 
 }
 
-// a request that used more than a chunk of its arena leaves its chunks in it,
-// so the arena is created again and a recycled connection never keeps the memory of its biggest request
-static void http_connection_arena_reset (HttpConnection *connection) {
+// a connection without a request has no arena: it goes back to its loop
+static void http_connection_arena_rest (HttpConnection *connection) {
 
-	if (connection->arena->used > connection->arena->chunk_size) {
-		arena_delete (connection->arena);
-		connection->arena = arena_create (ARENA_DEFAULT_CHUNK_SIZE);
-	}
+	event_loop_arena_give (connection->loop, connection->arena);
+	connection->arena = NULL;
 
-	else {
-		arena_reset (connection->arena);
-	}
+}
+
+// returns whether the connection has the arena of its next request
+static bool http_connection_arena_ready (HttpConnection *connection) {
+
+	if (!connection->arena) connection->arena = event_loop_arena_take (connection->loop);
+
+	return connection->arena != NULL;
+
+}
+
+// the request of a connection is created with its first bytes: one that only waits for them has no memory for it
+// returns false without memory
+static bool http_connection_request_ready (HttpConnection *connection) {
+
+	return connection->receive.request
+		|| (http_connection_arena_ready (connection) && !http_receive_wake (&connection->receive, connection->arena));
+
+}
+
+static void http_connection_request_rest (HttpConnection *connection) {
+
+	http_receive_rest (&connection->receive);
+
+	http_connection_arena_rest (connection);
 
 }
 
@@ -631,15 +649,14 @@ static void http_connection_output_drop (HttpConnection *connection) {
 
 }
 
-// the memory of a connection that ended goes back to its loop, ready for another connection;
-// a connection whose arena could not be created again is released
+// the memory of a connection that ended goes back to its loop, ready for another connection
 static void http_connection_recycle (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_NONE);
 
-	http_connection_arena_reset (connection);
+	http_connection_arena_rest (connection);
 
 	http_connection_buffer_rest (&connection->pending);
 	connection->pending_ended = false;
@@ -694,13 +711,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 	if (counted) event_loop_connection_ended (loop);
 
-	if (connection->arena) {
-		event_loop_connection_recycle (loop, connection);
-	}
-
-	else {
-		http_connection_delete (connection);
-	}
+	event_loop_connection_recycle (loop, connection);
 
 }
 
@@ -3478,7 +3489,11 @@ static void http_connection_parse (
 
 	HttpReceive *receive = &connection->receive;
 
-	if (receive->body_off_loop && length) {
+	if (!http_connection_request_ready (connection)) {
+		http_connection_close (connection);
+	}
+
+	else if (receive->body_off_loop && length) {
 		http_connection_body (connection, buffer, length);
 	}
 
@@ -4109,6 +4124,12 @@ static void http_connection_multiplexed_settle (HttpConnection *connection) {
 		// its client had the chance to take the answers to its frames that were written until now
 		http2_connection_answers_settled (connection->http2);
 
+		// one without streams waits as an idle one of HTTP/1.1: it gives its place at the limit of connections
+		if (
+			http2_connection_is_idle (connection->http2) && !http_connection_output_is_pending (connection)
+		) event_loop_idle_add (connection->loop, connection);
+		else event_loop_idle_remove (connection->loop, connection);
+
 		http_connection_deadline_clear (connection);
 
 		(void) http_connection_read_ask (connection, http2_connection_deadline (connection->http2, idle));
@@ -4123,6 +4144,9 @@ static void http_connection_multiplex (
 ) {
 
 	connection->protocol = HTTP_CONNECTION_PROTOCOL_HTTP2;
+
+	// the requests are the ones of its streams
+	http_connection_request_rest (connection);
 
 	http_connection_deadline_clear (connection);
 
@@ -4171,8 +4195,10 @@ static bool http_connection_preface (
 			http_connection_multiplex (connection, bytes + consumed, length - consumed);
 			break;
 
+		// until its protocol is known they are the bytes of a request, that can be answered
 		case HTTP2_PREFACE_MATCH_MORE:
-			http_connection_settle (connection, HTTP_CONNECTION_NEXT_READ);
+			if (http_connection_request_ready (connection)) http_connection_settle (connection, HTTP_CONNECTION_NEXT_READ);
+			else http_connection_close (connection);
 			break;
 
 		default:
@@ -4210,6 +4236,9 @@ static void http_connection_received_bytes (
 	CERVER_STATS_ADD (loop->cerver->stats->total_bytes_received, (u64) length);
 
 	if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) {
+		// what it sent can open a stream: it gives its place again only when it is settled without one
+		event_loop_idle_remove (loop, connection);
+
 		http2_connection_received (connection, bytes, length);
 
 		event_loop_settle_add (loop, connection);
@@ -4324,9 +4353,15 @@ static void http_connection_idle_close (HttpConnection *connection) {
 
 }
 
+bool http_connection_gives_place (const HttpConnection *connection) {
+
+	return !connection->http2 || http2_connection_gives_place (connection->http2, http_connection_fd (connection));
+
+}
+
 void http_connection_evict (HttpConnection *connection) {
 
-	if ((connection->state == HTTP_CONNECTION_STATE_IDLE) || connection->tail) http_connection_close (connection);
+	if (connection->idle || connection->tail) http_connection_close (connection);
 
 }
 
@@ -4386,9 +4421,15 @@ static void http_connection_kept (HttpConnection *connection) {
 
 	connection->secure.request_start = connection->secure.parsed;
 
-	if (http_receive_reset (receive)) http_connection_close (connection);
-	else if (connection->pending.length) http_connection_requeue (connection);
-	else http_connection_next (connection);
+	// without the bytes of a next request, the connection waits for them without the memory of one
+	if (!connection->pending.length) {
+		http_connection_request_rest (connection);
+
+		http_connection_next (connection);
+	}
+
+	else if (http_receive_reset (receive)) http_connection_close (connection);
+	else http_connection_requeue (connection);
 
 }
 
@@ -4409,8 +4450,7 @@ static void http_connection_cerver_receive_set (HttpConnection *connection, Conn
 
 }
 
-// returns 0 on success, 1 on error
-static unsigned int http_connection_start (HttpConnection *connection, Connection *peer) {
+static void http_connection_start (HttpConnection *connection, Connection *peer) {
 
 	connection->peer = peer;
 
@@ -4420,38 +4460,13 @@ static unsigned int http_connection_start (HttpConnection *connection, Connectio
 
 	http_connection_cerver_receive_set (connection, peer);
 
-	const HttpReceiveResources resources = { connection->arena, connection->head_buffer };
+	http_receive_prepare_resting (&connection->receive, &connection->cerver_receive, connection->head_buffer);
 
-	unsigned int retval = http_receive_prepare (&connection->receive, &connection->cerver_receive, &resources);
-	if (!retval) {
-		connection->receive.connection = connection;
+	connection->receive.connection = connection;
 
-		http_connection_request_deadlines (connection);
+	http_connection_request_deadlines (connection);
 
-		http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
-	}
-
-	else {
-		socket_delete (connection->cerver_receive.socket);
-		connection->cerver_receive.socket = NULL;
-
-		connection->peer = NULL;
-	}
-
-	return retval;
-
-}
-
-// a connection that could not start gives its memory back, its socket was never asked for anything
-static void http_connection_start_failed (EventLoop *loop, HttpConnection *connection) {
-
-	event_loop_connection_detach (loop, connection);
-
-	event_loop_connection_gone (loop);
-
-	event_loop_connection_ended (loop);
-
-	event_loop_connection_recycle (loop, connection);
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
 
 }
 
@@ -4460,7 +4475,9 @@ unsigned int http_connection_accepted (EventLoop *loop, Connection *peer) {
 	unsigned int retval = 1;
 
 	HttpConnection *connection = event_loop_connection_take (loop);
-	if (connection && !http_connection_start (connection, peer)) {
+	if (connection) {
+		http_connection_start (connection, peer);
+
 		struct _CerverTls *tls = cerver_connection_tls (loop->cerver, peer);
 
 		// the connection of a listener with TLS starts with its handshake; of any other one, what the client
@@ -4476,8 +4493,6 @@ unsigned int http_connection_accepted (EventLoop *loop, Connection *peer) {
 			"http_connection_accepted () - failed to start the connection of fd %d",
 			peer->socket->sock_fd
 		);
-
-		if (connection) http_connection_start_failed (loop, connection);
 
 		connection_drop (loop->cerver, peer);
 	}
@@ -5212,7 +5227,7 @@ static void http_connection_tunnel_start (HttpConnection *connection) {
 	http_connection_request_release (connection);
 	connection->receive.ends_connection = false;
 
-	http_connection_arena_reset (connection);
+	http_connection_arena_rest (connection);
 
 	if (ends_connection) http2_connection_shutdown (http2, false);
 
@@ -5288,6 +5303,8 @@ unsigned int http_connection_stream_start (
 	event_handle_init (&stream->handle, EVENT_HANDLE_TYPE_CONNECTION, -1, stream);
 
 	http_connection_cerver_receive_set (stream, carrier->peer);
+
+	(void) http_connection_arena_ready (stream);
 
 	const HttpReceiveResources resources = { stream->arena, stream->head_buffer };
 
@@ -5725,7 +5742,9 @@ static bool http_connection_secure_buffers (EventLoop *loop) {
 	if (!loop->secure_buffer) loop->secure_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
 	if (!loop->secure_file_buffer) loop->secure_file_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
 
-	return loop->secure_buffer && loop->secure_file_buffer;
+	if (!loop->secure_blocks) loop->secure_blocks = tls_blocks_create ();
+
+	return loop->secure_buffer && loop->secure_file_buffer && loop->secure_blocks;
 
 }
 
@@ -6701,6 +6720,8 @@ static void http_connection_secure_start (HttpConnection *connection, struct _Ce
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_HANDSHAKE);
 
 	if (connection->tls) {
+		tls_connection_blocks_set (connection->tls, loop->secure_blocks);
+
 		connection->transport = &http_connection_secure_transport;
 
 		connection->secure.handshake_deadline = loop->now

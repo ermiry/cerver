@@ -18,6 +18,9 @@
 
 // the size of the dynamic table of the responses of RFC 7541 Appendix C.5 and C.6
 #define HPACK_TEST_SMALL_TABLE_SIZE			256
+#define HPACK_TEST_GROW_FIELDS					48
+#define HPACK_TEST_GROW_ROTATED					8
+#define HPACK_TEST_GROW_STRING_SIZE				32
 
 // the random blocks that an encoder writes and a decoder reads, their fields and the sizes of their strings
 #define HPACK_TEST_RANDOM_SEED				7541
@@ -1197,6 +1200,58 @@ static void test_hpack_encoder_updates (void) {
 
 }
 
+// the tables grow after their first entries left, so the oldest one is not the first one of their memory: the
+// indexes of every field are still the ones of its entry
+static void test_hpack_tables_grow (void) {
+
+	Http2HpackEncoder *encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	Http2HpackDecoder *decoder = http2_hpack_decoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	test_check_ptr (encoder);
+	test_check_ptr (decoder);
+
+	char names[HPACK_TEST_GROW_FIELDS][HPACK_TEST_GROW_STRING_SIZE];
+	char values[HPACK_TEST_GROW_FIELDS][HPACK_TEST_GROW_STRING_SIZE];
+	HpackTestField fields[HPACK_TEST_GROW_FIELDS];
+	for (unsigned int index = 0; index < HPACK_TEST_GROW_FIELDS; index++) {
+		(void) snprintf (names[index], HPACK_TEST_GROW_STRING_SIZE, "x-name-%u", index);
+		(void) snprintf (values[index], HPACK_TEST_GROW_STRING_SIZE, "value-%u", index);
+
+		fields[index].name = names[index];
+		fields[index].value = values[index];
+		fields[index].sensitive = false;
+	}
+
+	size_t size = 0;
+	const u8 *block = NULL;
+	for (unsigned int index = 0; index < HPACK_TEST_GROW_FIELDS; index++) {
+		// a table for five entries, until some of them left
+		if (!index) http2_hpack_encoder_set_peer_table_size (encoder, HPACK_TEST_SMALL_TABLE_SIZE);
+		else if (index == HPACK_TEST_GROW_ROTATED) {
+			http2_hpack_encoder_set_peer_table_size (encoder, HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+		}
+
+		block = hpack_test_encode (encoder, &fields[index], 1, &size);
+		test_check_unsigned_eq (hpack_test_decode (decoder, block, size, 0), HTTP2_HPACK_ERROR_NONE, NULL);
+		hpack_test_check_fields (&fields[index], 1);
+	}
+
+	const unsigned int count = (unsigned int) http2_hpack_encoder_table_entries (encoder);
+	test_check_true (count > HPACK_TEST_GROW_ROTATED);
+	test_check_true (count < HPACK_TEST_GROW_FIELDS);
+	test_check_unsigned_eq (http2_hpack_decoder_table_entries (decoder), count, NULL);
+
+	// every entry that stayed is one index of a byte, and is read as its field
+	const HpackTestField *kept = &fields[HPACK_TEST_GROW_FIELDS - count];
+	block = hpack_test_encode (encoder, kept, count, &size);
+	test_check_unsigned_eq (size, count, NULL);
+	test_check_unsigned_eq (hpack_test_decode (decoder, block, size, 0), HTTP2_HPACK_ERROR_NONE, NULL);
+	hpack_test_check_fields (kept, count);
+
+	http2_hpack_encoder_delete (encoder);
+	http2_hpack_decoder_delete (decoder);
+
+}
+
 #pragma endregion
 
 #pragma region random
@@ -1308,6 +1363,7 @@ void http2_tests_hpack (void) {
 	test_run (test_hpack_encoder_without_table);
 	test_run (test_hpack_encoder_exact_table);
 	test_run (test_hpack_encoder_updates);
+	test_run (test_hpack_tables_grow);
 
 	test_run (test_hpack_random);
 

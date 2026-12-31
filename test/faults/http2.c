@@ -19,12 +19,15 @@
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
 
+#include "cerver/events/internal.h"
+
 #include <cerver/http/core/context.h>
 #include "cerver/http/core/handler.h"
 #include <cerver/http/core/http.h>
 #include "cerver/http/core/internal.h"
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/http2.h>
+#include "cerver/http/http2/internal.h"
 #include <cerver/http/requests/request.h>
 #include "cerver/http/requests/internal.h"
 #include <cerver/http/responses/response.h>
@@ -524,7 +527,7 @@ static void faults_http2_handler_check (
 
 #pragma region runs
 
-// the request in a connection of its own, so none of its buffers has room from another one, with an allocation
+// the request in a connection of its own, with the buffers that its loop keeps or with new ones, and an allocation
 // that fails after some that pass: the loop makes it, so it is armed for any thread, and from the moment
 // that the frames are ready until the answer is in the socket the client allocates nothing
 static FaultsHttp2Outcome faults_http2_run (
@@ -577,6 +580,23 @@ static void faults_http2_run_ok (void) {
 	test_check_unsigned_eq (
 		faults_http2_run (FAULTS_FUNCTION_MALLOC, FAULTS_ANY_SIZE, 0, NULL), FAULTS_HTTP2_OUTCOME_OK, NULL
 	);
+
+}
+
+// the loop keeps the small buffers of its connections between two blocks, or each block allocates its own. They exist
+// from the first connection, the request before the change ended, and the one after it leaves them in their new state
+static void faults_http2_buffers_keep (const FaultsHttp2Server *server, const bool keep) {
+
+	faults_http2_run_ok ();
+
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
+	test_check_ptr (group);
+	test_check_unsigned_eq (group->n_loops, FAULTS_HTTP2_IO_THREADS, NULL);
+	test_check_ptr (group->loops[0]->http2_buffers);
+
+	group->loops[0]->http2_buffers->keep = keep;
+
+	faults_http2_run_ok ();
 
 }
 
@@ -730,11 +750,13 @@ static void faults_http2_header_joined (void) {
 
 #pragma region trailers
 
-// trailers that fit in the buffers that the head left allocate nothing: only the answer of their request does
-static void faults_http2_trailers_small (void) {
+// trailers that fit in the buffers that the loop keeps allocate nothing: only the answer of their request does
+static void faults_http2_trailers_small (const FaultsHttp2Server *server) {
 
 	faults_http2_request_init (FAULTS_HTTP2_PIECE_URL);
 	faults_http2_sent.trailers_apart = true;
+
+	faults_http2_buffers_keep (server, true);
 
 	FaultsHttp2Tally tally;
 	faults_http2_sweep ("small trailers", &tally);
@@ -749,11 +771,13 @@ static void faults_http2_trailers_small (void) {
 }
 
 // the buffers grow for larger ones, that are checked and not kept: without memory for them the connection ends
-static void faults_http2_trailers_large (void) {
+static void faults_http2_trailers_large (const FaultsHttp2Server *server) {
 
 	faults_http2_request_init (FAULTS_HTTP2_PIECE_URL);
 	faults_http2_fill (faults_http2_sent.trailer, FAULTS_HTTP2_LARGE);
 	faults_http2_sent.trailers_apart = true;
+
+	faults_http2_buffers_keep (server, false);
 
 	FaultsHttp2Tally tally;
 	faults_http2_sweep ("large trailers", &tally);
@@ -778,13 +802,16 @@ void faults_tests_http2 (void) {
 	FaultsHttp2Server server;
 	faults_http2_server_start (&server);
 
+	faults_http2_request_init (FAULTS_HTTP2_PIECE_URL);
+	faults_http2_buffers_keep (&server, false);
+
 	faults_http2_url ();
 	faults_http2_query ();
 	faults_http2_header ();
 	faults_http2_header_joined ();
 
-	faults_http2_trailers_small ();
-	faults_http2_trailers_large ();
+	faults_http2_trailers_small (&server);
+	faults_http2_trailers_large (&server);
 
 	faults_http2_server_stop (&server);
 

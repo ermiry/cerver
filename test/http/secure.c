@@ -20,6 +20,8 @@
 #include <cerver/core/start.h>
 #include <cerver/events/events.h>
 #include "cerver/events/internal.h"
+#include "cerver/http/core/connection.h"
+#include "cerver/tls/internal.h"
 #include <cerver/network/network.h>
 
 #include <cerver/http/core/admin.h>
@@ -135,6 +137,11 @@
 #define SECURE_SEND_TIMEOUT					1024
 #define SECURE_MILLISECONDS					1000.0
 #define SECURE_UNREAD_WAIT					8.0
+
+#define SECURE_IDLE_CLIENTS					8
+#define SECURE_IDLE_KEEP_ALIVE				60000
+#define SECURE_IDLE_INTERVAL				10000000
+#define SECURE_IDLE_WAIT					8.0
 
 // the most seconds that the connections of a cerver that rejects take to end: less than the ones of a handshake
 #define SECURE_REJECT_WAIT					4.0
@@ -1724,6 +1731,68 @@ static void test_secure_held (void) {
 	}
 
 	secure_client_delete (client);
+
+	secure_server_stop (server);
+
+}
+
+// the first idle connection of each loop that has a block, and the blocks that the loops keep. Only a loop writes
+// its own, so they are read where the sanitizer of threads does not look
+__attribute__ ((no_sanitize ("thread")))
+static unsigned int secure_server_idle_blocks (const SecureServer *server, unsigned int *kept) {
+
+	const EventLoopGroup *group = secure_server_loops (server);
+
+	unsigned int blocks = 0;
+	*kept = 0;
+	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
+		const struct HttpConnection *connection = group->loops[idx]->idle_head;
+		while (connection) {
+			if (connection->tls && connection->tls->output.head) blocks += 1;
+			connection = connection->idle_next;
+		}
+
+		if (group->loops[idx]->secure_blocks) *kept += group->loops[idx]->secure_blocks->n_blocks;
+	}
+
+	return blocks;
+
+}
+
+// the connections that are idle have no block for what they send: the loop has the few that they used
+static void test_secure_idle_blocks (void) {
+
+	const SecureOptions options = { NULL, 0, 0, 0, 0, 1, SECURE_IDLE_KEEP_ALIVE, false };
+	SecureServer *server = secure_server_start (&options);
+
+	SecureClient *clients[SECURE_IDLE_CLIENTS];
+	for (unsigned int index = 0; index < SECURE_IDLE_CLIENTS; index++) {
+		clients[index] = secure_client_connect (server);
+		secure_client_thread (clients[index], secure_thread_request, SECURE_EVENTS_THREAD);
+	}
+
+	const struct timespec interval = { 0, SECURE_IDLE_INTERVAL };
+
+	struct timespec start;
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	unsigned int kept = 0;
+	unsigned int blocks = SECURE_IDLE_CLIENTS;
+	while (blocks && (secure_seconds_since (&start) < SECURE_IDLE_WAIT)) {
+		(void) nanosleep (&interval, NULL);
+
+		blocks = secure_server_idle_blocks (server, &kept);
+	}
+
+	test_check_unsigned_eq (blocks, 0, "an idle connection has a block");
+	test_check_true (kept >= 1);
+	test_check_true (kept <= TLS_BLOCKS_KEPT);
+	test_check_unsigned_eq (secure_server_connections (server), SECURE_IDLE_CLIENTS, NULL);
+
+	for (unsigned int index = 0; index < SECURE_IDLE_CLIENTS; index++) {
+		secure_client_thread (clients[index], secure_pool_request, SECURE_POOL_THREAD);
+		secure_client_delete (clients[index]);
+	}
 
 	secure_server_stop (server);
 
@@ -6936,6 +7005,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_handshake_with_request);
 	test_run (test_secure_pipeline);
 	test_run (test_secure_held);
+	test_run (test_secure_idle_blocks);
 	test_run (test_secure_bodies);
 	test_run (test_secure_held_sleeps);
 	test_run (test_secure_held_wakes);

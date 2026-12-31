@@ -4,6 +4,9 @@
 #include <string.h>
 
 #include "cerver/collections/arena.h"
+#include "cerver/collections/internal.h"
+
+#include "cerver/crypto/memory.h"
 
 // the data of a chunk or a large allocation starts after its header,
 // aligned to ARENA_ALIGNMENT (malloc () already returns aligned memory)
@@ -13,6 +16,9 @@ struct _ArenaChunk {
 	size_t size;
 	size_t used;
 
+	// the most bytes that it used since it was wiped, without the ones of its current use
+	size_t dirty;
+
 };
 
 typedef struct _ArenaChunk ArenaChunk;
@@ -20,6 +26,7 @@ typedef struct _ArenaChunk ArenaChunk;
 struct _ArenaLarge {
 
 	struct _ArenaLarge *next;
+	size_t size;
 
 };
 
@@ -62,9 +69,19 @@ static ArenaChunk *arena_chunk_create (const size_t size) {
 		chunk->next = NULL;
 		chunk->size = size;
 		chunk->used = 0;
+		chunk->dirty = 0;
 	}
 
 	return chunk;
+
+}
+
+// the chunk is used again from its start: what it had is still in its memory
+static void arena_chunk_restart (ArenaChunk *chunk) {
+
+	if (chunk->used > chunk->dirty) chunk->dirty = chunk->used;
+
+	chunk->used = 0;
 
 }
 
@@ -96,6 +113,7 @@ static void *arena_alloc_large (Arena *arena, const size_t size) {
 	ArenaLarge *large = (ArenaLarge *) malloc (arena_align (sizeof (ArenaLarge)) + size);
 	if (large) {
 		large->next = arena->large;
+		large->size = size;
 		arena->large = large;
 
 		retval = arena_large_data (large);
@@ -115,7 +133,7 @@ static ArenaChunk *arena_next_chunk (Arena *arena) {
 	}
 
 	if (chunk) {
-		chunk->used = 0;
+		arena_chunk_restart (chunk);
 		arena->current = chunk;
 	}
 
@@ -231,11 +249,41 @@ void arena_reset (Arena *arena) {
 		// its chunks are counted and not what was taken from them, that can be less than a half
 		if (arena->chunks->next) arena_chunks_trim (arena);
 
-		arena->chunks->used = 0;
+		arena_chunk_restart (arena->chunks);
 		arena->current = arena->chunks;
 
 		arena->used = 0;
 		arena->n_allocations = 0;
+	}
+
+}
+
+// also what it had before a reset, that someone else could do
+void arena_wipe (Arena *arena) {
+
+	if (arena) {
+		for (ArenaLarge *large = arena->large; large; large = large->next) {
+			cerver_crypto_cleanse (arena_large_data (large), large->size);
+		}
+
+		for (ArenaChunk *chunk = arena->chunks; chunk; chunk = chunk->next) {
+			arena_chunk_restart (chunk);
+
+			cerver_crypto_cleanse (arena_chunk_data (chunk), chunk->dirty);
+			chunk->dirty = 0;
+		}
+
+		arena_reset (arena);
+	}
+
+}
+
+void arena_trim (Arena *arena) {
+
+	if (arena) {
+		arena_chunks_delete (arena->chunks->next);
+
+		arena->chunks->next = NULL;
 	}
 
 }

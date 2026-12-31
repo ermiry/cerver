@@ -222,6 +222,75 @@ static void test_output_lent (void) {
 }
 
 // past its blocks the output fails and stays failed: the bytes of a record were lost
+// an output with the blocks of a loop has one only while it has something to send
+static void test_output_kept (void) {
+
+	TlsBlocks *blocks = tls_blocks_create ();
+	test_check_ptr (blocks);
+
+	TlsOutput output = CERVER_ZERO_INITIALIZER;
+	output.blocks = blocks;
+
+	size_t length = 0;
+	const TlsBlock *first = NULL;
+	for (unsigned int round = 0; round < 3; round++) {
+		test_check_true (tls_output_append (&output, "record", 6));
+		test_check_ptr (output.head);
+		test_check_unsigned_eq (blocks->n_blocks, 0, NULL);
+
+		// the same block every time
+		if (!first) first = output.head;
+		test_check_ptr_eq (output.head, first);
+
+		tls_output_plain_add (&output, 4);
+
+		const char *data = tls_output_peek (&output, &length);
+		test_check_ptr (data);
+		test_check_unsigned_eq ((unsigned int) length, 6, NULL);
+		test_check_int_eq (memcmp (data, "record", 6), 0, NULL);
+
+		// a part of it was sent: it stays
+		test_check_unsigned_eq ((unsigned int) tls_output_sent (&output, 2), 0, NULL);
+		test_check_ptr_eq (output.head, first);
+
+		(void) tls_output_peek (&output, &length);
+		test_check_unsigned_eq ((unsigned int) tls_output_sent (&output, 4), 4, NULL);
+
+		test_check_null_ptr (output.head);
+		test_check_null_ptr (output.tail);
+		test_check_unsigned_eq (output.n_blocks, 0, NULL);
+		test_check_unsigned_eq ((unsigned int) output.waiting, 0, NULL);
+		test_check_unsigned_eq (blocks->n_blocks, 1, NULL);
+	}
+
+	// more blocks than the ones that are kept
+	TlsOutput outputs[TLS_BLOCKS_KEPT + 2];
+	(void) memset (outputs, 0, sizeof (outputs));
+	for (unsigned int index = 0; index < (TLS_BLOCKS_KEPT + 2); index++) {
+		outputs[index].blocks = blocks;
+		test_check_true (tls_output_append (&outputs[index], "record", 6));
+	}
+
+	test_check_unsigned_eq (blocks->n_blocks, 0, NULL);
+
+	for (unsigned int index = 0; index < (TLS_BLOCKS_KEPT + 2); index++) {
+		(void) tls_output_peek (&outputs[index], &length);
+		(void) tls_output_sent (&outputs[index], length);
+		test_check_null_ptr (outputs[index].head);
+	}
+
+	test_check_unsigned_eq (blocks->n_blocks, TLS_BLOCKS_KEPT, NULL);
+
+	// the blocks of an output that is cleared are released
+	test_check_true (tls_output_append (&output, "record", 6));
+	tls_output_clear (&output);
+	test_check_unsigned_eq (blocks->n_blocks, TLS_BLOCKS_KEPT - 1, NULL);
+
+	tls_blocks_delete (blocks);
+	tls_blocks_delete (NULL);
+
+}
+
 static void test_output_limit (void) {
 
 	TlsOutput output = CERVER_ZERO_INITIALIZER;
@@ -269,6 +338,7 @@ void tls_tests_blocks (void) {
 	test_run (test_output_empty);
 	test_run (test_output_order);
 	test_run (test_output_lent);
+	test_run (test_output_kept);
 	test_run (test_output_limit);
 
 	(void) printf ("Done!\n");

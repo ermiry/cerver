@@ -30,6 +30,9 @@
 #define REQUEST_TEST_NAME_SIZE				32
 #define REQUEST_TEST_VALUE_SIZE				64
 
+// the fields that fill the first memory of a table more than once
+#define REQUEST_TEST_GROW_FIELDS			30
+
 static const CerverHttpParserLimits request_test_no_limits = { 0, 0, 0 };
 
 static Http2RequestError request_test_add (Http2RequestHead *head, const char *name, const char *value) {
@@ -531,6 +534,72 @@ static void test_request_again (void) {
 
 }
 
+static int request_test_on_field (void *data, const Http2HpackField *field) {
+
+	(void) http2_request_head_add ((Http2RequestHead *) data, field);
+
+	return 0;
+
+}
+
+static void request_test_encode (Http2HpackEncoder *encoder, const char *name, const char *value) {
+
+	const Http2HpackField field = { name, strlen (name), value, strlen (value), false };
+
+	test_check_unsigned_eq (http2_hpack_encoder_add (encoder, &field), 0, NULL);
+
+}
+
+// a block whose first fields are entries of the table, and whose other ones make it grow: the head has a copy of
+// each field, not the bytes of a table that moved
+static void test_request_table_grows (void) {
+
+	Http2HpackEncoder *encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	Http2HpackDecoder *decoder = http2_hpack_decoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	test_check_ptr (encoder);
+	test_check_ptr (decoder);
+
+	Http2RequestHead head;
+	http2_request_head_init (&head, &request_test_no_limits);
+
+	CerverHttpHead parsed;
+	for (unsigned int fields = 0; fields <= REQUEST_TEST_GROW_FIELDS; fields += REQUEST_TEST_GROW_FIELDS) {
+		http2_hpack_encoder_begin (encoder);
+		request_test_encode (encoder, ":method", "GET");
+		request_test_encode (encoder, ":scheme", "https");
+		request_test_encode (encoder, ":path", "/the/path/of/the/table");
+		request_test_encode (encoder, ":authority", "example.com");
+		request_test_encode (encoder, "x-first", "the value of the table");
+
+		for (unsigned int index = 0; index < fields; index++) {
+			char name[REQUEST_TEST_NAME_SIZE];
+			(void) snprintf (name, sizeof (name), "x-grow-%u", index);
+			request_test_encode (encoder, name, "a value that is not in the table");
+		}
+
+		size_t size = 0;
+		const u8 *block = http2_hpack_encoder_block (encoder, &size);
+		test_check_ptr (block);
+
+		http2_request_head_begin (&head);
+		test_check_unsigned_eq (
+			http2_hpack_decode (decoder, block, size, 0, request_test_on_field, &head), HTTP2_HPACK_ERROR_NONE, NULL
+		);
+		test_check_unsigned_eq (http2_request_head_complete (&head, &parsed), HTTP2_REQUEST_ERROR_NONE, NULL);
+
+		test_check_str_eq (request_test_bytes (&parsed, parsed.target), "/the/path/of/the/table", NULL);
+		test_check_unsigned_eq (parsed.fields_count, fields + 2, NULL);
+		request_test_field (&parsed, 0, "x-first", "the value of the table", HTTP_HEADER_UNDEFINED);
+		request_test_field (&parsed, fields + 1, "host", "example.com", HTTP_HEADER_HOST);
+	}
+
+	http2_request_head_end (&head);
+
+	http2_hpack_encoder_delete (encoder);
+	http2_hpack_decoder_delete (decoder);
+
+}
+
 void http2_tests_request (void) {
 
 	(void) printf ("\nTesting HTTP/2 request...\n");
@@ -548,6 +617,7 @@ void http2_tests_request (void) {
 	test_run (test_request_tunnel);
 	test_run (test_request_error_stays);
 	test_run (test_request_again);
+	test_run (test_request_table_grows);
 
 	(void) printf ("Done!\n");
 

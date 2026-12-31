@@ -39,6 +39,10 @@
 #define STREAM_TEST_LARGE_VALUE				3000
 #define STREAM_TEST_LARGE_FIELDS			30
 
+// the fields of a head that make the table of its connection grow, and a name or a value of them
+#define STREAM_TEST_GROW_FIELDS				30
+#define STREAM_TEST_GROW_SIZE				32
+
 #define STREAM_TEST_LIMIT					10
 #define STREAM_TEST_STATUS_OK				"200"
 
@@ -694,6 +698,44 @@ static void test_stream_large_head (void) {
 
 }
 
+// a head that starts with a field of the table and makes it grow with the next ones: the response has its own copy
+static void test_stream_table_grows (void) {
+
+	static char names[STREAM_TEST_GROW_FIELDS][STREAM_TEST_GROW_SIZE];
+	static char values[STREAM_TEST_GROW_FIELDS][STREAM_TEST_GROW_SIZE];
+
+	const char *head[(STREAM_TEST_GROW_FIELDS * 2) + 5] = { ":status", STREAM_TEST_STATUS_OK, "x-first", "the first value" };
+	for (size_t idx = 0; idx < STREAM_TEST_GROW_FIELDS; idx++) {
+		(void) snprintf (names[idx], STREAM_TEST_GROW_SIZE, "x-grow-%zu", idx);
+		(void) snprintf (values[idx], STREAM_TEST_GROW_SIZE, "the value %zu", idx);
+
+		head[(idx * 2) + 4] = names[idx];
+		head[(idx * 2) + 5] = values[idx];
+	}
+
+	StreamTest *test = stream_test_open ();
+
+	// the table has the first field after this one
+	CerverHttpClientRequest *request = stream_test_send (test);
+	const char *const first[] = { ":status", STREAM_TEST_STATUS_OK, "x-first", "the first value", NULL };
+	stream_test_headers (test, 1, true, first);
+	stream_test_done (test, request);
+
+	request = stream_test_send (test);
+	stream_test_headers (test, 3, true, head);
+
+	const CerverHttpClientResponse *response = &request->response;
+	test_check_str_eq (cerver_http_client_response_header (response, "x-first").data, "the first value", NULL);
+	for (size_t idx = 0; idx < STREAM_TEST_GROW_FIELDS; idx++) {
+		test_check_str_eq (cerver_http_client_response_header (response, names[idx]).data, values[idx], NULL);
+	}
+
+	stream_test_done (test, request);
+
+	stream_test_delete (test);
+
+}
+
 static void test_stream_without_body (void) {
 
 	const char *const length[] = { ":status", "200", "content-length", "3", NULL };
@@ -1128,6 +1170,7 @@ void http_tests_client_stream (void) {
 	test_run (test_stream_malformed);
 	test_run (test_stream_malformed_at_once);
 	test_run (test_stream_large_head);
+	test_run (test_stream_table_grows);
 	test_run (test_stream_without_body);
 	test_run (test_stream_goaway);
 	test_run (test_stream_reset);
