@@ -16,6 +16,7 @@
 #include <cerver/http/cache/cache.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
 #include <cerver/http/headers/types.h>
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/request.h>
@@ -46,6 +47,12 @@
 #define CACHE_LATE_ATTEMPTS					(1 << 12)
 #define CACHE_LATE_INTERVAL					(1 << 12)
 
+// the time that cerver gives to a deferred stream, how long its thread works, and how long the late one takes
+#define CACHE_DEFERRED_TIMEOUT				(1 << 8)
+#define CACHE_WORK_MICROSECONDS				20000
+#define CACHE_NEVER_MICROSECONDS			600000
+#define CACHE_JOBS							(1 << 2)
+
 #define CACHE_ROUNDS						(1 << 5)
 #define CACHE_BODY_SIZE						(1 << 8)
 
@@ -64,7 +71,22 @@ typedef struct CacheServer {
 
 } CacheServer;
 
+// the stream that its handler left to another thread
+typedef struct CacheJob {
+
+	const HttpReceive *receive;
+	const HttpRequest *request;
+	pthread_t thread;
+
+} CacheJob;
+
 static u16 cache_port = CACHE_PORT_BASE;
+
+static CacheJob cache_jobs[CACHE_JOBS];
+static unsigned int cache_n_jobs = 0;
+
+// whether the thread of a deferred stream answers after cerver gave up on it
+static bool cache_never = false;
 
 static unsigned int cache_runs = 0;
 
@@ -124,6 +146,51 @@ static void cache_late (const HttpReceive *receive, const HttpRequest *request) 
 
 }
 
+// a thread of the application answers the stream and completes it, a late one after cerver gave up on it
+static void *cache_work (void *job_ptr) {
+
+	const CacheJob *job = (const CacheJob *) job_ptr;
+
+	(void) usleep (
+		__atomic_load_n (&cache_never, __ATOMIC_SEQ_CST) ?
+			(useconds_t) (CACHE_NEVER_MICROSECONDS * test_time_scale ()) : CACHE_WORK_MICROSECONDS
+	);
+
+	cache_boards (job->receive, job->request);
+
+	(void) http_receive_complete (job->receive);
+
+	return NULL;
+
+}
+
+// leaves its response to another thread
+static void cache_deferred (const HttpReceive *receive, const HttpRequest *request) {
+
+	const unsigned int idx = __atomic_fetch_add (&cache_n_jobs, 1, __ATOMIC_SEQ_CST);
+	test_check_true (idx < CACHE_JOBS);
+
+	CacheJob *job = &cache_jobs[idx % CACHE_JOBS];
+	job->receive = receive;
+	job->request = request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+	test_check_int_eq (pthread_create (&job->thread, NULL, cache_work, job), 0, NULL);
+
+}
+
+static void cache_jobs_join (void) {
+
+	const unsigned int count = __atomic_load_n (&cache_n_jobs, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < count; idx++) {
+		test_check_int_eq (pthread_join (cache_jobs[idx].thread, NULL), 0, NULL);
+	}
+
+	__atomic_store_n (&cache_n_jobs, 0, __ATOMIC_SEQ_CST);
+
+}
+
 #pragma endregion
 
 #pragma region server
@@ -171,6 +238,11 @@ static void cache_server_start (CacheServer *server) {
 	test_check_unsigned_eq (http_endpoint_set_cache (late, server->cache, CACHE_SECONDS, cache_scope), 0, NULL);
 	http_endpoint_set_timeout (late, CACHE_LATE_TIMEOUT * test_time_scale ());
 	http_endpoint_set_timeout_answer (late, true);
+
+	// the one whose streams are answered by another thread, in the time that cerver gives to them
+	HttpEndpoint *deferred = http_group_get (root, "deferred", cache_deferred);
+	test_check_unsigned_eq (http_endpoint_set_cache (deferred, server->cache, CACHE_SECONDS, cache_scope), 0, NULL);
+	http_cerver_set_deferred_timeout (http_cerver, test_milliseconds (CACHE_DEFERRED_TIMEOUT));
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, cache_server_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
@@ -313,6 +385,43 @@ static void cache_test_expired (void) {
 
 }
 
+// a stream that its handler left to another thread: cerver answers a 503 to the one that nobody completed in time,
+// and what its thread sends later is not kept; the answer of the one that is completed in time is
+static void cache_test_deferred (void) {
+
+	CacheServer server;
+	Http2TestClient client;
+
+	__atomic_store_n (&cache_n_jobs, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&cache_never, true, __ATOMIC_SEQ_CST);
+
+	cache_server_start (&server);
+
+	http2_client_connect (&client, server.port);
+
+	cache_get_from (&client, 1, "/deferred", HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+
+	// its thread answered and completed it, late
+	cache_jobs_join ();
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 1, "the late thread answered");
+
+	__atomic_store_n (&cache_never, false, __ATOMIC_SEQ_CST);
+
+	cache_get_from (&client, 3, "/deferred", HTTP_STATUS_OK, "miss");
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 2, "the late answer was not kept");
+
+	cache_jobs_join ();
+
+	cache_get_from (&client, 5, "/deferred", HTTP_STATUS_OK, "hit");
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 2, "no thread answered the last one");
+	test_check_unsigned_eq (__atomic_load_n (&cache_n_jobs, __ATOMIC_SEQ_CST), 0, NULL);
+
+	http2_client_close (&client);
+
+	cache_server_stop (&server);
+
+}
+
 // one stream after another: the second one of a scope gets the answer of the first one
 static void cache_test_streams (void) {
 
@@ -406,6 +515,7 @@ void http2_tests_cache (void) {
 	test_run (cache_test_shared);
 	test_run (cache_test_timed);
 	test_run (cache_test_expired);
+	test_run (cache_test_deferred);
 
 	(void) printf ("Done!\n");
 
