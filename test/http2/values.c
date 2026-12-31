@@ -42,7 +42,7 @@
 #define VALUES_BODY_SIZE					(1 << 7)
 #define VALUES_PATH_SIZE					(1 << 11)
 // the params that the header of a part can have
-#define VALUES_PARTS_MAX						(1 << 4)
+#define VALUES_PARAMS_MAX					(1 << 4)
 #define VALUES_QUERY_MAX					(1 << 6)
 
 typedef struct ValuesServer {
@@ -211,11 +211,11 @@ static void values_test_parts (void) {
 
 	http2_client_connect (&client, server.port);
 
-	size_t length = values_parts_body (parts, VALUES_PARTS_MAX);
+	size_t length = values_parts_body (parts, VALUES_PARAMS_MAX);
 	test_check_unsigned_eq (values_stream_of (&client, 1, "/upload", multipart, parts, length, body), HTTP_STATUS_OK, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
 
-	length = values_parts_body (parts, VALUES_PARTS_MAX + 1);
+	length = values_parts_body (parts, VALUES_PARAMS_MAX + 1);
 	test_check_unsigned_eq (values_stream_of (&client, 3, "/upload", multipart, parts, length, body), HTTP_STATUS_BAD_REQUEST, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, "its handler did not run");
 
