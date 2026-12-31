@@ -3128,14 +3128,9 @@ static void http_connection_deferred_give_up (HttpConnection *connection, const 
 // decided once; the connection, its request and its thread are of the handler until it returns
 static void http_connection_guard_expired (HttpConnection *connection) {
 
-	HttpDeferred *deferred = &connection->deferred;
-
 	http_connection_deadline_clear (connection);
 
-	if (http_deferred_output_claim (deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
-		// it fails when the handler has just returned, that sees who has the response
-		(void) http_deferred_abandon (deferred);
-
+	if (http_deferred_guard_expired (&connection->deferred)) {
 		if (http_connection_deferred_answer (connection)) {
 			CERVER_STATS_ADD (
 				http_connection_deferred_cerver (connection)->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1

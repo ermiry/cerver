@@ -24,6 +24,7 @@
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/responses/status.h"
+#include "cerver/http/routes/route.h"
 
 #include "cerver/utils/internal.h"
 
@@ -64,6 +65,7 @@ void http_deferred_clear (HttpDeferred *deferred) {
 
 	deferred->deadline = 0;
 	deferred->guarded = false;
+	deferred->stats = NULL;
 	deferred->head = false;
 	deferred->events = NULL;
 
@@ -432,6 +434,7 @@ void http_receive_guard_start (const HttpReceive *http_receive) {
 		HttpDeferred *deferred = http_receive->deferred;
 
 		deferred->guarded = true;
+		deferred->stats = http_receive->endpoint->stats;
 		deferred->deadline = http_receive->deadline;
 		deferred->head = http_response_is_head (http_receive);
 
@@ -439,6 +442,23 @@ void http_receive_guard_start (const HttpReceive *http_receive) {
 
 		deferred->transport->guard (deferred);
 	}
+
+}
+
+bool http_deferred_guard_expired (HttpDeferred *deferred) {
+
+	// the handler can return as soon as the response is taken
+	HttpRouteStats *stats = deferred->stats;
+
+	const bool answers = http_deferred_output_claim (deferred, HTTP_DEFERRED_OUTPUT_CERVER);
+	if (answers) {
+		// it fails when the handler has just returned, that sees who has the response
+		(void) http_deferred_abandon (deferred);
+
+		http_route_stats_timed_out (stats);
+	}
+
+	return answers;
 
 }
 
@@ -451,7 +471,9 @@ bool http_receive_is_guarded (const HttpReceive *http_receive) {
 void http_receive_guard_end (const HttpReceive *http_receive) {
 
 	// its loop does not answer it anymore, if it has not done it
-	(void) http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER);
+	if (!http_deferred_output_claim (http_receive->deferred, HTTP_DEFERRED_OUTPUT_WRITER)) {
+		http_route_stats_timed_out_end (http_receive->deferred->stats);
+	}
 
 	(void) http_receive_deferred_complete (http_receive);
 

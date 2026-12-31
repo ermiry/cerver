@@ -1742,15 +1742,10 @@ static void http2_loop_deferred_abandoned (Http2Connection *connection, Http2Str
 // called with the mutex of the connection
 static void http2_loop_guard_expired (Http2Connection *connection, Http2Stream *stream) {
 
-	HttpDeferred *deferred = &stream->deferred;
+	stream->deferred.deadline = 0;
 
-	deferred->deadline = 0;
-
-	if (http_deferred_output_claim (deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
-		// it fails when the handler has just returned, that sees who has the response
-		(void) http_deferred_abandon (deferred);
-
-		if (!http2_loop_is_gone (stream)) http2_loop_deferred_answer (connection, stream);
+	if (http_deferred_guard_expired (&stream->deferred) && !http2_loop_is_gone (stream)) {
+		http2_loop_deferred_answer (connection, stream);
 	}
 
 }

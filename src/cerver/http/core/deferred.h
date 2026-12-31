@@ -177,6 +177,14 @@ typedef struct HttpDeferred {
 	 * @since 2.4
 	 */
 	bool guarded;
+	/**
+	 * @internal
+	 * @brief The stats of the endpoint of a guarded request: its loop can not read them from the receive, that the
+	 * thread of the handler can reset meanwhile.
+	 *
+	 * @since 2.4
+	 */
+	struct _HttpRouteStats *stats;
 
 	/** @internal @brief The request is a HEAD, written before another thread has the deferral. */
 	bool head;
@@ -304,6 +312,16 @@ CERVER_HIDDEN u8 http_receive_deferred_complete (const HttpReceive *http_receive
  * @since 2.4
  */
 CERVER_HIDDEN void http_receive_guard_start (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The time of a guarded request ended: takes its response to answer it with 503, if nobody started it.
+ *
+ * @param[in,out] deferred the deferral, in the thread of its loop
+ * @return true when the caller answers it, false for a response that is not cut or a handler that has just returned
+ * @since 2.4
+ */
+CERVER_HIDDEN bool http_deferred_guard_expired (HttpDeferred *deferred);
 
 /** @internal @brief Returns whether the loop has the time of the request while its handler runs. */
 CERVER_HIDDEN bool http_receive_is_guarded (const HttpReceive *http_receive);

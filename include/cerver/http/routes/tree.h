@@ -637,6 +637,7 @@ CERVER_EXPORT void http_endpoint_set_timeout (
  * WebSocket or a body that is read by pieces. A connection of HTTP/1.1 is closed after it; one of HTTP/2 goes on, and
  * the stream keeps its place in it until its handler returns. The handler of an endpoint with it can not defer its
  * response (http_receive_defer ()) nor open live events.
+ * @note Its event loop looks at the time every 256 milliseconds, so the 503 can leave that much later.
  * @note Each request costs two more steps of its event loop, and its thread does not follow its connection to the next
  * request.
  * @since 2.4

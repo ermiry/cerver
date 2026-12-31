@@ -206,6 +206,20 @@ struct _HttpRouteStats {
 	 */
 	size_t n_unavailable;
 
+	/**
+	 * @brief The requests that were answered with 503 because their time ended while their handlers ran
+	 * (http_endpoint_set_timeout_answer ()). They are in #n_requests when their handlers return.
+	 *
+	 * @since 2.4
+	 */
+	size_t n_timed_out;
+	/**
+	 * @brief The ones of #n_timed_out whose handlers returned. The difference is the threads that they still hold.
+	 *
+	 * @since 2.4
+	 */
+	size_t n_timed_out_ended;
+
 };
 
 /** @brief The stats of the requests of a method of a route, see struct _HttpRouteStats. */
@@ -250,6 +264,30 @@ CERVER_PRIVATE void http_route_stats_update (
  * @since 2.3
  */
 CERVER_PRIVATE void http_route_stats_unavailable (
+	HttpRouteStats *route_stats
+);
+
+/**
+ * @brief Counts a request that was answered because its time ended while its handler ran (HttpRouteStats::n_timed_out).
+ *
+ * @param[in,out] route_stats the stats, they can be NULL
+ * @note For the internal methods of cerver.
+ * @threadsafety Safe, with an atomic add.
+ * @since 2.4
+ */
+CERVER_PRIVATE void http_route_stats_timed_out (
+	HttpRouteStats *route_stats
+);
+
+/**
+ * @brief Counts that the handler of one of the requests of http_route_stats_timed_out () returned.
+ *
+ * @param[in,out] route_stats the stats, they can be NULL
+ * @note For the internal methods of cerver.
+ * @threadsafety Safe, with an atomic add.
+ * @since 2.4
+ */
+CERVER_PRIVATE void http_route_stats_timed_out_end (
 	HttpRouteStats *route_stats
 );
 

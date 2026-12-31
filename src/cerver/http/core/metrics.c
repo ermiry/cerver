@@ -1113,6 +1113,30 @@ static void http_metrics_endpoint_unavailable (String *metrics, const HttpEndpoi
 
 }
 
+static void http_metrics_endpoint_timed_out (String *metrics, const HttpEndpoint *endpoint) {
+
+	HttpRouteStats snapshot;
+	http_metrics_endpoint_snapshot (endpoint, &snapshot);
+
+	http_metrics_endpoint_value (
+		metrics, endpoint, "cerver_http_requests_timed_out_total", snapshot.n_timed_out
+	);
+
+}
+
+// the handler of a request can return between the reads of both counters
+static void http_metrics_endpoint_timed_out_running (String *metrics, const HttpEndpoint *endpoint) {
+
+	HttpRouteStats snapshot;
+	http_metrics_endpoint_snapshot (endpoint, &snapshot);
+
+	http_metrics_endpoint_value (
+		metrics, endpoint, "cerver_http_requests_timed_out_running",
+		(snapshot.n_timed_out > snapshot.n_timed_out_ended) ? (snapshot.n_timed_out - snapshot.n_timed_out_ended) : 0
+	);
+
+}
+
 static void http_metrics_endpoint_received (String *metrics, const HttpEndpoint *endpoint) {
 
 	HttpRouteStats snapshot;
@@ -1186,6 +1210,22 @@ static void http_metrics_endpoints_all (String *metrics, const HttpCerver *http_
 	);
 
 	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_unavailable);
+
+	http_metrics_header (
+		metrics, "cerver_http_requests_timed_out_total",
+		"The requests of each endpoint that were answered with 503 because their time ended while their handler ran.",
+		http_metrics_type_counter
+	);
+
+	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_timed_out);
+
+	http_metrics_header (
+		metrics, "cerver_http_requests_timed_out_running",
+		"The ones of cerver_http_requests_timed_out_total whose handler has not returned.",
+		http_metrics_type_gauge
+	);
+
+	http_metrics_endpoints (metrics, http_cerver, http_metrics_endpoint_timed_out_running);
 
 	http_metrics_header (
 		metrics, "cerver_http_request_bytes_total", "The bytes received by each endpoint.",
