@@ -1702,6 +1702,23 @@ static double http2_loop_deferred_deadline (const Http2Stream *stream) {
 
 }
 
+// called with the mutex of the connection, by who took the response of the stream
+static void http2_loop_deferred_answer (Http2Connection *connection, Http2Stream *stream) {
+
+	CERVER_STATS_ADD (connection->http_cerver->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1);
+
+	(void) http2_loop_queue_status (connection, stream->id, HTTP2_STATUS_UNAVAILABLE);
+
+	stream->handled = true;
+	http2_loop_answered (stream, HTTP2_STREAM_EVENT_SEND_HEADERS_END);
+
+	if (!stream->counted) {
+		stream->counted = true;
+		connection->n_counted += 1;
+	}
+
+}
+
 // the request of a deferred response that nobody completed in time: its client gets a 503, or the reset of its stream
 // when a thread already writes its response; the stream keeps its place until its request is completed
 // called with the mutex of the connection
@@ -1715,22 +1732,25 @@ static void http2_loop_deferred_abandoned (Http2Connection *connection, Http2Str
 
 	if (http2_loop_is_gone (stream)) return;
 
-	if (answers) {
-		CERVER_STATS_ADD (http_cerver->n_responses_by_status[HTTP_STATUS_SERVICE_UNAVAILABLE], 1);
+	if (answers) http2_loop_deferred_answer (connection, stream);
+	else http2_loop_stream_abort (connection, stream, HTTP2_ERROR_CANCEL);
 
-		(void) http2_loop_queue_status (connection, stream->id, HTTP2_STATUS_UNAVAILABLE);
+}
 
-		stream->handled = true;
-		http2_loop_answered (stream, HTTP2_STREAM_EVENT_SEND_HEADERS_END);
+// the time of a request ended while its handler runs: its client gets the 503 if nobody started the response, that is
+// decided once; the stream keeps its place until its handler returns
+// called with the mutex of the connection
+static void http2_loop_guard_expired (Http2Connection *connection, Http2Stream *stream) {
 
-		if (!stream->counted) {
-			stream->counted = true;
-			connection->n_counted += 1;
-		}
-	}
+	HttpDeferred *deferred = &stream->deferred;
 
-	else {
-		http2_loop_stream_abort (connection, stream, HTTP2_ERROR_CANCEL);
+	deferred->deadline = 0;
+
+	if (http_deferred_output_claim (deferred, HTTP_DEFERRED_OUTPUT_CERVER)) {
+		// it fails when the handler has just returned, that sees who has the response
+		(void) http_deferred_abandon (deferred);
+
+		if (!http2_loop_is_gone (stream)) http2_loop_deferred_answer (connection, stream);
 	}
 
 }
@@ -1755,7 +1775,9 @@ static HttpDeferredAbandon http2_loop_deferred_check_stream (Http2Connection *co
 
 	// the live events of a stream end by themselves
 	else if ((stops || expired) && !http_deferred_has_events (deferred) && http_deferred_is_pending (deferred)) {
-		if (http_deferred_abandon (deferred)) {
+		if (deferred->guarded && !stops) http2_loop_guard_expired (connection, stream);
+
+		else if (http_deferred_abandon (deferred)) {
 			http2_loop_deferred_abandoned (connection, stream);
 			reason = stops ? HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT;
 		}
@@ -1861,8 +1883,25 @@ static void http2_loop_deferred_complete (HttpDeferred *deferred) {
 
 }
 
+// the thread keeps its place in the connection, that it gives with the end of its job
+static void http2_loop_deferred_guard (HttpDeferred *deferred) {
+
+	Http2Stream *stream = (Http2Stream *) deferred->owner;
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	http2_loop_deferred_link (connection, stream);
+	http2_loop_deadline_add (connection, http2_loop_deferred_deadline (stream));
+
+	http2_loop_request (connection, HTTP2_LOOP_REQUEST_JOB);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 static const HttpDeferredTransport http2_loop_deferred_transport = {
-	http2_loop_deferred_now, http2_loop_deferred_complete, NULL
+	http2_loop_deferred_now, http2_loop_deferred_complete, http2_loop_deferred_guard
 };
 
 static void http2_loop_deferred_init (Http2Stream *stream) {
@@ -1979,7 +2018,10 @@ static void http2_loop_job (void *stream_ptr) {
 	switch (handled) {
 		case HTTP2_HANDLED_WAITS: http2_loop_job_waits (connection, started); break;
 
-		case HTTP2_HANDLED_DEFERRED: http2_loop_deferred_job (stream); break;
+		case HTTP2_HANDLED_DEFERRED:
+			if (http_receive_is_guarded (stream->receive)) http_receive_guard_end (stream->receive);
+			else http2_loop_deferred_job (stream);
+			break;
 
 		default: http2_loop_job_done (stream); break;
 	}

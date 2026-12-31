@@ -633,9 +633,10 @@ CERVER_EXPORT void http_endpoint_set_timeout (
  * @param[in] answer true to answer it, the default is false
  * @warning When every thread of the pool is held by a handler that does not return, the next requests wait like
  * before: this answers the clients, it does not free the threads.
- * @note It works with CERVER_HANDLER_TYPE_EVENTS and HTTP/1.1. It is ignored without a time, with the other handler
- * types, and for a WebSocket or a body that is read by pieces. The connection of a request that was answered this way is
- * closed. The handler of an endpoint with it can not defer its response (http_receive_defer ()) nor open live events.
+ * @note It works with CERVER_HANDLER_TYPE_EVENTS. It is ignored without a time, with the other handler types, and for a
+ * WebSocket or a body that is read by pieces. A connection of HTTP/1.1 is closed after it; one of HTTP/2 goes on, and
+ * the stream keeps its place in it until its handler returns. The handler of an endpoint with it can not defer its
+ * response (http_receive_defer ()) nor open live events.
  * @note Each request costs two more steps of its event loop, and its thread does not follow its connection to the next
  * request.
  * @since 2.4
