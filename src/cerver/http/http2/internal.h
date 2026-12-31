@@ -392,7 +392,8 @@ CERVER_PRIVATE void http2_request_head_rest (Http2RequestHead *head, const bool 
 /**
  * @internal
  * @brief What a connection of HTTP/2 uses only while it handles a header block, that its loop does without a stop:
- * the connections of a loop share them, and one that waits idle has none of it.
+ * the connections of a loop share them, and one that waits idle has none of it. Their bytes are cleansed before
+ * another connection uses them; the ones that a buffer left when it grew went back to the allocator as they were.
  */
 typedef struct Http2Buffers {
 

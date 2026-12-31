@@ -995,7 +995,8 @@ void http2_buffers_delete (Http2Buffers *buffers) {
 }
 
 // the buffers of a loop for the blocks of its connections, asked for with the first one. The limits of the head of a
-// request are the ones of the requests of HTTP/1.1 of its cerver
+// request are the ones of the requests of HTTP/1.1 of its cerver: a loop is of one cerver, so all of its connections
+// have the same ones
 static Http2Buffers *http2_buffers_get (EventLoop *loop, const HttpCerver *http_cerver) {
 
 	if (!loop->http2_buffers) {
