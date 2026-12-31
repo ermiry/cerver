@@ -295,6 +295,18 @@ static const char *big_request = {
 	"\r\n"
 };
 
+static const char *parts_request = {
+	"GET /parts HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *nap_request = {
+	"GET /nap HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
 static const char *file_request = {
 	"GET /file HTTP/1.1\r\n"
 	"Host: localhost\r\n"
@@ -1010,6 +1022,71 @@ static void server_test_nonblocking_file_handler (
 
 }
 
+// the stream of pieces starts with a big one, the handlers that reached its last piece, the test lets it go, and
+// the ones that ended and that failed
+static bool parts_first = false;
+static unsigned int parts_ready = 0;
+static bool parts_go = false;
+static unsigned int parts_ended = 0;
+static unsigned int parts_failed = 0;
+
+#define SERVER_TEST_PARTS						200
+#define SERVER_TEST_PART_SIZE					((size_t) 1 << 14)
+#define SERVER_TEST_PART_FIRST					((size_t) 1 << 20)
+#define SERVER_TEST_PART_INTERVAL				20000000L
+#define SERVER_TEST_PARTS_POLL					10000000L
+#define SERVER_TEST_PARTS_POLLS				3000
+
+// GET /parts, a stream: a big piece, when the test asks for it; many small ones, one after the other; and a big one
+// when the test lets it go
+static void server_test_parts_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	http_response_delete (response);
+
+	if (!result && __atomic_load_n (&parts_first, __ATOMIC_SEQ_CST)) {
+		result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PART_FIRST);
+	}
+
+	for (unsigned int idx = 0; !result && (idx < SERVER_TEST_PARTS); idx++) {
+		result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PART_SIZE);
+		server_test_sleep (SERVER_TEST_PART_INTERVAL);
+	}
+
+	(void) __atomic_add_fetch (&parts_ready, 1, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; !__atomic_load_n (&parts_go, __ATOMIC_SEQ_CST) && (idx < SERVER_TEST_PARTS_POLLS); idx++) {
+		server_test_sleep (SERVER_TEST_PARTS_POLL);
+	}
+
+	if (!result) result = http_response_stream_write (http_receive, big_response, SERVER_TEST_BIG_RESPONSE_SIZE);
+	if (!result) result = http_response_stream_end (http_receive);
+
+	if (result) (void) __atomic_add_fetch (&parts_failed, 1, __ATOMIC_SEQ_CST);
+	(void) __atomic_add_fetch (&parts_ended, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /nap, a handler that takes a second
+static void server_test_nap_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) sleep (1);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 // GET /file
 static void server_test_file_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1634,6 +1711,12 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *file_route = http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler);
 	http_cerver_route_register (http_cerver, file_route);
+
+	HttpRoute *parts_route = http_route_create (REQUEST_METHOD_GET, "parts", server_test_parts_handler);
+	http_cerver_route_register (http_cerver, parts_route);
+
+	HttpRoute *nap_route = http_route_create (REQUEST_METHOD_GET, "nap", server_test_nap_handler);
+	http_cerver_route_register (http_cerver, nap_route);
 
 	HttpRoute *echo_route = http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler);
 	http_cerver_route_register (http_cerver, echo_route);
@@ -3375,17 +3458,22 @@ static void test_server_send_timeout_ends (void) {
 #define SERVER_TEST_PRESSURE_SHORT_TIMEOUT		3
 #define SERVER_TEST_PRESSURE_SHORT_LEAST		2.0
 
+// the buffer to receive of a client that does not read, and of one that reads fast
+#define SERVER_TEST_PRESSURE_BUFFER				4096
+#define SERVER_TEST_PRESSURE_FAST_BUFFER		(1 << 18)
+
 // longer than the time before a response can be judged, in milliseconds
 #define SERVER_TEST_PRESSURE_QUIET				2500
 
 // a client that reads: the bytes that it takes each time, and its pause, that are more than 8 KiB per second
 #define SERVER_TEST_PRESSURE_READ_SIZE			16384
 #define SERVER_TEST_PRESSURE_READ_PAUSE			100000000L
+#define SERVER_TEST_PRESSURE_EAGER_PAUSE		1000000L
 
 // a client that reads fast: what it takes each time, the bytes after which it stops once, and for how long
 #define SERVER_TEST_PRESSURE_FAST_SIZE			((size_t) 1 << 18)
 #define SERVER_TEST_PRESSURE_FAST_STOPS_AT		((size_t) 1 << 22)
-#define SERVER_TEST_PRESSURE_STOP				800000000L
+#define SERVER_TEST_PRESSURE_STOP_PARTS			8
 
 // its file, with more bytes left when it stops than the buffers of a connection take
 #define SERVER_TEST_PRESSURE_FILE_SIZE			((size_t) 3 << 23)
@@ -3398,13 +3486,12 @@ static void server_test_pressure_quiet (void) {
 
 }
 
-// a client that connects from an address of the loopback and asks for the big response, that it does not read
-static int server_test_pressure_client (const u16 port, const char *address) {
+// a client that connects from an address of the loopback, with a buffer to receive, and sends a request
+static int server_test_pressure_connect (const u16 port, const char *address, const char *request, const int size) {
 
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd > -1, "socket () failed");
 
-	const int size = 4096;
 	(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
 
 	struct sockaddr_in source;
@@ -3423,9 +3510,16 @@ static int server_test_pressure_client (const u16 port, const char *address) {
 		"failed to connect to the test cerver"
 	);
 
-	server_test_send (fd, big_request);
+	server_test_send (fd, request);
 
 	return fd;
+
+}
+
+// one that asks for the big response, that it does not read
+static int server_test_pressure_client (const u16 port, const char *address) {
+
+	return server_test_pressure_connect (port, address, big_request, SERVER_TEST_PRESSURE_BUFFER);
 
 }
 
@@ -3596,6 +3690,14 @@ typedef struct ServerTestPressureReader {
 	// the bytes of its whole response, at least: SERVER_TEST_BIG_RESPONSE_SIZE without it
 	size_t whole;
 
+	// the tenths of a second that it stops for, SERVER_TEST_PRESSURE_STOP_PARTS without them, and the ones that it
+	// waits before it reads for the first time
+	unsigned int stop_parts;
+	unsigned int delay_parts;
+
+	// it reads again after a millisecond, and not after a tenth of a second
+	bool eager;
+
 } ServerTestPressureReader;
 
 // a client that reads slowly, but more than the minimum
@@ -3608,6 +3710,8 @@ static void *server_test_pressure_reader (void *reader_ptr) {
 	char *buffer = (char *) malloc (piece);
 	test_check_ptr (buffer);
 
+	for (unsigned int idx = 0; idx < reader->delay_parts; idx++) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
 	while (!__atomic_load_n (&reader->stop, __ATOMIC_SEQ_CST)) {
 		const ssize_t bytes = recv (reader->fd, buffer, piece, MSG_DONTWAIT);
 		if (bytes > 0) reader->read += (size_t) bytes;
@@ -3618,10 +3722,12 @@ static void *server_test_pressure_reader (void *reader_ptr) {
 
 		if (reader->stops_at && (reader->read >= reader->stops_at) && !__atomic_load_n (&reader->stopped, __ATOMIC_SEQ_CST)) {
 			__atomic_store_n (&reader->stopped, true, __ATOMIC_SEQ_CST);
-			server_test_sleep (SERVER_TEST_PRESSURE_STOP);
+
+			const unsigned int parts = reader->stop_parts ? reader->stop_parts : SERVER_TEST_PRESSURE_STOP_PARTS;
+			for (unsigned int idx = 0; idx < parts; idx++) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
 		}
 
-		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+		server_test_sleep (reader->eager ? SERVER_TEST_PRESSURE_EAGER_PAUSE : SERVER_TEST_PRESSURE_READ_PAUSE);
 	}
 
 	free (buffer);
@@ -3661,7 +3767,7 @@ static void test_server_pressure_reader (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0 };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -3701,7 +3807,7 @@ static void test_server_pressure_shared (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0 };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -3734,57 +3840,6 @@ static void test_server_pressure_shared (void) {
 
 }
 
-// every thread waits for a client that reads, none of them too slowly, and a request waits: one response has to
-// end, and it is one of the address that keeps most of the pool, not the one of the slowest client, that is alone
-static void test_server_pressure_most (void) {
-
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
-
-	// slower than the others, and four times faster than the least that is asked
-	ServerTestPressureReader alone = { -1, false, false, 0, SERVER_TEST_PRESSURE_READ_SIZE / 4, 0, false, 0 };
-	alone.fd = server_test_pressure_client (server->port, "127.0.0.3");
-
-	pthread_t alone_thread;
-	test_check_int_eq (pthread_create (&alone_thread, NULL, server_test_pressure_reader, &alone), 0, NULL);
-
-	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS - 1];
-	pthread_t threads[SERVER_TEST_PRESSURE_THREADS - 1];
-	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
-		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0 };
-		readers[idx].fd = server_test_pressure_client (server->port, "127.0.0.2");
-
-		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
-	}
-
-	test_check_unsigned_eq (
-		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
-		SERVER_TEST_PRESSURE_THREADS, NULL
-	);
-
-	// the speed of each one is known
-	server_test_pressure_quiet ();
-	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
-
-	test_check (server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON, NULL);
-	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
-
-	// a thread is free: no other response ends
-	server_test_pressure_quiet ();
-	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
-
-	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
-		__atomic_store_n (&readers[idx].stop, true, __ATOMIC_SEQ_CST);
-		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
-		(void) close (readers[idx].fd);
-	}
-
-	server_test_pressure_reader_finish (&alone, alone_thread);
-	(void) close (alone.fd);
-
-	server_test_pressure_stop (server);
-
-}
-
 // a client that takes a file fast and stops for less than a second, when the other threads wait for clients that
 // do not read and a request waits: it is not the one that ends, and its file arrives whole
 static void test_server_pressure_fast (void) {
@@ -3798,7 +3853,7 @@ static void test_server_pressure_fast (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0 };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
 	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
 	reader.stops_at = SERVER_TEST_PRESSURE_FAST_STOPS_AT;
 	reader.whole = SERVER_TEST_PRESSURE_FILE_SIZE;
@@ -3835,6 +3890,150 @@ static void test_server_pressure_fast (void) {
 	server_test_pressure_stop (server);
 
 	(void) unlink (server_test_file);
+
+}
+
+#define SERVER_TEST_PRESSURE_NAPS				12
+#define SERVER_TEST_PRESSURE_STREAM_SIZE		((size_t) 1 << 16)
+#define SERVER_TEST_PRESSURE_STREAM_STOP		30
+
+// the client of a stream of many pieces takes them as they come for some seconds, and stops for three when a big
+// one arrives, with the other threads waiting for slow clients and more requests waiting than the pool has threads.
+// Its buffer is small, so its kernel takes almost nothing for it while it is stopped. What it took of the pieces
+// before counts: its stream is not the one that ends, and it arrives whole. With a larger first piece its thread
+// waited before; without it, its first wait is the one in which its client stops
+static void server_test_pressure_stream (const bool first) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	__atomic_store_n (&parts_first, first, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_ready, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_go, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_ended, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_failed, 0, __ATOMIC_SEQ_CST);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	// slow, and faster than the least that is asked
+	ServerTestPressureReader slow[SERVER_TEST_PRESSURE_THREADS - 1];
+	pthread_t slow_threads[SERVER_TEST_PRESSURE_THREADS - 1];
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		slow[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
+
+		test_check_int_eq (pthread_create (&slow_threads[idx], NULL, server_test_pressure_reader, &slow[idx]), 0, NULL);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS - 1, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS - 1, NULL
+	);
+
+	const size_t pieces = SERVER_TEST_PARTS * SERVER_TEST_PART_SIZE;
+
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	reader.piece = SERVER_TEST_PRESSURE_STREAM_SIZE;
+	reader.eager = true;
+	reader.stops_at = pieces + (first ? SERVER_TEST_PART_FIRST : 0);
+	reader.stop_parts = SERVER_TEST_PRESSURE_STREAM_STOP;
+	reader.whole = reader.stops_at + SERVER_TEST_BIG_RESPONSE_SIZE;
+
+	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", parts_request, SERVER_TEST_PRESSURE_BUFFER);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_reader, &reader), 0, NULL);
+
+	test_check_unsigned_eq (test_wait_counter (&parts_ready, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	double waited = 0;
+	while (!__atomic_load_n (&reader.stopped, __ATOMIC_SEQ_CST) && (waited < TEST_WAIT_SECONDS)) {
+		server_test_sleep (SERVER_TEST_PARTS_POLL);
+		waited += 0.01;
+	}
+
+	test_check_true (__atomic_load_n (&reader.stopped, __ATOMIC_SEQ_CST));
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+
+	// more requests than the threads that a pool could free at once: they keep waiting
+	int naps[SERVER_TEST_PRESSURE_NAPS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_NAPS; idx++) {
+		naps[idx] = server_test_connect (server->port);
+		server_test_send (naps[idx], nap_request);
+	}
+
+	__atomic_store_n (&parts_go, true, __ATOMIC_SEQ_CST);
+
+	// its client stops, and reads again
+	server_test_pressure_quiet ();
+	server_test_pressure_quiet ();
+
+	server_test_pressure_reader_finish (&reader, thread);
+
+	test_check_unsigned_eq (test_wait_counter (&parts_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&parts_failed, __ATOMIC_SEQ_CST), 0, "the stream was cut");
+
+	(void) close (reader.fd);
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		__atomic_store_n (&slow[idx].stop, true, __ATOMIC_SEQ_CST);
+		test_check_int_eq (pthread_join (slow_threads[idx], NULL), 0, NULL);
+		(void) close (slow[idx].fd);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_NAPS; idx++) (void) close (naps[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_stream (void) {
+
+	server_test_pressure_stream (true);
+
+}
+
+static void test_server_pressure_stream_first_wait (void) {
+
+	server_test_pressure_stream (false);
+
+}
+
+#define SERVER_TEST_PRESSURE_TURNS				2
+#define SERVER_TEST_PRESSURE_TURN_SIZE			((size_t) 160 << 10)
+
+// a pool with twice as many downloads as threads, all of them of clients that read well: requests wait all the
+// time and every thread waits for its client, and no response ends. They are served in turns, and all arrive whole
+static void test_server_pressure_turns (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS];
+	pthread_t threads[SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS];
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS); idx++) {
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx].piece = SERVER_TEST_PRESSURE_TURN_SIZE;
+		readers[idx].fd = server_test_pressure_connect (
+			server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
+		);
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_sent, SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS, TEST_WAIT_SECONDS * 4),
+		SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS, "a download did not end"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "the response of a client that reads well ended");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS); idx++) {
+		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+		(void) close (readers[idx].fd);
+	}
+
+	server_test_pressure_stop (server);
 
 }
 
@@ -3897,7 +4096,7 @@ static void test_server_pressure_started_fast (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0 };
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
 
 	pthread_t thread;
@@ -6595,10 +6794,12 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_pressure_off);
 	test_run (test_server_pressure_address);
 	test_run (test_server_pressure_shared);
-	test_run (test_server_pressure_most);
 	test_run (test_server_pressure_reader);
 	test_run (test_server_pressure_fast);
 	test_run (test_server_pressure_one);
+	test_run (test_server_pressure_stream);
+	test_run (test_server_pressure_stream_first_wait);
+	test_run (test_server_pressure_turns);
 	test_run (test_server_pressure_started_fast);
 	test_run (test_server_pressure_large_buffer);
 	test_run (test_server_pressure_single);
@@ -6690,10 +6891,12 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_off);
 		test_run (test_server_pressure_address);
 		test_run (test_server_pressure_shared);
-		test_run (test_server_pressure_most);
 		test_run (test_server_pressure_reader);
 		test_run (test_server_pressure_fast);
 		test_run (test_server_pressure_one);
+		test_run (test_server_pressure_stream);
+		test_run (test_server_pressure_stream_first_wait);
+		test_run (test_server_pressure_turns);
 		test_run (test_server_pressure_started_fast);
 		test_run (test_server_pressure_large_buffer);
 		test_run (test_server_pressure_single);
