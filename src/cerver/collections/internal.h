@@ -33,8 +33,8 @@ CERVER_HIDDEN bool avl_remove_data (AVLTree *tree, void *data);
 
 /**
  * @internal
- * @brief Works as arena_reset (), but every byte that was allocated since the last wipe is overwritten with zeros
- * first, also the ones from before a reset: for an arena that someone else uses next.
+ * @brief Works as arena_reset (), but every byte that was allocated since the last wipe in the chunks that it still
+ * has is overwritten with zeros first, also the ones from before a reset: for an arena that someone else uses next.
  *
  * @param[in,out] arena the arena, it can be NULL
  */
