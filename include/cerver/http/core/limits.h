@@ -262,9 +262,9 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * passed, when that is less than 8 KiB per second (see http_cerver_set_send_pressure_min_rate ()). One response ends
  * at a time, and never more of them than requests wait.
  *
- * A client that takes more than the minimum keeps its thread, when it takes that much in every two seconds, so one
- * that takes its response in bursts needs more of it, and when it took some of its response in the first second
- * that it waited for it, half a second with twice as many requests waiting as the pool has threads: a pool with
+ * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four
+ * seconds at any moment, so one that takes its response in bursts needs around twice as much, and when it took some
+ * of its response in the first second that it waited for it, half a second with twice as many requests waiting as the pool has threads: a pool with
  * more downloads than threads serves them in turns, as without the relief. The address of a client is never looked
  * at, as the clients behind a proxy, or behind the same operator, share one.
  *
