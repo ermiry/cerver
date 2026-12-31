@@ -1805,11 +1805,21 @@ static bool http_response_client_needs_keep_alive (const HttpReceive *http_recei
 
 }
 
+// the response is written by the authentication of its request, before its verdict: it is the one of a rejection.
+// Another thread can write it while the handler that deferred the verdict returns, that is why it is asked first
+static bool http_response_is_of_authentication (const HttpReceive *http_receive) {
+
+	return http_receive->authentication_deferred || http_receive->authenticating;
+
+}
+
 // the connection is closed after the response: the cerver did not keep it, or the request was rejected
 // (a complete one that is rejected later, like an authentication that runs with its handler, was going to keep it)
 static bool http_response_closes_connection (const HttpReceive *http_receive) {
 
-	return !http_receive->keep_alive || !http_receive_was_handled (http_receive);
+	return !http_receive->keep_alive
+		|| http_response_is_of_authentication (http_receive)
+		|| !http_receive_was_handled (http_receive);
 
 }
 
@@ -1820,8 +1830,11 @@ static void http_response_extra_connection_add (
 ) {
 
 	if (http_response_closes_connection (http_receive)) {
-		// also when a body that is taken by pieces ends after its response said it
-		if (http_receive->body_streaming) ((HttpReceive *) http_receive)->keep_alive = false;
+		// also when a body that is taken by pieces ends after its response said it, or when the authentication that
+		// wrote the response accepts its request
+		if (http_receive->body_streaming || http_response_is_of_authentication (http_receive)) {
+			((HttpReceive *) http_receive)->keep_alive = false;
+		}
 
 		http_response_extra_add_header (
 			&message->extra, HTTP_HEADER_CONNECTION,
