@@ -1087,8 +1087,11 @@ static bool pause_go = false;
 static unsigned int pause_ended = 0;
 static unsigned int pause_failed = 0;
 
-// GET /pause, a stream: a big piece, nothing until the test lets it go on, as a handler that works on what comes
-// next, and a bigger piece
+// the first piece of the stream with a pause: more than a socket takes at once, and little for the time of the pause
+#define SERVER_TEST_PAUSE_FIRST					((size_t) 1 << 15)
+
+// GET /pause, a stream: a first piece, nothing until the test lets it go on, as a handler that works on what comes
+// next, and a big piece
 static void server_test_pause_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -1101,7 +1104,7 @@ static void server_test_pause_handler (
 	u8 result = http_response_stream_begin (http_receive, response);
 	http_response_delete (response);
 
-	if (!result) result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PART_FIRST);
+	if (!result) result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PAUSE_FIRST);
 
 	(void) __atomic_add_fetch (&pause_ready, 1, __ATOMIC_SEQ_CST);
 
@@ -4359,11 +4362,14 @@ static int server_test_pressure_kept (const ServerTest *server) {
 
 // the seconds that the handler of a stream takes between two of its pieces, and what its client reads each tenth
 // of a second after them, some times the least that is asked
-#define SERVER_TEST_PRESSURE_PAUSE_SECONDS		6
+#define SERVER_TEST_PRESSURE_PAUSE_SECONDS		8
 #define SERVER_TEST_PRESSURE_PAUSE_PIECE		5120
 
-// a client takes the first piece of a stream at once, and the handler of the stream takes some seconds before the
-// next one, while the other threads of the pool wait for clients that read slowly, more than the least. Requests
+// the tenths of a second before the client of the stream takes its first piece: its thread waits for it
+#define SERVER_TEST_PRESSURE_PAUSE_PARTS		3
+
+// a client takes the first piece of a stream after a moment, and the handler of the stream takes some seconds before
+// the next one, while the other threads of the pool wait for clients that read slowly, more than the least. Requests
 // wait when the stream goes on. The time that its handler took is not of its client: one that reads the rest slowly
 // keeps its thread and has its whole stream, and one that reads nothing more ends as any other
 static void server_test_pressure_pause (const bool reads) {
@@ -4378,11 +4384,13 @@ static void server_test_pressure_pause (const bool reads) {
 	ServerTestPressureReader reader = { -1, false, false, 0, SERVER_TEST_PRESSURE_PAUSE_PIECE, 0, false, 0, 0, 0, false };
 	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", pause_request, SERVER_TEST_PRESSURE_BUFFER);
 	// what it takes at first can be a little more than the first piece
-	reader.whole = SERVER_TEST_PART_FIRST + SERVER_TEST_BIG_RESPONSE_SIZE - SERVER_TEST_PRESSURE_READ_SIZE;
+	reader.whole = SERVER_TEST_PAUSE_FIRST + SERVER_TEST_BIG_RESPONSE_SIZE - SERVER_TEST_PRESSURE_READ_SIZE;
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_PAUSE_PARTS; idx++) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
 
 	(void) sock_set_timeout (reader.fd, SERVER_TEST_RECEIVE_TIMEOUT);
-	server_test_pressure_take (reader.fd, SERVER_TEST_PART_FIRST);
-	reader.read = SERVER_TEST_PART_FIRST;
+	server_test_pressure_take (reader.fd, SERVER_TEST_PAUSE_FIRST);
+	reader.read = SERVER_TEST_PAUSE_FIRST;
 
 	test_check_unsigned_eq (test_wait_counter (&pause_ready, 1, TEST_WAIT_SECONDS), 1, NULL);
 
