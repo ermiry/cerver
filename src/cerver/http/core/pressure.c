@@ -126,8 +126,9 @@ static HttpPressureCerver http_pressure_cervers[HTTP_PRESSURE_CERVERS];
 static HttpPressureCut http_pressure_recent[HTTP_PRESSURE_RECENT];
 static unsigned int http_pressure_recent_next = 0;
 
-// responses ended and no line of the log said it yet: a thread says it when it holds nothing
-static bool http_pressure_unlogged = false;
+// when the next line of the log about the responses that ended is due, in milliseconds; 0 with nothing to say. A
+// thread says it when it holds nothing, and no send asks for the mutex before that time
+static u64 http_pressure_log_due = 0;
 
 // of each thread: the one of the waits for the socket of its response, the one of the waits of a stream for
 // something else, and the one of its wait for the socket that another thread writes
@@ -482,7 +483,9 @@ static bool http_pressure_part (HttpPressureWatch *watch, const bool measured, c
 				kept->pool[THPOOL_NAME_SIZE - 1] = '\0';
 
 				// its thread can hold the mutex of a connection here: the log is of the next one that holds nothing
-				__atomic_store_n (&http_pressure_unlogged, true, __ATOMIC_RELAXED);
+				const u64 due = kept->logged ? (kept->logged + HTTP_PRESSURE_LOG_INTERVAL) : now;
+				const u64 current = __atomic_load_n (&http_pressure_log_due, __ATOMIC_RELAXED);
+				if (!current || (due < current)) __atomic_store_n (&http_pressure_log_due, due, __ATOMIC_RELAXED);
 			}
 		}
 	}
@@ -506,7 +509,8 @@ static void http_pressure_log (void) {
 
 	const u64 now = http_pressure_now ();
 
-	bool left = false;
+	// the first of the lines that are left: no send asks about them before it
+	u64 next = 0;
 	for (unsigned int idx = 0; idx < HTTP_PRESSURE_CERVERS; idx++) {
 		HttpPressureCerver *kept = &http_pressure_cervers[idx];
 
@@ -523,12 +527,14 @@ static void http_pressure_log (void) {
 				kept->unlogged = 0;
 			}
 
-			else left = true;
+			else {
+				const u64 line = due ? now : (kept->logged + HTTP_PRESSURE_LOG_INTERVAL);
+				if (!next || (line < next)) next = line;
+			}
 		}
 	}
 
-	// the ones that are left are asked about again by the next response that starts
-	__atomic_store_n (&http_pressure_unlogged, left, __ATOMIC_RELAXED);
+	__atomic_store_n (&http_pressure_log_due, next, __ATOMIC_RELAXED);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
@@ -657,7 +663,8 @@ void http_pressure_watch (
 
 	HttpPressureWatch *watch = &http_pressure_watch_of_thread;
 
-	if (__atomic_load_n (&http_pressure_unlogged, __ATOMIC_RELAXED)) http_pressure_log ();
+	const u64 due = __atomic_load_n (&http_pressure_log_due, __ATOMIC_RELAXED);
+	if (due && (http_pressure_now () >= due)) http_pressure_log ();
 
 	// the same response goes on: what its client took so far counts
 	if (!starts && http_receive && deadline && (watch->owner == http_receive) && (watch->base.deadline == deadline)) {
