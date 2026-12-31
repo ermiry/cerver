@@ -47,6 +47,14 @@
 // the fields that a run or a connection does not name are zero
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 
+#if defined (__SANITIZE_THREAD__) || defined (__SANITIZE_ADDRESS__)
+	#define PARTS_SANITIZER
+#elif defined (__has_feature)
+	#if __has_feature (thread_sanitizer) || __has_feature (address_sanitizer)
+		#define PARTS_SANITIZER
+	#endif
+#endif
+
 #define PARTS_BACKLOG						128
 #define PARTS_HEAD_SIZE						4096
 #define PARTS_BUFFER_SIZE					(1 << 14)
@@ -1986,7 +1994,7 @@ static void test_parts_pause (void) {
 	test_check (pauses > 4, "it was paused a few times only");
 
 	// the sanitizers keep what is freed
-	#if !defined (__SANITIZE_ADDRESS__) && !defined (__SANITIZE_THREAD__)
+	#ifndef PARTS_SANITIZER
 	test_check (growth < PARTS_PAUSED_MEMORY, "the memory grew with a response in pieces");
 	#endif
 	(void) growth;
