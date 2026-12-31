@@ -158,6 +158,38 @@ static void people_missing (const HttpReceive *receive, const HttpRequest *reque
 
 }
 
+// signs the token of who the query says, the cerver of these tests has no users
+static void people_sign (const HttpReceive *receive, const HttpRequest *request) {
+
+	const String *organization = http_request_query_params_get_value (request, "organization");
+	const String *role = http_request_query_params_get_value (request, "role");
+	const String *user = http_request_query_params_get_value (request, "user");
+
+	HttpJwt *http_jwt = http_cerver_auth_jwt_new ();
+
+	if (http_jwt && organization && role && user) {
+		http_cerver_auth_jwt_add_value (http_jwt, "organization", organization->str);
+		http_cerver_auth_jwt_add_value (http_jwt, "role", role->str);
+		http_cerver_auth_jwt_add_value (http_jwt, "user", user->str);
+		http_cerver_auth_jwt_add_value_int (http_jwt, "exp", (int64_t) (time (NULL) + PEOPLE_TOKEN_SECONDS));
+
+		if (!http_cerver_auth_generate_bearer_jwt ((HttpCerver *) http_receive_get_cerver (receive), http_jwt)) {
+			const size_t length = strlen (http_jwt->bearer);
+
+			HttpResponse *response = http_response_get ();
+			http_response_set_status (response, HTTP_STATUS_OK);
+			(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+			(void) http_response_add_content_length_header (response, length);
+			(void) http_response_set_data_ref (response, http_jwt->bearer, length);
+			(void) http_response_send (response, receive);
+			http_response_return (response);
+		}
+	}
+
+	http_cerver_auth_jwt_delete (http_jwt);
+
+}
+
 // a request without the header of the application is answered here
 static HttpMiddlewareResult people_before (const HttpReceive *receive, const HttpRequest *request) {
 
@@ -242,25 +274,25 @@ static void people_jobs_join (void) {
 
 #pragma region client
 
-// a bearer of a user of an organization with a role, signed by the cerver
+// a bearer of a user of an organization with a role, that the cerver signs in the handler of its own route
 static void people_token (
-	HttpCerver *http_cerver, const char *organization, const char *role, const char *user, char *bearer
+	const u16 port, const char *organization, const char *role, const char *user, char *bearer
 ) {
 
-	HttpJwt *http_jwt = http_cerver_auth_jwt_new ();
-	test_check_ptr (http_jwt);
+	CacheResponse response;
 
-	http_cerver_auth_jwt_add_value (http_jwt, "organization", organization);
-	http_cerver_auth_jwt_add_value (http_jwt, "role", role);
-	http_cerver_auth_jwt_add_value (http_jwt, "user", user);
-	http_cerver_auth_jwt_add_value_int (http_jwt, "exp", (int64_t) (time (NULL) + PEOPLE_TOKEN_SECONDS));
+	char target[CACHE_TARGET_SIZE];
+	(void) snprintf (target, sizeof (target), "token?organization=%s&role=%s&user=%s", organization, role, user);
 
-	test_check_unsigned_eq (http_cerver_auth_generate_bearer_jwt (http_cerver, http_jwt), 0, NULL);
-	test_check_true (strlen (http_jwt->bearer) < CACHE_REQUEST_SIZE / 2);
+	const int fd = cache_connect (port);
 
-	(void) strcpy (bearer, http_jwt->bearer);
+	cache_get (fd, target, NULL, &response);
+	test_check_true (strlen (response.body) > 0);
+	test_check_true (strlen (response.body) < CACHE_REQUEST_SIZE / 2);
 
-	http_cerver_auth_jwt_delete (http_jwt);
+	(void) strcpy (bearer, response.body);
+
+	(void) close (fd);
 
 }
 
@@ -329,12 +361,14 @@ static void people_test_bearer (void) {
 	http_endpoint_set_auth (admins, HTTP_ROUTE_AUTH_TYPE_BEARER);
 	http_endpoint_set_decode_data_into_json (admins);
 
+	(void) http_group_get (root, "token", people_sign);
+
 	cache_server_run (&server);
 
-	people_token (http_cerver, "first", "admin", "ana", admin);
-	people_token (http_cerver, "first", "admin", "luis", other_admin);
-	people_token (http_cerver, "first", "viewer", "eva", viewer);
-	people_token (http_cerver, "second", "admin", "omar", second_admin);
+	people_token (server.port, "first", "admin", "ana", admin);
+	people_token (server.port, "first", "admin", "luis", other_admin);
+	people_token (server.port, "first", "viewer", "eva", viewer);
+	people_token (server.port, "second", "admin", "omar", second_admin);
 
 	// the token of an admin with another signature
 	(void) strcpy (forged, admin);
