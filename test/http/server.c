@@ -194,6 +194,9 @@
 #define SERVER_TEST_FILE_SUFFIX_LENGTH		4
 #define SERVER_TEST_FILE_SIZE				(1 << 22)
 
+// more than what a socket keeps for a client that does not read: at most tcp_wmem[2], 4 MiB by default
+#define SERVER_TEST_UNREAD_FILE_SIZE		67108864
+
 // the last bytes of the file that a suffix range asks for: they start at a position
 // that is a multiple of the alphabet of the file, so they are checked like a whole body
 #define SERVER_TEST_SUFFIX_SIZE				52010
@@ -466,10 +469,11 @@ static const char *deadline_big_request = {
 	"\r\n"
 };
 
+// SERVER_TEST_UNREAD_FILE_SIZE bytes: the part that answers an open range is smaller, and can fit in the socket
 static const char *deadline_video_request = {
 	"GET /deadline/video HTTP/1.1\r\n"
 	"Host: localhost\r\n"
-	"Range: bytes=0-\r\n"
+	"Range: bytes=0-67108863\r\n"
 	"\r\n"
 };
 
@@ -2593,9 +2597,29 @@ static unsigned long server_test_response_tolerance (void) {
 
 }
 
+// the response is as large as the test needs: its head is seen without taking it from the socket
+static void server_test_expect_length (const int fd, const int length) {
+
+	char expected[SERVER_TEST_RESPONSE_SIZE];
+	(void) snprintf (expected, SERVER_TEST_RESPONSE_SIZE, "%s%d\r\n", content_length_header, length);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	ssize_t received = 0;
+
+	const double deadline = server_test_now () + SERVER_TEST_JOIN_TIMEOUT;
+	do {
+		received = recv (fd, response, SERVER_TEST_RESPONSE_SIZE - 1, MSG_PEEK);
+		test_check (received > 0, "the client did not get the head of its response");
+		response[received] = '\0';
+	} while (!strstr (response, headers_end) && (server_test_now () < deadline));
+
+	test_check (strstr (response, expected) != NULL, "the length of the response is not the expected one");
+
+}
+
 // sends the request with a client that never reads,
 // and checks that its response failed within the deadline of the response
-static void server_test_response_deadline (const ServerTest *server, const char *request) {
+static void server_test_response_deadline (const ServerTest *server, const char *request, const int length) {
 
 	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
 	const u64 failed_responses = server_test_failed_responses (server);
@@ -2606,6 +2630,8 @@ static void server_test_response_deadline (const ServerTest *server, const char 
 	server_test_send (fd, request);
 
 	server_test_wait_count (&nonblocking_done, done + 1);
+
+	server_test_expect_length (fd, length);
 
 	// a client that leaves would fail the send at once
 	server_test_expect_failed (server, failed_responses);
@@ -2633,6 +2659,7 @@ static void server_test_response_deadline (const ServerTest *server, const char 
 static void test_server_response_send_timeout (void) {
 
 	server_test_file_create ();
+	test_check_int_eq (truncate (server_test_file, SERVER_TEST_UNREAD_FILE_SIZE), 0, NULL);
 
 	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
 	test_check_ptr (big_response);
@@ -2643,8 +2670,8 @@ static void test_server_response_send_timeout (void) {
 	options.response_send_timeout = SERVER_TEST_RESPONSE_SEND_TIMEOUT;
 	ServerTest *server = server_test_start (&options);
 
-	server_test_response_deadline (server, deadline_big_request);
-	server_test_response_deadline (server, deadline_video_request);
+	server_test_response_deadline (server, deadline_big_request, SERVER_TEST_BIG_RESPONSE_SIZE);
+	server_test_response_deadline (server, deadline_video_request, SERVER_TEST_UNREAD_FILE_SIZE);
 
 	// the only thread is free again
 	server_test_request (server->port, ok_request, status_ok);
