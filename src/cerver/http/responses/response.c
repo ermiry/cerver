@@ -31,6 +31,7 @@
 #include "cerver/network/socket.h"
 
 #include "cerver/http/cache/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
@@ -1300,10 +1301,15 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 
 	HttpReceive *receive = (HttpReceive *) http_receive;
 
-	if (!receive->send_deadline_set || (receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
+	const bool fresh = !receive->send_deadline_set || (receive->stream.state == HTTP_STREAM_STATE_STARTED);
+	if (fresh) {
 		socket_deadline_create_milliseconds (&receive->send_deadline, http_response_send_timeout (http_receive));
 		receive->send_deadline_set = true;
 	}
+
+	// the waits of its thread for the client of this response are compared with the ones of the other threads of
+	// its pool: one that does not read does not keep its thread when the pool has no more of them
+	http_pressure_watch (http_receive, &receive->send_deadline, fresh);
 
 	return &receive->send_deadline;
 

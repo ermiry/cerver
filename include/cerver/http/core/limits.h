@@ -252,6 +252,52 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets whether the responses whose clients do not read end before their send timeout when their pool has no
+ * threads left for other requests.
+ *
+ * A thread that sends a response waits for its client until the send timeout. Clients that ask for large responses
+ * and do not read them keep those threads, and with as many of them as the pool has threads no other request is
+ * handled until the timeout. With the relief, and only while requests wait for a thread:
+ *
+ * - when all the threads of a pool but one wait for their clients, the responses whose clients confirm less than
+ * 8 KiB per second end, as if their send timeout had passed;
+ * - when every thread waits, the slowest one ends, whatever its speed;
+ * - the clients of one address never keep more than half of the threads waiting: the slowest of its responses ends.
+ *
+ * The speed of a client is the least of what it confirmed since the response started to wait for it and of what it
+ * confirmed in the last seconds: taking a few bytes once in a while does not raise it, and neither does a fast start.
+ * A response is judged after a second of waiting, a quarter of a second with twice as many requests waiting as the
+ * pool has threads. A pool that is not under pressure changes nothing: a slow client has its whole send timeout.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
+ * @note Behind a proxy all the clients have its address: half of the threads is then the most that wait for it. A
+ * proxy that keeps the responses for its clients (the default of nginx) never waits.
+ * @note In a pool with a single thread, any response that waits for its client for more than a second ends when
+ * another request waits.
+ */
+CERVER_EXPORT void http_cerver_set_send_pressure_relief (
+	HttpCerver *http_cerver, const bool relief
+);
+
+/**
+ * @brief Returns whether the responses of an HttpCerver end before their send timeout when their pool has no threads
+ * left, see http_cerver_set_send_pressure_relief ().
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return true when they do; false for a NULL HttpCerver
+ */
+CERVER_EXPORT bool http_cerver_get_send_pressure_relief (const HttpCerver *http_cerver);
+
+/**
+ * @brief Returns how many responses ended before their send timeout to free a thread of their pool.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return the responses, 0 for a NULL HttpCerver
+ */
+CERVER_EXPORT u64 http_cerver_get_send_pressure_cuts (const HttpCerver *http_cerver);
+
+/**
  * @brief Sets whether a connection is kept after a request for the next one of its client, when the client
  * asked for it and its response tells where it ends.
  *

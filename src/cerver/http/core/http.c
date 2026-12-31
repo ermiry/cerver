@@ -37,6 +37,7 @@
 #include "cerver/crypto/memory.h"
 
 #include "cerver/http/cache/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/health.h"
@@ -396,6 +397,7 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		// the works that still run in a cerver that was not torn down can use what follows
 		http_cerver_after_end (http_cerver);
+		http_pressure_forget (http_cerver);
 
 		http_health_delete (http_cerver->health);
 
