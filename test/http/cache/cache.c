@@ -31,6 +31,7 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/threads/thpool.h>
 
 #include "../../test.h"
 #include "../http.h"
@@ -1182,6 +1183,235 @@ static void cache_test_settings (void) {
 
 }
 
+// the bytes of an answer that does not fit in what the kernel takes by itself, the ones of a cache that can keep it
+// (an entry has its body twice, by itself and in its compiled response, and can have a part in sixteen of its
+// cache), the buffer of a client that does not read it, the seconds in which a request is answered and the ones in
+// which every thread of the pool sends it
+#define CACHE_PRESSURE_SIZE					((size_t) 1 << 24)
+#define CACHE_PRESSURE_BYTES				((size_t) 1 << 30)
+#define CACHE_PRESSURE_BUFFER				(1 << 12)
+#define CACHE_PRESSURE_SOON					8.0
+#define CACHE_PRESSURE_HITS					16.0
+#define CACHE_PRESSURE_READ_SIZE			(1 << 16)
+
+// what each byte of the answer is: a pattern that no page nor buffer repeats
+#define CACHE_PRESSURE_PATTERN				251
+
+static char *cache_pressure_body = NULL;
+
+// the times that its handler ran: the other routes of the test count theirs apart
+static unsigned int cache_pressure_runs = 0;
+
+static char cache_pressure_byte (const size_t position) {
+
+	return (char) (position % CACHE_PRESSURE_PATTERN);
+
+}
+
+// the bytes of a piece of the answer are the ones of their place in it
+static bool cache_pressure_matches (const char *bytes, const size_t length, const size_t position) {
+
+	bool matches = true;
+	for (size_t idx = 0; matches && (idx < length); idx++) {
+		matches = (bytes[idx] == cache_pressure_byte (position + idx));
+	}
+
+	return matches;
+
+}
+
+static void cache_pressure (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) __atomic_add_fetch (&cache_pressure_runs, 1, __ATOMIC_SEQ_CST);
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_content_length_header (response, CACHE_PRESSURE_SIZE);
+	(void) http_response_set_data_ref (response, cache_pressure_body, CACHE_PRESSURE_SIZE);
+	(void) http_response_send (response, receive);
+	http_response_return (response);
+
+}
+
+static void cache_pressure_ask (const int fd) {
+
+	static const char request[] = {
+		"GET /pressure HTTP/1.1\r\nHost: localhost\r\nAuthorization: " CACHE_FIRST_ADMIN "\r\n\r\n"
+	};
+
+	test_check_true (send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL) == (ssize_t) (sizeof (request) - 1));
+
+}
+
+// asks for the large answer and reads all of it
+// returns the bytes of its body, 0 when one of them is not the one of its place, and whether it came from the cache
+static size_t cache_pressure_take (const u16 port, bool *hit) {
+
+	const int fd = cache_connect (port);
+	cache_pressure_ask (fd);
+
+	char *buffer = (char *) malloc (CACHE_PRESSURE_READ_SIZE + 1);
+	test_check_ptr (buffer);
+
+	*hit = false;
+
+	// the head fits in the first bytes that are kept
+	size_t kept = 0;
+	size_t body = 0;
+	bool headed = false;
+	bool matches = true;
+	bool reading = true;
+	while (reading && matches && (body < CACHE_PRESSURE_SIZE)) {
+		const ssize_t received = recv (fd, buffer + kept, CACHE_PRESSURE_READ_SIZE - kept, 0);
+
+		if (received <= 0) reading = false;
+
+		else if (headed) {
+			matches = cache_pressure_matches (buffer, (size_t) received, body);
+			body += (size_t) received;
+		}
+
+		else {
+			kept += (size_t) received;
+			buffer[kept] = '\0';
+
+			const char *end = strstr (buffer, "\r\n\r\n");
+			if (end) {
+				headed = true;
+				*hit = (strstr (buffer, "X-Cache: hit") != NULL);
+
+				const char *first = end + 4;
+				body = kept - (size_t) (first - buffer);
+				matches = cache_pressure_matches (first, body, 0);
+
+				kept = 0;
+			}
+
+			else if (kept >= CACHE_PRESSURE_READ_SIZE) reading = false;
+		}
+	}
+
+	free (buffer);
+
+	(void) close (fd);
+
+	return matches ? body : 0;
+
+}
+
+static size_t cache_pressure_hits (HttpCache *cache) {
+
+	HttpCacheStats stats;
+	(void) memset (&stats, 0, sizeof (HttpCacheStats));
+
+	http_cache_get_stats (cache, &stats);
+
+	return stats.hits;
+
+}
+
+// every thread of a pool waits for a client that does not read an answer that came from the cache: it leaves as any
+// other response, so one of them ends for a request that waits; and what the cache keeps is whole after it, for a
+// client that reads it
+static void cache_test_pressure (void) {
+
+	CacheServer server;
+	HttpCerver *http_cerver = cache_server_create (&server, CERVER_HANDLER_TYPE_EVENTS);
+
+	HttpCache *large = http_cerver_create_cache (http_cerver, "pressure", CACHE_PRESSURE_BYTES);
+	test_check_ptr (large);
+	http_cache_set_header (large, true);
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	(void) cache_route (root, "pressure", cache_pressure, large, CACHE_SECONDS, cache_scope);
+	(void) http_group_get (root, "plain", cache_boards);
+
+	cache_pressure_body = (char *) malloc (CACHE_PRESSURE_SIZE);
+	test_check_ptr (cache_pressure_body);
+	for (size_t idx = 0; idx < CACHE_PRESSURE_SIZE; idx++) cache_pressure_body[idx] = cache_pressure_byte (idx);
+
+	__atomic_store_n (&cache_pressure_runs, 0, __ATOMIC_SEQ_CST);
+
+	cache_server_run (&server);
+
+	// the answer is kept: its handler runs this once
+	bool hit = true;
+	test_check_true (cache_pressure_take (server.port, &hit) == CACHE_PRESSURE_SIZE);
+	test_check_false (hit);
+
+	cache_wait_stored (large, 1);
+
+	// a client for each thread of the pool asks for it and does not read it
+	int clients[CACHE_THREADS];
+	for (unsigned int idx = 0; idx < CACHE_THREADS; idx++) {
+		clients[idx] = cache_connect (server.port);
+
+		const int size = CACHE_PRESSURE_BUFFER;
+		(void) setsockopt (clients[idx], SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+		cache_pressure_ask (clients[idx]);
+	}
+
+	// every thread of the pool sends to one of them, and no handler ran for them: what they are sent is the kept
+	// answer. A hit is counted when its response was sent, so none of these is one yet
+	const double asked = test_wait_now ();
+	const double most = CACHE_PRESSURE_HITS * test_time_scale ();
+	while (
+		(thpool_get_num_threads_working (server.cerver->thpool) < CACHE_THREADS)
+		&& ((test_wait_now () - asked) < most)
+	) {
+		(void) usleep (CACHE_STORED_INTERVAL);
+	}
+
+	test_check_unsigned_eq (thpool_get_num_threads_working (server.cerver->thpool), CACHE_THREADS, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&cache_pressure_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// a request that waits for a thread is answered long before their send timeout
+	const double start = test_wait_now ();
+
+	CacheResponse response;
+	const int fd = cache_connect (server.port);
+	cache_get (fd, "plain", CACHE_FIRST_ADMIN, &response);
+	(void) close (fd);
+
+	test_check (
+		(test_wait_now () - start) < CACHE_PRESSURE_SOON,
+		"a request waited for the send timeout of the clients that do not read a kept answer"
+	);
+
+	test_check (http_cerver_get_send_pressure_cuts (http_cerver) >= 1, "no response ended to free a thread");
+
+	// what the cache keeps is whole after one of its answers ended: a client that reads gets all of it, from there
+	hit = false;
+	test_check_true (cache_pressure_take (server.port, &hit) == CACHE_PRESSURE_SIZE);
+	test_check (hit, "the answer after the one that ended did not come from the cache");
+	test_check_unsigned_eq (__atomic_load_n (&cache_pressure_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// the response that ended and the one that was read were hits of the cache
+	test_check_true (cache_pressure_hits (large) >= 2);
+
+	// the answer leaves the cache while it is still sent to the clients that do not read: the one that sends each
+	// of them is the last one that has it, and its bytes are released when those clients leave
+	http_cache_invalidate_all (large);
+
+	for (unsigned int idx = 0; idx < CACHE_THREADS; idx++) (void) close (clients[idx]);
+
+	// the next request runs its handler again, and its answer is whole
+	hit = true;
+	test_check_true (cache_pressure_take (server.port, &hit) == CACHE_PRESSURE_SIZE);
+	test_check_false (hit);
+	test_check_unsigned_eq (__atomic_load_n (&cache_pressure_runs, __ATOMIC_SEQ_CST), 2, NULL);
+
+	cache_server_stop (&server);
+
+	free (cache_pressure_body);
+	cache_pressure_body = NULL;
+
+}
+
 void http_tests_cache (void) {
 
 	(void) printf ("Testing HTTP responses cache...\n");
@@ -1196,6 +1426,7 @@ void http_tests_cache (void) {
 	test_run (cache_test_full);
 	test_run (cache_test_threads);
 	test_run (cache_test_decides);
+	test_run (cache_test_pressure);
 
 	(void) printf ("Done!\n");
 
