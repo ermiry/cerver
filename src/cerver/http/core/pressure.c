@@ -73,10 +73,11 @@ typedef struct HttpPressureWatch {
 	// of a stream: its client closed its window, so what it takes is counted for the stream and not for its connection
 	bool own;
 
-	// what its client had taken when what is counted last changed, that is added to what it takes since then, and
-	// all that it took so far
+	// what its client had taken when what is counted last changed, that is added to what it takes since then, all
+	// that it took so far, and what had left the stream then
 	u64 counted;
 	u64 total;
+	u64 left;
 
 	// what its client had taken when its first wait started, and what it took since then, also while its thread
 	// sent: the bytes that its kernel confirmed, or the ones of its stream that left
@@ -705,6 +706,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->own = false;
 	watch->counted = 0;
 	watch->total = 0;
+	watch->left = 0;
 
 	watch->measured = false;
 	watch->first = 0;
@@ -787,14 +789,20 @@ bool http_pressure_stream_wait (
 	const bool has_socket = http_receive->cr && http_receive->cr->connection && http_receive->cr->connection->socket;
 	const int sock_fd = has_socket ? http_receive->cr->connection->socket->sock_fd : -1;
 
-	u64 taken = sent;
+	// what the kernel of the client confirmed is also what closes the count of before, when the window of the
+	// stream just closed
+	u64 acked = 0;
 	bool full = false;
-	const bool known = own || http_pressure_acked (sock_fd, &taken, &full);
+	const bool confirmed = (!own || !watch->own) && http_pressure_acked (sock_fd, &acked, &full);
+
+	const u64 taken = own ? sent : acked;
+	const bool known = own || confirmed;
 
 	const bool starts = http_pressure_wait_starts (watch);
 
 	if (!watch->started) {
 		http_pressure_starts (watch, known, taken);
+		watch->left = sent;
 
 		return false;
 	}
@@ -802,11 +810,22 @@ bool http_pressure_stream_wait (
 	// what is counted changed: what its client took so far stays, with its times, and the rest is counted from
 	// here. A client that changes it again and again does not start its response again. Only its thread reads these
 	if (watch->own != own) {
+		// the count of before ends here with its own measure, that no look had since what left last: of its
+		// whole connection, it is what left the stream at least
+		const u64 before = watch->own ? sent : acked;
+		if (watch->measured && (watch->own || confirmed) && (before >= watch->first)) {
+			u64 since = before - watch->first;
+			if (!watch->own && (sent >= watch->left) && ((sent - watch->left) > since)) since = sent - watch->left;
+
+			watch->total = watch->counted + since;
+		}
+
 		watch->own = own;
 
 		watch->counted = watch->total;
 		watch->measured = known;
 		watch->first = taken;
+		watch->left = sent;
 	}
 
 	if (starts) return false;
