@@ -978,6 +978,8 @@ struct HttpConnection {
 	struct HttpConnection *idle_next;
 	/** @internal @brief The connection that became idle before it. */
 	struct HttpConnection *idle_previous;
+	/** @internal @brief It ends and waits for its client to read: it is in that list of its loop, with the links of the idle ones. */
+	bool tail;
 
 };
 
@@ -1504,8 +1506,8 @@ CERVER_HIDDEN bool http_connection_drain_expired (const HttpConnection *connecti
 
 /**
  * @internal
- * @brief Closes at once an idle connection of a loop, to give its place to a new connection when the cerver is
- * at its limit of connections; nothing is done with a connection that is not idle.
+ * @brief Closes at once an idle connection of a loop, or one that ends and waits for a slow client, to give its place
+ * to a new connection when the cerver is at its limit of connections; nothing is done with any other one.
  *
  * @param[in,out] connection the connection, owned by its loop
  */

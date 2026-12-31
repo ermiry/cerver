@@ -3822,6 +3822,9 @@ static void http_client_multiplex_request_timeout (EventSource *source) {
 		// without a limit it did not wait for a place, only for a connection that was being opened
 		if (request->queue && request->client->max_connections) {
 			(void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
+
+			// while one is being opened, it is its server that takes long
+			request->only_waited = !request->queue->n_starting;
 		}
 
 		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);

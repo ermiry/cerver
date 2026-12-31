@@ -579,6 +579,9 @@ typedef struct EventLoop {
 	struct HttpConnection *idle_tail;
 	/** @internal @brief The idle connections; atomic. */
 	unsigned int n_idle;
+	/** @internal @brief The connections that end and wait for a slow client, from the one that has waited the longest: without an idle one, it gives its place to a new connection. */
+	struct HttpConnection *tail_head;
+	struct HttpConnection *tail_tail;
 	/** @internal @brief Every connection that was closed while it was idle: its client left, its time ended, the cerver stopped or a new connection took its place; atomic. */
 	u64 n_idle_closed;
 
@@ -875,6 +878,24 @@ CERVER_HIDDEN void event_loop_idle_add (EventLoop *loop, struct HttpConnection *
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void event_loop_idle_remove (EventLoop *loop, struct HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Adds a connection that ends, and that waits for its client to read, as the last one of them.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] connection the connection, that is not an idle one
+ */
+CERVER_HIDDEN void event_loop_tail_add (EventLoop *loop, struct HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Takes a connection out of the ones that wait for their clients, nothing is done when it is not one of them.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection);
 
 /**
  * @internal

@@ -162,6 +162,8 @@ CERVER_EXPORT void cerver_http_gateway_set_idle_timeout (CerverHttpGateway *gate
  *
  * @param[in,out] gateway the gateway, it can be NULL
  * @param[in] max_connections the connections, at least 1; the default is #CERVER_HTTP_GATEWAY_DEFAULT_MAX_CONNECTIONS
+ * @note A gateway always has a limit: 0 changes nothing, and it is not "no limit" as in the one of a client
+ * (cerver_http_client_set_max_connections ()).
  * @since 3.0b-43
  */
 CERVER_EXPORT void cerver_http_gateway_set_max_connections (
@@ -172,6 +174,7 @@ CERVER_EXPORT void cerver_http_gateway_set_max_connections (
  * @brief Sets whether the servers get the Host of the request, instead of the one of their url.
  *
  * The one of the request is always in X-Forwarded-Host. The certificate of a server is verified with its url.
+ * A request whose Host has more than 271 bytes is answered with 400 when it would be sent.
  *
  * @param[in,out] gateway the gateway, it can be NULL
  * @param[in] keep true to send the Host of the request; false by default

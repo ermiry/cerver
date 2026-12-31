@@ -325,7 +325,7 @@ void cerver_http_gateway_set_max_connections (
 	CerverHttpGateway *gateway, const unsigned int max_connections
 ) {
 
-	if (gateway) gateway->max_connections = max_connections;
+	if (gateway && max_connections) gateway->max_connections = max_connections;
 
 }
 

@@ -788,6 +788,36 @@ static void test_follow_private (void) {
 
 }
 
+// any other header and the body go to other server, with what the application wrote in them
+static void test_follow_shared (void) {
+
+	static const unsigned int statuses[] = { FOLLOW_STATUS_TEMPORARY, FOLLOW_STATUS_PERMANENT };
+
+	FollowServer *server = follow_server_start (follow_secure);
+	FollowServer *other = follow_server_start (follow_secure);
+
+	CerverHttpClient *client = follow_client ();
+	cerver_http_client_set_max_redirects (client, FOLLOW_REDIRECTS);
+
+	for (size_t idx = 0; idx < (sizeof (statuses) / sizeof (unsigned int)); idx++) {
+		CerverHttpClientRequest *request = follow_request (client, server, REQUEST_METHOD_POST, "/follow/move/0");
+
+		test_check_unsigned_eq (cerver_http_client_request_add_header (request, "Authorization", "Bearer a"), 0, NULL);
+		test_check_unsigned_eq (cerver_http_client_request_add_header (request, "X-Other", "key"), 0, NULL);
+		test_check_unsigned_eq (
+			cerver_http_client_request_set_body (request, "text/plain", "the body", strlen ("the body")), 0, NULL
+		);
+
+		follow_move (0, statuses[idx], follow_url (follow_secure, other->port, FOLLOW_ECHO));
+		follow_echo_is (request, "POST|-|-|key|text/plain|-|-|the body");
+	}
+
+	cerver_http_client_delete (client);
+	follow_server_stop (other);
+	follow_server_stop (server);
+
+}
+
 static CerverHttpClientRequest *follow_host_request (CerverHttpClient *client, const FollowServer *server) {
 
 	CerverHttpClientRequest *request = follow_request (client, server, REQUEST_METHOD_GET, "/follow/move/0");
@@ -1513,6 +1543,7 @@ static void follow_tests_run (void) {
 		test_run (test_follow_limit);
 		test_run (test_follow_handlers);
 		test_run (test_follow_private);
+		test_run (test_follow_shared);
 		test_run (test_follow_host);
 		if (!follow_secure) test_run (test_follow_secure);
 		if (!follow_secure && !follow_http2) test_run (test_follow_early);

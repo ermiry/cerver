@@ -634,10 +634,46 @@ void event_loop_idle_remove (EventLoop *loop, struct HttpConnection *connection)
 
 }
 
-// at the limit of connections of the cerver, the one that has been idle the longest gives its place to a new one
+// a connection that waits for a slow client is not idle, so it uses the links of the idle ones
+void event_loop_tail_add (EventLoop *loop, struct HttpConnection *connection) {
+
+	if (!connection->tail) {
+		connection->idle_next = NULL;
+		connection->idle_previous = loop->tail_tail;
+
+		if (loop->tail_tail) loop->tail_tail->idle_next = connection;
+		else loop->tail_head = connection;
+
+		loop->tail_tail = connection;
+
+		connection->tail = true;
+	}
+
+}
+
+void event_loop_tail_remove (EventLoop *loop, struct HttpConnection *connection) {
+
+	if (connection->tail) {
+		if (connection->idle_previous) connection->idle_previous->idle_next = connection->idle_next;
+		else loop->tail_head = connection->idle_next;
+
+		if (connection->idle_next) connection->idle_next->idle_previous = connection->idle_previous;
+		else loop->tail_tail = connection->idle_previous;
+
+		connection->idle_next = NULL;
+		connection->idle_previous = NULL;
+
+		connection->tail = false;
+	}
+
+}
+
+// at the limit of connections of the cerver, the one that has been idle the longest gives its place to a new one,
+// and without an idle one, the one that ends and has waited the longest for its client
 static void event_loop_idle_evict (EventLoop *loop) {
 
 	if (loop->idle_head) http_connection_evict (loop->idle_head);
+	else if (loop->tail_head) http_connection_evict (loop->tail_head);
 
 }
 
@@ -1080,10 +1116,11 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 }
 
 // at the limit of connections of the cerver, a new connection can only take the place of a connection
-// of the loop that waits idle for its next request: the idle ones never keep new clients out
+// of the loop that waits idle for its next request, or of one that ends and only waits for a slow client: they never
+// keep new clients out
 static bool event_loop_accept_has_place (const EventLoop *loop) {
 
-	return !event_loop_is_at_limit (loop) || loop->idle_head;
+	return !event_loop_is_at_limit (loop) || loop->idle_head || loop->tail_head;
 
 }
 

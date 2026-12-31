@@ -1090,6 +1090,59 @@ static void test_client_secure_silent (void) {
 
 }
 
+// a request whose time ends while the only connection of its client is being opened did not only wait for a place: it is
+// its server that takes long
+static void test_client_secure_silent_waiting (void) {
+
+	SecureScript script = secure_script_default ();
+	script.silent = true;
+
+	SecureScriptServer *server = secure_script_start (&script);
+
+	CerverHttpClient *client = secure_client_create ();
+	cerver_http_client_set_max_connections (client, 1);
+	cerver_http_client_set_connect_timeout (client, SECURE_CLIENT_WAIT * test_time_scale () * 1000);
+
+	const char *url = secure_client_url (secure_client_address, server->port, "/");
+
+	SecureClientResults opens;
+	SecureClientResults waits;
+	(void) memset (&opens, 0, sizeof (opens));
+	(void) memset (&waits, 0, sizeof (waits));
+
+	CerverHttpClientRequest *first = cerver_http_client_request_create (client, REQUEST_METHOD_GET, url);
+	test_check_ptr (first);
+	cerver_http_client_request_set_timeout (first, SECURE_CLIENT_WAIT * test_time_scale () * 1000);
+	test_check_unsigned_eq (cerver_http_client_request_send (first, secure_client_handler, &opens), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server->accepted, 1, SECURE_CLIENT_WAIT * test_time_scale ()), 1, "the connection was not opened"
+	);
+
+	CerverHttpClientRequest *second = cerver_http_client_request_create (client, REQUEST_METHOD_GET, url);
+	test_check_ptr (second);
+	cerver_http_client_request_set_timeout (second, SECURE_CLIENT_CONNECT_TIMEOUT);
+	(void) cerver_http_client_request_reference (second);
+	test_check_unsigned_eq (cerver_http_client_request_send (second, secure_client_handler, &waits), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&waits.done, 1, SECURE_CLIENT_WAIT * test_time_scale ()), 1, "the request did not end"
+	);
+	test_check_unsigned_eq (waits.errors[CERVER_HTTP_CLIENT_ERROR_TIMEOUT], 1, NULL);
+
+	// it ended in the queue, with the other one still opening its connection
+	test_check_unsigned_eq (__atomic_load_n (&client->n_waited, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&opens.done, __ATOMIC_SEQ_CST), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&server->accepted, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_false (second->only_waited);
+
+	cerver_http_client_request_release (second);
+	cerver_http_client_delete (client);
+
+	secure_script_stop (server);
+
+}
+
 #pragma endregion
 
 static void secure_client_tests_run (void) {
@@ -1104,6 +1157,7 @@ static void secure_client_tests_run (void) {
 	test_run (test_client_secure_http1);
 	test_run (test_client_secure_http2);
 	test_run (test_client_secure_silent);
+	test_run (test_client_secure_silent_waiting);
 
 }
 

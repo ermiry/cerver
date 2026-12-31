@@ -21,6 +21,9 @@
 #include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 
+#include "cerver/network/internal.h"
+#include "cerver/network/socket.h"
+
 #define HTTP2_CONNECTION_MILLISECONDS_PER_SECOND		1000
 
 // the settings that a cerver tells its clients
@@ -1689,6 +1692,9 @@ static Http2Error http2_connection_on_ping (
 		(frame->flags & HTTP2_FRAME_FLAG_ACK) && (connection->drain == HTTP2_DRAIN_ANNOUNCED)
 		&& !memcmp (payload, http2_connection_drain_ping, HTTP2_FRAME_PING_SIZE)
 	) {
+		// it also read all the DATA before the PING
+		if (connection->pinged > connection->read) connection->read = connection->pinged;
+
 		http2_connection_drain_last (connection);
 
 		return HTTP2_ERROR_NO_ERROR;
@@ -1707,6 +1713,15 @@ static Http2Error http2_connection_on_ping (
 
 }
 
+// its client read these bytes of DATA: it can also give more than the ones that it received, to make its window bigger
+static void http2_connection_read (Http2Connection *connection, const u64 bytes) {
+
+	const u64 unread = connection->framed - connection->read;
+
+	connection->read += (bytes < unread) ? bytes : unread;
+
+}
+
 static Http2Error http2_connection_on_window_update (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
 ) {
@@ -1717,6 +1732,8 @@ static Http2Error http2_connection_on_window_update (
 	if (error != HTTP2_ERROR_NO_ERROR) return error;
 
 	if (!frame->stream_id) {
+		http2_connection_read (connection, increment);
+
 		error = http2_window_increase (&connection->send_window, increment);
 
 		if (error == HTTP2_ERROR_NO_ERROR) http2_connection_blocked_release (connection);
@@ -1994,6 +2011,52 @@ bool http2_connection_output_blocked (const Http2Connection *connection) {
 
 }
 
+static u64 http2_connection_tail_deadline (const Http2Connection *connection, const u64 limit) {
+
+	const u64 last = connection->tail_started + limit;
+	const u64 deadline = http2_connection_now (connection) + HTTP2_CONNECTION_TAIL_TIMEOUT;
+
+	return (deadline < last) ? deadline : last;
+
+}
+
+// what it did not read can be in the socket of the cerver or in its own one, where only a client that sent something a
+// short time ago is known to be reading. The last frames of the connection alone are not waited for, and neither is the
+// client of a connection that failed
+u64 http2_connection_tail_start (Http2Connection *connection, const int sock_fd, const u64 limit) {
+
+	const int queued = socket_get_queued (sock_fd);
+	const u64 now = http2_connection_now (connection);
+
+	const bool unread = (connection->framed - connection->read) >= SOCKET_RECEIVES_MIN_SIZE;
+	const bool waits = unread && (connection->error == HTTP2_ERROR_NO_ERROR) && (
+		(queued >= SOCKET_RECEIVES_MIN_SIZE) || ((now - connection->heard) < HTTP2_CONNECTION_TAIL_TIMEOUT)
+	);
+
+	connection->tail_started = now;
+	connection->tail_queued = queued;
+	connection->tail_received = (queued < SOCKET_RECEIVES_MIN_SIZE);
+
+	return waits ? http2_connection_tail_deadline (connection, limit) : 0;
+
+}
+
+// what its client acknowledged can still be in the socket of the client: once the one of the cerver has nothing left,
+// it has a last wait to read it
+u64 http2_connection_tail_next (Http2Connection *connection, const int sock_fd, const u64 limit) {
+
+	if (http2_connection_now (connection) >= (connection->tail_started + limit)) return 0;
+
+	bool goes_on = socket_still_receives (sock_fd, &connection->tail_queued);
+	if (!goes_on && !connection->tail_received && !socket_get_queued (sock_fd)) {
+		connection->tail_received = true;
+		goes_on = true;
+	}
+
+	return goes_on ? http2_connection_tail_deadline (connection, limit) : 0;
+
+}
+
 // the last step of a connection that ends without an error: its client is told the last stream that was
 // taken, and the ones that it opens from now on are refused. The connection ends with the last of its streams
 static void http2_connection_drain_last (Http2Connection *connection) {
@@ -2032,6 +2095,8 @@ void http2_connection_shutdown (Http2Connection *connection, const bool now) {
 		http2_connection_frame (
 			connection, HTTP2_FRAME_TYPE_PING, 0, 0, http2_connection_drain_ping, HTTP2_FRAME_PING_SIZE
 		);
+
+		connection->pinged = connection->framed;
 
 		connection->drain = HTTP2_DRAIN_ANNOUNCED;
 		connection->drain_deadline = http2_connection_now (connection) + HTTP2_CONNECTION_GOAWAY_TIMEOUT;
@@ -2091,6 +2156,8 @@ void http2_connection_received (HttpConnection *carrier, const char *bytes, cons
 	Http2Connection *connection = carrier->http2;
 
 	if (connection->failed) return;
+
+	connection->heard = http2_connection_now (connection);
 
 	(void) http2_frame_parser_execute (&connection->parser, (const u8 *) bytes, length);
 

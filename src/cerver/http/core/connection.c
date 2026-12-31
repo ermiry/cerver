@@ -763,6 +763,7 @@ static void http_connection_socket_leave (HttpConnection *connection) {
 	EventLoop *loop = connection->loop;
 
 	event_loop_idle_remove (loop, connection);
+	event_loop_tail_remove (loop, connection);
 
 	event_loop_connection_detach (loop, connection);
 
@@ -886,12 +887,15 @@ static void http_connection_close (HttpConnection *connection) {
 }
 
 // what the client of a closing connection still sends is read and dropped:
-// the connection ends with the end of the client, an error or HTTP_RECEIVE_DRAIN_SIZE bytes
+// the connection ends with the end of the client, an error or HTTP_RECEIVE_DRAIN_SIZE bytes. One that is waited for
+// can still send the body of another stream, it has HTTP2_CONNECTION_TAIL_RECEIVE bytes in each wait
 static void http_connection_drained (HttpConnection *connection, const int received) {
+
+	const size_t most = connection->tail ? HTTP2_CONNECTION_TAIL_RECEIVE : HTTP_RECEIVE_DRAIN_SIZE;
 
 	if (received > 0) connection->drained += (size_t) received;
 
-	if ((received <= 0) || (connection->drained >= HTTP_RECEIVE_DRAIN_SIZE)) {
+	if ((received <= 0) || (connection->drained >= most)) {
 		http_connection_end (connection);
 	}
 
@@ -901,8 +905,35 @@ static void http_connection_drained (HttpConnection *connection, const int recei
 
 }
 
+// a cerver that stops without a limit for its drain waits for a slow client as long as for a send
+static u64 http_connection_tail_limit (const HttpConnection *connection) {
+
+	const bool sends = http_connection_loop_is_stopping (connection) && !connection->loop->cerver->drain_timeout;
+
+	return sends ? http_connection_send_timeout (connection) : HTTP2_CONNECTION_TAIL_LIMIT;
+
+}
+
+// the time of a connection that closes ended: one of HTTP/2 goes on while its client reads its last responses
+static void http_connection_linger_expired (HttpConnection *connection) {
+
+	const u64 deadline = connection->tail ? http2_connection_tail_next (
+		connection->http2, http_connection_fd (connection), http_connection_tail_limit (connection)
+	) : 0;
+
+	if (deadline) {
+		connection->drained = 0;
+
+		http_connection_deadline_set (connection, deadline);
+	}
+
+	else http_connection_end (connection);
+
+}
+
 // closes a connection whose request was rejected before it was complete: its client can still be
-// sending it, so its writes are shut down and the rest is read for a short time before the close
+// sending it, so its writes are shut down and the rest is read for a short time before the close.
+// One of HTTP/2 can have a client that is still reading its last responses, that has more time
 static void http_connection_linger (HttpConnection *connection) {
 
 	connection->transport->shutdown (connection);
@@ -915,7 +946,13 @@ static void http_connection_linger (HttpConnection *connection) {
 
 	connection->drained = 0;
 
-	const u64 deadline = connection->loop->now + (
+	const u64 tail = connection->http2 ? http2_connection_tail_start (
+		connection->http2, http_connection_fd (connection), http_connection_tail_limit (connection)
+	) : 0;
+
+	if (tail) event_loop_tail_add (connection->loop, connection);
+
+	const u64 deadline = tail ? tail : connection->loop->now + (
 		(u64) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND
 	);
 
@@ -4289,7 +4326,7 @@ static void http_connection_idle_close (HttpConnection *connection) {
 
 void http_connection_evict (HttpConnection *connection) {
 
-	if (connection->state == HTTP_CONNECTION_STATE_IDLE) http_connection_close (connection);
+	if ((connection->state == HTTP_CONNECTION_STATE_IDLE) || connection->tail) http_connection_close (connection);
 
 }
 
@@ -4762,7 +4799,7 @@ static void http_connection_expired (HttpConnection *connection) {
 			break;
 
 		case HTTP_CONNECTION_STATE_CLOSING:
-			http_connection_end (connection);
+			http_connection_linger_expired (connection);
 			break;
 
 		// its client did not send its next request in time
