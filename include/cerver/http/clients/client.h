@@ -444,7 +444,8 @@ CERVER_EXPORT void cerver_http_client_set_gzip (
  * - A 303, and a 301 or a 302 of a POST, are followed with a GET without the body and the headers that describe it; a
  *   HEAD stays one. Any other request keeps its method and its body.
  * - A request that goes to other server, other port or other scheme does not take its `Authorization`,
- *   `Proxy-Authorization` and `Cookie` headers there.
+ *   `Proxy-Authorization` and `Cookie` headers there. **It takes any other header, also one of the application that
+ *   has a key** (as `X-API-Key`), and its body with a 307, a 308 or any redirection that keeps it.
  * - **What is not followed is given as a response:** one of `https://` that would go on in clear text, a place that is
  *   not a valid url of http or https or that has a user in it, and one that needs a body that was written in pieces
  *   again. When a body in pieces is not needed anymore, what is written of it fails and its handler is not called.
@@ -452,7 +453,8 @@ CERVER_EXPORT void cerver_http_client_set_gzip (
  * @param[in,out] client the client, before its first request
  * @param[in] redirects the redirections of each request, 0 to follow none
  * @warning A server chooses where the request goes next, also inside of the network of the application: a client that
- * takes urls from its users should not follow them without looking at each one.
+ * takes urls from its users should not follow them without looking at each one. The same goes for a request with a
+ * secret in a header of its own or in its body.
  * @since 3.0b-42
  */
 CERVER_EXPORT void cerver_http_client_set_max_redirects (
