@@ -4267,6 +4267,56 @@ static void test_server_pressure_full_reader (void) {
 
 }
 
+// the tenths of a second in which no response ends, and the ones more in which one does
+#define SERVER_TEST_PRESSURE_WATCHED_PARTS		15
+#define SERVER_TEST_PRESSURE_WATCHED_MORE		30
+
+// every thread of a pool waits for a client that does not read, and twice as many requests as the pool has threads
+// wait right away: a client without room a moment after its first wait is watched for two seconds more, however
+// many requests wait and whatever its kernel confirmed since that wait, so none of their responses ends before
+// that, and one does after it
+static void test_server_pressure_watched (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	int waiting[SERVER_TEST_PRESSURE_FULL_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) {
+		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_WATCHED_PARTS; idx++) {
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	test_check_unsigned_eq (
+		server_test_pressure_cuts (server), 0, "a response ended before its client was watched for its two seconds"
+	);
+
+	for (unsigned int idx = 0; (idx < SERVER_TEST_PRESSURE_WATCHED_MORE) && !server_test_pressure_cuts (server); idx++) {
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) (void) close (waiting[idx]);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
 // the bytes that a client takes fast before it stops, and the time that makes them old
 #define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 22)
 #define SERVER_TEST_PRESSURE_START_AGE			5
@@ -7441,6 +7491,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_buffered);
 		test_run (test_server_pressure_buffered_reader);
 		test_run (test_server_pressure_full_reader);
+		test_run (test_server_pressure_watched);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
