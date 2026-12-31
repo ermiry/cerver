@@ -221,10 +221,10 @@ CERVER_EXPORT u8 cerver_http_response_send_json (
  * 206 when the status of the response is 200.
  *
  * The file stays open until its client has it, so one that is replaced or removed in the meantime is sent whole. A
- * connection keeps up to 32 of them open, and a cerver up to 1024, or a quarter of the descriptors that its process can
- * have when it is less: over that, a file is opened again each time that some of it is sent, and one that was replaced,
- * removed or changed since its response started ends it. In HTTP/2 and HTTP/3 only its stream ends; in HTTP/1.1, the
- * connection.
+ * connection keeps up to 32 of them open, and all the cervers of a process up to 1024, or a quarter of the descriptors
+ * that it can have when it is less: over that, a file is opened again each time that some of it is sent, and one that was
+ * replaced, removed or changed since its response started ends it, also when only its permissions, its name or its hard
+ * links changed. In HTTP/2 only its stream ends; in HTTP/1.1, the connection.
  *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the file

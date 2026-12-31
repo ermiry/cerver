@@ -1657,6 +1657,8 @@ CERVER_PRIVATE u8 http_connection_send (
  * @threadsafety The thread that owns the request of the connection.
  * @warning The loop reads the file as it sends it: a file that is not in the memory of the system keeps the
  * loop until it is read.
+ * @note Its path is not known, so it can not be opened again: over the limit of open files it is still kept open, and
+ * a thread of a pool waits for its client.
  */
 CERVER_PRIVATE u8 http_connection_send_file (
 	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
