@@ -812,6 +812,44 @@ unsigned int thpool_get_queued (Thpool *thpool) {
 
 }
 
+// the jobs that wait and are not ones that a thread gave back a moment ago: the queue is in the order in which they
+// entered it, so the first one that is too new ends the count of the ones that were given back
+unsigned int thpool_get_queued_waiting (
+	Thpool *thpool, const unsigned int age, const unsigned int each, const unsigned int most
+) {
+
+	unsigned int retval = 0;
+
+	if (thpool) {
+		(void) pthread_mutex_lock (thpool->mutex);
+
+		retval = thpool->queue_count - thpool->queue_returned;
+
+		if (thpool->queue_returned) {
+			u64 needed = (u64) age + ((u64) each * thpool->queue_returned);
+			if (needed > most) needed = most;
+
+			needed *= THPOOL_MICROSECONDS_PER_MILLISECOND;
+
+			struct timespec now = { 0, 0 };
+			(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+			bool old = true;
+			for (unsigned int idx = 0; old && (idx < thpool->queue_count); idx++) {
+				const ThpoolJob *job = &thpool->jobs[(thpool->queue_start + idx) & (thpool->jobs_size - 1)];
+
+				old = (thpool_elapsed_microseconds (&job->queued, &now) >= needed);
+				if (old && job->returned) retval += 1;
+			}
+		}
+
+		(void) pthread_mutex_unlock (thpool->mutex);
+	}
+
+	return retval;
+
+}
+
 // whether a job waits in the queue, without the mutex
 bool thpool_has_queued (const Thpool *thpool) {
 
