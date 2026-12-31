@@ -508,6 +508,9 @@ static bool http2_hpack_table_grow_entries (Http2HpackTable *table) {
 		(table->entries_size * HTTP2_HPACK_TABLE_GROWTH) : HTTP2_HPACK_TABLE_INITIAL_ENTRIES;
 	if (size > table->entries_limit) size = table->entries_limit;
 
+	// a table inside of its largest size never has more entries than its limit: one that did is not written over
+	if (size == table->entries_size) return false;
+
 	Http2HpackEntry *entries = (Http2HpackEntry *) malloc (size * sizeof (Http2HpackEntry));
 	if (entries) {
 		for (unsigned int index = 0; index < table->count; index++) {
