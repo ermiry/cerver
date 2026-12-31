@@ -133,6 +133,15 @@ CERVER_HIDDEN void http_pressure_blocked (const HttpReceive *http_receive, const
 
 /**
  * @internal
+ * @brief Whether the response of a request is the one that its thread ended to relieve its pool.
+ *
+ * @param[in] http_receive the request
+ * @return true when its response ended for it
+ */
+CERVER_HIDDEN bool http_pressure_was_cut (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Forgets what is kept of an HTTP cerver that is deleted.
  *
  * @param[in] http_cerver the HTTP cerver

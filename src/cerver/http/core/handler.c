@@ -48,6 +48,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -876,11 +877,14 @@ static void http_receive_count_gone (
 
 }
 
-// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset
+// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset.
+// The one of a response that ended to relieve its pool is a reset too: what its client did not take would stay in
+// the kernel until it did, while the thread that it freed sends to the next one
 static void http_receive_response_cut (HttpReceive *http_receive) {
 
-	http_receive->reset_connection = (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
-		&& !http_receive->stream.chunked && !http_receive->http2;
+	const bool stream = (http_receive->stream.state != HTTP_STREAM_STATE_NONE) && !http_receive->stream.chunked;
+
+	http_receive->reset_connection = !http_receive->http2 && (stream || http_pressure_was_cut (http_receive));
 
 }
 

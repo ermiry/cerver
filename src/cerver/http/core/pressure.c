@@ -174,6 +174,9 @@ static __thread HttpPressureWatch http_pressure_blocked_of_thread;
 // of each thread: when its last wait for its client ended, of its socket or of its stream; 0 before the first one
 static __thread u64 http_pressure_waited_until = 0;
 
+// the response of its thread that ended to relieve its pool, if the last one did
+static __thread const HttpReceive *http_pressure_cut_of_thread = NULL;
+
 static u64 http_pressure_now (void) {
 
 	struct timespec now = CERVER_ZERO_INITIALIZER;
@@ -461,6 +464,8 @@ static void http_pressure_untold (HttpPressureWatch *watch) {
 
 // with the mutex: a response ends to free its thread
 static void http_pressure_ended (HttpPressureWatch *watch, const u64 now) {
+
+	http_pressure_cut_of_thread = watch->owner;
 
 	http_pressure_untold (watch);
 
@@ -910,6 +915,8 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	Thpool *thpool = http_receive ? http_pressure_pool (http_receive) : NULL;
 	if (!thpool || !http_receive->http_cerver) return false;
 
+	http_pressure_cut_of_thread = NULL;
+
 	watch->owner = http_receive;
 	watch->http_cerver = http_receive->http_cerver;
 	watch->thpool = thpool;
@@ -1076,6 +1083,12 @@ void http_pressure_stream_leave (void) {
 	HttpPressureWatch *watch = &http_pressure_stream_of_thread;
 
 	if (watch->owner) http_pressure_leave (&watch->base);
+
+}
+
+bool http_pressure_was_cut (const HttpReceive *http_receive) {
+
+	return http_receive && (http_pressure_cut_of_thread == http_receive);
 
 }
 
