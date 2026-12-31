@@ -10,7 +10,6 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -38,6 +37,7 @@
 #include "cerver/crypto/provider.h"
 #include "cerver/tls/internal.h"
 
+#include "../fork.h"
 #include "../test.h"
 #include "tls.h"
 
@@ -269,13 +269,9 @@ static pid_t providers_ocsp_responder (const TestCertificates *certificates, con
 	char requests[PROVIDERS_COMMAND_SIZE];
 	(void) snprintf (requests, sizeof (requests), "%d", PROVIDERS_OCSP_REQUESTS);
 
-	const pid_t pid = fork ();
-	test_check (pid >= 0, NULL);
+	const pid_t pid = test_fork ();
 
 	if (!pid) {
-		// a test that fails never leaves the responder listening on its port
-		(void) prctl (PR_SET_PDEATHSIG, SIGTERM);
-
 		const int null_fd = open ("/dev/null", 0);
 		if (null_fd >= 0) { (void) dup2 (null_fd, STDOUT_FILENO); (void) dup2 (null_fd, STDERR_FILENO); }
 
@@ -903,9 +899,7 @@ static void test_providers_configuration (const TestCertificates *certificates, 
 	providers_configuration_create (PROVIDERS_CONFIGURATION_SYSTEM, "TLSv1.2");
 	providers_configuration_create (PROVIDERS_CONFIGURATION_OWN, "TLSv1.3");
 
-	(void) fflush (stdout);
-	const pid_t pid = fork ();
-	test_check (pid >= 0, "fork () failed");
+	const pid_t pid = test_fork ();
 	if (!pid) _exit (providers_configuration_kept (certificates, port) ? EXIT_SUCCESS : EXIT_FAILURE);
 
 	int status = 0;

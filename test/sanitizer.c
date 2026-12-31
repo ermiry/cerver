@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "fork.h"
 #include "test.h"
 
 #ifdef __cplusplus
@@ -43,9 +44,7 @@ int main (void) {
 	const bool available = &__ubsan_handle_add_overflow != NULL;
 
 	if (available) {
-		(void) fflush (stdout);
-		const pid_t pid = fork ();
-		test_check (pid >= 0, "fork () failed");
+		const pid_t pid = test_fork ();
 
 		if (!pid) sanitizer_test_child ();
 

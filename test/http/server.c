@@ -47,6 +47,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include "../fork.h"
 #include "../test.h"
 #include "http.h"
 
@@ -5979,8 +5980,7 @@ static void test_server_health_fork (void) {
 	const u16 port = server_test_health_port (server);
 
 	const unsigned int seconds = SERVER_TEST_HEALTH_CHILD_SECONDS;
-	pid_t pid = fork ();
-	test_check (pid >= 0, "fork () failed");
+	pid_t pid = test_fork ();
 	if (!pid) {
 		(void) sleep (seconds);
 		_exit (0);
@@ -6170,9 +6170,7 @@ static void test_server_out_of_fds (void) {
 
 	const u16 port = (u16) server_test_port++;
 
-	(void) fflush (stdout);
-	pid_t pid = fork ();
-	test_check (pid >= 0, "fork () failed");
+	pid_t pid = test_fork ();
 
 	if (pid == 0) server_test_files_child (port);
 
@@ -6244,9 +6242,7 @@ static void server_test_zero_request (
 
 	const u16 port = (u16) server_test_port++;
 
-	(void) fflush (stdout);
-	pid_t pid = fork ();
-	test_check (pid >= 0, "fork () failed");
+	pid_t pid = test_fork ();
 
 	if (pid == 0) server_test_zero_child (port);
 

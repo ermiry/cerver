@@ -34,6 +34,7 @@
 
 #include "cerver/core/internal.h"
 
+#include "../fork.h"
 #include "../test.h"
 #include "http.h"
 
@@ -1204,8 +1205,7 @@ static void leave_test_queue_exit (const CerverHandlerType type) {
 	LeaveServer server;
 	leave_server_prepare (&server, type, 0);
 
-	const pid_t pid = fork ();
-	test_check_int_gt (pid, -1);
+	const pid_t pid = test_fork ();
 
 	if (!pid) {
 		leave_signal_cerver = server.cerver;
