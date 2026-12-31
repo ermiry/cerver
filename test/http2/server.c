@@ -11251,6 +11251,68 @@ static void test_server_pressure (void) {
 
 }
 
+#define SERVER_TEST_PRESSURE_ROUNDS				24
+
+// each thread of the pool sends a large response to a client that reads it at once, again and again, while another
+// client asks for short ones: the waits of those threads are woken up many times in an instant, requests wait for
+// an instant too, and no response ends
+static void test_server_pressure_healthy (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_run (server);
+	server_counters_reset ();
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], NULL, NULL, 0);
+	}
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	for (unsigned int round = 0; round < SERVER_TEST_PRESSURE_ROUNDS; round++) {
+		const u32 stream_id = 1 + (round * 2);
+
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			http2_client_request (&clients[index], stream_id, "GET", "/counted", NULL, 0, true);
+			server_events_open_window (&clients[index], stream_id);
+		}
+
+		http2_client_request (&client, stream_id, "GET", "/json", NULL, 0, true);
+
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			Http2TestResponse large;
+			http2_client_response_init (&large, stream_id);
+			test_check (
+				http2_client_collect (&clients[index], &large, 1, HTTP2_TEST_CLIENT_TIMEOUT), "a large response did not arrive"
+			);
+			server_test_check_body (&large, server_test_large, SERVER_TEST_LARGE_SIZE);
+			http2_client_response_end (&large);
+		}
+
+		Http2TestResponse response;
+		http2_client_response_init (&response, stream_id);
+		test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "a short response did not arrive");
+		test_check_unsigned_eq (response.status, 200, NULL);
+		http2_client_response_end (&response);
+	}
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0,
+		"the response of a client that reads ended"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
 static void server_tests_pressure_model (const CerverHandlerType handler_type, const unsigned int io_threads) {
 
 	server_test_handler_type = handler_type;
@@ -11259,6 +11321,7 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	(void) printf ("%s - %u I/O threads\n", cerver_handler_type_to_string (handler_type), io_threads);
 
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_healthy);
 
 }
 
@@ -11358,6 +11421,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_response_flow);
 	test_run (test_server_window_negative);
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_healthy);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
 	test_run (test_server_buffered);
