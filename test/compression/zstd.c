@@ -34,6 +34,9 @@
 // the magic, the descriptor and the size of a content of 384 KB, and what comes before each block
 #define ZSTD_TEST_TURNS_HEADER				((size_t) 9)
 #define ZSTD_TEST_BLOCK_HEADER				((size_t) 3)
+// the content of the frame of the official tool
+#define ZSTD_TEST_OFFICIAL_LINES			12
+#define ZSTD_TEST_OFFICIAL_SIZE				512
 
 // what a clock can miss
 #define ZSTD_TEST_SMALL_SECONDS				0.05
@@ -495,6 +498,39 @@ static void compression_test_zstd_turns (void) {
 
 }
 
+// 12 lines of text, compressed by zstd 1.6.0 with --check -19
+static const u8 zstd_test_official[] = {
+	ZSTD_TEST_MAGIC,
+	0x64, 0xB0, 0x00, 0xB5, 0x02, 0x00, 0xF4, 0x02, 0x6C, 0x69, 0x6E, 0x65, 0x20, 0x30, 0x20, 0x6F,
+	0x66, 0x20, 0x63, 0x65, 0x72, 0x76, 0x65, 0x72, 0x2C, 0x20, 0x0A, 0x31, 0x37, 0x32, 0x31, 0x34,
+	0x33, 0x32, 0x31, 0x34, 0x38, 0x35, 0x33, 0x35, 0x36, 0x34, 0x32, 0x37, 0x39, 0x38, 0x35, 0x36,
+	0x39, 0x36, 0x33, 0x31, 0x37, 0x31, 0x37, 0x18, 0xA8, 0x10, 0xC0, 0xDE, 0x7F, 0x03, 0x70, 0x23,
+	0xB5, 0x0E, 0x10, 0x12, 0xE1, 0x44, 0x18, 0xA8, 0x07, 0x38, 0x22, 0x6B, 0xA2, 0x6A, 0x64, 0xD5,
+	0x20, 0xFB, 0xB6, 0x9D, 0x67, 0x39, 0xA6, 0x9A, 0x94, 0x56, 0x02, 0xA5, 0xA1, 0x7C, 0x12, 0x0F
+};
+
+// a frame of the official tool ends with its whole content, and its checksum is checked
+static void compression_test_zstd_official (void) {
+
+	char content[ZSTD_TEST_OFFICIAL_SIZE] = { 0 };
+	size_t length = 0;
+	for (int line = 0; line < ZSTD_TEST_OFFICIAL_LINES; line++) {
+		length += (size_t) snprintf (
+			content + length, sizeof (content) - length, "line %d of cerver, line %d of cerver\n", line, line * 7
+		);
+	}
+
+	zstd_test_frame (
+		zstd_test_official, sizeof (zstd_test_official), length, CERVER_ZSTD_RESULT_END, content, length
+	);
+
+	u8 wrong[sizeof (zstd_test_official)];
+	(void) memcpy (wrong, zstd_test_official, sizeof (wrong));
+	wrong[sizeof (wrong) - 1] ^= 1;
+	zstd_test_frame (wrong, sizeof (wrong), length, CERVER_ZSTD_RESULT_INVALID, NULL, 0);
+
+}
+
 // more than a window: its header has one, and the content of the decompressor moves
 static void compression_test_zstd_large (void) {
 
@@ -889,6 +925,7 @@ void compression_tests_zstd (void) {
 	test_run (compression_test_zstd_content);
 	test_run (compression_test_zstd_literals);
 	test_run (compression_test_zstd_turns);
+	test_run (compression_test_zstd_official);
 	test_run (compression_test_zstd_large);
 	test_run (compression_test_zstd_pieces);
 	test_run (compression_test_zstd_cut);
