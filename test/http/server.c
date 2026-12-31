@@ -1087,8 +1087,10 @@ static bool pause_go = false;
 static unsigned int pause_ended = 0;
 static unsigned int pause_failed = 0;
 
-// the first piece of the stream with a pause: more than a socket takes at once, and little for the time of the pause
+// the first piece of the stream with a pause: little for the time of the pause, and more than its socket takes at
+// once with the buffer to send that its handler gives it
 #define SERVER_TEST_PAUSE_FIRST					((size_t) 1 << 15)
+#define SERVER_TEST_PAUSE_BUFFER				(1 << 13)
 
 // GET /pause, a stream: a first piece, nothing until the test lets it go on, as a handler that works on what comes
 // next, and a big piece
@@ -1103,6 +1105,10 @@ static void server_test_pause_handler (
 
 	u8 result = http_response_stream_begin (http_receive, response);
 	http_response_delete (response);
+
+	// its thread waits for its client in its first piece, with few bytes: the time of the pause is what is tested
+	const int size = SERVER_TEST_PAUSE_BUFFER;
+	(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
 
 	if (!result) result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PAUSE_FIRST);
 
