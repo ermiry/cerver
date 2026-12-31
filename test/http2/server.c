@@ -4719,6 +4719,24 @@ static size_t server_test_descriptors (void) {
 
 }
 
+// a program that the application starts does not get the files of the responses that are being sent
+static void server_test_descriptors_close_on_exec (void) {
+
+	DIR *directory = opendir (SERVER_TEST_DESCRIPTORS_DIRECTORY);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((entry = readdir (directory))) {
+		if ((entry->d_name[0] != '.') && server_test_descriptor_is_file (entry->d_name)) {
+			const int flags = fcntl (atoi (entry->d_name), F_GETFD);
+			test_check ((flags < 0) || (flags & FD_CLOEXEC), "a file of a response is inherited by other programs");
+		}
+	}
+
+	(void) closedir (directory);
+
+}
+
 // waits until the file of the tests has at least, or at most, some descriptors; returns the last count
 static size_t server_test_descriptors_wait (const size_t expected, const bool least) {
 
@@ -4895,6 +4913,8 @@ static void test_server_files_waiting (void) {
 	ServerTestFiles files;
 	u32 streams[SERVER_TEST_FILES_STREAMS];
 	ServerTest *server = server_test_files_hold (&files, streams);
+
+	server_test_descriptors_close_on_exec ();
 
 	const u32 bytes_id = files.next_id;
 	files.next_id += 2;
