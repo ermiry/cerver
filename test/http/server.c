@@ -4244,6 +4244,159 @@ static void test_server_pressure_large_buffer (void) {
 
 }
 
+// the idle time of the connections that a cerver keeps in these tests, in milliseconds: none of them reaches it
+#define SERVER_TEST_PRESSURE_KEPT_TIMEOUT		60000
+
+// a cerver that keeps its connections for more requests
+static ServerTest *server_test_pressure_start_kept (const u16 threads, const u32 send_timeout) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = threads;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.send_timeout = send_timeout;
+	options.keep_alive = true;
+	options.keep_alive_timeout = SERVER_TEST_PRESSURE_KEPT_TIMEOUT;
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	__atomic_store_n (&big_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
+
+	return server_test_start (&options);
+
+}
+
+// the response of a connection that is kept: its head arrives in the secs, and nothing waits for its end
+static bool server_test_pressure_answered (const int fd, const unsigned int seconds) {
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	size_t total = 0;
+	bool complete = false;
+
+	(void) sock_set_timeout (fd, 1);
+
+	const double deadline = test_wait_now () + (double) seconds;
+	while (!complete && (total < (SERVER_TEST_RESPONSE_SIZE - 1)) && (test_wait_now () < deadline)) {
+		const ssize_t received = recv (fd, response + total, SERVER_TEST_RESPONSE_SIZE - 1 - total, 0);
+		if (received > 0) {
+			total += (size_t) received;
+			response[total] = '\0';
+
+			complete = (strstr (response, "\r\n\r\n") != NULL);
+		}
+
+		else if (!received) break;
+	}
+
+	response[total] = '\0';
+
+	return complete && server_test_starts_with (response, status_ok);
+
+}
+
+// a client whose request was answered and whose connection stays, without another request
+static int server_test_pressure_kept (const u16 port) {
+
+	const int fd = server_test_connect (port);
+	server_test_send (fd, ok_request);
+	test_check (server_test_pressure_answered (fd, TEST_WAIT_SECONDS), "the request of a kept connection was not answered");
+
+	return fd;
+
+}
+
+#define SERVER_TEST_PRESSURE_IDLE				2
+#define SERVER_TEST_PRESSURE_IDLE_SECONDS		5
+
+// with a thread for each connection: a pool keeps two idle connections and three of its threads wait for clients
+// that do not read. The thread that is left goes from one idle connection to the other, and the one that it gives
+// back waits in the queue for an instant, again and again: it is not a request that waits for a thread, and no
+// response ends for it
+static void test_server_pressure_idle (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_THREADS) return;
+
+	ServerTest *server = server_test_pressure_start_kept (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	int kept[SERVER_TEST_PRESSURE_IDLE];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_IDLE; idx++) kept[idx] = server_test_pressure_kept (server->port);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS - 1];
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS - 1, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS - 1, NULL
+	);
+
+	(void) sleep (SERVER_TEST_PRESSURE_IDLE_SECONDS);
+
+	test_check_unsigned_eq (
+		server_test_pressure_cuts (server), 0, "a response ended for the idle connections that wait for a thread"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// and they are still kept
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_IDLE; idx++) {
+		server_test_send (kept[idx], ok_request);
+		test_check (
+			server_test_pressure_answered (kept[idx], TEST_WAIT_SECONDS), "the request of an idle connection was not answered"
+		);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_IDLE; idx++) (void) close (kept[idx]);
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// with a thread for each connection: every thread of a pool waits for a client that does not read, and the idle
+// connection that one of them gave back waits in the queue. Its next request arrives there, as the one of a proxy
+// that uses its connections again: it waited for longer than a free thread would take, so it counts, a response
+// ends and the request is answered long before the send timeout
+static void test_server_pressure_kept (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_THREADS) return;
+
+	ServerTest *server = server_test_pressure_start_kept (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	const int kept = server_test_pressure_kept (server->port);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	server_test_send (kept, ok_request);
+	test_check (
+		server_test_pressure_answered (kept, (unsigned int) SERVER_TEST_PRESSURE_SOON),
+		"the request of a kept connection waited for the send timeout of the clients that do not read"
+	);
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+
+	(void) close (kept);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
 // a pool with a single thread: the response of a client that does not read ends when another request waits
 static void test_server_pressure_single (void) {
 
@@ -6886,6 +7039,8 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_pressure_large_buffer);
 	test_run (test_server_pressure_buffered);
 	test_run (test_server_pressure_buffered_reader);
+	test_run (test_server_pressure_idle);
+	test_run (test_server_pressure_kept);
 	test_run (test_server_pressure_single);
 
 	test_run (test_server_pieces);
@@ -6985,6 +7140,8 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_large_buffer);
 		test_run (test_server_pressure_buffered);
 		test_run (test_server_pressure_buffered_reader);
+		test_run (test_server_pressure_idle);
+		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_single);
 
 		(void) alarm (0);
