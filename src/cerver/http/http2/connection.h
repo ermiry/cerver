@@ -227,6 +227,10 @@ struct Http2Stream {
 	u64 response_length;
 	u64 response_sent;
 
+	// with an event loop, what left the queue of the stream in frames: its thread adds to what was sent only
+	// when a whole write is in the queue. With the mutex of the connection
+	u64 response_framed;
+
 	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
 	bool tunnel;
 
