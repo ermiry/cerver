@@ -409,6 +409,9 @@ static const char server_test_brief_name[] = "brief";
 // the seconds of the drain of the next cerver that a test starts, 0 for the ones of every test
 static unsigned int server_test_drain_timeout = 0;
 
+// the most connections of the next cerver, 0 for the default of the library
+static unsigned int server_test_max_connections = 0;
+
 // the milliseconds that a response of the next cerver that a test starts has to leave, 0 for the default
 static unsigned int server_test_send_timeout = 0;
 
@@ -1162,6 +1165,9 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 	cerver_set_thpool_queue_size (cerver, SERVER_TEST_QUEUE_SIZE);
 	cerver_set_drain_timeout (cerver, server_test_drain_timeout ? server_test_drain_timeout : SERVER_TEST_DRAIN_TIMEOUT);
 	server_test_drain_timeout = 0;
+
+	if (server_test_max_connections) cerver_set_max_connections (cerver, server_test_max_connections);
+	server_test_max_connections = 0;
 
 	CerverHttp *http_cerver = cerver_http_get (cerver);
 
@@ -8271,6 +8277,420 @@ static void test_server_stop_mixed (void) {
 
 #pragma endregion
 
+#pragma region tail
+
+// the bytes of the socket of a client that leaves the rest of the response in the socket of the cerver, and of one that
+// takes all of it, the ones that it reads before each update of its windows, and the milliseconds that it stops after
+// each frame. A client that reads faster takes the rest while the cerver closes its side, and does not show a lost end
+#define SERVER_TAIL_SMALL_BUFFER			(1 << 16)
+#define SERVER_TAIL_LARGE_BUFFER			(1 << 20)
+#define SERVER_TAIL_UPDATE					(1 << 16)
+#define SERVER_TAIL_PAUSE					(3 << 7)
+#define SERVER_TAIL_KEEP_ALIVE				(1 << 7)
+
+// the milliseconds that a client stops once in the middle, the bytes that one that stops for ever does not read, the
+// milliseconds that it keeps its connection at least and at most, and the most of a connection that is not waited for
+// and of a new client at the limit
+#define SERVER_TAIL_STOP					(1 << 11)
+#define SERVER_TAIL_LEFT					(3 << 15)
+#define SERVER_TAIL_UNREAD_LEAST			(3 << 10)
+#define SERVER_TAIL_UNREAD_MOST				(7 << 10)
+#define SERVER_TAIL_READ_MOST				(3 << 10)
+#define SERVER_TAIL_PLACE_MOST				(1 << 10)
+
+// the milliseconds of the send timeout of a cerver that stops without a time for its drain, the most that both stops
+// take with a client that does not read, and the frames of another request that a client still sends, with their bytes.
+// That client leaves more than what its own socket takes: the end is still in the one of the cerver
+#define SERVER_TAIL_SEND_TIMEOUT			(1 << 10)
+#define SERVER_TAIL_STOP_MOST				(7 << 10)
+#define SERVER_TAIL_STOP_NOW_MOST			(3 << 10)
+#define SERVER_TAIL_SENT					12
+#define SERVER_TAIL_SENT_SIZE				(1 << 14)
+#define SERVER_TAIL_LEFT_SENDS				(3 << 16)
+
+#define SERVER_TAIL_CONNECTIONS				4
+
+// the slow clients of the test of many of them, and the requests of a short route beside them
+#define SERVER_TAIL_CLIENTS					(1 << 6)
+#define SERVER_TAIL_REQUESTS				(1 << 6)
+
+typedef struct ServerTailReader {
+
+	Http2TestClient client;
+	pthread_t thread;
+	bool complete;
+
+} ServerTailReader;
+
+static void server_tail_request (Http2TestClient *client, const u16 port, const int buffer) {
+
+	http2_client_connect (client, port);
+
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
+
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_LARGE_SIZE);
+	http2_client_request (client, 1, "GET", "/http2/large", NULL, 0, true);
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_LARGE_SIZE);
+
+}
+
+// reads the response with a pause after each frame, with the updates of a client that still wants more, and stops once
+// in the middle
+// the pauses are never scaled: the cerver waits the same time for its client in every run
+// returns true when all of it arrived, with its end
+static bool server_tail_read (Http2TestClient *client, const unsigned int pause, const unsigned int stop) {
+
+	size_t received = 0;
+	size_t updated = 0;
+
+	bool ended = false;
+	bool stopped = false;
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			received += frame.header.length;
+			ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+
+			if (!ended && ((received - updated) >= SERVER_TAIL_UPDATE)) {
+				http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, (u32) (received - updated));
+				updated = received;
+			}
+
+			const bool stops = stop && !stopped && (received >= SERVER_TAIL_UPDATE);
+			if (stops) stopped = true;
+
+			server_test_wait_milliseconds (stops ? stop : pause);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	const bool complete = ended && (received == SERVER_TEST_LARGE_SIZE);
+	if (!complete) (void) fprintf (stderr, "%zu bytes of the response arrived, end %d\n", received, ended);
+
+	return complete;
+
+}
+
+// reads the response until only these bytes are left, that wait in the sockets
+static void server_tail_read_part (Http2TestClient *client, const size_t left) {
+
+	size_t received = 0;
+	Http2TestFrame frame;
+	while (received < (SERVER_TEST_LARGE_SIZE - left)) {
+		http2_client_expect (client, &frame);
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) received += frame.header.length;
+		http2_client_frame_delete (&frame);
+	}
+
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, (u32) received);
+
+}
+
+static void *server_tail_reader (void *reader_ptr) {
+
+	ServerTailReader *reader = (ServerTailReader *) reader_ptr;
+
+	reader->complete = server_tail_read (&reader->client, SERVER_TAIL_PAUSE, 0);
+
+	return NULL;
+
+}
+
+static double server_tail_elapsed (const double start) {
+
+	return (test_wait_now () - start) * SERVER_TEST_MILLISECONDS;
+
+}
+
+// waits for the connections of a cerver to end, returns the milliseconds that it took
+static double server_tail_wait_ended (const ServerTest *server) {
+
+	const double start = test_wait_now ();
+	while (server_test_stats (server).n_active_connections && (test_wait_now () < (start + TEST_WAIT_SECONDS))) {
+		server_test_wait_milliseconds (1);
+	}
+
+	test_check_true (!server_test_stats (server).n_active_connections);
+
+	return server_tail_elapsed (start);
+
+}
+
+// a cerver that stops still sends the end of its last response to a slow client
+static void test_server_tail_stop (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_SMALL_BUFFER);
+	server_test_wait_milliseconds (test_milliseconds (SERVER_TAIL_PAUSE));
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+
+	// the connections are drained by the teardown
+	pthread_t stopper;
+	test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper_thread, server), 0, NULL);
+
+	test_check (server_tail_read (&client, SERVER_TAIL_PAUSE, 0), "the end of the response was lost");
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
+
+	free (server);
+
+}
+
+// a cerver stops in a time with a client that stopped reading: the one of its drain, and without it, its send timeout
+static void server_test_tail_stop_unread (const unsigned int drain, const double most) {
+
+	server_test_send_timeout = SERVER_TAIL_SEND_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_set_drain_timeout (server->cerver, drain);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_SMALL_BUFFER);
+	server_tail_read_part (&client, SERVER_TAIL_LEFT);
+
+	const double start = test_wait_now ();
+	server_test_stop (server);
+
+	const double elapsed = server_tail_elapsed (start);
+	if (elapsed > test_milliseconds (most)) {
+		(void) fprintf (stderr, "the cerver stopped after %.0f milliseconds\n", elapsed);
+	}
+
+	test_check_true (elapsed <= test_milliseconds (most));
+
+	http2_client_close (&client);
+
+}
+
+static void test_server_tail_stop_unread (void) {
+
+	server_test_tail_stop_unread (SERVER_TEST_DRAIN_SHORT, SERVER_TAIL_STOP_MOST);
+	server_test_tail_stop_unread (0, SERVER_TAIL_STOP_NOW_MOST);
+
+}
+
+static void server_test_tail_idle (const unsigned int stop) {
+
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_SMALL_BUFFER);
+
+	test_check (server_tail_read (&client, SERVER_TAIL_PAUSE, stop), "the end of the response was lost");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a slow client still receives its last response after the time of an idle connection, also when it stops for a moment
+static void test_server_tail_idle (void) {
+
+	server_test_tail_idle (0);
+	server_test_tail_idle (SERVER_TAIL_STOP);
+
+}
+
+// a client that still sends another request to a connection that ends does not lose the end of its last response
+static void test_server_tail_sends (void) {
+
+	static const u8 body[SERVER_TAIL_SENT_SIZE] = { 0 };
+
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_SMALL_BUFFER);
+	server_tail_read_part (&client, SERVER_TAIL_LEFT_SENDS);
+
+	// it told its end and waits for its client
+	server_test_wait_milliseconds (SERVER_TAIL_STOP);
+
+	http2_client_request (&client, 3, "POST", "/http2/echo", NULL, 0, false);
+	// without its windows, that a connection that ends does not open
+	for (unsigned int index = 0; index < SERVER_TAIL_SENT; index++) {
+		http2_client_send_frame (&client, HTTP2_FRAME_TYPE_DATA, 0, 3, body, SERVER_TAIL_SENT_SIZE);
+		server_test_wait_milliseconds (1);
+	}
+
+	bool ended = false;
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		ended = (frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (ended, "the end of the response was lost");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a client that stops reading for ever keeps its connection only for a while
+static void test_server_tail_unread (void) {
+
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_SMALL_BUFFER);
+	server_tail_read_part (&client, SERVER_TAIL_LEFT);
+
+	const double elapsed = server_tail_wait_ended (server);
+
+	if ((elapsed < SERVER_TAIL_UNREAD_LEAST) || (elapsed > test_milliseconds (SERVER_TAIL_UNREAD_MOST))) {
+		(void) fprintf (stderr, "the connection ended after %.0f milliseconds\n", elapsed);
+	}
+
+	test_check_true (elapsed >= SERVER_TAIL_UNREAD_LEAST);
+	test_check_true (elapsed <= test_milliseconds (SERVER_TAIL_UNREAD_MOST));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// one that read everything is not waited for, also when it keeps its side open and it did not give back all the window
+static void test_server_tail_read (void) {
+
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	Http2TestClient client;
+	server_tail_request (&client, server->port, SERVER_TAIL_LARGE_BUFFER);
+	test_check_true (server_tail_read (&client, 0, 0));
+
+	// its answer to the PING of the cerver tells it
+	bool answered = false;
+	Http2TestFrame frame;
+	while (!answered && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		answered = (frame.header.type == HTTP2_FRAME_TYPE_PING);
+		if (answered) {
+			http2_client_send_frame (
+				&client, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, 0, frame.payload, HTTP2_FRAME_PING_SIZE
+			);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_true (answered);
+
+	const double elapsed = server_tail_wait_ended (server);
+	if (elapsed > test_milliseconds (SERVER_TAIL_READ_MOST)) {
+		(void) fprintf (stderr, "the connection ended after %.0f milliseconds\n", elapsed);
+	}
+
+	test_check_true (elapsed <= test_milliseconds (SERVER_TAIL_READ_MOST));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the clients that are waited for do not keep a new one out at the limit of connections
+static void test_server_tail_full (void) {
+
+	server_test_io_threads = 1;
+	server_test_max_connections = SERVER_TAIL_CONNECTIONS;
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	Http2TestClient clients[SERVER_TAIL_CONNECTIONS];
+	for (unsigned int index = 0; index < SERVER_TAIL_CONNECTIONS; index++) {
+		server_tail_request (&clients[index], server->port, SERVER_TAIL_SMALL_BUFFER);
+		server_tail_read_part (&clients[index], SERVER_TAIL_LEFT);
+	}
+
+	// all of them told their end and wait for their clients
+	server_test_wait_milliseconds (SERVER_TAIL_STOP);
+	test_check_true (server_test_stats (server).n_active_connections == SERVER_TAIL_CONNECTIONS);
+
+	const double start = test_wait_now ();
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+
+	Http2TestResponse response;
+	http2_client_get (&other, 1, "/http2/ok", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check (
+		server_tail_elapsed (start) < test_milliseconds (SERVER_TAIL_PLACE_MOST), "a new client waited for the others"
+	);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TAIL_CONNECTIONS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+// many slow clients whose connections end have all of their responses, and a short route beside them does not wait
+static void test_server_tail_many (void) {
+
+	ServerTest *server = server_test_start_with (NULL, SERVER_TAIL_KEEP_ALIVE);
+
+	ServerTailReader *readers = (ServerTailReader *) calloc (SERVER_TAIL_CLIENTS, sizeof (ServerTailReader));
+	test_check_ptr (readers);
+
+	for (unsigned int index = 0; index < SERVER_TAIL_CLIENTS; index++) {
+		server_tail_request (&readers[index].client, server->port, SERVER_TAIL_SMALL_BUFFER);
+		test_check_int_eq (pthread_create (&readers[index].thread, NULL, server_tail_reader, &readers[index]), 0, NULL);
+	}
+
+	double longest = 0;
+	for (unsigned int index = 0; index < SERVER_TAIL_REQUESTS; index++) {
+		const double start = test_wait_now ();
+
+		Http2TestClient other;
+		http2_client_connect (&other, server->port);
+
+		Http2TestResponse response;
+		http2_client_get (&other, 1, "/http2/ok", &response);
+		server_test_check_ok (&response);
+		http2_client_response_end (&response);
+
+		http2_client_close (&other);
+
+		const double elapsed = server_tail_elapsed (start);
+		if (elapsed > longest) longest = elapsed;
+	}
+
+	test_check (longest < test_milliseconds (SERVER_TAIL_PLACE_MOST), "a short route waited for the slow clients");
+
+	unsigned int complete = 0;
+	for (unsigned int index = 0; index < SERVER_TAIL_CLIENTS; index++) {
+		test_check_int_eq (pthread_join (readers[index].thread, NULL), 0, NULL);
+		complete += readers[index].complete;
+
+		http2_client_close (&readers[index].client);
+	}
+
+	test_check_unsigned_eq (complete, SERVER_TAIL_CLIENTS, NULL);
+
+	free (readers);
+	server_test_stop (server);
+
+}
+
+static void server_tests_tail (void) {
+
+	test_run (test_server_tail_stop);
+	test_run (test_server_tail_stop_unread);
+	test_run (test_server_tail_idle);
+	test_run (test_server_tail_sends);
+	test_run (test_server_tail_unread);
+	test_run (test_server_tail_read);
+	test_run (test_server_tail_full);
+	test_run (test_server_tail_many);
+
+}
+
+#pragma endregion
+
 // the cuts of the streams alone, for the matrix of test/disconnect.sh
 void http2_tests_disconnect (void) {
 
@@ -8433,6 +8853,8 @@ void http2_tests_server (void) {
 	test_run (test_server_drain_parked);
 	test_run (test_server_pool_shared);
 	test_run (test_server_stop_mixed);
+
+	server_tests_tail ();
 
 	(void) alarm (0);
 
