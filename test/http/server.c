@@ -4635,6 +4635,19 @@ static void test_server_pressure_kept (void) {
 
 }
 
+// reads a connection to its end
+// returns the error that ended it, 0 when its server closed it
+static int server_test_pressure_end (const int fd) {
+
+	char buffer[SERVER_TEST_RESPONSE_SIZE];
+
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, buffer, SERVER_TEST_RESPONSE_SIZE, 0);
+
+	return received ? errno : 0;
+
+}
+
 // a pool with a single thread: the response of a client that does not read ends when another request waits
 static void test_server_pressure_single (void) {
 
@@ -4653,6 +4666,11 @@ static void test_server_pressure_single (void) {
 	);
 
 	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	// its connection was reset: what it did not take does not stay in the kernel until it does
+	test_check_int_eq (
+		server_test_pressure_end (client), ECONNRESET, "the connection of the response that ended was not reset"
+	);
 
 	(void) close (client);
 
