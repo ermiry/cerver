@@ -416,6 +416,20 @@ static const char *loop_pool_verdict_body_request = {
 	"POST /loop/pool/verdict HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
 };
 
+// the requests of the endpoints whose authentication writes the response of its rejection
+static const char *loop_answered_requests[] = {
+	"GET /loop/answered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"GET /loop/pool/answered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"POST /loop/answered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+	"POST /loop/pool/answered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+	"GET /loop/answered/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"GET /loop/pool/answered/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+
+#define LOOP_ANSWERED_REQUESTS				(sizeof (loop_answered_requests) / sizeof (const char *))
+
+static const char *loop_connection_close = { "\r\nConnection: close\r\n" };
+
 static const char *loop_late_request = {
 	"POST /loop/late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
 };
@@ -1440,6 +1454,28 @@ static unsigned int loop_decided_authentication_handler (CerverHttpContext *cont
 
 }
 
+// writes the response of its rejection, and returns the verdict
+static unsigned int loop_answered_authentication_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST);
+
+	return 1;
+
+}
+
+// the same one with a verdict that is deferred, and given before the handler returns
+static unsigned int loop_answered_deferred_authentication_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_authentication_defer (context), 0, NULL);
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST);
+
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
+
+	return LOOP_VERDICT_IGNORED;
+
+}
+
 // the service that an authentication asks: only the valid authorization gets a 200
 static void loop_check_handler (CerverHttpContext *context) {
 
@@ -1530,6 +1566,20 @@ static void loop_routes_verdict (CerverHttpGroup *group) {
 
 	loop_route_authenticated (
 		cerver_http_group_get (group, "checked", loop_thread_handler), loop_checked_authentication_handler, false
+	);
+
+	// the authentications that write the response of their rejection: a POST does it after its body
+	loop_route_authenticated (
+		cerver_http_group_get (group, "answered", loop_thread_handler), loop_answered_authentication_handler, false
+	);
+
+	loop_route_authenticated (
+		cerver_http_group_post (group, "answered", loop_thread_handler), loop_answered_authentication_handler, true
+	);
+
+	loop_route_authenticated (
+		cerver_http_group_get (group, "answered/deferred", loop_thread_handler),
+		loop_answered_deferred_authentication_handler, false
 	);
 
 }
@@ -3994,12 +4044,37 @@ static void loop_verdict_exchange (
 
 }
 
+// the response of a rejection says that its connection is closed, and the request that its client sent behind it is
+// not answered: one that does not know it would lose its next request
+static void loop_client_expect_closed (LoopClient *client) {
+
+	size_t header_size = 0;
+	while (!loop_client_answer_size (client, &header_size)) {
+		const ssize_t received = recv (
+			client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - client->length, 0
+		);
+
+		test_check (received > 0, "the connection ended without a complete response");
+
+		client->length += (size_t) received;
+	}
+
+	const bool closes = memmem (client->buffer, header_size, loop_connection_close, strlen (loop_connection_close));
+	if (!closes) (void) fprintf (stderr, "%.*s", (int) header_size, client->buffer);
+	test_check_true (closes);
+
+	loop_client_expect_status (client, HTTP_STATUS_BAD_REQUEST);
+	loop_client_expect_end (client);
+
+}
+
 // a request that is rejected is answered with the response that was written for it before its verdict
 static void loop_verdict_answered_exchange (LoopClient *client, const char *request) {
 
 	const unsigned int handlers = __atomic_load_n (&loop_verdict_count, __ATOMIC_SEQ_CST);
 
 	loop_client_send (client, request);
+	loop_client_send (client, loop_thread_request);
 
 	CerverHttpContext *context = loop_verdict_take (handlers + 1);
 
@@ -4009,7 +4084,7 @@ static void loop_verdict_answered_exchange (LoopClient *client, const char *requ
 
 	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
 
-	loop_client_expect_status (client, HTTP_STATUS_BAD_REQUEST);
+	loop_client_expect_closed (client);
 
 }
 
@@ -4132,6 +4207,26 @@ static void loop_status_exchange (const LoopServer *server, const char *request,
 	loop_client_expect_status (client, status);
 
 	loop_client_close (client);
+
+}
+
+// an authentication that writes the response of its rejection, with the verdict that it returns or with one that it
+// deferred, in its event loop and in a thread of a pool
+static void test_loop_verdict_answered (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	for (size_t idx = 0; idx < LOOP_ANSWERED_REQUESTS; idx++) {
+		LoopClient *client = loop_client_connect (server);
+
+		loop_client_send (client, loop_answered_requests[idx]);
+		loop_client_send (client, loop_thread_request);
+		loop_client_expect_closed (client);
+
+		loop_client_close (client);
+	}
+
+	loop_server_stop (server);
 
 }
 
@@ -5388,6 +5483,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_pieces_file);
 	test_run (test_loop_pieces_left);
 	test_run (test_loop_verdict);
+	test_run (test_loop_verdict_answered);
 	test_run (test_loop_verdict_early);
 	test_run (test_loop_verdict_request);
 	test_run (test_loop_verdict_timeout);

@@ -6538,6 +6538,47 @@ static void server_test_window_wait (Http2TestClient *client, const u32 stream_i
 
 }
 
+// a stream has no Connection header: the response that is written before a verdict that rejects ends its stream,
+// and its connection takes the next request
+static void test_server_verdict_answered (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const unsigned int deferred = __atomic_load_n (&server_test_deferred_count, __ATOMIC_SEQ_CST);
+
+	http2_client_request (&client, 1, "GET", "/http2/verdict", NULL, 0, true);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_deferred_count, deferred + 1, TEST_WAIT_SECONDS), deferred + 1, NULL
+	);
+
+	CerverHttpContext *context = __atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (
+		cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST), 0, NULL
+	);
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_null_ptr (http2_client_response_field (&response, "connection"));
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 3, "/http2/ok", &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // the body of a request that waits for the verdict of its authentication is kept, and its window with it: its
 // client fills it and gets it back once the verdict is given, so a body larger than the window arrives whole
 static void test_server_body_verdict (void) {
@@ -8243,6 +8284,7 @@ void http2_tests_server (void) {
 	test_run (test_server_echo_pool);
 	test_run (test_server_body_window);
 	test_run (test_server_body_padded);
+	test_run (test_server_verdict_answered);
 	test_run (test_server_body_verdict);
 	test_run (test_server_trailers);
 	test_run (test_server_closed_frames);
