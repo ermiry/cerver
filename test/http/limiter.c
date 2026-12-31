@@ -74,6 +74,11 @@
 #define LIMITER_TEST_STATIC_PATH			"/tmp/cerver-test-limiter"
 #define LIMITER_TEST_UPLOADS_PATH			"/tmp/cerver-test-limiter-uploads"
 
+// a request to an open route, that is also the body of the requests that are refused, and its length
+#define LIMITER_TEST_OPEN					"GET /open HTTP/1.1\r\nHost: localhost\r\n\r\n"
+#define LIMITER_TEST_OPEN_LENGTH			"39"
+#define LIMITER_TEST_OPEN_CHUNK				"27"
+
 static unsigned int limiter_test_port = LIMITER_TEST_PORT_BASE;
 
 static size_t limiter_authentications = 0;
@@ -414,6 +419,17 @@ static void limiter_gate_wait_for (const unsigned int expected) {
 static void limiter_test_ok_handler (CerverHttpContext *context) {
 
 	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_OK);
+
+}
+
+// the requests that ran: the status of a response does not tell it
+static size_t limiter_runs = 0;
+
+static void limiter_test_counted_handler (CerverHttpContext *context) {
+
+	(void) __atomic_add_fetch (&limiter_runs, 1, __ATOMIC_SEQ_CST);
+
+	limiter_test_ok_handler (context);
 
 }
 
@@ -1208,6 +1224,138 @@ static void test_limiter_uploads_unauthorized (void) {
 
 #pragma endregion
 
+#pragma region refused
+
+// a body that is another request, whole and in a chunk, and another request after the one that is refused
+static const char *const limiter_bodies[] = {
+	"Content-Length: " LIMITER_TEST_OPEN_LENGTH "\r\n\r\n" LIMITER_TEST_OPEN,
+	"Transfer-Encoding: chunked\r\n\r\n" LIMITER_TEST_OPEN_CHUNK "\r\n" LIMITER_TEST_OPEN "\r\n0\r\n\r\n",
+	"Content-Length: " LIMITER_TEST_OPEN_LENGTH "\r\n\r\n" LIMITER_TEST_OPEN LIMITER_TEST_OPEN
+};
+
+// sends a request that does not ask to close its connection, and returns how many responses are read until its end
+static unsigned int limiter_test_responses (
+	const LimiterTest *test, const char *path, const char *body, const char *after, const unsigned int status
+) {
+
+	char request[LIMITER_TEST_REQUEST_SIZE] = { 0 };
+	const int length = snprintf (
+		request, LIMITER_TEST_REQUEST_SIZE, "POST %s HTTP/1.1\r\nHost: localhost\r\n%s%s", path, body, after
+	);
+
+	const int fd = limiter_test_connect (test->port);
+	test_check (send (fd, request, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	char response[LIMITER_TEST_RESPONSE_SIZE];
+	limiter_test_read (fd, response);
+	limiter_test_check_status (response, path, status);
+
+	unsigned int responses = 0;
+	for (const char *next = response; (next = strstr (next, "HTTP/1.1 ")); next++) responses += 1;
+
+	return responses;
+
+}
+
+static void limiter_test_refused_routes (
+	CerverHttpGroup *group, CerverHttpLimiter *limiter, const bool pool, const bool streams
+) {
+
+	test_check_ptr (group);
+	cerver_http_group_set_pool (group, pool ? HTTP_POOL_DEFAULT_NAME : HTTP_POOL_LOOP_NAME);
+
+	test_check_ptr (cerver_http_group_post (group, "accepted", limiter_test_counted_handler));
+
+	// the size of a body in chunks is not known when the handler that takes its pieces runs
+	CerverHttpEndpoint *size = cerver_http_group_post (group, "size", limiter_test_counted_handler);
+	test_check_ptr (size);
+	cerver_http_endpoint_set_max_body_size (size, 1 << 3);
+
+	CerverHttpEndpoint *authentication = cerver_http_group_post (group, "authentication", limiter_test_counted_handler);
+	test_check_ptr (authentication);
+	cerver_http_endpoint_set_auth (authentication, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_endpoint_set_authentication_handler (authentication, limiter_test_authentication);
+	cerver_http_endpoint_set_body_streaming (authentication, streams);
+
+	CerverHttpEndpoint *rate = cerver_http_group_post (group, "rate", limiter_test_counted_handler);
+	test_check_ptr (rate);
+	cerver_http_endpoint_set_limiter (rate, limiter);
+	cerver_http_endpoint_set_body_streaming (rate, streams);
+
+}
+
+// what is refused with the headers of a request ends its connection: neither it nor what came with it is handled
+static void test_limiter_refused_bodies (void) {
+
+	static const struct { const char *name; unsigned int status; } refusals[] = {
+		{ "size", 413 }, { "authentication", 401 }, { "rate", 429 }
+	};
+
+	static const char *const groups[] = { "loop", "threads", "pieces", "threads-pieces" };
+
+	test_check_unsigned_eq (
+		(unsigned int) atoi (LIMITER_TEST_OPEN_LENGTH), (unsigned int) strlen (LIMITER_TEST_OPEN), NULL
+	);
+
+	LimiterTest test;
+	limiter_test_create (&test, LIMITER_TEST_WORKERS);
+
+	CerverHttpLimiter *limiter = limiter_test_hour_limiter (test.http_cerver, "refused", 1);
+
+	CerverHttpGroup *root = cerver_http_group_create (test.http_cerver, "/");
+	test_check_ptr (root);
+	test_check_ptr (cerver_http_group_get (root, "open", limiter_test_counted_handler));
+
+	const unsigned int n_groups = sizeof (groups) / sizeof (groups[0]);
+	for (unsigned int group = 0; group < n_groups; group++) {
+		limiter_test_refused_routes (
+			cerver_http_group_create (test.http_cerver, groups[group]), limiter, (group & 1) != 0, group > 1
+		);
+	}
+
+	limiter_test_start (&test);
+
+	// the only request that the rate accepts
+	__atomic_store_n (&limiter_runs, 0, __ATOMIC_SEQ_CST);
+	limiter_test_expect (&test, "POST /loop/rate", LIMITER_TEST_ADDRESS, "Content-Length: 0\r\n", 200);
+	size_t runs = 1;
+
+	for (unsigned int group = 0; group < n_groups; group++) {
+		char path[LIMITER_TEST_REQUEST_SIZE / 8] = { 0 };
+		const char *route = path;
+
+		for (unsigned int body = 0; body < (sizeof (limiter_bodies) / sizeof (limiter_bodies[0])); body++) {
+			for (unsigned int idx = 0; idx < (sizeof (refusals) / sizeof (refusals[0])); idx++) {
+				(void) snprintf (path, sizeof (path), "/%s/%s", groups[group], refusals[idx].name);
+				test_check_unsigned_eq (
+					limiter_test_responses (&test, path, limiter_bodies[body], "", refusals[idx].status), 1, route
+				);
+			}
+
+			test_check_unsigned_eq (__atomic_load_n (&limiter_runs, __ATOMIC_SEQ_CST), runs, route);
+		}
+
+		// the same body when it is accepted is not a request, and the one after it is
+		(void) snprintf (path, sizeof (path), "/%s/accepted", groups[group]);
+		for (unsigned int body = 0; body < 2; body++) {
+			test_check_unsigned_eq (limiter_test_responses (
+				&test, path, limiter_bodies[body],
+				"GET /open HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 200
+			), 2, route);
+			runs += 2;
+		}
+
+		test_check_unsigned_eq (__atomic_load_n (&limiter_runs, __ATOMIC_SEQ_CST), runs, route);
+	}
+
+	// no request is left in a thread of the pool when the cerver ends
+	limiter_test_stop (&test);
+	test_check_unsigned_eq (__atomic_load_n (&limiter_runs, __ATOMIC_SEQ_CST), runs, NULL);
+
+}
+
+#pragma endregion
+
 void http_tests_limiter (void) {
 
 	(void) printf ("Testing HTTP limiter...\n");
@@ -1229,6 +1377,8 @@ void http_tests_limiter (void) {
 	test_run (test_limiter_uploads_unavailable);
 	test_run (test_limiter_uploads_answered);
 	test_run (test_limiter_uploads_unauthorized);
+
+	test_run (test_limiter_refused_bodies);
 
 	(void) alarm (0);
 

@@ -38,6 +38,7 @@
 #include <cerver/load/end.h>
 #include <cerver/load/service.h>
 #include <cerver/load/start.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/threads/jobs.h>
@@ -76,6 +77,9 @@
 #define QUEUE_BROADCAST_SIZE		(1 << 23)
 #define QUEUE_BROADCAST_SECONDS		6
 #define QUEUE_HELD_PACKETS			4
+#define QUEUE_UNREAD_SEND_TIMEOUT	40
+#define QUEUE_FULL_LOOKS			20
+#define QUEUE_FULL_PAUSE			10000
 
 #define QUEUE_CLIENTS				4
 #define QUEUE_PACKETS				3
@@ -1039,6 +1043,7 @@ static void queue_admin_wait_handler (void *handler_data_ptr) {
 
 // the cervers that keep their memory, LeakSanitizer finds them here
 static Cerver *queue_admin_kept[3] = { NULL, NULL, NULL };
+static Cerver *queue_admin_self_kept[2] = { NULL, NULL };
 static Balancer *queue_admin_balancer = NULL;
 
 // two handlers of the admins hold the stop for the time of one, and then nothing that they can use is released
@@ -1077,6 +1082,187 @@ static void test_references_admin_wait (void) { queue_admin_wait (false); }
 
 static void test_references_admin_wait_direct (void) { queue_admin_wait (true); }
 
+// the handler of an admin tears down its own cerver, after cerver_start () returned
+static void queue_admin_self_teardown (const Packet *packet) {
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+
+	test_check_unsigned_eq (cerver_teardown (packet->cerver), 0, NULL);
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_admin_self_handler (void *handler_data_ptr) {
+
+	queue_admin_self_teardown (((const HandlerData *) handler_data_ptr)->packet);
+
+}
+
+// a direct handler gets the packet, in the thread that receives from the admins
+static void queue_admin_self_direct_handler (void *packet_ptr) {
+
+	queue_admin_self_teardown ((const Packet *) packet_ptr);
+
+}
+
+// what the handler uses when its method returns is not released
+static void queue_admin_self (const bool direct) {
+
+	QueueCerver queue;
+	queue_admin_create (
+		&queue, CERVER_TYPE_CUSTOM, direct ? queue_admin_self_direct_handler : queue_admin_self_handler, direct
+	);
+	queue_admin_self_kept[direct] = queue.cerver;
+
+	const int client = queue_login (&queue, 1);
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	queue_cerver_shutdown (&queue);
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()), 1,
+		"cerver_teardown () did not return"
+	);
+
+	test_check (!queue.cerver->drained, "the cerver was released with the handler of the admins that stopped it");
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the clients were deleted with a handler of the admins");
+
+	(void) close (client);
+	(void) close (fd);
+
+}
+
+static void test_references_admin_self (void) { queue_admin_self (false); }
+
+static void test_references_admin_self_direct (void) { queue_admin_self (true); }
+
+typedef enum QueueSelf {
+
+	QUEUE_SELF_APP = 0,
+	QUEUE_SELF_MULTIPLE,
+	QUEUE_SELF_REQUEST,
+	QUEUE_SELF_DIRECT,
+
+	QUEUE_SELF_KINDS
+
+} QueueSelf;
+
+// their memory is not released
+static Cerver *queue_self_kept[QUEUE_SELF_KINDS] = { NULL, NULL, NULL, NULL };
+
+static void queue_self_set (Cerver *cerver, const QueueSelf kind) {
+
+	Handler *handler = (kind == QUEUE_SELF_MULTIPLE) ?
+		handler_create_with_id (0, queue_admin_self_handler) :
+		handler_create ((kind == QUEUE_SELF_DIRECT) ? queue_admin_self_direct_handler : queue_admin_self_handler);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, kind == QUEUE_SELF_DIRECT);
+
+	switch (kind) {
+		case QUEUE_SELF_MULTIPLE: {
+			test_check_int_eq (cerver_set_multiple_handlers (cerver, 1), 0, NULL);
+			test_check_unsigned_eq (cerver_handlers_add (cerver, handler), 0, NULL);
+		} break;
+
+		case QUEUE_SELF_REQUEST:
+			test_check_unsigned_eq (
+				cerver_set_request_handler (cerver, PACKET_TYPE_APP, QUEUE_REQUEST_USE, handler), 0, NULL
+			);
+			break;
+
+		default: cerver_set_app_handlers (cerver, handler, NULL); break;
+	}
+
+}
+
+// a handler of the application that tears down its cerver uses it when its method returns
+static void queue_self (const QueueSelf kind) {
+
+	// the direct one runs in the thread of cerver_start (), that returns after it
+	const bool direct = (kind == QUEUE_SELF_DIRECT);
+
+	QueueCerver queue;
+	queue_cerver_create (
+		&queue, CERVER_TYPE_CUSTOM, direct ? CERVER_HANDLER_TYPE_POLL : CERVER_HANDLER_TYPE_THREADS, false
+	);
+	queue_self_set (queue.cerver, kind);
+	queue_self_kept[kind] = queue.cerver;
+	queue_cerver_run (&queue);
+
+	const int client = queue_login (&queue, 1);
+	queue_send (client, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	if (!direct) queue_cerver_shutdown (&queue);
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()), 1,
+		"cerver_teardown () did not return"
+	);
+	if (direct) queue_thread_join (queue.thread, "cerver_start () did not return");
+
+	test_check (!queue.cerver->drained, "the cerver was released with the handler that stopped it");
+
+	(void) close (client);
+
+}
+
+static void test_references_self_app (void) { queue_self (QUEUE_SELF_APP); }
+
+static void test_references_self_multiple (void) { queue_self (QUEUE_SELF_MULTIPLE); }
+
+static void test_references_self_request (void) { queue_self (QUEUE_SELF_REQUEST); }
+
+static void test_references_self_direct (void) { queue_self (QUEUE_SELF_DIRECT); }
+
+// fills the socket of the first admin, that does not read
+static void queue_admin_fill (const QueueCerver *queue) {
+
+	const Admin *admin = (const Admin *) dlist_start (queue->cerver->admin->admins)->data;
+	const int fd = ((const Connection *) dlist_start (admin->client->connections)->data)->socket->sock_fd;
+
+	char bytes[QUEUE_BUFFER_SIZE] = { 0 };
+
+	// the kernel can move bytes to the other side for a while
+	unsigned int full = 0;
+	while (full < QUEUE_FULL_LOOKS) {
+		if (send (fd, bytes, 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1) {
+			full = 0;
+			while (send (fd, bytes, QUEUE_BUFFER_SIZE, MSG_DONTWAIT | MSG_NOSIGNAL) > 0);
+		}
+
+		else full += 1;
+
+		(void) usleep (QUEUE_FULL_PAUSE);
+	}
+
+}
+
+// the packet of the teardown does not wait for the send timeout of an admin that does not read
+static void test_references_admin_unread (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT);
+	queue_cerver_run (&queue);
+
+	const int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	const double start = test_wait_now ();
+	queue_cerver_stop (&queue);
+	test_check (
+		(test_wait_now () - start) < (double) (QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()),
+		"cerver_teardown () waited for an admin that does not read"
+	);
+
+	(void) close (fd);
+
+}
+
 // a client and an admin that do not end: the stop has a limit for each one of them
 static void test_references_admin_wait_client (void) {
 
@@ -1113,6 +1299,9 @@ static void test_references_admin_wait_client (void) {
 
 	test_counter_add (&queue_gate);
 	queue_expect (&queue_handled, 2, NULL);
+
+	// its thread deletes the client after the handler returns, and the next test counts from 0
+	queue_expect (&queue_deleted, 1, "the client was not deleted");
 
 	(void) close (client);
 	(void) close (fd);
@@ -1564,7 +1753,14 @@ int main (void) {
 	test_run (test_references_admin_stop);
 	test_run (test_references_admin_wait);
 	test_run (test_references_admin_wait_direct);
+	test_run (test_references_admin_unread);
 	test_run (test_references_admin_wait_client);
+	test_run (test_references_admin_self);
+	test_run (test_references_admin_self_direct);
+	test_run (test_references_self_app);
+	test_run (test_references_self_multiple);
+	test_run (test_references_self_request);
+	test_run (test_references_self_direct);
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);

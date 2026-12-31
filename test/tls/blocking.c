@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,12 @@
 // the parts of a send of the pattern, and the threads of the test of the reader and the writer
 #define BLOCKING_TEST_PARTS					3
 #define BLOCKING_TEST_ENDS					4
+
+// what a peer can be without taking a byte of a file: more than the pause of one that is slow, and less than what the
+// socket takes to have room again
+#define BLOCKING_TEST_IDLE					500
+#define BLOCKING_TEST_IDLE_FILE_SIZE		(1 << 19)
+#define BLOCKING_TEST_IDLE_BLOCK			1000
 
 #define BLOCKING_TEST_FILE_TEMPLATE			"/tmp/cerver-tls-blocking-XXXXXX"
 
@@ -1198,7 +1205,7 @@ static void test_blocking_send_file (void) {
 	int error = 0;
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), &offset, BLOCKING_TEST_FILE_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), &offset, BLOCKING_TEST_FILE_SIZE, 0, &deadline, &sent, &error
 		), 0, NULL
 	);
 
@@ -1212,7 +1219,7 @@ static void test_blocking_send_file (void) {
 	error = -1;
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), &offset, BLOCKING_TEST_SMALL_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), &offset, BLOCKING_TEST_SMALL_SIZE, 0, &deadline, &sent, &error
 		), 1, NULL
 	);
 
@@ -1227,7 +1234,7 @@ static void test_blocking_send_file (void) {
 
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), NULL, BLOCKING_TEST_SMALL_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), NULL, BLOCKING_TEST_SMALL_SIZE, 0, &deadline, &sent, &error
 		), 0, NULL
 	);
 
@@ -1241,6 +1248,120 @@ static void test_blocking_send_file (void) {
 	(void) unlink (path);
 
 	blocking_pair_delete (&pair);
+
+}
+
+// a piece of the file that is lost or sent twice changes what comes after it: each block is different
+static char blocking_idle_byte (const size_t index) {
+
+	return (char) ((index + (index / BLOCKING_TEST_IDLE_BLOCK)) & UINT8_MAX);
+
+}
+
+static int blocking_idle_file_create (char *path) {
+
+	const int file_fd = mkstemp (path);
+	test_check (file_fd > -1, NULL);
+
+	char *bytes = (char *) malloc (BLOCKING_TEST_IDLE_FILE_SIZE);
+	test_check_ptr (bytes);
+	for (size_t index = 0; index < BLOCKING_TEST_IDLE_FILE_SIZE; index++) bytes[index] = blocking_idle_byte (index);
+
+	test_check (write (file_fd, bytes, BLOCKING_TEST_IDLE_FILE_SIZE) == (ssize_t) BLOCKING_TEST_IDLE_FILE_SIZE, NULL);
+	test_check (!lseek (file_fd, 0, SEEK_SET), NULL);
+	free (bytes);
+
+	return file_fd;
+
+}
+
+static bool blocking_idle_bytes_check (const char *bytes, const size_t size, const size_t start) {
+
+	bool valid = true;
+	for (size_t index = 0; valid && (index < size); index++) valid = (bytes[index] == blocking_idle_byte (start + index));
+
+	return valid;
+
+}
+
+static void *blocking_slow_reader_thread (void *end_ptr) {
+
+	BlockingEnd *end = (BlockingEnd *) end_ptr;
+
+	size_t total = 0;
+	end->succeeded = true;
+	while (end->succeeded && (total < end->size)) {
+		blocking_pause (BLOCKING_TEST_DRIP);
+
+		struct timespec deadline;
+		blocking_deadline (&deadline, BLOCKING_TEST_DEADLINE);
+
+		char buffer[BLOCKING_TEST_BUFFER_SIZE];
+		const ssize_t received = tls_blocking_receive_until (
+			end->blocking, NULL, buffer, sizeof (buffer), &deadline
+		);
+
+		end->succeeded = (received > 0) && blocking_idle_bytes_check (buffer, (size_t) received, total);
+		if (end->succeeded) total += (size_t) received;
+	}
+
+	return NULL;
+
+}
+
+// a file with a limit ends when its peer takes nothing in that time, long before its deadline, and a peer that is slow
+// gets all of it
+static void blocking_send_file_idle (const bool reads) {
+
+	BlockingPair pair;
+	blocking_pair_create (&pair, true);
+	blocking_pair_handshake (&pair);
+
+	char path[] = BLOCKING_TEST_FILE_TEMPLATE;
+	const int file_fd = blocking_idle_file_create (path);
+
+	BlockingEnd end = { pair.client, BLOCKING_TEST_IDLE_FILE_SIZE, false };
+	pthread_t thread = 0;
+	if (reads) test_check_int_eq (pthread_create (&thread, NULL, blocking_slow_reader_thread, &end), 0, NULL);
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	struct timespec deadline;
+	blocking_deadline (&deadline, BLOCKING_TEST_DEADLINE);
+
+	size_t sent = 0;
+	int error = 0;
+	const u8 result = tls_blocking_send_file_until (
+		pair.server, file_fd, NULL, BLOCKING_TEST_IDLE_FILE_SIZE,
+		test_milliseconds (BLOCKING_TEST_IDLE), &deadline, &sent, &error
+	);
+	const unsigned int elapsed = blocking_elapsed (&start);
+
+	if (reads) {
+		test_check_unsigned_eq (result, 0, "a peer that reads lost its file");
+		test_check (elapsed > test_milliseconds (BLOCKING_TEST_IDLE), "the peer was not slow");
+		test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+		test_check_true (end.succeeded);
+	}
+
+	else {
+		test_check_unsigned_eq (result, 1, NULL);
+		test_check_int_eq (error, EAGAIN, NULL);
+		test_check (elapsed < test_milliseconds (BLOCKING_TEST_DEADLINE), "the send waited until its deadline");
+	}
+
+	(void) close (file_fd);
+	(void) unlink (path);
+
+	blocking_pair_delete (&pair);
+
+}
+
+static void test_blocking_send_file_idle (void) {
+
+	blocking_send_file_idle (false);
+	blocking_send_file_idle (true);
 
 }
 
@@ -2152,6 +2273,7 @@ void tls_tests_blocking (const TestCertificates *certificates) {
 	test_run (test_blocking_send_deadline);
 	test_run (test_blocking_send_flush_deadline);
 	test_run (test_blocking_send_file);
+	test_run (test_blocking_send_file_idle);
 
 	test_run (test_blocking_end_closed);
 	test_run (test_blocking_end_truncated);

@@ -1333,24 +1333,11 @@ CERVER_PRIVATE u8 http_response_send_service_unavailable (
 );
 
 /**
- * @brief Sends #HTTP_RESPONSE_GATEWAY_TIMEOUT without blocking to the client of a request whose deferred
- * authentication was not given in time; the socket is not closed.
- *
- * @param[in] sock_fd the socket of the connection
- * @retval 0 the whole response was sent
- * @retval 1 a negative socket, or it was not sent completely
- * @note For the internal methods of cerver.
- * @since 3.0b-14
- */
-CERVER_HIDDEN u8 http_response_send_gateway_timeout (
-	const int sock_fd
-);
-
-/**
  * @brief Returns the bytes of the response to the client of a deferred request that nobody completed in time:
  * #HTTP_RESPONSE_GATEWAY_TIMEOUT for a verdict that nobody gave, #HTTP_RESPONSE_SERVICE_UNAVAILABLE for any other.
- * A connection with TLS encrypts them, the others send them as they are.
+ * A connection with TLS encrypts them, the others send them as they are. The ones of a HEAD have no body.
  *
+ * @param[in] http_receive the receive of the request
  * @param[in] status #HTTP_STATUS_GATEWAY_TIMEOUT or #HTTP_STATUS_SERVICE_UNAVAILABLE
  * @param[out] length the bytes of the response
  * @return the response, a constant of cerver
@@ -1358,7 +1345,21 @@ CERVER_HIDDEN u8 http_response_send_gateway_timeout (
  * @since 3.0b-24
  */
 CERVER_HIDDEN const char *http_response_abandoned_bytes (
-	const CerverHttpStatus status, size_t *length
+	const struct _HttpReceive *http_receive, const CerverHttpStatus status, size_t *length
+);
+
+/**
+ * @brief Sends http_response_abandoned_bytes () without blocking; the socket is not closed.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[in] status #HTTP_STATUS_GATEWAY_TIMEOUT or #HTTP_STATUS_SERVICE_UNAVAILABLE
+ * @param[in] sock_fd the socket of the connection
+ * @retval 0 the whole response was sent
+ * @retval 1 a negative socket, or it was not sent completely
+ * @note For the internal methods of cerver.
+ */
+CERVER_HIDDEN u8 http_response_send_abandoned (
+	const struct _HttpReceive *http_receive, const CerverHttpStatus status, const int sock_fd
 );
 
 /** @} */

@@ -95,8 +95,8 @@ CERVER_PUBLIC void *arena_alloc (Arena *arena, const size_t size);
 CERVER_PUBLIC void *arena_calloc (Arena *arena, const size_t size);
 
 /**
- * @brief Releases every allocation of the arena: the chunks are kept to be reused, the large allocations are
- * freed.
+ * @brief Releases every allocation of the arena: the chunks are kept to be reused, up to a mebibyte of them, and the
+ * rest and the large allocations are freed.
  *
  * @param[in,out] arena the arena, it can be NULL
  */

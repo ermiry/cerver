@@ -362,7 +362,7 @@ static char **c_string_split_tokens (
 		size_t idx = 0;
 		char *token = NULL;
 		char *rest = string;
-		while ((idx < count) && (token = __strtok_r (rest, delimiters, &rest))) {
+		while ((idx < count) && (token = strtok_r (rest, delimiters, &rest))) {
 			result[idx] = strdup (token);
 			idx++;
 		}
@@ -381,7 +381,7 @@ static char **c_string_split_tokens (
 
 // splits a c string into tokens based on a delimiter
 // the original string won't be affected
-// this method is thread safe as it uses __strtok_r () instead of the regular strtok ()
+// this method is thread safe as it uses strtok_r () instead of the regular strtok ()
 char **c_string_split (
 	const char *original, const char delim, size_t *n_tokens
 ) {

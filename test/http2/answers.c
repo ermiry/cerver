@@ -22,6 +22,23 @@
 
 #define H2_ANSWERS_WAIT						(1 << 14)
 
+// what the client of a long response gives back each time
+#define H2_ANSWERS_PART						(1 << 15)
+
+// a client that takes a part from time to time: the whole response takes some send timeouts, and each one, many parts
+#define H2_ANSWERS_SEND_TIMEOUT				500
+#define H2_ANSWERS_SLOW_PART				(1 << 13)
+#define H2_ANSWERS_SLOW_WAIT				24
+#define H2_ANSWERS_SLOW_TIMES				2
+
+// one that stops, or that goes on with crumbs, and the send timeouts that it can have after it
+#define H2_ANSWERS_SLOW_LIMIT				((size_t) 1 << 18)
+#define H2_ANSWERS_SLOW_CRUMB				(1 << 6)
+#define H2_ANSWERS_CUT_TIMES				6
+
+// the ones of a client that has a thread waiting: one, and not the three that the thread waits by itself
+#define H2_ANSWERS_THREAD_TIMES				2.5
+
 static u16 h2_answers_port = H2_ANSWERS_PORT_BASE;
 
 static AnswerServer *h2_answers_start (Http2TestClient *client, const unsigned int request_timeout) {
@@ -111,6 +128,8 @@ static void h2_answers_test_low (void) {
 	Http2TestClient client;
 	AnswerServer *server = h2_answers_start (&client, 0);
 
+	client.window_part = H2_ANSWERS_PART;
+
 	answer_reset (ANSWER_MODE_LOW);
 
 	Http2TestResponse response;
@@ -130,6 +149,114 @@ static void h2_answers_test_low (void) {
 	test_check_true (answer_low > 0);
 	test_check_true (answer_waiting <= (ANSWER_HIGH + ANSWER_PIECE + (1 << 12)));
 	test_check_unsigned_eq (answer_gone, 0, NULL);
+
+}
+
+static const AnswerMode h2_answers_slow_modes[] = {
+	ANSWER_MODE_CLIENT_WHOLE, ANSWER_MODE_CLIENT_PIECES, ANSWER_MODE_CLIENT_LOW
+};
+
+// returns the send timeouts that the response took
+static double h2_answers_slow (
+	const AnswerMode mode, const size_t limit, const u32 crumb, Http2TestResponse *response
+) {
+
+	answer_send_timeout = (unsigned int) test_milliseconds (H2_ANSWERS_SEND_TIMEOUT);
+
+	Http2TestClient client;
+	AnswerServer *server = h2_answers_start (&client, 0);
+
+	client.window_part = H2_ANSWERS_SLOW_PART;
+	client.window_wait = (unsigned int) test_milliseconds (H2_ANSWERS_SLOW_WAIT);
+	client.window_limit = limit;
+	client.window_crumb = crumb;
+
+	answer_reset (mode);
+
+	const double start = test_wait_now ();
+	h2_answers_ask (&client, 1, "GET", response);
+	const double times = ((test_wait_now () - start) * 1000) / answer_send_timeout;
+
+	if (limit && (mode != ANSWER_MODE_CLIENT_WHOLE)) answer_check_gone ();
+	answer_check_after (1);
+
+	http2_client_close (&client);
+
+	answer_server_stop (server);
+
+	answer_send_timeout = 0;
+
+	return times;
+
+}
+
+// the client of a long response that never stops gets it whole, whoever writes it and however long it takes
+static void h2_answers_test_slow_client (void) {
+
+	for (unsigned int idx = 0; idx < (sizeof (h2_answers_slow_modes) / sizeof (h2_answers_slow_modes[0])); idx++) {
+		Http2TestResponse response;
+		const double times = h2_answers_slow (h2_answers_slow_modes[idx], 0, 0, &response);
+
+		(void) printf (
+			"\t\tmode %u: %zu bytes, %.1f send timeouts\n",
+			(unsigned int) h2_answers_slow_modes[idx], response.body_size, times
+		);
+
+		test_check_false (response.reset);
+		test_check_unsigned_eq (response.body_size, ANSWER_CLIENT_LENGTH, NULL);
+		test_check_true (times > H2_ANSWERS_SLOW_TIMES);
+		test_check_unsigned_eq (answer_gone, 0, NULL);
+
+		http2_client_response_end (&response);
+	}
+
+}
+
+// one that stops in the middle, or that only takes crumbs, does not keep its stream
+static void h2_answers_test_stopped_client (void) {
+
+	static const u32 crumbs[] = { 0, H2_ANSWERS_SLOW_CRUMB };
+
+	for (unsigned int idx = 0; idx < (sizeof (h2_answers_slow_modes) / sizeof (h2_answers_slow_modes[0])); idx++) {
+		for (unsigned int crumb = 0; crumb < (sizeof (crumbs) / sizeof (crumbs[0])); crumb++) {
+			Http2TestResponse response;
+			const double times = h2_answers_slow (
+				h2_answers_slow_modes[idx], H2_ANSWERS_SLOW_LIMIT, crumbs[crumb], &response
+			);
+
+			(void) printf (
+				"\t\tmode %u, crumbs of %u: %zu bytes, %.1f send timeouts\n",
+				(unsigned int) h2_answers_slow_modes[idx], crumbs[crumb], response.body_size, times
+			);
+
+			test_check_true (response.reset);
+			test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_CANCEL, NULL);
+			test_check_true (response.body_size < ANSWER_CLIENT_LENGTH);
+			test_check_true (times < H2_ANSWERS_CUT_TIMES);
+
+			http2_client_response_end (&response);
+		}
+	}
+
+}
+
+// a client that is slow does not keep a thread, also when the loop is told of what is sent of that response
+static void h2_answers_test_slow_thread (void) {
+
+	static const AnswerMode modes[] = { ANSWER_MODE_THREAD_PIECES, ANSWER_MODE_THREAD_LOW };
+
+	for (unsigned int idx = 0; idx < (sizeof (modes) / sizeof (modes[0])); idx++) {
+		Http2TestResponse response;
+		const double times = h2_answers_slow (modes[idx], 0, 0, &response);
+
+		(void) printf ("\t\tmode %u: %zu bytes, %.1f send timeouts\n", (unsigned int) modes[idx], response.body_size, times);
+
+		test_check_true (response.reset);
+		test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_CANCEL, NULL);
+		test_check_true (times < H2_ANSWERS_THREAD_TIMES);
+
+		http2_client_response_end (&response);
+	}
 
 }
 
@@ -217,6 +344,9 @@ void http2_tests_answers (void) {
 
 	test_run (h2_answers_test_length);
 	test_run (h2_answers_test_low);
+	test_run (h2_answers_test_slow_client);
+	test_run (h2_answers_test_stopped_client);
+	test_run (h2_answers_test_slow_thread);
 	test_run (h2_answers_test_gone);
 	test_run (h2_answers_test_expired);
 	test_run (h2_answers_test_progress);

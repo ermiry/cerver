@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -34,6 +36,7 @@
 #include <cerver/http/http2/priority.h>
 #include "cerver/http/http2/internal.h"
 #include <cerver/http/http2/stream.h>
+#include <cerver/http/responses/compression.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
@@ -159,12 +162,9 @@
 // the descriptors of the process
 #define SERVER_TEST_DESCRIPTORS_DIRECTORY	"/proc/self/fd"
 
-// the frames with a file that can wait in the output of a connection (HTTP2_OUTPUT_CARRIER_FILES)
-#define SERVER_TEST_FILES_WAITING			(1 << 5)
-
-// a client that does not read files: the bytes that its socket keeps, the streams that ask for a byte of their
-// file at a time, and the times that each one asks: all their frames are far more than the ones that can wait
-#define SERVER_TEST_FILES_RECEIVE_BUFFER	(1 << 16)
+// a client that does not read files: the bytes that the sockets of both sides keep, the streams that ask for a byte
+// of their file at a time, and the times that each one asks: all their frames are far more than the ones that can wait
+#define SERVER_TEST_FILES_SOCKET_BUFFER		(1 << 16)
 #define SERVER_TEST_FILES_STREAMS			(1 << 5)
 #define SERVER_TEST_FILES_ROUNDS			(1 << 4)
 
@@ -255,6 +255,9 @@
 #define SERVER_TEST_STATUS_OK				200
 #define SERVER_TEST_STATUS_NOT_FOUND		404
 #define SERVER_TEST_STATUS_TOO_LARGE		413
+
+// the body of a handler that says another length, larger than the smallest one that is compressed
+#define SERVER_TEST_WRONG_SIZE				(1 << 12)
 
 // a small limit for the bodies of a connection that are kept in memory
 #define SERVER_TEST_BUFFERED_SIZE			(1 << 10)
@@ -561,6 +564,16 @@ static void server_test_body_handler (CerverHttpContext *context) {
 	else if (!strcmp (kind, "length")) {
 		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
 		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	// a body with the length of another one
+	else if (!strcmp (kind, "wrong")) {
+		char body[SERVER_TEST_WRONG_SIZE + 1];
+		(void) snprintf (body, sizeof (body), "%0*d", SERVER_TEST_WRONG_SIZE, 0);
+
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_TYPE, "text/plain");
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_send (context, body, SERVER_TEST_WRONG_SIZE);
 	}
 
 	else {
@@ -912,6 +925,20 @@ static void server_test_limits_routes (CerverHttp *http_cerver, CerverHttpGroup 
 
 #define SERVER_TEST_LONG_HEADER_SIZE		50000
 
+#define SERVER_TEST_OWN_SIZE				4096
+
+// a body that is compressed, with the Vary and the entity tag of the application
+static void server_test_own_handler (CerverHttpContext *context) {
+
+	char body[SERVER_TEST_OWN_SIZE];
+	(void) memset (body, 'o', sizeof (body));
+
+	(void) cerver_http_response_set_header (context, HTTP_HEADER_ETAG, "\"own-1\"");
+	(void) cerver_http_response_add_header_with_name (context, "Vary", "Cookie");
+	(void) cerver_http_response_send_text (context, body, sizeof (body));
+
+}
+
 // a response whose header is encoded in several frames; the bytes of an 'X' are not compressed
 static void server_test_long_header_handler (CerverHttpContext *context) {
 
@@ -941,6 +968,11 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (group, "ok", server_test_ok_handler));
 	test_check_ptr (cerver_http_group_get (group, "headers/long", server_test_long_header_handler));
 
+	CerverHttpEndpoint *own = cerver_http_group_get (group, "headers/own", server_test_own_handler);
+	test_check_ptr (own);
+	cerver_http_endpoint_set_compression (own, true);
+	cerver_http_endpoint_set_etag (own, true);
+
 	// it takes the forms of the test of their limit
 	CerverHttpEndpoint *ok = cerver_http_group_post (group, "ok", server_test_ok_handler);
 	test_check_ptr (ok);
@@ -951,7 +983,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (pool);
 	cerver_http_endpoint_set_pool (pool, HTTP_POOL_DEFAULT_NAME);
 
-	test_check_ptr (cerver_http_group_get (group, "bodies/:status/:kind", server_test_body_handler));
+
+	CerverHttpEndpoint *bodies = cerver_http_group_get (group, "bodies/:status/:kind", server_test_body_handler);
+	test_check_ptr (bodies);
+	cerver_http_endpoint_set_compression (bodies, true);
 	test_check_ptr (cerver_http_group_get (group, "large", server_test_large_handler));
 	test_check_ptr (cerver_http_group_get (group, "empty", server_test_empty_handler));
 	test_check_ptr (cerver_http_group_get (group, "pieces", server_test_pieces_handler));
@@ -4473,7 +4508,7 @@ static void test_server_order_threads (void) {
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = HTTP2_WINDOW_MAX_SIZE;
-	const int buffer = SERVER_TEST_FILES_RECEIVE_BUFFER;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
 
 	Http2TestClient client;
 	http2_client_open (&client, server->port);
@@ -4655,7 +4690,10 @@ typedef struct ServerTestFiles {
 	// the stream of its next request
 	u32 next_id;
 
-	// the descriptors of its file with its streams open, and none of their frames waiting
+	// the socket of the cerver for it
+	int socket;
+
+	// the descriptors of its file with its streams open: the frames that wait have no other ones
 	size_t descriptors;
 
 	// the last stream that fills the sockets, and the frames that it was asked for
@@ -4696,6 +4734,24 @@ static size_t server_test_descriptors (void) {
 	}
 
 	return count;
+
+}
+
+// a program that the application starts does not get the files of the responses that are being sent
+static void server_test_descriptors_close_on_exec (void) {
+
+	DIR *directory = opendir (SERVER_TEST_DESCRIPTORS_DIRECTORY);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((entry = readdir (directory))) {
+		if ((entry->d_name[0] != '.') && server_test_descriptor_is_file (entry->d_name)) {
+			const int flags = fcntl (atoi (entry->d_name), F_GETFD);
+			test_check ((flags < 0) || (flags & FD_CLOEXEC), "a file of a response is inherited by other programs");
+		}
+	}
+
+	(void) closedir (directory);
 
 }
 
@@ -4762,13 +4818,72 @@ static void server_test_files_fill_frame (ServerTestFiles *files) {
 
 }
 
-// true when a frame of a file does not leave: its descriptor stays open, look after look
-static bool server_test_files_waiting (const ServerTestFiles *files) {
+// the port of an end of a connection, 0 for a descriptor that is not one
+static u16 server_test_socket_port (const int fd, int (*name) (int, struct sockaddr *, socklen_t *)) {
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (address));
+	socklen_t length = sizeof (address);
+
+	u16 port = 0;
+	if (!name (fd, (struct sockaddr *) &address, &length)) {
+		if (address.ss_family == AF_INET) port = ntohs (((struct sockaddr_in *) &address)->sin_port);
+		else if (address.ss_family == AF_INET6) port = ntohs (((struct sockaddr_in6 *) &address)->sin6_port);
+	}
+
+	return port;
+
+}
+
+// the cerver runs in the process of the test: its socket for a client is the one whose peer has the port of it
+static int server_test_socket_of (const Http2TestClient *client) {
+
+	const u16 port = server_test_socket_port (client->fd, getsockname);
+	test_check_true (port > 0);
+
+	int found = -1;
+
+	DIR *directory = opendir (SERVER_TEST_DESCRIPTORS_DIRECTORY);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((found < 0) && (entry = readdir (directory))) {
+		const int fd = atoi (entry->d_name);
+
+		if ((entry->d_name[0] != '.') && (server_test_socket_port (fd, getpeername) == port)) found = fd;
+	}
+
+	(void) closedir (directory);
+
+	test_check_true (found >= 0);
+
+	return found;
+
+}
+
+// the bytes that the socket of the cerver took and that the client did not read, in the sockets of both sides:
+// the ones that arrived without their ACK are counted twice for a moment
+static size_t server_test_files_taken (const ServerTestFiles *files) {
+
+	int unsent = 0;
+	int unread = 0;
+	test_check_int_eq (ioctl (files->socket, TIOCOUTQ, &unsent), 0, NULL);
+	test_check_int_eq (ioctl (files->client.fd, FIONREAD, &unread), 0, NULL);
+
+	return (size_t) unsent + (size_t) unread;
+
+}
+
+// true when the socket of the cerver did not take some bytes, look after look: a part of them waits in the output
+static bool server_test_files_waiting (const ServerTestFiles *files, const size_t bytes) {
 
 	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_CHECK * 1000000L };
 
 	unsigned int looks = 0;
-	while ((looks < SERVER_TEST_UNREAD_CHECKS) && (server_test_descriptors () > files->descriptors)) {
+	while (
+		(looks < SERVER_TEST_UNREAD_CHECKS)
+		&& (server_test_files_taken (files) < bytes)
+	) {
 		(void) nanosleep (&pause, NULL);
 
 		looks += 1;
@@ -4788,10 +4903,9 @@ static void server_test_files_fill (ServerTestFiles *files) {
 	bool full = false;
 	while (!full && (frames < most)) {
 		server_test_files_fill_frame (files);
-
-		full = server_test_files_waiting (files);
-
 		frames += 1;
+
+		full = server_test_files_waiting (files, (size_t) frames * HTTP2_FRAME_DEFAULT_MAX_SIZE);
 	}
 
 	test_check (full, "the sockets of a client that does not read never filled");
@@ -4815,7 +4929,7 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 closed = 0;
-	const int buffer = SERVER_TEST_FILES_RECEIVE_BUFFER;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
 
 	(void) memset (files, 0, sizeof (ServerTestFiles));
 	files->next_id = 1;
@@ -4823,6 +4937,11 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 	http2_client_open (&files->client, server->port);
 	test_check_int_eq (setsockopt (files->client.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
 	http2_client_start (&files->client, &setting, &closed, 1);
+
+	files->socket = server_test_socket_of (&files->client);
+
+	// a size that is set does not grow, so once it is full it stays so
+	test_check_int_eq (setsockopt (files->socket, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (buffer)), 0, NULL);
 
 	// only the windows of the streams stop them
 	http2_client_send_word (
@@ -4876,6 +4995,8 @@ static void test_server_files_waiting (void) {
 	u32 streams[SERVER_TEST_FILES_STREAMS];
 	ServerTest *server = server_test_files_hold (&files, streams);
 
+	server_test_descriptors_close_on_exec ();
+
 	const u32 bytes_id = files.next_id;
 	files.next_id += 2;
 
@@ -4915,33 +5036,29 @@ static void test_server_files_waiting (void) {
 
 }
 
-// each frame of a file that waits in the output of its connection holds a descriptor, however few bytes it has:
-// a client that does not read and that asks for its files a byte at a time makes only some of them wait, and all
-// their descriptors are closed when it leaves
+// the frames of a file that wait in the output of their connection send it from the descriptor of its response: a
+// client that does not read and that asks for its files a byte at a time takes no more than one for each stream,
+// and all of them are closed when it leaves
 static void test_server_files_unread (void) {
 
 	ServerTestFiles files;
 	u32 streams[SERVER_TEST_FILES_STREAMS];
 	ServerTest *server = server_test_files_hold (&files, streams);
 
-	const size_t limit = files.descriptors + SERVER_TEST_FILES_WAITING;
-
-	test_check (server_test_descriptors_wait (limit, true) >= limit, "the frames of the files did not wait");
-
-	// a handler that did not return yet has its file open twice for a moment
-	const size_t waiting = server_test_descriptors_wait (limit, false);
-	if (waiting > limit) {
+	const size_t waiting = server_test_descriptors_wait (files.descriptors, false);
+	if (waiting != files.descriptors) {
 		(void) fprintf (
 			stderr, "\t\tdescriptors %zu with the streams open, %zu with their frames waiting\n",
 			files.descriptors, waiting
 		);
 	}
 
-	test_check (waiting <= limit, "too many descriptors wait for a client");
+	test_check (waiting == files.descriptors, "the frames that wait have descriptors of their own");
 
 	// the connection is still open, with its frames waiting: they are not the ones of one that ended
 	server_test_files_handled (&files);
-	test_check (server_test_descriptors_wait (limit, true) >= limit, "the frames of the files did not wait");
+	test_check_true (server_test_files_waiting (&files, server_test_files_taken (&files) + 1));
+	test_check_true (server_test_descriptors () == files.descriptors);
 
 	http2_client_close (&files.client);
 
@@ -4949,6 +5066,90 @@ static void test_server_files_unread (void) {
 
 	// the cerver goes on
 	server_test_request_ok (server);
+
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// the client cancels streams whose frames wait: each file stays open until the last one of its frames left, so they
+// have its bytes and never the ones of another file that took its descriptor, and then it is closed
+static void test_server_files_canceled (void) {
+
+	ServerTestFiles files;
+	u32 streams[SERVER_TEST_FILES_STREAMS];
+	ServerTest *server = server_test_files_hold (&files, streams);
+
+	for (unsigned int index = 0; index < SERVER_TEST_FILES_STREAMS; index++) {
+		http2_client_send_word (&files.client, HTTP2_FRAME_TYPE_RST_STREAM, streams[index], HTTP2_ERROR_CANCEL);
+	}
+
+	http2_client_send_word (&files.client, HTTP2_FRAME_TYPE_RST_STREAM, files.fill_id, HTTP2_ERROR_CANCEL);
+
+	server_test_files_handled (&files);
+
+	const size_t left = files.descriptors - SERVER_TEST_FILES_STREAMS - 1;
+	test_check (server_test_descriptors () > left, "no frame of a canceled stream waited with its file");
+
+	// the descriptors that are free are taken by files that have no bytes
+	int others[SERVER_TEST_FILES_STREAMS * 2];
+	const size_t n_others = sizeof (others) / sizeof (others[0]);
+	for (size_t index = 0; index < n_others; index++) {
+		others[index] = open ("/dev/null", O_RDONLY | O_CLOEXEC);
+		test_check_true (others[index] >= 0);
+	}
+
+	char *content = (char *) malloc (SERVER_TEST_LARGE_SIZE);
+	test_check_ptr (content);
+	server_test_body_fill (content, SERVER_TEST_LARGE_SIZE);
+
+	size_t *offsets = (size_t *) calloc (files.next_id, sizeof (size_t));
+	test_check_ptr (offsets);
+
+	// the answer to a PING leaves after all the frames that waited
+	http2_client_send_frame (&files.client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping, sizeof (server_test_ping));
+
+	size_t canceled = 0;
+	bool answered = false;
+	while (!answered) {
+		Http2TestFrame frame;
+		http2_client_expect (&files.client, &frame);
+
+		test_check (frame.header.type != HTTP2_FRAME_TYPE_GOAWAY, "the connection ended with its canceled streams");
+
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+			const u32 stream_id = frame.header.stream_id;
+			test_check_true (stream_id < files.next_id);
+			test_check_true ((offsets[stream_id] + frame.header.length) <= SERVER_TEST_LARGE_SIZE);
+
+			test_check (
+				!memcmp (frame.payload, content + offsets[stream_id], frame.header.length),
+				"a frame does not have the bytes of its file"
+			);
+
+			offsets[stream_id] += frame.header.length;
+
+			if (server_test_files_is_small (&frame, streams)) canceled += frame.header.length;
+		}
+
+		answered = (frame.header.type == HTTP2_FRAME_TYPE_PING);
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (canceled > 0, "no frame of a canceled stream left");
+
+	test_check (server_test_descriptors_wait (left, false) == left, "the file of a canceled stream is open");
+
+	for (size_t index = 0; index < n_others; index++) (void) close (others[index]);
+
+	free (offsets);
+	free (content);
+
+	http2_client_close (&files.client);
+
+	test_check (server_test_descriptors_wait (0, false) == 0, "the descriptors of a client that left are open");
 
 	server_test_stop (server);
 
@@ -6353,6 +6554,47 @@ static void server_test_window_wait (Http2TestClient *client, const u32 stream_i
 
 }
 
+// a stream has no Connection header: the response that is written before a verdict that rejects ends its stream,
+// and its connection takes the next request
+static void test_server_verdict_answered (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const unsigned int deferred = __atomic_load_n (&server_test_deferred_count, __ATOMIC_SEQ_CST);
+
+	http2_client_request (&client, 1, "GET", "/http2/verdict", NULL, 0, true);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_deferred_count, deferred + 1, TEST_WAIT_SECONDS), deferred + 1, NULL
+	);
+
+	CerverHttpContext *context = __atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (
+		cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST), 0, NULL
+	);
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_null_ptr (http2_client_response_field (&response, "connection"));
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 3, "/http2/ok", &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // the body of a request that waits for the verdict of its authentication is kept, and its window with it: its
 // client fills it and gets it back once the verdict is given, so a body larger than the window arrives whole
 static void test_server_body_verdict (void) {
@@ -7321,6 +7563,111 @@ static void test_server_long_header (void) {
 
 }
 
+static unsigned int server_test_fields_count (
+	const Http2TestResponse *response, const char *name, const char *value
+) {
+
+	unsigned int count = 0;
+
+	for (unsigned int idx = 0; idx < response->n_fields; idx++) {
+		if (!strcmp (response->names[idx], name)) {
+			count += (!value || !strcmp (response->values[idx], value)) ? 1 : 0;
+		}
+	}
+
+	return count;
+
+}
+
+// the length that a handler sets: the one of the body that is sent wins, compressed or not, and a response without its
+// body keeps it
+static void test_server_own_length (void) {
+
+	static const struct { const char *method; const char *path; bool gzip; const char *length; } tests[] = {
+		{ "GET", "/http2/bodies/200/wrong", false, NULL },
+		{ "GET", "/http2/bodies/200/wrong", true, NULL },
+		{ "GET", "/http2/bodies/304/length", false, "4" },
+		{ "HEAD", "/http2/bodies/200/length", false, "4" },
+		{ "GET", "/http2/bodies/200/length", false, "0" }
+	};
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const Http2TestField asked[] = { { "accept-encoding", "gzip" } };
+
+	for (unsigned int idx = 0; idx < (sizeof (tests) / sizeof (tests[0])); idx++) {
+		const u32 stream = (idx * 2) + 1;
+		const bool gzip = tests[idx].gzip && cerver_http_compression_available ();
+
+		Http2TestResponse response;
+		http2_client_request (&client, stream, tests[idx].method, tests[idx].path, asked, gzip ? 1 : 0, true);
+		http2_client_response_init (&response, stream);
+		test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+		test_check_false (response.reset);
+		test_check_true (response.ended);
+		test_check_unsigned_eq (server_test_fields_count (&response, "content-encoding", "gzip"), gzip ? 1 : 0, NULL);
+
+		// without a length of the test, it is the one of the body that arrived
+		char length[SERVER_TEST_BODY_PATH_SIZE] = { 0 };
+		(void) snprintf (length, sizeof (length), "%zu", response.body_size);
+
+		test_check_unsigned_eq (server_test_fields_count (&response, "content-length", NULL), 1, NULL);
+		test_check_str_eq (
+			http2_client_response_field (&response, "content-length"),
+			tests[idx].length ? tests[idx].length : length, NULL
+		);
+
+		if (tests[idx].length) test_check_unsigned_eq (response.body_size, 0, NULL);
+		else test_check_true (gzip == (response.body_size < SERVER_TEST_WRONG_SIZE));
+
+		http2_client_response_end (&response);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the compressed body and its 304 say how they vary, with a weak entity tag instead of the one of the application
+static void test_server_own_headers (void) {
+
+	if (cerver_http_compression_available ()) {
+		ServerTest *server = server_test_start (NULL);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+
+		const Http2TestField asked[] = { { "accept-encoding", "gzip" }, { "if-none-match", "\"own-1\"" } };
+		const unsigned int statuses[] = { HTTP_STATUS_OK, HTTP_STATUS_NOT_MODIFIED };
+
+		for (unsigned int idx = 0; idx < 2; idx++) {
+			const u32 stream = (idx * 2) + 1;
+
+			Http2TestResponse response;
+			http2_client_request (&client, stream, "GET", "/http2/headers/own", asked, idx + 1, true);
+			http2_client_response_init (&response, stream);
+			test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+			test_check_unsigned_eq (response.status, statuses[idx], NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", NULL), 2, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", "Cookie"), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "vary", "Accept-Encoding"), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "etag", NULL), 1, NULL);
+			test_check_unsigned_eq (server_test_fields_count (&response, "etag", "W/\"own-1\""), 1, NULL);
+
+			http2_client_response_end (&response);
+		}
+
+		http2_client_close (&client);
+		server_test_stop (server);
+	}
+
+}
+
 static ServerTest *server_test_start_streams (void) {
 
 	Http2Settings settings;
@@ -8006,6 +8353,7 @@ void http2_tests_server (void) {
 	test_run (test_server_echo_pool);
 	test_run (test_server_body_window);
 	test_run (test_server_body_padded);
+	test_run (test_server_verdict_answered);
 	test_run (test_server_body_verdict);
 	test_run (test_server_trailers);
 	test_run (test_server_closed_frames);
@@ -8026,6 +8374,8 @@ void http2_tests_server (void) {
 	test_run (test_server_buffered_hold);
 	test_run (test_server_form_limit);
 	test_run (test_server_long_header);
+	test_run (test_server_own_length);
+	test_run (test_server_own_headers);
 	test_run (test_server_form_hold);
 	test_run (test_server_buffered_release);
 	test_run (test_server_buffered_idle);
@@ -8071,6 +8421,7 @@ void http2_tests_server (void) {
 	test_run (test_server_order_threads);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
+	test_run (test_server_files_canceled);
 	test_run (test_server_files_waiting);
 
 	test_run (test_server_stop);

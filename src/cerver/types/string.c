@@ -490,7 +490,7 @@ static char **str_split_internal (
 
 			char *token = NULL;
 			char *rest = string;
-			while ((idx < count) && (token = __strtok_r (rest, dlm, &rest))) {
+			while ((idx < count) && (token = strtok_r (rest, dlm, &rest))) {
 				result[idx] = strdup (token);
 				idx++;
 			}

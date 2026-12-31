@@ -46,6 +46,10 @@ CERVER_PRIVATE void cerver_stop_request (Cerver *cerver);
  * @retval 1 the cerver is NULL
  * @note It is async-signal-safe, like cerver_stop_request (): it does not log, cerver_start () logs the stop with
  * CERVER_DEBUG in its own thread.
+ * @note With CERVER_HANDLER_TYPE_POLL the direct handlers run in the thread of cerver_start (), so it returns when
+ * the one that is running does: one that sends to a client that does not read ends its send with its own limit
+ * (cerver_set_poll_send_timeout_milliseconds (), cerver_set_send_timeout ()), or with the drain timeout after the stop
+ * (cerver_set_drain_timeout ()) when it is less.
  */
 CERVER_EXPORT u8 cerver_shutdown (Cerver *cerver);
 
@@ -73,9 +77,17 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  *
  * It triggers CERVER_EVENT_TEARDOWN first, and waits for the threads of the events before the cerver is released.
  *
+ * The clients get a CERVER_PACKET_TYPE_TEARDOWN before the drain, and the admins after it. All of the clients have one
+ * second to take it, and all of the admins another one: one that does not read, or that has another packet in progress
+ * for longer, can end without it.
+ *
  * The handlers of the admins end before anything is released: they are waited for up to #CERVER_DRAIN_GRACE_TIMEOUT
  * seconds after the timeout of the poll of the admins. When one of them does not end, or the connections were not
- * drained, the memory of the cerver is not released.
+ * drained, the memory of the cerver is not released. It is so when one of those handlers calls it: it stops the cerver
+ * with cerver_shutdown () instead, and another thread tears it down.
+ *
+ * The memory is not released either when a handler of the packets calls it (an app, app error, custom, multiple or
+ * request one), because the cerver is used when that handler returns: it also uses cerver_shutdown () instead.
  *
  * A game cerver also waits, without a timeout, for the threads of its lobbies and for the lobbies that are ending in
  * any thread: cerver_set_drain_timeout () does not limit it. So the handler of a lobby returns when

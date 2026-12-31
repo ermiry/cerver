@@ -72,8 +72,8 @@ CERVER_EXPORT void cerver_http_response_set_status (
  * @param[in] header the header, one of #HTTP_HEADERS_MAP
  * @param[in] value its value, copied
  * @retval 0 the header was set
- * @retval 1 a NULL context or value, a value that is not valid in a header (it has a line break), or the header
- * did not fit
+ * @retval 1 a NULL context or value, a value that is not valid in a header (it has a line break), the header did not
+ * fit, or it is Transfer-Encoding: only the cerver says how a body is sent
  * @since 3.0b-12 it replaces http_response_header_set () and http_response_add_header ().
  */
 CERVER_EXPORT u8 cerver_http_response_set_header (
@@ -561,7 +561,8 @@ CERVER_EXPORT CerverHttpPrepared *cerver_http_prepared_create_json_key_value (
  * @param[in] header the header, one of #HTTP_HEADERS_MAP
  * @param[in] value its value, copied
  * @retval 0 the header was set and the response is ready again
- * @retval 1 a NULL argument, a value that is not valid in a header, or the header did not fit
+ * @retval 1 a NULL argument, a value that is not valid in a header, the header did not fit, or it is
+ * Transfer-Encoding: only the cerver says how a body is sent
  * @warning Only before the response is shared between threads.
  * @since 3.0b-12 it replaces http_response_header_set () of a response.
  */

@@ -1100,7 +1100,7 @@ static void cerver_http_web_socket_loop_leave (CerverHttpWebSocket *web_socket) 
 		if (web_socket->ending) {
 			if (web_socket->end == CERVER_HTTP_WEB_SOCKET_END_NONE) cerver_http_web_socket_loop_finish (web_socket);
 
-			while (!web_socket->waits && !released) {
+			while (!released && !web_socket->waits) {
 				released = cerver_http_web_socket_loop_settle (web_socket);
 			}
 		}

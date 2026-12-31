@@ -290,7 +290,11 @@ static inline void compression_test_call_check (
 ) {
 
 	test_check (left <= available, "the input that is left is more than the one that was given");
-	test_check (input == (start + (available - left)), "the input did not move by what was taken");
+
+	// without bytes both can be NULL, that can not be moved
+	const size_t taken = available - left;
+	test_check (input == (taken ? (start + taken) : start), "the input did not move by what was taken");
+
 	test_check (produced <= room, "there are more bytes than the room of the output");
 
 	if (room) {

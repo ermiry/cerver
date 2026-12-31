@@ -74,6 +74,10 @@ static void test_log_file (void) {
 
 	cerver_log_init ();
 
+	unsigned int inherited = 0;
+	test_check_unsigned_eq (test_descriptors (path, &inherited), 1, NULL);
+	test_check_unsigned_eq (inherited, 0, "the file of the log is inherited by other programs");
+
 	cerver_log_msg (LOG_TEST_MESSAGE);
 
 	const struct timespec flush = { 0, LOG_TEST_FLUSH_NANOSECONDS };

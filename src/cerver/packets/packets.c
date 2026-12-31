@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,6 +38,9 @@
 
 // a datagram has the header and the data of the packet, and the token of the connection
 #define PACKET_DATAGRAM_MAX_PARTS			3
+
+// how often a send with a deadline looks at a write mutex that another thread has
+#define PACKET_SEND_LOCK_NANOSECONDS		5000000
 
 #pragma region packets
 
@@ -1044,13 +1048,16 @@ static inline u8 packet_send_tcp_actual (
 
 	u8 header[PACKET_HEADER_SIZE];
 
+	struct timespec deadline = { 0, 0 };
+	socket_send_deadline (connection->socket, &deadline, (time_t) connection->send_timeout);
+
 	// every byte that was sent, send () can send the packet in many parts
 	int error = 0;
-	const u8 retval = socket_send_buffer (
+	const u8 retval = socket_send_buffer_until (
 		connection->socket,
 		raw ? packet->data : packet_send_buffer (packet, header),
 		raw ? packet->data_size : packet->packet_size,
-		flags, (time_t) connection->send_timeout,
+		flags, &deadline,
 		total_sent, &error
 	);
 
@@ -1070,13 +1077,13 @@ static u8 packet_send_tcp (
 
 	u8 retval = 1;
 
-	(void) pthread_mutex_lock (connection->socket->write_mutex);
+	if (socket_send_lock (connection->socket, (time_t) connection->send_timeout)) {
+		retval = packet_send_tcp_actual (
+			packet, connection, flags, total_sent, raw
+		);
 
-	retval = packet_send_tcp_actual (
-		packet, connection, flags, total_sent, raw
-	);
-
-	(void) pthread_mutex_unlock (connection->socket->write_mutex);
+		(void) pthread_mutex_unlock (connection->socket->write_mutex);
+	}
 
 	return retval;
 
@@ -1102,19 +1109,22 @@ static u8 packet_send_split_tcp (
 			{ .iov_base = packet->data, .iov_len = packet->data_size }
 		};
 
-		(void) pthread_mutex_lock (connection->socket->write_mutex);
+		if (socket_send_lock (connection->socket, (time_t) connection->send_timeout)) {
+			struct timespec deadline = { 0, 0 };
+			socket_send_deadline (connection->socket, &deadline, (time_t) connection->send_timeout);
 
-		int error = 0;
-		retval = socket_send_vector (
-			connection->socket,
-			parts, (packet->data && packet->data_size) ? PACKET_SPLIT_PARTS : 1,
-			flags, (time_t) connection->send_timeout,
-			total_sent, &error
-		);
+			int error = 0;
+			retval = socket_send_vector_until (
+				connection->socket,
+				parts, (packet->data && packet->data_size) ? PACKET_SPLIT_PARTS : 1,
+				flags, &deadline,
+				total_sent, &error
+			);
 
-		if (retval) (void) socket_end_on_send_timeout (connection->socket, error);
+			if (retval) (void) socket_end_on_send_timeout (connection->socket, error);
 
-		(void) pthread_mutex_unlock (connection->socket->write_mutex);
+			(void) pthread_mutex_unlock (connection->socket->write_mutex);
+		}
 	}
 
 	return retval;
@@ -1460,6 +1470,74 @@ static void packet_send_failed_stats (
 
 }
 
+// macOS does not have pthread_mutex_timedlock ()
+// returns true with the mutex locked
+static bool packet_send_lock_until (pthread_mutex_t *mutex, const struct timespec *deadline) {
+
+	const struct timespec interval = { 0, PACKET_SEND_LOCK_NANOSECONDS };
+
+	bool locked = !pthread_mutex_trylock (mutex);
+	while (!locked && (socket_deadline_remaining (deadline) > 0)) {
+		(void) nanosleep (&interval, NULL);
+		locked = !pthread_mutex_trylock (mutex);
+	}
+
+	return locked;
+
+}
+
+static u8 packet_send_tcp_until (
+	const Packet *packet, const struct timespec *deadline,
+	Connection *connection, size_t *sent
+) {
+
+	u8 retval = 1;
+
+	if (packet_send_lock_until (connection->socket->write_mutex, deadline)) {
+		u8 header[PACKET_HEADER_SIZE];
+		int error = 0;
+
+		retval = socket_send_buffer_until (
+			connection->socket,
+			packet_send_buffer (packet, header), packet->packet_size,
+			0, deadline,
+			sent, &error
+		);
+
+		// what follows a part of a packet, or of a record of TLS, can not be read
+		if (retval && (*sent || connection->socket->tls)) (void) socket_end_on_send_timeout (connection->socket, error);
+
+		(void) pthread_mutex_unlock (connection->socket->write_mutex);
+	}
+
+	return retval;
+
+}
+
+u8 packet_send_to_until (
+	const Packet *packet, const struct timespec *deadline,
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	// a datagram never waits
+	if (connection->protocol == PROTOCOL_UDP) {
+		retval = packet_send_to (packet, NULL, false, cerver, client, connection, NULL);
+	}
+
+	else {
+		size_t sent = 0;
+		retval = packet_send_tcp_until (packet, deadline, connection, &sent);
+
+		if (!retval) packet_send_update_stats (packet->packet_type, sent, cerver, client, connection, NULL);
+		else packet_send_failed_stats (cerver, client, connection, NULL);
+	}
+
+	return retval;
+
+}
+
 void packet_target_send (
 	const Packet *packet, PacketTarget *target, const int flags,
 	Cerver *cerver, Lobby *lobby
@@ -1468,19 +1546,24 @@ void packet_target_send (
 	u8 header[PACKET_HEADER_SIZE];
 	int error = 0;
 
-	(void) pthread_mutex_lock (target->socket->write_mutex);
-
 	target->sent = 0;
-	target->failed = socket_send_buffer (
-		target->socket,
-		packet_send_buffer (packet, header), packet->packet_size,
-		flags, target->send_timeout,
-		&target->sent, &error
-	);
+	target->failed = 1;
 
-	if (target->failed) (void) socket_end_on_send_timeout (target->socket, error);
+	if (socket_send_lock (target->socket, target->send_timeout)) {
+		struct timespec deadline = { 0, 0 };
+		socket_send_deadline (target->socket, &deadline, target->send_timeout);
 
-	(void) pthread_mutex_unlock (target->socket->write_mutex);
+		target->failed = socket_send_buffer_until (
+			target->socket,
+			packet_send_buffer (packet, header), packet->packet_size,
+			flags, &deadline,
+			&target->sent, &error
+		);
+
+		if (target->failed) (void) socket_end_on_send_timeout (target->socket, error);
+
+		(void) pthread_mutex_unlock (target->socket->write_mutex);
+	}
 
 	if (target->failed) packet_send_failed_stats (cerver, NULL, NULL, NULL);
 	else packet_send_update_stats (packet->packet_type, target->sent, cerver, NULL, NULL, lobby);
@@ -1695,19 +1778,24 @@ u8 packet_send_to_split (
 
 }
 
+// each piece has the send timeout, and all of them share the limit of the sends of the thread
 static u8 packet_send_pieces_actual (
 	Connection *connection,
 	char *data, size_t data_size,
-	int flags,
+	int flags, struct timespec *deadline,
 	size_t *actual_sent
 ) {
 
 	size_t sent = 0;
 	int error = 0;
 
-	const u8 retval = socket_send_buffer (
+	if (!socket_send_get_limit (connection->socket)) {
+		socket_deadline_create (deadline, (time_t) connection->send_timeout);
+	}
+
+	const u8 retval = socket_send_buffer_until (
 		connection->socket, data, data_size,
-		flags, (time_t) connection->send_timeout,
+		flags, deadline,
 		&sent, &error
 	);
 
@@ -1732,8 +1820,14 @@ u8 packet_send_pieces (
 
 	u8 retval = 1;
 
-	if (packet && packet->connection && packet->connection->socket && pieces && sizes) {
-		(void) pthread_mutex_lock (packet->connection->socket->write_mutex);
+	if (
+		packet && packet->connection && packet->connection->socket && pieces && sizes
+		&& socket_send_lock (packet->connection->socket, (time_t) packet->connection->send_timeout)
+	) {
+		struct timespec deadline = { 0, 0 };
+		socket_send_deadline (
+			packet->connection->socket, &deadline, (time_t) packet->connection->send_timeout
+		);
 
 		size_t actual_sent = 0;
 
@@ -1744,7 +1838,7 @@ u8 packet_send_pieces (
 		if (!packet_send_pieces_actual (
 			packet->connection,
 			(char *) header, PACKET_HEADER_SIZE,
-			flags,
+			flags, &deadline,
 			&actual_sent
 		)) {
 			// send the pieces of data, a failed one stops the packet
@@ -1753,7 +1847,7 @@ u8 packet_send_pieces (
 				retval = packet_send_pieces_actual (
 					packet->connection,
 					(char *) pieces[i], sizes[i],
-					flags,
+					flags, &deadline,
 					&actual_sent
 				);
 			}
@@ -1783,18 +1877,19 @@ u8 packet_send_to_socket (
 
 	u8 retval = 1;
 
-	if (packet && socket) {
+	// a socket without its connection waits the default send timeout
+	if (packet && socket && socket_send_lock (socket, (time_t) CERVER_DEFAULT_SEND_TIMEOUT)) {
 		u8 header[PACKET_HEADER_SIZE];
 
-		(void) pthread_mutex_lock (socket->write_mutex);
+		struct timespec deadline = { 0, 0 };
+		socket_send_deadline (socket, &deadline, (time_t) CERVER_DEFAULT_SEND_TIMEOUT);
 
-		// a socket without its connection waits the default send timeout
 		int error = 0;
-		retval = socket_send_buffer (
+		retval = socket_send_buffer_until (
 			socket,
 			raw ? packet->data : packet_send_buffer (packet, header),
 			raw ? packet->data_size : packet->packet_size,
-			flags, (time_t) CERVER_DEFAULT_SEND_TIMEOUT,
+			flags, &deadline,
 			total_sent, &error
 		);
 
@@ -2021,6 +2116,7 @@ u8 packet_route_between_connections (
 		u8 encoded[PACKET_HEADER_SIZE];
 		packet_header_encode (header, encoded);
 
+		socket_send_give_turn (to->socket);
 		(void) pthread_mutex_lock (to->socket->write_mutex);
 
 		// first send the header

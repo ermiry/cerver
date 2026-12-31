@@ -114,6 +114,7 @@ Connection *connection_new (void) {
 		connection->tls_required = false;
 		connection->shut_down = false;
 		connection->received = false;
+		connection->welcoming = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
 		connection->bad_packets = 0;

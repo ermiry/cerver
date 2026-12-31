@@ -210,6 +210,10 @@ static const char *pools_slow_block_request = {
 	"GET /pools/slow/block HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
 
+static const char *pools_slow_block_head_request = {
+	"HEAD /pools/slow/block HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
 static const char *pools_slow_fast_request = {
 	"GET /pools/slow/fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
@@ -1608,9 +1612,21 @@ static void test_pools_ready_stopping (void) {
 
 }
 
-// a cerver that stops with the reject policy drops the requests that wait in the queue of every pool,
-// also in the one of a named pool: they are answered with 503, and the ones that run end
-static void test_pools_drain_reject (void) {
+// the 503 of a HEAD ends with its header
+static void pools_expect_head (const int fd) {
+
+	char response[POOLS_RESPONSE_SIZE];
+	pools_receive (fd, response);
+
+	pools_expect_status (response, pools_status_unavailable);
+
+	const char *end = strstr (response, pools_header_end);
+	test_check_ptr (end);
+	test_check_str_eq (end, pools_header_end, "the answer to a HEAD has a body");
+
+}
+
+static void pools_drain_reject (const char *queued_request, const bool head) {
 
 	pools_gate_reset ();
 
@@ -1621,20 +1637,30 @@ static void test_pools_drain_reject (void) {
 	int fds[POOLS_SLOW_THREADS];
 	pools_slow_fill_threads (server, fds, POOLS_SLOW_THREADS);
 
-	int queued_fd = -1;
-	pools_slow_fill_queue (server, &queued_fd, 1);
+	const int queued_fd = pools_send (server, queued_request);
+	pools_server_wait (server, pools_slow_queued, 1);
 
 	pthread_t thread_id;
 	test_check_int_eq (pthread_create (&thread_id, NULL, pools_stop_thread, server), 0, NULL);
 
 	// the request that waited for a thread is answered while the ones that run still do
-	pools_expect_answer (queued_fd, pools_status_unavailable);
+	if (head) pools_expect_head (queued_fd);
+	else pools_expect_answer (queued_fd, pools_status_unavailable);
 
 	pools_gate_open ();
 
 	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_expect_answer (fds[idx], pools_status_ok);
 
 	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+
+}
+
+// a cerver that stops with the reject policy drops the requests that wait in the queue of every pool,
+// also in the one of a named pool: they are answered with 503, and the ones that run end
+static void test_pools_drain_reject (void) {
+
+	pools_drain_reject (pools_slow_block_request, false);
+	pools_drain_reject (pools_slow_block_head_request, true);
 
 }
 

@@ -59,6 +59,9 @@
 #define FILES_TEST_RESPONSE_SIZE		(1 << 13)
 #define FILES_TEST_VALUE_SIZE			256
 
+// the body of a handler that says another length, larger than the smallest one that is compressed
+#define FILES_TEST_WRONG_SIZE			(1 << 12)
+
 #define FILES_TEST_CONNECT_RETRIES		(1 << 8)
 // 2^22 ns
 #define FILES_TEST_INTERVAL				4194304L
@@ -243,6 +246,28 @@ static void files_test_body_handler (CerverHttpContext *context) {
 	else if (!strcmp (kind, "length")) {
 		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
 		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	// two lengths, and one that is not a number
+	else if (!strcmp (kind, "twice")) {
+		(void) cerver_http_response_add_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_add_header (context, HTTP_HEADER_CONTENT_LENGTH, "5");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	else if (!strcmp (kind, "letters")) {
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4, 4");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	// a body with the length of another one
+	else if (!strcmp (kind, "wrong")) {
+		char body[FILES_TEST_WRONG_SIZE + 1];
+		(void) snprintf (body, sizeof (body), "%0*d", FILES_TEST_WRONG_SIZE, 0);
+
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_TYPE, "text/plain");
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_send (context, body, FILES_TEST_WRONG_SIZE);
 	}
 
 	else {
@@ -515,7 +540,9 @@ static void files_test_no_body (
 	test_check (!strcmp (response.content + received - 5, "route"), "the next request was not answered");
 
 	files_test_check_header (&response, "Transfer-Encoding", NULL);
-	if (status != HTTP_STATUS_NOT_MODIFIED) files_test_check_header (&response, "Content-Length", NULL);
+	if ((status != HTTP_STATUS_NOT_MODIFIED) && (status != HTTP_STATUS_OK)) {
+		files_test_check_header (&response, "Content-Length", NULL);
+	}
 
 }
 
@@ -532,6 +559,69 @@ static void test_files_no_body (void) {
 			files_test_no_body ("HEAD", 1, statuses[j], kinds[i]);
 		}
 	}
+
+}
+
+// the response has one Content-Length
+static void files_test_check_one_length (const FilesTestResponse *response, const char *expected) {
+
+	files_test_check_header (response, "Content-Length", expected);
+
+	const char *first = strstr (response->content, "\r\nContent-Length: ");
+	test_check_ptr (first);
+
+	const char *second = strstr (first + 1, "\r\nContent-Length: ");
+	test_check (!second || (second >= response->body), "the response has two lengths");
+
+}
+
+// the length that a handler sets: the one of the body that is sent wins, compressed or not, and a response without its
+// body keeps it
+static void test_files_own_length (void) {
+
+	FilesTestResponse response;
+	char length[FILES_TEST_VALUE_SIZE] = { 0 };
+
+	files_test_request ("GET", "/api/bodies/200/wrong", "", &response);
+	test_check_unsigned_eq (response.body_length, FILES_TEST_WRONG_SIZE, NULL);
+	(void) snprintf (length, FILES_TEST_VALUE_SIZE, "%zu", response.body_length);
+	files_test_check_one_length (&response, length);
+
+	if (cerver_http_compression_available ()) {
+		files_test_request ("GET", "/api/bodies/200/wrong", "Accept-Encoding: gzip\r\n", &response);
+		files_test_check_header (&response, "Content-Encoding", "gzip");
+		test_check (response.body_length < FILES_TEST_WRONG_SIZE, "the body is not compressed");
+		(void) snprintf (length, FILES_TEST_VALUE_SIZE, "%zu", response.body_length);
+		files_test_check_one_length (&response, length);
+	}
+
+	files_test_request ("GET", "/api/bodies/304/length", "", &response);
+	test_check_unsigned_eq (response.body_length, 0, NULL);
+	files_test_check_one_length (&response, "4");
+
+	files_test_request ("HEAD", "/api/bodies/200/length", "", &response);
+	test_check_unsigned_eq (response.body_length, 0, NULL);
+	files_test_check_one_length (&response, "4");
+
+	// its connection is kept
+	files_test_no_body ("HEAD", 1, HTTP_STATUS_OK, "length");
+
+	// a length that its client could not read is the one of cerver
+	files_test_request ("HEAD", "/api/bodies/200/twice", "", &response);
+	files_test_check_one_length (&response, "0");
+
+	files_test_request ("HEAD", "/api/bodies/200/letters", "", &response);
+	files_test_check_one_length (&response, "0");
+
+	// the body of the handler says the length better than its header, and without any of them it is 0
+	files_test_request ("HEAD", "/api/bodies/200/wrong", "", &response);
+	test_check_unsigned_eq (response.body_length, 0, NULL);
+	(void) snprintf (length, FILES_TEST_VALUE_SIZE, "%d", FILES_TEST_WRONG_SIZE);
+	files_test_check_one_length (&response, length);
+
+	files_test_request ("GET", "/api/bodies/200/length", "", &response);
+	test_check_unsigned_eq (response.body_length, 0, NULL);
+	files_test_check_one_length (&response, "0");
 
 }
 
@@ -982,7 +1072,10 @@ void http_tests_files (void) {
 	test_check_ptr (cerver_http_group_get (api, "send", files_test_send_handler));
 	test_check_ptr (cerver_http_group_get (api, "created", files_test_created_handler));
 	test_check_ptr (cerver_http_group_get (api, "missing", files_test_missing_handler));
-	test_check_ptr (cerver_http_group_get (api, "bodies/:status/:kind", files_test_body_handler));
+
+	CerverHttpEndpoint *bodies = cerver_http_group_get (api, "bodies/:status/:kind", files_test_body_handler);
+	test_check_ptr (bodies);
+	cerver_http_endpoint_set_compression (bodies, true);
 
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, files_test_thread, cerver), 0, NULL);
@@ -990,6 +1083,7 @@ void http_tests_files (void) {
 	test_run (test_files_ranges);
 	test_run (test_files_range_keep_alive);
 	test_run (test_files_no_body);
+	test_run (test_files_own_length);
 	test_run (test_files_if_range);
 	test_run (test_files_recent);
 	test_run (test_files_cache_control);

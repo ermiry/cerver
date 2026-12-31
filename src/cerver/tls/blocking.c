@@ -171,6 +171,47 @@ static bool tls_blocking_wait (
 
 }
 
+// waits to send until the socket can be written, the deadline expires or the stop of the cerver ends the send
+static bool tls_blocking_wait_send (TlsBlocking *blocking, const struct timespec *deadline) {
+
+	bool ready = false;
+
+	while (
+		!ready && !tls_blocking_expired (deadline) && !tls_blocking_detached (blocking) && !socket_send_stop_expired ()
+	) {
+		ready = tls_blocking_wait (blocking, POLLOUT, deadline, true);
+	}
+
+	return ready;
+
+}
+
+// waits to send until the socket can be written, while its peer takes bytes when idle is not 0
+static bool tls_blocking_wait_output (
+	TlsBlocking *blocking, const u32 idle, const struct timespec *deadline
+) {
+
+	if (!idle) return tls_blocking_wait_send (blocking, deadline);
+
+	bool ready = false;
+	bool waiting = true;
+
+	while (waiting) {
+		const int before = socket_get_queued (__atomic_load_n (&blocking->fd, __ATOMIC_ACQUIRE));
+
+		struct timespec piece = { 0, 0 };
+		socket_deadline_piece (&piece, idle, deadline);
+
+		ready = tls_blocking_wait_send (blocking, &piece);
+		waiting = !ready && !tls_blocking_expired (deadline) && !socket_send_stop_expired ()
+			&& (socket_get_queued (__atomic_load_n (&blocking->fd, __ATOMIC_ACQUIRE)) < before)
+			&& !tls_blocking_detached (blocking);
+	}
+
+	return ready;
+
+}
+
 #pragma endregion
 
 #pragma region output
@@ -208,7 +249,7 @@ static ssize_t tls_blocking_flush_locked (TlsBlocking *blocking, size_t *plainte
 // sends the output until nothing waits, waiting for the socket until the deadline
 // returns 0 when nothing waits, 1 with the errno in error (EAGAIN for the deadline)
 static u8 tls_blocking_flush_until (
-	TlsBlocking *blocking, const struct timespec *deadline, size_t *plaintext, int *error
+	TlsBlocking *blocking, const u32 idle, const struct timespec *deadline, size_t *plaintext, int *error
 ) {
 
 	u8 retval = 1;
@@ -233,7 +274,7 @@ static u8 tls_blocking_flush_until (
 			sending = false;
 		}
 
-		else if ((sent < 0) && !tls_blocking_wait (blocking, POLLOUT, deadline, false)) {
+		else if ((sent < 0) && !tls_blocking_wait_output (blocking, idle, deadline)) {
 			*error = tls_blocking_wait_error (blocking);
 			sending = false;
 		}
@@ -644,6 +685,8 @@ typedef struct TlsBlockingSend {
 
 	TlsBlocking *blocking;
 	const struct timespec *deadline;
+	// the milliseconds that the peer can be without taking a byte, 0 for only the deadline
+	u32 idle;
 	// the plaintext bytes whose records this send saw leave whole
 	size_t sent;
 	// the errno of its failure
@@ -694,7 +737,7 @@ static void tls_blocking_send_bytes (TlsBlockingSend *send, const char *data, si
 			tls_blocking_send_fail (send, EPIPE);
 		}
 
-		else if ((step == TLS_STEP_WRITE) && !tls_blocking_wait (send->blocking, POLLOUT, send->deadline, false)) {
+		else if ((step == TLS_STEP_WRITE) && !tls_blocking_wait_output (send->blocking, send->idle, send->deadline)) {
 			tls_blocking_send_fail (send, tls_blocking_wait_error (send->blocking));
 		}
 	}
@@ -752,7 +795,7 @@ static void tls_blocking_send_finish (TlsBlockingSend *send) {
 
 	if (!send->failed) {
 		int error = 0;
-		if (tls_blocking_flush_until (send->blocking, send->deadline, &send->sent, &error)) {
+		if (tls_blocking_flush_until (send->blocking, send->idle, send->deadline, &send->sent, &error)) {
 			tls_blocking_send_fail (send, error);
 		}
 	}
@@ -764,7 +807,7 @@ u8 tls_blocking_send_vector_until (
 	const struct timespec *deadline, size_t *sent, int *error
 ) {
 
-	TlsBlockingSend send = { blocking, deadline, 0, 0, false };
+	TlsBlockingSend send = { blocking, deadline, 0, 0, 0, false };
 
 	char joined[TLS_RECORD_PLAINTEXT_SIZE];
 	size_t joined_size = 0;
@@ -803,10 +846,10 @@ static ssize_t tls_blocking_file_read (const int file_fd, off_t *offset, char *b
 
 u8 tls_blocking_send_file_until (
 	TlsBlocking *blocking, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, size_t *sent, int *error
 ) {
 
-	TlsBlockingSend send = { blocking, deadline, 0, 0, false };
+	TlsBlockingSend send = { blocking, deadline, idle, 0, 0, false };
 
 	char bytes[TLS_RECORD_PLAINTEXT_SIZE];
 	size_t total = 0;

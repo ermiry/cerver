@@ -45,6 +45,13 @@
 #define ANSWER_HIGH							((size_t) 1 << 18)
 #define ANSWER_LOW							((size_t) 1 << 16)
 
+// a response whose client is slow: whole, or in pieces that are less than what its client takes each time
+#define ANSWER_CLIENT_LENGTH				((size_t) 1 << 20)
+#define ANSWER_CLIENT_PIECE					((size_t) 1 << 11)
+
+// more than what a thread can write without waiting for its client
+#define ANSWER_THREAD_LENGTH				((size_t) 1 << 22)
+
 // the pieces of a slow response, and what each one waits
 #define ANSWER_SLOW_PIECES					12
 #define ANSWER_SLOW_WAIT					100
@@ -69,11 +76,21 @@ typedef enum AnswerMode {
 	ANSWER_MODE_SILENT			= 7,
 	// another thread writes a piece from time to time, with a time that counts from the last one and without it
 	ANSWER_MODE_SLOW			= 8,
-	ANSWER_MODE_SLOW_WHOLE		= 9
+	ANSWER_MODE_SLOW_WHOLE		= 9,
+	// the ones for a slow client: written whole, a piece each time that the one before left, and as ANSWER_MODE_LOW
+	ANSWER_MODE_CLIENT_WHOLE	= 10,
+	ANSWER_MODE_CLIENT_PIECES	= 11,
+	ANSWER_MODE_CLIENT_LOW		= 12,
+	// another thread writes the whole response of the ones that the loop is told about, and waits for its client
+	ANSWER_MODE_THREAD_PIECES	= 13,
+	ANSWER_MODE_THREAD_LOW		= 14
 
 } AnswerMode;
 
 static AnswerMode answer_mode = ANSWER_MODE_EXACT;
+
+// the milliseconds of the next cerver, 0 for the default
+static unsigned int answer_send_timeout = 0;
 
 static unsigned int answer_handled = 0;
 static unsigned int answer_after = 0;
@@ -83,6 +100,7 @@ static unsigned int answer_threads = 0;
 
 // only the loop uses them
 static size_t answer_written = 0;
+static size_t answer_length = ANSWER_LONG;
 static size_t answer_waiting = 0;
 static bool answer_writing = false;
 
@@ -103,6 +121,7 @@ static inline void answer_reset (const AnswerMode mode) {
 
 	answer_written = 0;
 	answer_waiting = 0;
+	answer_length = (mode == ANSWER_MODE_LOW) ? ANSWER_LONG : ANSWER_CLIENT_LENGTH;
 
 	// the last one: the handler reads it before the other ones, that nothing else gives to its thread
 	__atomic_store_n (&answer_mode, mode, __ATOMIC_SEQ_CST);
@@ -133,7 +152,7 @@ static inline void answer_fill (CerverHttpContext *context) {
 
 	answer_writing = true;
 	while (
-		written && (answer_written < ANSWER_LONG)
+		written && (answer_written < answer_length)
 		&& (http_connection_output_waiting (context->connection) <= ANSWER_HIGH)
 	) {
 		written = !cerver_http_response_stream_write (context, piece, ANSWER_PIECE);
@@ -144,7 +163,7 @@ static inline void answer_fill (CerverHttpContext *context) {
 	}
 	answer_writing = false;
 
-	if (written && (answer_written == ANSWER_LONG)) {
+	if (written && (answer_written == answer_length)) {
 		test_check_unsigned_eq (cerver_http_response_stream_end (context), 0, NULL);
 		(void) cerver_http_context_complete (context);
 	}
@@ -237,6 +256,83 @@ static inline void answer_sized (CerverHttpContext *context, const AnswerMode mo
 
 }
 
+static void answer_drained (CerverHttpContext *context, void *data) {
+
+	(void) data;
+
+	static const char piece[ANSWER_CLIENT_PIECE] = { 0 };
+
+	if (answer_written < answer_length) {
+		answer_written += ANSWER_CLIENT_PIECE;
+
+		(void) cerver_http_response_stream_write (context, piece, ANSWER_CLIENT_PIECE);
+	}
+
+	else {
+		(void) cerver_http_response_stream_end (context);
+		(void) cerver_http_context_complete (context);
+	}
+
+}
+
+static void answer_drained_none (CerverHttpContext *context, void *data) {
+
+	(void) context;
+	(void) data;
+
+}
+
+static void *answer_client_thread (void *context_ptr) {
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	char *body = (char *) calloc (ANSWER_THREAD_LENGTH, sizeof (char));
+	test_check_ptr (body);
+
+	// the first one waits for its client, and the second one fails when it was cut
+	bool written = true;
+	for (unsigned int idx = 0; written && (idx < 2); idx++) {
+		written = !cerver_http_response_stream_write (context, body, ANSWER_THREAD_LENGTH);
+	}
+
+	free (body);
+
+	if (written) (void) cerver_http_response_stream_end (context);
+	(void) cerver_http_context_complete (context);
+
+	(void) __atomic_sub_fetch (&answer_threads, 1, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+static inline void answer_from_thread (CerverHttpContext *context, const AnswerMode mode) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	if (mode == ANSWER_MODE_THREAD_LOW) http_connection_defer_progress (context->connection);
+	else test_check_unsigned_eq (cerver_http_response_stream_on_drained (context, answer_drained_none, NULL), 0, NULL);
+
+	test_counter_add (&answer_threads);
+
+	pthread_t id;
+	test_check_int_eq (pthread_create (&id, NULL, answer_client_thread, context), 0, NULL);
+	(void) pthread_detach (id);
+
+}
+
+static inline void answer_whole (CerverHttpContext *context) {
+
+	char *body = (char *) calloc (ANSWER_CLIENT_LENGTH, sizeof (char));
+	test_check_ptr (body);
+
+	(void) cerver_http_response_send_text (context, body, ANSWER_CLIENT_LENGTH);
+	(void) cerver_http_context_complete (context);
+
+	free (body);
+
+}
+
 static void answer_handler (CerverHttpContext *context) {
 
 	const AnswerMode mode = __atomic_load_n (&answer_mode, __ATOMIC_SEQ_CST);
@@ -246,8 +342,25 @@ static void answer_handler (CerverHttpContext *context) {
 	test_check_unsigned_eq (cerver_http_context_defer (context), 0, NULL);
 
 	switch (mode) {
+		case ANSWER_MODE_CLIENT_WHOLE:
+			answer_whole (context);
+			break;
+
+		case ANSWER_MODE_CLIENT_PIECES:
+			test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+			test_check_unsigned_eq (cerver_http_response_stream_on_drained (context, answer_drained, NULL), 0, NULL);
+			http_connection_on_gone (context->connection, answer_on_gone, &answer_gone);
+			answer_drained (context, NULL);
+			break;
+
+		case ANSWER_MODE_THREAD_PIECES:
+		case ANSWER_MODE_THREAD_LOW:
+			answer_from_thread (context, mode);
+			break;
+
 		case ANSWER_MODE_LOW:
-			test_check_unsigned_eq (http_response_writer_begin_with_length (context, ANSWER_LONG), 0, NULL);
+		case ANSWER_MODE_CLIENT_LOW:
+			test_check_unsigned_eq (http_response_writer_begin_with_length (context, answer_length), 0, NULL);
 			http_connection_on_gone (context->connection, answer_on_gone, &answer_gone);
 			http_connection_defer_progress (context->connection);
 			answer_fill (context);
@@ -314,6 +427,7 @@ static inline AnswerServer *answer_server_start (const u16 port, const bool http
 
 	if (http2) test_check_unsigned_eq (cerver_http_set_http2 (http_cerver, true), 0, NULL);
 	if (request_timeout) cerver_http_set_request_timeout_milliseconds (http_cerver, request_timeout);
+	if (answer_send_timeout) cerver_http_set_send_timeout_milliseconds (http_cerver, answer_send_timeout);
 
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "answer");
 	test_check_ptr (group);

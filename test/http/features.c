@@ -176,6 +176,48 @@ static void features_raw_handler (CerverHttpContext *context) {
 
 }
 
+// the headers of an application that says how its response varies and gives it its own entity tag
+#define FEATURES_TEST_OWN_VARY				"Cookie"
+#define FEATURES_TEST_OWN_ETAG				"\"own-1\""
+#define FEATURES_TEST_OWN_WEAK_ETAG			"W/\"own-1\""
+
+static void features_own_send (CerverHttpContext *context, const char *vary, const char *etag) {
+
+	(void) cerver_http_response_set_header (context, HTTP_HEADER_CACHE_CONTROL, "public, max-age=60");
+	(void) cerver_http_response_set_header_with_name (context, "Vary", vary);
+	(void) cerver_http_response_set_header (context, HTTP_HEADER_ETAG, etag);
+	(void) cerver_http_response_send_json (context, features_json, features_json_length);
+
+}
+
+static void features_own_handler (CerverHttpContext *context) {
+
+	features_own_send (context, FEATURES_TEST_OWN_VARY, FEATURES_TEST_OWN_ETAG);
+
+}
+
+// one of its Vary already says what cerver would add, with other letters and with a weak entity tag
+static void features_own_encoding_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_add_header_with_name (context, "Vary", FEATURES_TEST_OWN_VARY);
+	(void) cerver_http_response_add_header_with_name (context, "Vary", "origin , accept-encoding");
+	(void) cerver_http_response_set_header (context, HTTP_HEADER_ETAG, FEATURES_TEST_OWN_WEAK_ETAG);
+	(void) cerver_http_response_send_json (context, features_json, features_json_length);
+
+}
+
+static void features_own_origin_handler (CerverHttpContext *context) {
+
+	features_own_send (context, "Origin", FEATURES_TEST_OWN_ETAG);
+
+}
+
+static void features_own_any_handler (CerverHttpContext *context) {
+
+	features_own_send (context, "*", FEATURES_TEST_OWN_ETAG);
+
+}
+
 // GET /features/image, a body that is never compressed
 static void features_image_handler (CerverHttpContext *context) {
 
@@ -324,6 +366,14 @@ static void features_named_handler (CerverHttpContext *context) {
 			cerver_http_response_set_header_with_name (context, rejected[idx][0], rejected[idx][1]), 1, rejected[idx][0]
 		);
 	}
+
+	// the encoding of the body is not set with its type either: the response would have it with its Content-Length
+	test_check_unsigned_eq (
+		cerver_http_response_set_header (context, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_response_add_header (context, HTTP_HEADER_TRANSFER_ENCODING, "chunked"), 1, NULL
+	);
 
 	(void) cerver_http_response_send (context, "named", 5);
 
@@ -531,6 +581,16 @@ static void features_routes (CerverHttp *http_cerver) {
 
 	test_check_ptr (cerver_http_group_get (features, "listed", features_listed_handler));
 	test_check_ptr (cerver_http_group_get (features, "raw", features_raw_handler));
+
+	test_check_ptr (cerver_http_group_get (features, "own", features_own_handler));
+	test_check_ptr (cerver_http_group_get (features, "own/encoding", features_own_encoding_handler));
+	test_check_ptr (cerver_http_group_get (features, "own/origin", features_own_origin_handler));
+	test_check_ptr (cerver_http_group_get (features, "own/any", features_own_any_handler));
+	test_check_ptr (cerver_http_group_get (zstd, "own", features_own_handler));
+
+	CerverHttpEndpoint *own_plain = cerver_http_group_get (features, "own/plain", features_own_handler);
+	test_check_ptr (own_plain);
+	cerver_http_endpoint_set_etag (own_plain, false);
 	test_check_ptr (cerver_http_group_get (features, "image", features_image_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream", features_stream_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream/ended", features_stream_ended_handler));
@@ -1101,6 +1161,95 @@ static void test_features_filtered (void) {
 	features_filtered ("/features/listed");
 
 	features_filtered ("/features/raw");
+
+}
+
+// the Vary of the application and the one with what it does not say
+static void features_expect_vary (const FeaturesResponse *response, const char *own, const char *added) {
+
+	features_expect_header (response, "Vary", own);
+	test_check_unsigned_eq (features_header_count (response, "\r\nVary: "), added ? 2 : 1, NULL);
+
+	if (added) {
+		char line[FEATURES_TEST_VALUE_SIZE] = { 0 };
+		(void) snprintf (line, sizeof (line), "\r\nVary: %s\r\n", added);
+		test_check_unsigned_eq (features_header_count (response, line), 1, "the response does not say how it varies");
+	}
+
+}
+
+static void features_expect_etag (const FeaturesResponse *response, const char *etag) {
+
+	features_expect_header (response, "ETag", etag);
+	test_check_unsigned_eq (features_header_count (response, "\r\nETag: "), 1, NULL);
+
+}
+
+// a shared cache never gives the compressed body to a client that does not accept it, and the entity tag
+// of the application is a strong one only with the plain body
+static void features_own (const char *path, const char *encoding, const bool etag) {
+
+	FeaturesResponse response;
+	char accept[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char header[FEATURES_TEST_VALUE_SIZE * 2] = { 0 };
+
+	(void) snprintf (accept, sizeof (accept), "Accept-Encoding: %s\r\n", encoding);
+
+	features_get (path, NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_vary (&response, FEATURES_TEST_OWN_VARY, "Origin, Accept-Encoding");
+	features_expect_etag (&response, FEATURES_TEST_OWN_ETAG);
+	test_check_unsigned_eq (response.body_length, features_json_length, NULL);
+
+	features_get (path, accept, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "Content-Encoding", encoding);
+	features_expect_vary (&response, FEATURES_TEST_OWN_VARY, "Origin, Accept-Encoding");
+	features_expect_etag (&response, FEATURES_TEST_OWN_WEAK_ETAG);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nContent-Length: "), 1, NULL);
+
+	// both entity tags are the one of the response, and its 304 has the one that it would send
+	const char *asked[] = { FEATURES_TEST_OWN_ETAG, FEATURES_TEST_OWN_WEAK_ETAG };
+	for (size_t i = 0; etag && (i < 2); i++) {
+		(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", asked[i]);
+		features_get (path, header, &response);
+		features_expect_status (&response, "HTTP/1.1 304");
+		features_expect_vary (&response, FEATURES_TEST_OWN_VARY, "Origin, Accept-Encoding");
+		features_expect_etag (&response, FEATURES_TEST_OWN_ETAG);
+
+		(void) snprintf (header, sizeof (header), "%sIf-None-Match: %s\r\n", accept, asked[i]);
+		features_get (path, header, &response);
+		features_expect_status (&response, "HTTP/1.1 304");
+		features_expect_vary (&response, FEATURES_TEST_OWN_VARY, "Origin, Accept-Encoding");
+		features_expect_etag (&response, FEATURES_TEST_OWN_WEAK_ETAG);
+	}
+
+}
+
+static void test_features_own (void) {
+
+	FeaturesResponse response;
+
+	if (cerver_http_compression_available ()) {
+		features_own ("/features/own", HTTP_COMPRESSION_ENCODING, true);
+		features_own ("/features/zstd/own", HTTP_COMPRESSION_ZSTD_ENCODING, true);
+		features_own ("/features/own/plain", HTTP_COMPRESSION_ENCODING, false);
+
+		// the entity tag that is already a weak one stays as it is
+		features_get ("/features/own/encoding", "Accept-Encoding: gzip\r\n", &response);
+		features_expect_header (&response, "Content-Encoding", HTTP_COMPRESSION_ENCODING);
+		features_expect_etag (&response, FEATURES_TEST_OWN_WEAK_ETAG);
+	}
+
+	// only what is missing is added
+	features_get ("/features/own/encoding", NULL, &response);
+	features_expect_vary (&response, FEATURES_TEST_OWN_VARY, "origin , accept-encoding");
+
+	features_get ("/features/own/origin", NULL, &response);
+	features_expect_vary (&response, "Origin", "Accept-Encoding");
+
+	features_get ("/features/own/any", NULL, &response);
+	features_expect_vary (&response, "*", NULL);
 
 }
 
@@ -1916,6 +2065,8 @@ static void features_tests (void) {
 	test_features_compression ();
 	test_features_zstd ();
 	test_features_filtered ();
+
+	test_features_own ();
 	test_features_stream ();
 	test_features_stream_abort ();
 	test_features_stream_slow ();

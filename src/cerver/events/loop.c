@@ -1006,7 +1006,7 @@ static void event_loop_sources_stop (EventLoop *loop) {
 
 #pragma region queue
 
-static void event_loop_node_handle (EventNode *node) {
+static void event_loop_node_handle (EventNode *node, const EventNode *next) {
 
 	switch (node->type) {
 		case EVENT_NODE_TYPE_CONNECTION:
@@ -1015,7 +1015,7 @@ static void event_loop_node_handle (EventNode *node) {
 			break;
 
 		case EVENT_NODE_TYPE_OUTPUT:
-			http_connection_output_given (node);
+			http_connection_output_given (node, next);
 			break;
 
 		case EVENT_NODE_TYPE_DEFERRED:
@@ -1050,7 +1050,7 @@ static int event_loop_queue_handle (EventLoop *loop) {
 		EventNode *next = node->next;
 		node->next = NULL;
 
-		event_loop_node_handle (node);
+		event_loop_node_handle (node, next);
 
 		event_loop_settle (loop);
 

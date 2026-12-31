@@ -205,6 +205,12 @@
 #define LOOP_PIPELINE_JOINED_ANSWERS		4
 #define LOOP_PIPELINE_JOINED_SENDS			2
 
+// the request of the client of the cerver, its response, and the one with the pieces
+#define LOOP_PIECES_SENDS					3
+// more than the part that a response starts with
+#define LOOP_PIECES_LARGE_SIZE				(1 << 15)
+#define LOOP_PIECES_LEFT					32
+
 // two pipelines of one connection, that together have more requests than a batch: a send for each one
 #define LOOP_PIPELINE_AGAIN_REQUESTS		20
 #define LOOP_PIPELINE_AGAIN_SENDS			2
@@ -290,6 +296,8 @@ static const char *loop_behind_requests = {
 static const char *loop_continue_status = { "HTTP/1.1 100 " };
 static const char *loop_continue_body = { "body" };
 static const char *loop_deferred_early_request = { "GET /loop/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_deferred_head_request = { "HEAD /loop/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pool_deferred_head_request = { "HEAD /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_request = { "GET /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_early_request = { "GET /loop/pool/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
@@ -398,6 +406,7 @@ static const char *loop_parts_forbidden_request = {
 
 // the requests of the endpoints whose authentication defers its verdict, in the event loops and in the pool
 static const char *loop_verdict_request = { "GET /loop/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_verdict_head_request = { "HEAD /loop/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_verdict_request = { "GET /loop/pool/verdict HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *loop_verdict_body_request = {
@@ -406,6 +415,20 @@ static const char *loop_verdict_body_request = {
 static const char *loop_pool_verdict_body_request = {
 	"POST /loop/pool/verdict HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
 };
+
+// the requests of the endpoints whose authentication writes the response of its rejection
+static const char *loop_answered_requests[] = {
+	"GET /loop/answered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"GET /loop/pool/answered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"POST /loop/answered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+	"POST /loop/pool/answered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+	"GET /loop/answered/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"GET /loop/pool/answered/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+
+#define LOOP_ANSWERED_REQUESTS				(sizeof (loop_answered_requests) / sizeof (const char *))
+
+static const char *loop_connection_close = { "\r\nConnection: close\r\n" };
 
 static const char *loop_late_request = {
 	"POST /loop/late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
@@ -444,6 +467,9 @@ static const char *loop_pool_checked_bad_request = {
 static const char *loop_static_request = { "GET /secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_static_content = { "the file of a private static path" };
 
+static const char *loop_pieces_request = { "GET /loop/pieces HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pieces_file_request = { "GET /loop/pieces/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pieces_large_request = { "GET /loop/pieces/large HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_client_request = { "GET /loop/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_client_request = { "GET /loop/pool/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_limit_request = { "GET /loop/limit HTTP/1.1\r\nHost: localhost\r\n\r\n" };
@@ -709,6 +735,80 @@ static void loop_client_probe (void) {
 	);
 
 	cerver_http_client_request_delete (probe);
+
+}
+
+// a response in pieces that is written after its handler returned, in the thread of its loop
+static void loop_pieces_send (CerverHttpContext *context, const char *middle, const size_t length) {
+
+	(void) cerver_http_response_stream_begin (context);
+	(void) cerver_http_response_stream_write (context, "one", 3);
+	(void) cerver_http_response_stream_write (context, middle, length);
+	(void) cerver_http_response_stream_write (context, "end", 3);
+	(void) cerver_http_response_stream_end (context);
+
+	(void) cerver_http_context_complete (context);
+
+}
+
+static void loop_pieces_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	loop_pieces_send ((CerverHttpContext *) context_ptr, "two", 3);
+
+}
+
+static void loop_pieces_large_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	char large[LOOP_PIECES_LARGE_SIZE];
+	(void) memset (large, 'x', LOOP_PIECES_LARGE_SIZE);
+
+	loop_pieces_send ((CerverHttpContext *) context_ptr, large, LOOP_PIECES_LARGE_SIZE);
+
+}
+
+static void loop_pieces_file_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	(void) response;
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	(void) cerver_http_response_send_file (context, loop_file_path);
+	(void) cerver_http_context_complete (context);
+
+}
+
+static void loop_pieces_ask (CerverHttpContext *context, const CerverHttpClientHandler handler) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		loop_http_client, REQUEST_METHOD_GET, loop_client_url
+	);
+
+	if (request && !cerver_http_context_defer (context)) {
+		// a cerver that stops takes no more of them
+		if (cerver_http_client_request_send (request, handler, context)) (void) cerver_http_context_complete (context);
+	}
+
+}
+
+static void loop_pieces_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_response_handler);
+
+}
+
+static void loop_pieces_file_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_file_response_handler);
+
+}
+
+static void loop_pieces_large_handler (CerverHttpContext *context) {
+
+	loop_pieces_ask (context, loop_pieces_large_response_handler);
 
 }
 
@@ -1354,6 +1454,28 @@ static unsigned int loop_decided_authentication_handler (CerverHttpContext *cont
 
 }
 
+// writes the response of its rejection, and returns the verdict
+static unsigned int loop_answered_authentication_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST);
+
+	return 1;
+
+}
+
+// the same one with a verdict that is deferred, and given before the handler returns
+static unsigned int loop_answered_deferred_authentication_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_authentication_defer (context), 0, NULL);
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST);
+
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
+
+	return LOOP_VERDICT_IGNORED;
+
+}
+
 // the service that an authentication asks: only the valid authorization gets a 200
 static void loop_check_handler (CerverHttpContext *context) {
 
@@ -1446,6 +1568,20 @@ static void loop_routes_verdict (CerverHttpGroup *group) {
 		cerver_http_group_get (group, "checked", loop_thread_handler), loop_checked_authentication_handler, false
 	);
 
+	// the authentications that write the response of their rejection: a POST does it after its body
+	loop_route_authenticated (
+		cerver_http_group_get (group, "answered", loop_thread_handler), loop_answered_authentication_handler, false
+	);
+
+	loop_route_authenticated (
+		cerver_http_group_post (group, "answered", loop_thread_handler), loop_answered_authentication_handler, true
+	);
+
+	loop_route_authenticated (
+		cerver_http_group_get (group, "answered/deferred", loop_thread_handler),
+		loop_answered_deferred_authentication_handler, false
+	);
+
 }
 
 // the group /loop chooses no pool, its requests run where the cerver says (GET /loop/private and
@@ -1516,6 +1652,9 @@ static void loop_routes (CerverHttp *http_cerver) {
 
 	// the handlers that ask another endpoint for their response, with the HTTP client of the cerver
 	test_check_ptr (cerver_http_group_get (group, "client", loop_client_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces", loop_pieces_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces/file", loop_pieces_file_handler));
+	test_check_ptr (cerver_http_group_get (group, "pieces/large", loop_pieces_large_handler));
 	test_check_ptr (cerver_http_group_get (pool, "client", loop_client_waiting_handler));
 	test_check_ptr (cerver_http_group_get (group, "limit", loop_limit_handler));
 
@@ -3463,6 +3602,101 @@ static void test_loop_client (void) {
 
 }
 
+static bool loop_client_wait_text (LoopClient *client, const char *text);
+
+// the head and the pieces that the loop writes one after another leave in one send
+static void test_loop_pieces (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_request);
+	test_check_true (loop_client_wait_text (client, "\r\n\r\n3\r\none\r\n3\r\ntwo\r\n3\r\nend\r\n0\r\n\r\n"));
+
+	loop_client_close (client);
+
+	loop_server_stop_with_sends (server, LOOP_PIECES_SENDS);
+
+}
+
+// a piece that does not fit with the head goes after it, and before the ones that follow
+static void test_loop_pieces_large (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_large_request);
+
+	char *bytes = (char *) calloc (1, LOOP_PIECES_LARGE_SIZE * 2);
+	test_check_ptr (bytes);
+
+	size_t length = 0;
+	ssize_t received = 1;
+	while ((received > 0) && !strstr (bytes, "\r\n0\r\n\r\n")) {
+		received = recv (client->fd, bytes + length, (LOOP_PIECES_LARGE_SIZE * 2) - length - 1, 0);
+		if (received > 0) length += (size_t) received;
+	}
+
+	const char *large = strstr (bytes, "\r\n\r\n3\r\none\r\n8000\r\nx");
+	test_check_ptr (large);
+
+	large = strchr (large, 'x');
+	test_check_unsigned_eq ((unsigned int) strspn (large, "x"), LOOP_PIECES_LARGE_SIZE, NULL);
+	test_check_str_eq (large + LOOP_PIECES_LARGE_SIZE, "\r\n3\r\nend\r\n0\r\n\r\n", NULL);
+
+	free (bytes);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+}
+
+// the bytes of a file go after the head that the loop gave with it
+static void test_loop_pieces_file (void) {
+
+	loop_file_create ();
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send (client, loop_pieces_file_request);
+
+	LoopAnswer answer;
+	test_check_true (loop_client_answer (client, &answer));
+	test_check_true (answer.body_length == LOOP_FILE_SIZE);
+	test_check_int_eq (memcmp (answer.body, loop_big_body, LOOP_FILE_SIZE), 0, NULL);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
+// clients that leave while the loop writes the pieces of their responses
+static void test_loop_pieces_left (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	for (unsigned int idx = 0; idx < LOOP_PIECES_LEFT; idx++) {
+		LoopClient *left = loop_client_connect (server);
+		loop_client_send (left, loop_pieces_large_request);
+		loop_client_reset (left);
+	}
+
+	LoopClient *client = loop_client_connect (server);
+	loop_client_thread (client, loop_client_request, loop_events_thread);
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+}
+
 // requests that a handler sends together with a client of its cerver that has a limit of one connection to
 // each destination: they go out one after the other in the connection of the loop of the handler, that is kept
 // between them, and the client is deleted with it
@@ -3656,6 +3890,34 @@ static void loop_directory_split_exchange (LoopClient *client) {
 
 }
 
+// the file of a request is open while the rest of its body does not come
+static void loop_directory_open_exchange (LoopClient *client) {
+
+	loop_directory_reset ();
+
+	const size_t half = (size_t) (strstr (loop_files_body, loop_files_content) - loop_files_body) + 1;
+
+	loop_client_send (client, loop_directory_head);
+	loop_client_send_bytes (client, loop_files_body, half);
+
+	unsigned int inherited = 0;
+	unsigned int files = test_descriptors (loop_directory_name, &inherited);
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+	while (!files && (test_wait_now () < deadline)) {
+		loop_pause ();
+
+		files = test_descriptors (loop_directory_name, &inherited);
+	}
+
+	test_check_unsigned_eq (files, 1, "the file of the request is not open");
+	test_check_unsigned_eq (inherited, 0, "the file of an upload is inherited by other programs");
+
+	loop_client_send (client, loop_files_body + half);
+
+	loop_directory_expect (client);
+
+}
+
 static void test_loop_uploads_directory (void) {
 
 	(void) mkdir (LOOP_UPLOADS_PATH, LOOP_UPLOADS_MODE);
@@ -3666,6 +3928,8 @@ static void test_loop_uploads_directory (void) {
 
 	loop_directory_joined_exchange (client);
 	loop_directory_split_exchange (client);
+
+	loop_directory_open_exchange (client);
 
 	loop_client_thread (client, loop_thread_request, loop_events_thread);
 
@@ -3780,12 +4044,37 @@ static void loop_verdict_exchange (
 
 }
 
+// the response of a rejection says that its connection is closed, and the request that its client sent behind it is
+// not answered: one that does not know it would lose its next request
+static void loop_client_expect_closed (LoopClient *client) {
+
+	size_t header_size = 0;
+	while (!loop_client_answer_size (client, &header_size)) {
+		const ssize_t received = recv (
+			client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - client->length, 0
+		);
+
+		test_check (received > 0, "the connection ended without a complete response");
+
+		client->length += (size_t) received;
+	}
+
+	const bool closes = memmem (client->buffer, header_size, loop_connection_close, strlen (loop_connection_close));
+	if (!closes) (void) fprintf (stderr, "%.*s", (int) header_size, client->buffer);
+	test_check_true (closes);
+
+	loop_client_expect_status (client, HTTP_STATUS_BAD_REQUEST);
+	loop_client_expect_end (client);
+
+}
+
 // a request that is rejected is answered with the response that was written for it before its verdict
 static void loop_verdict_answered_exchange (LoopClient *client, const char *request) {
 
 	const unsigned int handlers = __atomic_load_n (&loop_verdict_count, __ATOMIC_SEQ_CST);
 
 	loop_client_send (client, request);
+	loop_client_send (client, loop_thread_request);
 
 	CerverHttpContext *context = loop_verdict_take (handlers + 1);
 
@@ -3795,7 +4084,7 @@ static void loop_verdict_answered_exchange (LoopClient *client, const char *requ
 
 	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, false), 0, NULL);
 
-	loop_client_expect_status (client, HTTP_STATUS_BAD_REQUEST);
+	loop_client_expect_closed (client);
 
 }
 
@@ -3921,6 +4210,26 @@ static void loop_status_exchange (const LoopServer *server, const char *request,
 
 }
 
+// an authentication that writes the response of its rejection, with the verdict that it returns or with one that it
+// deferred, in its event loop and in a thread of a pool
+static void test_loop_verdict_answered (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	for (size_t idx = 0; idx < LOOP_ANSWERED_REQUESTS; idx++) {
+		LoopClient *client = loop_client_connect (server);
+
+		loop_client_send (client, loop_answered_requests[idx]);
+		loop_client_send (client, loop_thread_request);
+		loop_client_expect_closed (client);
+
+		loop_client_close (client);
+	}
+
+	loop_server_stop (server);
+
+}
+
 // an authentication handler that gives its verdict before it returns: its request goes on like any other
 static void test_loop_verdict_early (void) {
 
@@ -3960,6 +4269,92 @@ static void test_loop_verdict_request (void) {
 	loop_status_exchange (server, loop_pool_checked_bad_request, HTTP_STATUS_UNAUTHORIZED);
 
 	loop_server_stop (server);
+
+}
+
+// the answer to a HEAD that nobody completed ends with its header, that says the length of the body of a GET,
+// and then its connection ends
+static void loop_client_expect_head (LoopClient *client, const char *status) {
+
+	client->length = 0;
+
+	ssize_t received = 0;
+	while (
+		(client->length < (LOOP_BUFFER_SIZE - 1))
+		&& ((received = recv (client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - 1 - client->length, 0)) > 0)
+	) {
+		client->length += (size_t) received;
+	}
+
+	test_check_int_eq ((int) received, 0, "the connection did not end");
+
+	client->buffer[client->length] = '\0';
+
+	const size_t end = strlen (loop_header_end);
+
+	test_check (!strncmp (client->buffer, status, strlen (status)), "it is not the status of the answer");
+	test_check_ptr (strstr (client->buffer, "\r\nContent-Length: "));
+	test_check (
+		(client->length > end) && !strcmp (client->buffer + client->length - end, loop_header_end),
+		"the answer to a HEAD has a body"
+	);
+
+	client->length = 0;
+
+}
+
+static void loop_deferred_head_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	loop_client_expect_head (client, "HTTP/1.1 503 ");
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	loop_client_close (client);
+
+}
+
+static void loop_verdict_head_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = __atomic_load_n (&loop_verdict_count, __ATOMIC_SEQ_CST);
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_verdict_take (handlers + 1);
+
+	loop_client_expect_head (client, "HTTP/1.1 504 ");
+
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 1, NULL);
+
+	loop_client_close (client);
+
+}
+
+static void test_loop_head_timeout (void) {
+
+	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_deferred_head_exchange (server, loop_deferred_head_request);
+	loop_deferred_head_exchange (server, loop_pool_deferred_head_request);
+
+	loop_verdict_head_exchange (server, loop_verdict_head_request);
+
+	loop_server_wait (server, loop_server_connections, 0);
+
+	loop_server_stop (server);
+
+	loop_request_timeout = 0;
 
 }
 
@@ -5083,7 +5478,12 @@ void http_tests_loop (void) {
 	test_run (test_loop_deferred_refused);
 	test_run (test_loop_client);
 	test_run (test_loop_client_limit);
+	test_run (test_loop_pieces);
+	test_run (test_loop_pieces_large);
+	test_run (test_loop_pieces_file);
+	test_run (test_loop_pieces_left);
 	test_run (test_loop_verdict);
+	test_run (test_loop_verdict_answered);
 	test_run (test_loop_verdict_early);
 	test_run (test_loop_verdict_request);
 	test_run (test_loop_verdict_timeout);
@@ -5095,6 +5495,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_stream_drained);
 	test_run (test_loop_stream_drained_gone);
 	test_run (test_loop_deferred_timeout);
+	test_run (test_loop_head_timeout);
 	test_run (test_loop_deferred_timeout_late);
 	test_run (test_loop_deferred_stop);
 	test_run (test_loop_deferred_stream);

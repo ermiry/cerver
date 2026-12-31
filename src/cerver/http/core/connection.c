@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -410,6 +411,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->send_timeout = http_connection_send_timeout (connection);
 	connection->output_budget = connection->send_timeout;
 	connection->output_waits = false;
+	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
@@ -562,9 +564,30 @@ static void http_connection_arena_reset (HttpConnection *connection) {
 
 }
 
+// a part whose file is still sent by a frame of its carrier stays until the last one of them,
+// with its stream ended or not
+static void http_connection_output_release (HttpConnectionOutput *output) {
+
+	if (output->frames) {
+		output->frames -= 1;
+	}
+
+	else {
+		if (output->file >= 0) (void) close (output->file);
+
+		http_recycle_buffer_give_back (output, output->capacity);
+	}
+
+}
+
 static void http_connection_output_delete (HttpConnectionOutput *output) {
 
-	if (output->file >= 0) (void) close (output->file);
+	if (output->source) {
+		http_connection_output_release (output->source);
+
+		output->source = NULL;
+		output->file = -1;
+	}
 
 	if (output->framed) {
 		HttpConnection *carrier = output->connection;
@@ -574,7 +597,7 @@ static void http_connection_output_delete (HttpConnectionOutput *output) {
 		if (carrier->http2) http2_connection_file_left (carrier->http2);
 	}
 
-	http_recycle_buffer_give_back (output, output->capacity);
+	http_connection_output_release (output);
 
 }
 
@@ -1171,6 +1194,8 @@ static void http_connection_output_wait (HttpConnection *connection) {
 	const u64 timeout = connection->stream ?
 		(connection->send_timeout * HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS) : http_connection_send_timeout (connection);
 
+	__atomic_store_n (&connection->output_thread, true, __ATOMIC_SEQ_CST);
+
 	if (
 		!event_loop_output_wait (
 			connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
@@ -1179,6 +1204,8 @@ static void http_connection_output_wait (HttpConnection *connection) {
 	) {
 		http_connection_output_refuse (connection, EAGAIN);
 	}
+
+	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 
 }
 
@@ -1224,11 +1251,22 @@ static void http_connection_output_copy (char *data, const struct iovec *parts, 
 
 }
 
+// the first part of a response that was deferred and that its loop writes has room for the ones that the loop gives
+// right after it, only where they are joined: a stream of HTTP/2 writes them as frames, and TLS in its records
+static bool http_connection_output_joins_given (const HttpConnection *connection) {
+
+	return !connection->stream && !connection->tls && event_loop_is_current (connection->loop)
+		&& !__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
+
+}
+
 // what the loop writes while more requests of a pipeline wait goes to a part with room for their responses
 static size_t http_connection_output_reserve (const HttpConnection *connection) {
 
-	return (http_connection_is_loop_owned (connection) && connection->pending.length) ?
-		(HTTP_CONNECTION_OUTPUT_BATCH_SIZE - sizeof (HttpConnectionOutput)) : 0;
+	const bool reserves = http_connection_is_loop_owned (connection) ?
+		(connection->pending.length > 0) : http_connection_output_joins_given (connection);
+
+	return reserves ? (HTTP_CONNECTION_OUTPUT_BATCH_SIZE - sizeof (HttpConnectionOutput)) : 0;
 
 }
 
@@ -1381,7 +1419,7 @@ u8 http_connection_send_file (
 
 	else {
 		// the caller closes its file when it returns, the loop sends it later
-		const int own = dup (file);
+		const int own = fcntl (file, F_DUPFD_CLOEXEC, 0);
 
 		HttpConnectionOutput *output = (own >= 0) ? http_connection_output_new (connection, 0, 0) : NULL;
 		if (output) {
@@ -1453,21 +1491,22 @@ u8 http_connection_send_head (
 // of the carrier, so nothing can be sent between them
 u8 http_connection_send_frame_file (
 	HttpConnection *carrier, const u8 *header, const size_t header_length,
-	const int file, const off_t offset, const size_t length
+	HttpConnectionOutput *source, const size_t length
 ) {
 
 	u8 retval = 1;
 
 	if (!http_connection_output_is_failed (carrier)) {
-		const int own = dup (file);
-
-		HttpConnectionOutput *output = (own >= 0) ? http_connection_output_new (carrier, header_length, 0) : NULL;
+		HttpConnectionOutput *output = http_connection_output_new (carrier, header_length, 0);
 		if (output) {
 			(void) memcpy (http_connection_output_data (output), header, header_length);
 
-			output->file = own;
-			output->file_offset = offset;
+			output->file = source->file;
+			output->file_offset = source->file_offset;
 			output->file_length = length;
+
+			output->source = source;
+			source->frames += 1;
 
 			output->framed = true;
 			(void) __atomic_add_fetch (&carrier->output_files, 1, __ATOMIC_SEQ_CST);
@@ -1478,8 +1517,6 @@ u8 http_connection_send_frame_file (
 		}
 
 		else {
-			if (own >= 0) (void) close (own);
-
 			http_connection_output_refuse (carrier, ENOMEM);
 		}
 	}
@@ -1947,7 +1984,11 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 		connection->output_since = connection->loop->now;
 
 		// its progress counts from when its wait starts
-		if (connection->stream) http2_output_deadline_armed (connection->carrier->http2, connection->stream);
+		if (connection->stream) {
+			http2_output_deadline_armed (
+				connection->carrier->http2, connection->stream, connection->output_budget == connection->send_timeout
+			);
+		}
 	}
 
 	const u64 deadline = connection->output_since + connection->output_budget;
@@ -1970,6 +2011,38 @@ static void http_connection_output_rested (HttpConnection *connection) {
 
 }
 
+static bool http_connection_output_is_bytes (const HttpConnectionOutput *output) {
+
+	return (output->file < 0) && (output->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES);
+
+}
+
+// the bytes of the next parts move to the first one while they fit, to leave in its send: nothing of it was sent
+static void http_connection_output_merge (HttpConnection *connection) {
+
+	HttpConnectionOutput *output = connection->output_head;
+
+	if (output && !output->offset && http_connection_output_is_bytes (output)) {
+		const size_t capacity = output->capacity - sizeof (HttpConnectionOutput);
+
+		HttpConnectionOutput *next = output->next;
+		while (next && http_connection_output_is_bytes (next) && (next->length <= (capacity - output->length))) {
+			(void) memcpy (
+				http_connection_output_data (output) + output->length, http_connection_output_data (next), next->length
+			);
+
+			output->length += next->length;
+			output->next = next->next;
+			if (!output->next) connection->output_tail = output;
+
+			http_connection_output_delete (next);
+
+			next = output->next;
+		}
+	}
+
+}
+
 // sends the output, a part after the other, one operation at a time: the next one starts when it completes
 // returns false when the send failed: the connection can have ended, the caller does not use it anymore
 static bool http_connection_socket_output_send (HttpConnection *connection) {
@@ -1978,6 +2051,8 @@ static bool http_connection_socket_output_send (HttpConnection *connection) {
 	bool waits = http_connection_output_is_busy (connection);
 
 	while (alive && !waits && connection->output_head) {
+		if (!connection->http2) http_connection_output_merge (connection);
+
 		switch (http_connection_output_part (connection, connection->output_head)) {
 			case HTTP_CONNECTION_PROGRESS_DONE: http_connection_output_pop (connection); break;
 			case HTTP_CONNECTION_PROGRESS_WAITS: waits = true; break;
@@ -2047,7 +2122,7 @@ static void http_connection_output_writable (HttpConnection *connection, const i
 
 // a thread of a pool wrote a part of a response: the loop sends it after the ones before it, while the
 // handler runs. A connection that failed has no use for it
-void http_connection_output_given (EventNode *node) {
+void http_connection_output_given (EventNode *node, const EventNode *next) {
 
 	// the node of a part of the output is its first field
 	HttpConnectionOutput *output = (HttpConnectionOutput *) node;
@@ -2062,7 +2137,11 @@ void http_connection_output_given (EventNode *node) {
 
 		http_connection_output_deadline (connection);
 
-		http_connection_output_continue (connection);
+		// the parts that were given one after another leave together, with the last one
+		const bool more = next && (next->type == EVENT_NODE_TYPE_OUTPUT)
+			&& (((const HttpConnectionOutput *) next)->connection == connection);
+
+		if (!more) http_connection_output_continue (connection);
 	}
 
 }
@@ -2818,10 +2897,7 @@ static void http_connection_abandoned_cut (HttpConnection *connection, const boo
 // as they are, without the request, that is still of who completes it
 static void http_connection_abandoned_answer (HttpConnection *connection, const CerverHttpStatus status) {
 
-	const int fd = http_connection_fd (connection);
-
-	if (status == HTTP_STATUS_GATEWAY_TIMEOUT) (void) http_response_send_gateway_timeout (fd);
-	else (void) http_response_send_service_unavailable (fd);
+	(void) http_response_send_abandoned (&connection->receive, status, http_connection_fd (connection));
 
 }
 
@@ -4968,9 +5044,21 @@ static bool http_connection_stream_output_send (HttpConnection *connection) {
 
 }
 
+// a thread can write the response, and wait for its client. The loop writes the one that is complete, and the ones that
+// are told when some of it was sent; another thread can write those too, and it counts while it waits
+static bool http_connection_stream_has_thread (const HttpConnection *connection) {
+
+	return (connection->state != HTTP_CONNECTION_STATE_WRITE) && (
+		__atomic_load_n (&connection->output_thread, __ATOMIC_SEQ_CST)
+		|| (!connection->progress && !http_connection_stream_waits (connection))
+	);
+
+}
+
 // the deadline to send of a connection in the middle of its response ended. The response of a stream whose
-// client takes it, with its windows open and bytes of it in frames since the deadline started, gets its whole
-// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn.
+// client takes it, with bytes of it in frames since its send timeout started, gets its whole send timeout again:
+// it shares its connection with other streams, and each one sends a frame in its turn. What was sent while a thread
+// wrote it can give it one more once it is complete, when no thread waits.
 // One that waits for its turn while the other ones send also gets it, but only a few times
 // returns false when nothing moved, or for a connection with a socket whose request does not count its progress: its
 // output fails
@@ -4979,7 +5067,7 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 	bool rearmed = false;
 
 	if (connection->stream && (http2_output_deadline_expired (
-		connection->carrier->http2, connection->stream, (connection->state != HTTP_CONNECTION_STATE_WRITE)
+		connection->carrier->http2, connection->stream, http_connection_stream_has_thread (connection)
 	) == HTTP2_OUTPUT_EXPIRED_REARM)) {
 		connection->output_budget = connection->send_timeout;
 		connection->output_waits = false;
@@ -5656,6 +5744,24 @@ static bool http_connection_secure_output_fail (HttpConnection *connection, cons
 	// http_connection_output_fail () ends these ones by itself
 	const bool ends = (state == HTTP_CONNECTION_STATE_WRITE) || (state == HTTP_CONNECTION_STATE_MULTIPLEXED);
 
+	// what could not be sent is only what its session wrote by itself, and no response waits: a client that sent
+	// its request and left with a reset has it in the socket of the connection, with the bytes that arrived before
+	// the reset. The connection goes on reading: its read tells that its client left, after those bytes, and a
+	// response that it gets before that fails here, once.
+	// Not one whose client already ended its session (its close_notify arrived while this send was in the backend):
+	// nothing is left to read, and its end waited for this send, so it ends here as any other.
+	// A connection that chose HTTP/2 and still waits for its preface is one of these too: the first frame that it
+	// writes, once it carries streams, fails with the error that is kept
+	if (
+		((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_IDLE))
+		&& !connection->output_head && !connection->secure.flushing && !connection->secure.write_error
+		&& !connection->secure.peer_closed
+	) {
+		connection->secure.write_error = error;
+
+		return true;
+	}
+
 	// the client of a request that was being read, or that waited for a place, left
 	if ((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_PARKED)) {
 		http_receive_client_left (&connection->receive, error);
@@ -5895,6 +6001,14 @@ static bool http_connection_secure_output_send (HttpConnection *connection) {
 	// an output that failed sends nothing more, also what was already encrypted
 	if (http_connection_output_is_failed (connection)) return true;
 
+	// neither does one whose session could not send what it wrote by itself; its first response fails as its send
+	// would have
+	if (secure->write_error) {
+		if (!connection->output_head && !secure->flushing) return true;
+
+		return http_connection_secure_output_fail (connection, secure->write_error);
+	}
+
 	// a session that failed only has its alert to send
 	const int error = secure->failed ? 0 : http_connection_secure_fill (connection);
 	if (error) return http_connection_secure_output_fail (connection, error);
@@ -6108,7 +6222,7 @@ static void http_connection_secure_abandon (
 	) {
 		size_t length = 0;
 		size_t written = 0;
-		const char *answer = http_response_abandoned_bytes (status, &length);
+		const char *answer = http_response_abandoned_bytes (&connection->receive, status, &length);
 
 		connection->secure.whole = (tls_connection_write (connection->tls, answer, length, &written) == TLS_STEP_DONE)
 			&& (written == length);

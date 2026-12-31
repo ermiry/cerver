@@ -80,6 +80,12 @@
 #define KEEPALIVE_STOP_TIMEOUT				(1 << 4)
 #define KEEPALIVE_DRAIN_TIMEOUT				(1 << 3)
 
+// the body of the response that cerver compresses
+#define KEEPALIVE_LARGE_SIZE				(1 << 13)
+
+// the requests of a connection that wait for their "100 Continue"
+#define KEEPALIVE_CONTINUED					2
+
 #define KEEPALIVE_REQUESTS					(1 << 4)
 #define KEEPALIVE_MAX_REQUESTS				3
 #define KEEPALIVE_PIPELINED					3
@@ -123,6 +129,8 @@ static const char *keepalive_connection_header = { "Connection:" };
 
 static const char *keepalive_none = { "none" };
 static const char *keepalive_unframed_body = { "unframed-body" };
+static const char keepalive_continue[] = { "HTTP/1.1 100 Continue\r\n\r\n" };
+
 static const char *keepalive_closing_body = { "closing-body" };
 static const char *keepalive_valid_authorization = { "valid" };
 
@@ -201,6 +209,15 @@ static void keepalive_gate_wait_for (const unsigned int waiting) {
 static unsigned int keepalive_handled = 0;
 
 // GET /keepalive/ok
+static void keepalive_large_handler (CerverHttpContext *context) {
+
+	char body[KEEPALIVE_LARGE_SIZE];
+	(void) memset (body, 'a', KEEPALIVE_LARGE_SIZE);
+
+	(void) cerver_http_response_send_text (context, body, KEEPALIVE_LARGE_SIZE);
+
+}
+
 static void keepalive_ok_handler (CerverHttpContext *context) {
 
 	test_counter_add (&keepalive_handled);
@@ -283,6 +300,40 @@ static unsigned int keepalive_authentication_handler (CerverHttpContext *context
 
 }
 
+// writes a response and accepts its request
+static unsigned int keepalive_accepted_authentication_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_text (context, keepalive_closing_body, strlen (keepalive_closing_body));
+
+	return 0;
+
+}
+
+// the response and the verdict of a request that waits for them, in another thread
+static void *keepalive_deferred_thread (void *context_ptr) {
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	(void) cerver_http_response_send_text (context, keepalive_closing_body, strlen (keepalive_closing_body));
+
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 0, NULL);
+
+	return NULL;
+
+}
+
+static unsigned int keepalive_deferred_authentication_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_authentication_defer (context), 0, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, keepalive_deferred_thread, context), 0, NULL);
+	test_check_int_eq (pthread_detach (thread), 0, NULL);
+
+	return 1;
+
+}
+
 static const CerverHttpWebSocketHandlers keepalive_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL
@@ -295,6 +346,11 @@ static void keepalive_routes (CerverHttp *http_cerver) {
 
 	test_check_ptr (cerver_http_group_get (group, "ok", keepalive_ok_handler));
 	test_check_ptr (cerver_http_group_get (group, "items/:id", keepalive_items_handler));
+
+	CerverHttpEndpoint *large = cerver_http_group_get (group, "large", keepalive_large_handler);
+	test_check_ptr (large);
+	cerver_http_endpoint_set_compression (large, true);
+
 	test_check_ptr (cerver_http_group_get (group, "state", keepalive_state_handler));
 	test_check_ptr (cerver_http_group_post (group, "state", keepalive_state_handler));
 	test_check_ptr (cerver_http_group_get (group, "silent", keepalive_silent_handler));
@@ -306,6 +362,16 @@ static void keepalive_routes (CerverHttp *http_cerver) {
 	test_check_ptr (private_endpoint);
 	cerver_http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (private_endpoint, keepalive_authentication_handler);
+
+	CerverHttpEndpoint *accepted_endpoint = cerver_http_group_post (group, "accepted", keepalive_silent_handler);
+	test_check_ptr (accepted_endpoint);
+	cerver_http_endpoint_set_auth (accepted_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_endpoint_set_authentication_handler (accepted_endpoint, keepalive_accepted_authentication_handler);
+
+	CerverHttpEndpoint *deferred_endpoint = cerver_http_group_post (group, "deferred", keepalive_silent_handler);
+	test_check_ptr (deferred_endpoint);
+	cerver_http_endpoint_set_auth (deferred_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_endpoint_set_authentication_handler (deferred_endpoint, keepalive_deferred_authentication_handler);
 
 	// GET /keepalive/socket, a WebSocket endpoint that only takes the connection
 	test_check_ptr (cerver_http_group_web_socket_add (group, "socket", &keepalive_web_socket_handlers));
@@ -1203,6 +1269,104 @@ static void test_keepalive_rejected (void) {
 
 }
 
+// a body that cerver compresses has the length of what is sent: its connection is kept
+static void test_keepalive_compressed (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_MAX_REQUESTS; idx++) {
+		keepalive_client_send (
+			&client, "GET /keepalive/large HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+		);
+
+		char response[KEEPALIVE_RESPONSE_SIZE];
+		keepalive_client_expect (&client, "HTTP/1.1 200", NULL, response);
+
+		test_check_ptr (strstr (response, "Content-Encoding: gzip\r\n"));
+		test_check (!keepalive_has (response, keepalive_connection_header), "a kept connection said something about it");
+	}
+
+	keepalive_client_send (&client, keepalive_ok_request);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
+// an authentication that writes a response and accepts its request, before the body arrives: the response said that the
+// connection is closed, so it is closed when the body is complete, and the request behind it is not handled
+static void keepalive_check_accepted (const char *path) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	char requests[KEEPALIVE_REQUEST_SIZE * 2] = { 0 };
+	(void) snprintf (
+		requests, sizeof (requests),
+		"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+		"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+		path, path
+	);
+	keepalive_client_send (&client, requests);
+	keepalive_client_expect_close (&client, "HTTP/1.1 200", keepalive_closing_body);
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
+static void test_keepalive_accepted_answered (void) {
+
+	keepalive_check_accepted ("/keepalive/accepted");
+
+	// the same one, whose verdict is deferred and given by another thread
+	keepalive_check_accepted ("/keepalive/deferred");
+
+}
+
+// a client that waits for the "100 Continue" before its body: that one is not the response of its request, that keeps its
+// connection
+static void test_keepalive_continue (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_CONTINUED; idx++) {
+		keepalive_client_send (
+			&client,
+			"POST /keepalive/private HTTP/1.1\r\nHost: localhost\r\nAuthorization: valid\r\n"
+			"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+		);
+
+		char interim[sizeof (keepalive_continue)] = { 0 };
+		const size_t length = sizeof (keepalive_continue) - 1;
+		test_check_int_eq ((int) recv (client.fd, interim, length, MSG_WAITALL), (int) length, NULL);
+		test_check_str_eq (interim, keepalive_continue, NULL);
+
+		keepalive_client_send (&client, "{}");
+		keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+	}
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a response with its own "Connection: close" closes its connection
 static void test_keepalive_own_close (void) {
 
@@ -1745,6 +1909,9 @@ static void keepalive_tests_connections (void) {
 	test_run (test_keepalive_unanswered);
 	test_run (test_keepalive_state);
 	test_run (test_keepalive_rejected);
+	test_run (test_keepalive_compressed);
+	test_run (test_keepalive_accepted_answered);
+	test_run (test_keepalive_continue);
 	test_run (test_keepalive_own_close);
 	test_run (test_keepalive_upgrade);
 	test_run (test_keepalive_disabled);

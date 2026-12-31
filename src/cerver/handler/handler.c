@@ -723,6 +723,33 @@ static bool handler_stop_expired (const struct timespec *limit) {
 
 }
 
+// the cerver whose packet a direct handler has in the current thread
+static __thread const Cerver *handler_direct_cerver = NULL;
+
+bool handler_direct_is_current (const Cerver *cerver) {
+
+	return cerver && (handler_direct_cerver == cerver);
+
+}
+
+bool handler_is_current (const Handler *handler) {
+
+	return handler && handler->joinable && pthread_equal (handler->thread_id, pthread_self ());
+
+}
+
+bool handler_detach_current (Handler *handler) {
+
+	const bool current = handler_is_current (handler);
+	if (current) {
+		(void) pthread_detach (handler->thread_id);
+		handler->joinable = false;
+	}
+
+	return current;
+
+}
+
 // wakes the handler's thread until it sees that its owner stopped and joins it,
 // the thread checks its owner with the queue's lock, so a wake is never lost,
 // it is repeated in case the thread was handling a job
@@ -730,7 +757,14 @@ bool handler_stop_until (Handler *handler, const struct timespec *limit) {
 
 	bool stopped = true;
 
-	if (handler && handler->joinable) {
+	// with a limit, the handler that stops itself is one that did not end: it uses its owner when its method returns
+	if (limit && handler_is_current (handler)) {
+		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
+
+		stopped = false;
+	}
+
+	else if (handler && handler->joinable) {
 		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
 
 		struct timespec deadline = { 0, 0 };
@@ -870,7 +904,12 @@ void handler_packet_dispatch (
 			HandlerPacketValues values;
 			handler_packet_values_start (&values, packet);
 
+			const Cerver *previous = handler_direct_cerver;
+			if (packet->cerver) handler_direct_cerver = packet->cerver;
+
 			handler->handler (packet);
+
+			handler_direct_cerver = previous;
 
 			handler_stats_add (handler, &values);
 
@@ -2538,6 +2577,7 @@ static Connection *cerver_connection_create (
 
 	if (connection) {
 		connection->listener = listener_id;
+		connection->socket->accepted = true;
 
 		// before any other thread or method of the application can get it
 		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
@@ -2851,10 +2891,15 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
+		// a broadcast to a client that does not read would hold its socket, and this thread with it
+		__atomic_store_n (&connection->welcoming, true, __ATOMIC_SEQ_CST);
+
 		if (!cerver_register_new_connection_normal_default_register (cerver, client, connection)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
+
+			__atomic_store_n (&connection->welcoming, false, __ATOMIC_SEQ_CST);
 
 			retval = cerver_register_new_connection_normal_default_start (cerver, client, connection);
 		}
@@ -3932,6 +3977,10 @@ u8 cerver_poll (Cerver *cerver) {
 		if (packet_buffer) {
 			cerver_accept_reserve_fd_open ();
 
+			// a client that does not read delays all of them
+			socket_send_set_limit (cerver->poll_send_timeout);
+			socket_send_set_stop (&cerver->stop_requested, cerver->drain_timeout);
+
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
 				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &n_fds);
@@ -3968,6 +4017,9 @@ u8 cerver_poll (Cerver *cerver) {
 					} break;
 				}
 			}
+
+			socket_send_set_limit (0);
+			socket_send_set_stop (NULL, 0);
 
 			#ifdef CERVER_DEBUG
 			cerver_log (

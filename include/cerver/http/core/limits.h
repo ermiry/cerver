@@ -25,6 +25,36 @@ extern "C" {
  */
 
 /**
+ * @brief The pairs that a query or a form can have, see cerver_http_pairs_set_max ().
+ *
+ * @since 3.0b-44
+ */
+#define CERVER_HTTP_PAIRS_DEFAULT_MAX				(1 << 12)
+
+/**
+ * @brief Sets the pairs that the query of a request can have, and the ones of its form (a body with the type
+ * application/x-www-form-urlencoded): a request with more in one of them is answered with 400 and its handler does not
+ * run.
+ *
+ * The value is of the whole process, for every cerver of it, and it can be changed before or after they start; the
+ * requests that are being handled keep the one that they found.
+ *
+ * @param[in] max the pairs, #CERVER_HTTP_PAIRS_DEFAULT_MAX by default; 0 for no limit
+ * @threadsafety Thread safe.
+ * @since 3.0b-44
+ */
+CERVER_EXPORT void cerver_http_pairs_set_max (const size_t max);
+
+/**
+ * @brief Returns the pairs that a query or a form can have (cerver_http_pairs_set_max ()).
+ *
+ * @return the pairs, 0 for no limit
+ * @threadsafety Thread safe.
+ * @since 3.0b-44
+ */
+CERVER_EXPORT size_t cerver_http_pairs_get_max (void);
+
+/**
  * @brief Sets the max size in bytes of the body of a request; a bigger request is answered with 413.
  *
  * @param[in,out] http_cerver the CerverHttp
@@ -192,12 +222,15 @@ CERVER_EXPORT void cerver_http_set_idle_timeout_milliseconds (
  * files.
  *
  * It applies also in a blocking socket with a longer SO_SNDTIMEO, so a client that stops reading costs that time in
- * total and not in each send; each piece of a stream has its own deadline.
+ * total and not in each send. Each piece of a stream has its own deadline in a cerver with a thread for each connection;
+ * in one with event loops they share it.
  *
  * A response of HTTP/2 shares its connection with others, so once its handler returned it gets the whole time again
- * while its client takes it. While its handler runs the time is a total, as in HTTP/1.1. One that waited for its turn
- * while the other ones of its connection were sent gets it again too, at most four times in a row, and only once in the
- * whole response while its handler runs: a client keeps a thread that writes to it for two of these times at most.
+ * while its client takes it, at least 16 KB of its body each time. So does a deferred one that its event loop writes, as
+ * the ones of a gateway and of cerver_http_response_stream_on_drained (), but not while a thread waits for its client.
+ * While its handler runs the time is a total, as in HTTP/1.1. One that waited for its turn while the other ones of its
+ * connection were sent gets it again too, at most four times in a row, and only once in the whole response while its
+ * handler runs: a client keeps a thread that writes to it for two of these times at most.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] send_timeout the milliseconds; the default is 0, that uses the send timeout of the cerver

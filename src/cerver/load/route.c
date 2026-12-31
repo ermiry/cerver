@@ -96,6 +96,7 @@ static u8 balancer_send_packet (
 		{ .iov_base = (void *) body, .iov_len = body_size }
 	};
 
+	socket_send_give_turn (socket);
 	(void) pthread_mutex_lock (socket->write_mutex);
 
 	if (socket->sock_fd > -1) {

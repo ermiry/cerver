@@ -268,6 +268,14 @@ struct _Connection {
 	 */
 	bool received;
 
+	/**
+	 * @brief The cerver has not sent its information, or the answer of its authentication, to the connection yet, so a
+	 * packet to every client leaves it out.
+	 *
+	 * Set with __atomic.
+	 */
+	bool welcoming;
+
 	/** @brief The flags that are passed to recv (). */
 	int receive_flags;
 	/** @brief The size in bytes of the buffer that the update thread receives into. */

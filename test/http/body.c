@@ -6,7 +6,9 @@
 #include <string.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1677,6 +1679,232 @@ static void body_test_secure_failed (void) {
 
 }
 
+// the bytes of a body that arrived before its client ended are given before its end, however it ended: with a FIN, or
+// with a reset right after its last byte, that reaches the cerver together with them. With TLS they are the ones that
+// its session already has when the read of its socket fails
+#define BODY_RESET_LENGTH					20000
+#define BODY_RESET_RUNS						50
+
+// the descriptors of the process, once their count does not move: the connections that ended are closed
+static unsigned int body_reset_descriptors (void) {
+
+	const struct timespec interval = { 0, 10 * TEST_WAIT_POLL_NANOSECONDS };
+
+	unsigned int descriptors = 0;
+	unsigned int last = UINT32_MAX;
+	for (unsigned int same = 0; same < 30; same++) {
+		descriptors = 0;
+
+		DIR *directory = opendir ("/proc/self/fd");
+		test_check_ptr (directory);
+		while (readdir (directory)) descriptors += 1;
+		(void) closedir (directory);
+
+		if (descriptors != last) same = 0;
+		last = descriptors;
+
+		(void) nanosleep (&interval, NULL);
+	}
+
+	return descriptors;
+
+}
+
+static void body_test_reset (void) {
+
+	TestCertificates certificates;
+	test_certificates_create (&certificates);
+
+	char *block = body_block (BODY_RESET_LENGTH);
+
+	// a body that says a byte more than it sends, so it is cut, and one that is whole
+	char cut_head[BODY_REQUEST_SIZE] = { 0 };
+	char whole_head[BODY_REQUEST_SIZE] = { 0 };
+	body_head (cut_head, BODY_RESET_LENGTH + 1, "");
+	body_head (whole_head, BODY_RESET_LENGTH, "");
+
+	// the fifth and the sixth are a reset in the second request of a connection: its session has nothing of its own
+	// left to send. The last two are a whole request and a reset: it is handled, and its response has nowhere to go
+	for (unsigned int idx = 0; idx < 8; idx++) {
+		const bool secure = (idx & 1);
+		const bool reset = (idx & 2) || (idx >= 4);
+		const bool second = (idx == 4) || (idx == 5);
+		const bool whole = (idx >= 6);
+		const char *head = whole ? whole_head : cut_head;
+
+		BodyOptions options = body_options ();
+		BodyServer *server = body_server_create (body_port++, &options);
+
+		if (secure) {
+			TlsSettings *settings = tls_settings_create ();
+			test_check_ptr (settings);
+			test_check_unsigned_eq (
+				tls_settings_add_certificate (settings, certificates.server_chain, certificates.server_key), 0, NULL
+			);
+			test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
+		}
+
+		body_server_run (server);
+
+		(void) printf (
+			"\t\t%s, %s%s%s\n", secure ? "TLS" : "clear text", reset ? "reset" : "FIN",
+			second ? ", second request" : "", whole ? ", whole request" : ""
+		);
+
+		const unsigned int descriptors = body_reset_descriptors ();
+
+		for (unsigned int run = 0; run < BODY_RESET_RUNS; run++) {
+			body_counters_reset (BODY_MODE_TAKE);
+
+			static const char *ping = { "GET /body/ping HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+			BodySecure client = { .fd = -1, .raw = NULL };
+			if (secure) {
+				client = body_secure_connect (server, &certificates);
+
+				if (second) {
+					body_secure_send (&client, ping, strlen (ping));
+					body_secure_expect (&client, "Ping");
+				}
+
+				body_secure_send (&client, head, strlen (head));
+				body_secure_send (&client, block, BODY_RESET_LENGTH);
+			}
+
+			else {
+				client.fd = body_connect (server);
+
+				if (second) {
+					body_send_text (client.fd, ping);
+					test_check_unsigned_eq (body_response (client.fd, NULL, 0), 200, NULL);
+				}
+
+				body_send_text (client.fd, head);
+				test_check_true (body_send (client.fd, block, BODY_RESET_LENGTH));
+			}
+
+			// nothing of what was written waits in the client: a reset would drop it there, and it would never arrive.
+			// Over TLS it matters: the last message of its handshake is not acknowledged yet, and the bytes after
+			// it would wait for that
+			const int nodelay = 1;
+			(void) setsockopt (client.fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof (int));
+
+			if (reset) {
+				// what the cerver sent is not read, and nothing is waited for
+				const struct linger linger = { 1, 0 };
+				(void) setsockopt (client.fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+			}
+
+			else {
+				// a FIN: what the cerver sent is read, so the close is not a reset
+				(void) shutdown (client.fd, SHUT_WR);
+
+				char rest[BODY_RESPONSE_SIZE];
+				while (recv (client.fd, rest, sizeof (rest), 0) > 0);
+			}
+
+			(void) close (client.fd);
+			if (client.raw) raw_tls_delete (client.raw);
+
+			// the body was cut, after every byte that arrived; one that arrived whole ended, whatever came after it
+			body_check_finals (whole ? CERVER_HTTP_BODY_EVENT_END : CERVER_HTTP_BODY_EVENT_CLIENT_LEFT, 1);
+			test_check_unsigned_eq (
+				__atomic_load_n (&body_bytes, __ATOMIC_SEQ_CST), BODY_RESET_LENGTH,
+				"the bytes that arrived before the end of the connection were not all given"
+			);
+			test_check_unsigned_eq (
+				__atomic_load_n (&body_events[CERVER_HTTP_BODY_EVENT_END], __ATOMIC_SEQ_CST), whole ? 1 : 0,
+				"a body that was cut is never one that ended"
+			);
+		}
+
+		// no connection waits for a client that is gone: each one was closed after its body, or after the response
+		// that could not leave
+		test_check (body_reset_descriptors () <= descriptors, "connections of clients that left are still open");
+
+		body_server_stop (server);
+	}
+
+	free (block);
+
+	test_certificates_delete (&certificates);
+
+}
+
+// the descriptors of the process right now
+static unsigned int body_reset_descriptors_now (void) {
+
+	unsigned int descriptors = 0;
+
+	DIR *directory = opendir ("/proc/self/fd");
+	test_check_ptr (directory);
+	while (readdir (directory)) descriptors += 1;
+	(void) closedir (directory);
+
+	return descriptors;
+
+}
+
+// clients of TLS that end their session right after its handshake, with their close_notify and a reset behind it:
+// what the session of the cerver wrote by itself can not be sent, and nothing is left to read. Their connections
+// end at once: none waits for the time that a client has to take the end of the cerver
+#define BODY_RESET_CLOSED_MILLISECONDS		500
+
+static void body_test_reset_closed (void) {
+
+	TestCertificates certificates;
+	test_certificates_create (&certificates);
+
+	BodyOptions options = body_options ();
+	BodyServer *server = body_server_create (body_port++, &options);
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_ptr (settings);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates.server_chain, certificates.server_key), 0, NULL
+	);
+	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
+
+	body_server_run (server);
+
+	// a connection first, so the cerver has everything that it opens once
+	BodySecure first = body_secure_connect (server, &certificates);
+	body_secure_close (&first);
+
+	const unsigned int descriptors = body_reset_descriptors ();
+
+	for (unsigned int run = 0; run < BODY_RESET_RUNS; run++) {
+		BodySecure client = body_secure_connect (server, &certificates);
+
+		const int nodelay = 1;
+		(void) setsockopt (client.fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof (int));
+
+		raw_tls_close (client.raw);
+		body_secure_flush (&client);
+
+		const struct linger linger = { 1, 0 };
+		(void) setsockopt (client.fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+
+		body_secure_close (&client);
+	}
+
+	const struct timespec interval = { 0, 10 * TEST_WAIT_POLL_NANOSECONDS };
+	unsigned int waited = 0;
+	while ((body_reset_descriptors_now () > descriptors) && (waited < BODY_RESET_CLOSED_MILLISECONDS)) {
+		(void) nanosleep (&interval, NULL);
+		waited += 10;
+	}
+
+	test_check (
+		body_reset_descriptors_now () <= descriptors, "connections whose clients ended their sessions wait for a time"
+	);
+
+	body_server_stop (server);
+
+	test_certificates_delete (&certificates);
+
+}
+
 #pragma endregion
 
 #pragma region stop
@@ -1982,6 +2210,8 @@ void http_tests_body (void) {
 	test_run (body_test_authentication);
 	test_run (body_test_secure);
 	test_run (body_test_secure_failed);
+	test_run (body_test_reset);
+	test_run (body_test_reset_closed);
 	test_run (body_test_stop);
 	test_run (body_test_stop_unread);
 	test_run (body_test_stop_late);

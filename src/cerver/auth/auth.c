@@ -439,6 +439,8 @@ static CerverAuthError auth_client_start (
 
 	auth_send_success_packet (cerver, client, connection, created && cerver->use_sessions);
 
+	__atomic_store_n (&connection->welcoming, false, __ATOMIC_SEQ_CST);
+
 	ClientStart start;
 	client_start_begin (&start, cerver, client, connection);
 
@@ -477,6 +479,8 @@ static CerverAuthError auth_client_token_start (const Packet *packet) {
 
 	Client *client = __atomic_load_n (&packet->connection->client, __ATOMIC_ACQUIRE);
 	if (!received || !client) {
+		__atomic_store_n (&packet->connection->welcoming, false, __ATOMIC_SEQ_CST);
+
 		(void) connection_remove_sock_fd_from_cerver (
 			packet->cerver, packet->connection, packet->connection->socket->sock_fd
 		);
@@ -850,6 +854,10 @@ CerverAuthError auth_try (Packet *packet) {
 	CerverAuthError error = CERVER_AUTH_ERROR_NONE;
 
 	if (packet->cerver->authenticate) {
+		// before its client is in the cerver, or it is added to the one of its token: a broadcast to a client that does
+		// not read would hold its socket, and this thread with it
+		__atomic_store_n (&packet->connection->welcoming, true, __ATOMIC_SEQ_CST);
+
 		Client *client = NULL;
 		error = auth_try_common (packet, packet->cerver->authenticate, &client, false);
 		if (error == CERVER_AUTH_ERROR_NONE) {

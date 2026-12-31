@@ -422,7 +422,17 @@ static Http2Connection *test_output_connection (void) {
 
 }
 
-// a stream whose window is closed when its deadline ends is canceled
+// the one that a thread writes never gets another deadline by its own bytes
+static void test_output_deadline_check (
+	const Http2Connection *connection, Http2Stream *stream, const Http2OutputExpired expired
+) {
+
+	test_check_unsigned_eq (http2_output_deadline_expired (connection, stream, false), expired, NULL);
+	test_check_unsigned_eq (http2_output_deadline_expired (connection, stream, true), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL);
+
+}
+
+// a stream whose window is closed when its deadline ends gets another one only if its client took enough of it
 static void test_output_deadline_closed (void) {
 
 	Http2Stream streams[OUTPUT_TEST_STREAMS];
@@ -431,16 +441,24 @@ static void test_output_deadline_closed (void) {
 	Http2Connection *connection = test_output_connection ();
 	Http2Stream *stream = &streams[0];
 
-	http2_output_deadline_armed (connection, stream);
-	test_output_frames (connection, stream, OUTPUT_TEST_WINDOW);
+	http2_output_deadline_armed (connection, stream, true);
+	test_output_frames (connection, stream, HTTP2_OUTPUT_PROGRESS_BYTES - 1);
+	stream->send_window = 0;
+	test_output_deadline_check (connection, stream, HTTP2_OUTPUT_EXPIRED_CANCEL);
 
-	test_check_unsigned_eq (
-		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
-	);
+	test_output_frames (connection, stream, 1);
+	stream->send_window = 0;
+	test_output_deadline_check (connection, stream, HTTP2_OUTPUT_EXPIRED_REARM);
 
 	// the one of its connection
 	stream->send_window = OUTPUT_TEST_WINDOW;
 	connection->send_window = 0;
+	test_output_deadline_check (connection, stream, HTTP2_OUTPUT_EXPIRED_REARM);
+
+	// the turns of the other streams do not count for one that could not use them
+	http2_scheduler_add (&connection->ready, &stream->schedule);
+	http2_output_deadline_armed (connection, stream, true);
+	test_output_frames (connection, &streams[1], HTTP2_OUTPUT_PROGRESS_BYTES);
 	test_check_unsigned_eq (
 		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
 	);
@@ -462,7 +480,7 @@ static void test_output_deadline_progress (void) {
 
 	http2_scheduler_add (&connection->ready, &stream->schedule);
 
-	http2_output_deadline_armed (connection, stream);
+	http2_output_deadline_armed (connection, stream, true);
 	test_check_unsigned_eq (
 		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
 	);
@@ -483,9 +501,44 @@ static void test_output_deadline_progress (void) {
 	);
 
 	// the progress of a deadline does not count for the next one
-	http2_output_deadline_armed (connection, stream);
+	http2_output_deadline_armed (connection, stream, true);
 	test_check_unsigned_eq (
 		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
+	);
+
+	free (connection);
+
+}
+
+// the waits of a response that is written by pieces share its send timeout, and so does what its client took in them
+static void test_output_deadline_shared (void) {
+
+	Http2Stream streams[OUTPUT_TEST_STREAMS];
+	test_output_streams (streams);
+
+	Http2Connection *connection = test_output_connection ();
+	Http2Stream *stream = &streams[0];
+
+	stream->send_window = HTTP2_CONNECTION_WINDOW;
+
+	http2_output_deadline_armed (connection, stream, true);
+	test_output_frames (connection, stream, HTTP2_OUTPUT_PROGRESS_BYTES - 1);
+
+	http2_output_deadline_armed (connection, stream, false);
+	test_check_unsigned_eq (
+		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
+	);
+
+	test_output_frames (connection, stream, 1);
+	test_check_unsigned_eq (
+		http2_output_deadline_expired (connection, stream, false), HTTP2_OUTPUT_EXPIRED_REARM, NULL
+	);
+
+	// its bytes of the waits before are not the turns of the other streams
+	http2_scheduler_add (&connection->ready, &stream->schedule);
+	http2_output_deadline_armed (connection, stream, false);
+	test_check_unsigned_eq (
+		http2_output_deadline_expired (connection, stream, true), HTTP2_OUTPUT_EXPIRED_CANCEL, NULL
 	);
 
 	free (connection);
@@ -497,7 +550,7 @@ static Http2OutputExpired test_output_deadline_yield (
 	Http2Connection *connection, Http2Stream *streams, const bool thread
 ) {
 
-	http2_output_deadline_armed (connection, &streams[0]);
+	http2_output_deadline_armed (connection, &streams[0], true);
 
 	test_output_frames (connection, &streams[1], HTTP2_OUTPUT_PROGRESS_BYTES);
 
@@ -628,6 +681,7 @@ void http2_tests_output (void) {
 
 	test_run (test_output_deadline_closed);
 	test_run (test_output_deadline_progress);
+	test_run (test_output_deadline_shared);
 	test_run (test_output_deadline_yielded);
 	test_run (test_output_deadline_yielded_thread);
 

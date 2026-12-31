@@ -1247,6 +1247,8 @@ CERVER_PRIVATE u8 tls_blocking_send_vector_until (
  * @param[in] file_fd the file
  * @param[in,out] offset where to read, moved with what was read; NULL for the current offset of the file
  * @param[in] size how many bytes
+ * @param[in] idle the milliseconds that the peer can be without taking a byte, 0 for only the deadline; with it the
+ * deadline must not be NULL
  * @param[in] deadline when it gives up, in the monotonic clock; NULL for none
  * @param[out] sent as in tls_blocking_send_vector_until ()
  * @param[out] error as in tls_blocking_send_vector_until (), 0 when the file ended before size bytes: what was
@@ -1256,7 +1258,7 @@ CERVER_PRIVATE u8 tls_blocking_send_vector_until (
  */
 CERVER_PRIVATE u8 tls_blocking_send_file_until (
 	TlsBlocking *blocking, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, size_t *sent, int *error
+	const u32 idle, const struct timespec *deadline, size_t *sent, int *error
 );
 
 /**

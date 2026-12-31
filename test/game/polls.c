@@ -276,7 +276,7 @@ static const PollsPlayer *polls_take_first = NULL;
 
 // the thread whose player went back to a lobby waits until the other connection left its client
 static __thread bool polls_holds = false;
-static __thread bool polls_start_ends = false;
+static __thread const Socket *polls_start_socket = NULL;
 static __thread bool polls_start_waits = false;
 static bool polls_take_last = false;
 static bool polls_hold_next = false;
@@ -2999,7 +2999,8 @@ static void polls_symbol_next (const char *name, void *method, const size_t size
 
 }
 
-// the thread of the event releases the socket of the connection when it is done with the client
+// the thread of the event releases the socket of the connection when it is done with the client,
+// before that it releases the ones of the players that it told that another one left
 void socket_delete (void *socket_ptr) {
 
 	static PollsSocketDelete next = NULL;
@@ -3010,10 +3011,12 @@ void socket_delete (void *socket_ptr) {
 		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
 	}
 
+	const bool ends = polls_start_socket && (polls_start_socket == socket_ptr);
+
 	found (socket_ptr);
 
-	if (polls_start_ends) {
-		polls_start_ends = false;
+	if (ends) {
+		polls_start_socket = NULL;
 		test_counter_add (&polls_hold_ended);
 	}
 
@@ -3715,11 +3718,14 @@ static void *polls_event_take_second (void *event_data_ptr) {
 
 	polls_first_end (__atomic_load_n (&polls_take_first, __ATOMIC_SEQ_CST));
 
+	// the thread of the event has its own reference
+	const Socket *socket = connection->socket;
+
 	test_check_unsigned_eq (client_connection_remove (client, connection), 0, NULL);
 	connection_delete (connection);
 
 	polls_start_waits = __atomic_load_n (&polls_take_last, __ATOMIC_SEQ_CST);
-	polls_start_ends = true;
+	polls_start_socket = socket;
 
 	return NULL;
 

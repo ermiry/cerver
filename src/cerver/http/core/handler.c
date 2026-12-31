@@ -239,6 +239,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->responded = false;
 	http_receive->framed = false;
 
+	http_receive->authenticating = false;
 	http_receive->authentication_deferred = false;
 	http_receive->authentication_verdict = HTTP_RECEIVE_VERDICT_NONE;
 
@@ -1106,11 +1107,11 @@ static void cerver_http_query_piece_decode (String *piece) {
 // decoding the whole text first made a new pair out of "%26" and "%3D"
 // they live in the arena of the request, its lists are only created when they are asked for
 static KeyValuePair *cerver_http_query_pairs_decoded (
-	HttpRequest *request, const String *query, size_t *n_pairs
+	HttpRequest *request, const String *query, size_t *n_pairs, bool *refused
 ) {
 
 	KeyValuePair *pairs = cerver_http_query_pairs_arena (
-		http_request_get_arena (request), query->str, query->str + query->len, n_pairs
+		http_request_get_arena (request), query->str, query->str + query->len, n_pairs, refused
 	);
 
 	for (size_t idx = 0; idx < *n_pairs; idx++) {
@@ -1123,18 +1124,18 @@ static KeyValuePair *cerver_http_query_pairs_decoded (
 }
 
 // parses the query of the request into its query params
-// returns 0 on success, 1 if they could not be allocated
-static u8 http_receive_parse_query (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated or they are too many
+static u8 http_receive_parse_query (HttpRequest *request, bool *refused) {
 
-	request->query_pairs = cerver_http_query_pairs_decoded (request, request->query, &request->n_query_pairs);
+	request->query_pairs = cerver_http_query_pairs_decoded (request, request->query, &request->n_query_pairs, refused);
 
 	return request->query_pairs ? 0 : 1;
 
 }
 
 // a x-www-form-urlencoded body is parsed into the request's body values
-// returns 0 on success, 1 if they could not be allocated
-static u8 http_receive_parse_body_values (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated or they are too many
+static u8 http_receive_parse_body_values (HttpRequest *request, bool *refused) {
 
 	u8 retval = 0;
 
@@ -1143,7 +1144,7 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 		content_type
 		&& http_content_type_has_mime (content_type->str, form_urlencoded_value)
 	) {
-		request->body_pairs = cerver_http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
+		request->body_pairs = cerver_http_query_pairs_decoded (request, request->body, &request->n_body_pairs, refused);
 		if (!request->body_pairs) retval = 1;
 	}
 
@@ -1152,10 +1153,11 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 }
 
 // returns 0 when the request has all the values of its query and its body
-static u8 http_receive_parse_values (HttpRequest *request) {
+// refused is set when one of them has more pairs than a request can have (cerver_http_pairs_set_max ())
+static u8 http_receive_parse_values (HttpRequest *request, bool *refused) {
 
-	return (request->query && http_receive_parse_query (request))
-		|| (request->body && http_receive_parse_body_values (request));
+	return (request->query && http_receive_parse_query (request, refused))
+		|| (request->body && http_receive_parse_body_values (request, refused));
 
 }
 
@@ -1240,11 +1242,16 @@ static void http_receive_handle_match (
 ) {
 
 	// the handler never gets a request without some of its values
-	if (http_receive_parse_values (request)) {
+	bool refused = false;
+	if (http_receive_parse_values (request, &refused)) {
 		// its files are removed with it, no handler got them
 		request->keep_files = false;
 
-		(void) http_response_send (server_error, http_receive);
+		// a request with more values than one can have is a bad one, and its connection is closed after its response
+		if (refused) (void) http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_REJECTED);
+
+		else (void) http_response_send (server_error, http_receive);
+
 		return;
 	}
 
@@ -3165,11 +3172,13 @@ static bool http_receive_thread_is_needed (const HttpReceive *http_receive) {
 // the connection can handle another request: the cerver keeps its connections, the client asked for it,
 // the connection has not reached its requests and the cerver is not stopping
 // the bytes that follow an upgrade are not a request
+// a response that was written before the end of its request, by its authentication, already said that it is closed
 static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 
 	const HttpCerver *http_cerver = http_receive->http_cerver;
 
 	return http_cerver->keep_alive
+		&& !http_receive->responded
 		&& http_receive->keep_alive_requested
 		&& !http_receive->parser.upgrade
 		&& (

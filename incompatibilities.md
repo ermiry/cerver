@@ -3,6 +3,64 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-44 (from 3.0b-43)
+
+How cerver ends what a client or a handler holds, and what the responses say about their body and their connection. The
+API only has three new functions.
+
+`Connection` has a new field, `welcoming`, after `received`: `receive_flags` and `receive_packet_buffer_size` are in
+another place, and its size does not change. `Socket` has new fields at its end, so it changes its size; the new one of
+`Cerver` does not change its size. Build again an application that uses those two fields of `Connection`, or
+`sizeof (Socket)`, or that has a `Socket` inside a struct of its own.
+
+- **A request with more than 4096 pairs in its query, or in its form (a body with the type
+  `application/x-www-form-urlencoded`), is answered with 400 and its handler does not run.** Its connection is closed
+  after the response; in HTTP/2 only its stream ends. `cerver_http_pairs_set_max ()` sets another number for the whole
+  process, and with 0 there is no limit, like before.
+- **A send of the main poll waits at most one second for a client:** with `CERVER_HANDLER_TYPE_POLL`, and while a
+  connection waits to authenticate with any handler type, a client that asks and does not read loses its connection
+  after that time, and not after the send timeout (32 seconds by default). Meanwhile no other client was answered. A
+  file only needs that the client takes some of it in each second. A slow client can be cut by a big packet: change
+  the limit with `cerver_set_poll_send_timeout_milliseconds ()`, 0 is the behavior of before.
+- **When another thread is sending to that client,** the send of the poll fails after the same time, and the client
+  stays connected.
+- **The stop of a cerver ends the sends of its main poll,** and the ones of the poll of the connections that wait to
+  authenticate, after the drain timeout, when they had more time left. Before, `cerver_start ()` did not return until
+  their send timeout.
+- **`arena_reset ()` keeps up to a mebibyte of the chunks of an arena, and always the first one,** and releases the
+  rest; it kept all of them.
+- **`cerver_teardown ()` in a handler of the admins, or of the packets (an app, app error, custom, multiple or request
+  one), does not release the memory of the cerver,** that the handler still uses when its method returns. Use
+  `cerver_shutdown ()` there, and tear it down in another thread. Before, the memory was used after it was released.
+- **`cerver_teardown ()` gives its clients one second, for all of them, to take the packet that tells them about it,**
+  and its admins another one, for all of them, after the drain. One that does not read can end without it, and one that
+  took only a part of it is shut down. Before, each one could hold the teardown for the send timeout of the cerver.
+- **A client that connects does not get a broadcast until it has the information of the cerver,** and one that
+  authenticates, until it has the answer. `cerver_broadcast_to_all_clients ()` does not count it in `sent`.
+- **A response that an authentication handler sends ends its connection of HTTP/1.1,** with `Connection: close`, also
+  when the handler returns 0. In HTTP/2 it only ends its request.
+- **A handler can not set `Transfer-Encoding` by its type:** `cerver_http_response_set_header ()`,
+  `cerver_http_response_add_header ()` and `cerver_http_prepared_set_header ()` return 1.
+  `cerver_http_add_responses_header ()` returns 1 for it and for `Content-Length`.
+- **A `Content-Length` that a handler sets in its answer to a HEAD, without a body, is sent** when there is only one
+  and it is a number. Before, it was 0.
+- **The 503 and the 504 that cerver gives to a HEAD that nobody completed have no body.**
+- **A strong `ETag` that the application sets is sent as a weak one, `W/"abc"`, when cerver compresses the body.**
+  `If-None-Match` still matches with any of the two. `If-Match` and `If-Range` do not match with a weak one. A 304 for a
+  client that accepts gzip has the weak one too, also when the compressed body would not be smaller and the 200 is sent
+  without compression.
+- **A response with its own `Vary` gets another `Vary` line with what it does not say:** `Accept-Encoding` in an endpoint
+  with compression, and `Origin` in one with CORS. Nothing is added when one of its lines already has the name, or `*`.
+- **The header of a part of a `multipart/form-data` request can have up to 16 params** (the `name`, the `filename` and
+  the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it in
+  any of them is answered with 400 and its handler does not run; its connection is closed, and in HTTP/2 only its stream
+  ends.
+- **A client of HTTP/2 that takes a long response slowly gets it whole when an event loop writes it:** a deferred one, as
+  the ones of a gateway and of `cerver_http_response_stream_on_drained ()`, or one that was already complete. It gets
+  its send timeout again when at least 16 KB of its body left in it, also when the window of its client is closed at its
+  end. Before, it was reset with `CANCEL`. A client that takes less, or a thread that waits for its client, keep the
+  limit of before, and so does a WebSocket.
+
 ## 3.0b-43 (from 3.0b-42)
 
 A gateway that sends the requests of a prefix to one of several servers, by HTTP/1.1 or HTTP/2, without a thread for

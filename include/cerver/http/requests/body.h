@@ -221,6 +221,10 @@ CERVER_EXPORT void cerver_http_request_body_resume (CerverHttpContext *context);
  * first read; EFBIG for a body over the max body size of its endpoint; EBADMSG for a body that is not valid; ECANCELED
  * when its cerver stops and the time of its drain is over, or when its event loop has no memory for what waits of the
  * body; ENOMEM without memory
+ * @warning The thread waits for its client: one that sends a few bytes each time keeps it for as long as it wants, and as
+ * many of them as the pool has threads leave it without threads for other requests. A handler that reads measures the
+ * total time between its reads and stops; a body from clients that are not trusted is better taken with
+ * cerver_http_request_body_receive (), that keeps no thread.
  * @threadsafety One thread at a time, not the one of an event loop: the endpoint chooses a pool of threads
  * (cerver_http_endpoint_set_pool ()).
  * @since 3.0b-36
