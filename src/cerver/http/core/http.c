@@ -1115,6 +1115,10 @@ static u8 http_cerver_init_routes (
 	const u8 retval = http_tree_compile (http_cerver->tree);
 
 	if (!retval) {
+		(void) http_tree_check_timeout_answer (
+			http_cerver->tree, http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS
+		);
+
 		http_tree_print (http_cerver->tree);
 
 		#ifdef HTTP_DEBUG

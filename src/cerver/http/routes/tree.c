@@ -2034,6 +2034,109 @@ static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
 
 }
 
+// why the option does nothing in the endpoint, NULL when it works
+static const char *http_endpoint_timeout_answer_ignored (const HttpEndpoint *endpoint) {
+
+	const HttpRouteSettings *resolved = &endpoint->resolved;
+
+	const char *reason = NULL;
+
+	if (!resolved->timeout) reason = "it has no time (http_endpoint_set_timeout ())";
+	else if (resolved->modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) reason = "it is a WebSocket";
+	else if (resolved->body_streaming) reason = "it reads its body by pieces";
+
+	return reason;
+
+}
+
+// the endpoints of the group, and of the ones in it, that inherit the option and the ones where it works
+static void http_group_count_timeout_answer (const HttpGroup *group, size_t *inherit, size_t *answer) {
+
+	for (ListElement *le = dlist_start (group->endpoints); le; le = le->next) {
+		const HttpEndpoint *endpoint = (const HttpEndpoint *) le->data;
+
+		if (endpoint->resolved.timeout_answer) {
+			if (!(endpoint->settings.set & HTTP_ROUTE_SETTING_TIMEOUT_ANSWER)) *inherit += 1;
+			if (!http_endpoint_timeout_answer_ignored (endpoint)) *answer += 1;
+		}
+	}
+
+	for (ListElement *le = dlist_start (group->groups); le; le = le->next) {
+		http_group_count_timeout_answer ((const HttpGroup *) le->data, inherit, answer);
+	}
+
+}
+
+// returns true for a group with the option where it does not work in any of its endpoints
+static bool http_group_timeout_answer_is_ignored (const HttpGroup *group) {
+
+	size_t inherit = 0;
+	size_t answer = 0;
+	if (group->settings.timeout_answer) http_group_count_timeout_answer (group, &inherit, &answer);
+
+	return inherit && !answer;
+
+}
+
+static size_t http_group_check_timeout_answer (const HttpGroup *group, const bool events) {
+
+	size_t ignored = 0;
+
+	if (events && http_group_timeout_answer_is_ignored (group)) {
+		cerver_log_warning (
+			"[TREE] group \"%s\" ignores http_group_set_timeout_answer (): "
+			"none of its routes has a time (http_endpoint_set_timeout ()) and a body that is read whole",
+			group->prefix->str
+		);
+
+		ignored += 1;
+	}
+
+	for (ListElement *le = dlist_start (group->endpoints); le; le = le->next) {
+		const HttpEndpoint *endpoint = (const HttpEndpoint *) le->data;
+
+		if (!events) ignored += endpoint->resolved.timeout_answer ? 1 : 0;
+
+		// one that inherits it can be of a group where the other ones have a time
+		else if (endpoint->settings.timeout_answer) {
+			const char *reason = http_endpoint_timeout_answer_ignored (endpoint);
+			if (reason) {
+				cerver_log_warning (
+					"[TREE] route %s \"%s\" ignores http_endpoint_set_timeout_answer (): %s",
+					http_request_method_to_string (endpoint->method), endpoint->path->str, reason
+				);
+
+				ignored += 1;
+			}
+		}
+	}
+
+	for (ListElement *le = dlist_start (group->groups); le; le = le->next) {
+		ignored += http_group_check_timeout_answer ((const HttpGroup *) le->data, events);
+	}
+
+	return ignored;
+
+}
+
+size_t http_tree_check_timeout_answer (const HttpTree *tree, const bool events) {
+
+	size_t ignored = 0;
+
+	for (ListElement *le = dlist_start (tree->groups); le; le = le->next) {
+		ignored += http_group_check_timeout_answer ((const HttpGroup *) le->data, events);
+	}
+
+	if (!events && ignored) {
+		cerver_log_warning (
+			"[TREE] %zu routes ignore http_endpoint_set_timeout_answer (): only CERVER_HANDLER_TYPE_EVENTS has it", ignored
+		);
+	}
+
+	return ignored;
+
+}
+
 // builds the routes tree with the groups and the routes of the first API
 // returns 0 on success, 1 on error (the cerver does not start)
 u8 http_tree_compile (HttpTree *tree) {

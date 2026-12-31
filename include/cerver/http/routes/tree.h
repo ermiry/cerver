@@ -1433,6 +1433,23 @@ CERVER_PRIVATE void http_tree_warning (
 ) CERVER_PRINTF_FORMAT (1, 2);
 
 /**
+ * @brief Warns of the endpoints whose http_endpoint_set_timeout_answer () does nothing.
+ *
+ * The ones that only inherit it from a group are not told, it is for the endpoints of the group that can have it: the
+ * group is told when there are none.
+ * With a handler type that never answers them, any endpoint with it is told.
+ *
+ * @param[in] tree the tree, with its settings resolved
+ * @param[in] events true when the cerver has event loops
+ * @return the endpoints, and the groups with event loops, that ignore it
+ * @note For the internal methods of cerver.
+ * @since 2.4
+ */
+CERVER_PRIVATE size_t http_tree_check_timeout_answer (
+	const HttpTree *tree, const bool events
+);
+
+/**
  * @brief Checks the syntax of a path relative to a group.
  *
  * @param[in] path the path
