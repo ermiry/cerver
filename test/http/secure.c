@@ -221,6 +221,7 @@
 #define SECURE_COUNTED_TEXT					"counted"
 #define SECURE_COUNTED_OPEN					"GET /endpoints/open HTTP/1.1\r\nHost: localhost\r\n\r\n"
 #define SECURE_COUNTED_OPEN_LENGTH			"49"
+#define SECURE_COUNTED_OPEN_CHUNKED			"31\r\n" SECURE_COUNTED_OPEN "\r\n0\r\n\r\n"
 #define SECURE_SHORT_SECONDS				3
 #define SECURE_SHORT_WAIT					5
 // the static files of the web tests and one of them, and an admin route
@@ -5074,7 +5075,9 @@ static const SecureCounted secure_counted[] = {
 	{ "POST", "pieces", "Content-Length: 4\r\n\r\nbody", 1 },
 	{ "GET", "counted", "\r\n" SECURE_COUNTED_OPEN, 2 },
 	{ "POST", "counted", "Content-Length: " SECURE_COUNTED_OPEN_LENGTH "\r\n\r\n" SECURE_COUNTED_OPEN, 1 },
-	{ "POST", "pieces", "Content-Length: " SECURE_COUNTED_OPEN_LENGTH "\r\n\r\n" SECURE_COUNTED_OPEN, 1 }
+	{ "POST", "pieces", "Content-Length: " SECURE_COUNTED_OPEN_LENGTH "\r\n\r\n" SECURE_COUNTED_OPEN, 1 },
+	{ "POST", "counted", "Transfer-Encoding: chunked\r\n\r\n" SECURE_COUNTED_OPEN_CHUNKED, 1 },
+	{ "POST", "pieces", "Transfer-Encoding: chunked\r\n\r\n" SECURE_COUNTED_OPEN_CHUNKED, 1 }
 };
 
 static const char *secure_counted_groups[] = {
