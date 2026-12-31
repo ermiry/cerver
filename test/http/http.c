@@ -884,6 +884,7 @@ int main (void) {
 
 	if (getenv (CACHE_ONLY_VARIABLE)) {
 		http_tests_cache_key ();
+		http_tests_cache ();
 		return 0;
 	}
 
@@ -984,7 +985,10 @@ int main (void) {
 	http_tests_answer ();
 
 	// the keys of the responses cache
+
+	// the responses cache: its keys, and a real cerver whose answers are kept by the scope of who asks
 	http_tests_cache_key ();
+	http_tests_cache ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();

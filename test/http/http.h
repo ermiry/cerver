@@ -102,6 +102,8 @@ extern void http_tests_answer (void);
 
 extern void http_tests_cache_key (void);
 
+extern void http_tests_cache (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_features (void);
