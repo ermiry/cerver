@@ -293,6 +293,10 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * stream that waits behind the other ones of a client that reads them keeps its thread. A stream whose own window
  * was closed by its client is counted by itself: the other streams of its connection do not speak for it.
  *
+ * A handler that waits for its client with http_event_stream_wait () keeps its thread and is not one of these
+ * waits: the relief does not count it. With two of them in a pool it never finds all the threads but one waiting
+ * for their clients, so no response ends by it; how long that wait lasts is what its application gave it.
+ *
  * With a thread for each connection, an idle connection that its thread gave back to the queue of the pool is not
  * a request that waits: a free thread goes from one of them to the next in milliseconds. One that waited there for
  * a quarter of a second, four milliseconds more for each of them in the queue and a second at most, counts as one:
