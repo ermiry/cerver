@@ -1246,11 +1246,22 @@ static void http_connection_output_copy (char *data, const struct iovec *parts, 
 
 }
 
+// the first part of a response that was deferred and that its loop writes has room for the ones that the loop gives
+// right after it, only where they are joined: a stream of HTTP/2 writes them as frames, and TLS in its records
+static bool http_connection_output_joins_given (const HttpConnection *connection) {
+
+	return !connection->stream && !connection->tls && event_loop_is_current (connection->loop)
+		&& !__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
+
+}
+
 // what the loop writes while more requests of a pipeline wait goes to a part with room for their responses
 static size_t http_connection_output_reserve (const HttpConnection *connection) {
 
-	return (http_connection_is_loop_owned (connection) && connection->pending.length) ?
-		(HTTP_CONNECTION_OUTPUT_BATCH_SIZE - sizeof (HttpConnectionOutput)) : 0;
+	const bool reserves = http_connection_is_loop_owned (connection) ?
+		(connection->pending.length > 0) : http_connection_output_joins_given (connection);
+
+	return reserves ? (HTTP_CONNECTION_OUTPUT_BATCH_SIZE - sizeof (HttpConnectionOutput)) : 0;
 
 }
 
@@ -1991,6 +2002,38 @@ static void http_connection_output_rested (HttpConnection *connection) {
 
 }
 
+static bool http_connection_output_is_bytes (const HttpConnectionOutput *output) {
+
+	return (output->file < 0) && (output->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES);
+
+}
+
+// the bytes of the next parts move to the first one while they fit, to leave in its send: nothing of it was sent
+static void http_connection_output_merge (HttpConnection *connection) {
+
+	HttpConnectionOutput *output = connection->output_head;
+
+	if (output && !output->offset && http_connection_output_is_bytes (output)) {
+		const size_t capacity = output->capacity - sizeof (HttpConnectionOutput);
+
+		HttpConnectionOutput *next = output->next;
+		while (next && http_connection_output_is_bytes (next) && (next->length <= (capacity - output->length))) {
+			(void) memcpy (
+				http_connection_output_data (output) + output->length, http_connection_output_data (next), next->length
+			);
+
+			output->length += next->length;
+			output->next = next->next;
+			if (!output->next) connection->output_tail = output;
+
+			http_connection_output_delete (next);
+
+			next = output->next;
+		}
+	}
+
+}
+
 // sends the output, a part after the other, one operation at a time: the next one starts when it completes
 // returns false when the send failed: the connection can have ended, the caller does not use it anymore
 static bool http_connection_socket_output_send (HttpConnection *connection) {
@@ -1999,6 +2042,8 @@ static bool http_connection_socket_output_send (HttpConnection *connection) {
 	bool waits = http_connection_output_is_busy (connection);
 
 	while (alive && !waits && connection->output_head) {
+		if (!connection->http2) http_connection_output_merge (connection);
+
 		switch (http_connection_output_part (connection, connection->output_head)) {
 			case HTTP_CONNECTION_PROGRESS_DONE: http_connection_output_pop (connection); break;
 			case HTTP_CONNECTION_PROGRESS_WAITS: waits = true; break;
@@ -2068,7 +2113,7 @@ static void http_connection_output_writable (HttpConnection *connection, const i
 
 // a thread of a pool wrote a part of a response: the loop sends it after the ones before it, while the
 // handler runs. A connection that failed has no use for it
-void http_connection_output_given (EventNode *node) {
+void http_connection_output_given (EventNode *node, const EventNode *next) {
 
 	// the node of a part of the output is its first field
 	HttpConnectionOutput *output = (HttpConnectionOutput *) node;
@@ -2083,7 +2128,11 @@ void http_connection_output_given (EventNode *node) {
 
 		http_connection_output_deadline (connection);
 
-		http_connection_output_continue (connection);
+		// the parts that were given one after another leave together, with the last one
+		const bool more = next && (next->type == EVENT_NODE_TYPE_OUTPUT)
+			&& (((const HttpConnectionOutput *) next)->connection == connection);
+
+		if (!more) http_connection_output_continue (connection);
 	}
 
 }

@@ -1446,11 +1446,12 @@ CERVER_HIDDEN void http_connection_secure_node (EventNode *node);
 /**
  * @internal
  * @brief Takes a part of the output of a connection that a thread of a pool gave to its loop, and sends it after
- * the ones before it.
+ * the ones before it; when the next node of the queue is a part of the same connection, that one sends both.
  *
  * @param[in,out] node the node of the part, of type #EVENT_NODE_TYPE_OUTPUT
+ * @param[in] next the node that its loop handles after it, NULL without one
  */
-CERVER_HIDDEN void http_connection_output_given (EventNode *node);
+CERVER_HIDDEN void http_connection_output_given (EventNode *node, const EventNode *next);
 
 /**
  * @internal
