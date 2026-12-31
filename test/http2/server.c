@@ -8531,6 +8531,35 @@ static void test_server_tail_sends (void) {
 
 }
 
+// the ones of the connections that end with an error are not waited for
+static void test_server_tail_error (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient clients[SERVER_TAIL_CONNECTIONS];
+	for (unsigned int index = 0; index < SERVER_TAIL_CONNECTIONS; index++) {
+		server_tail_request (&clients[index], server->port, SERVER_TAIL_SMALL_BUFFER);
+		server_tail_read_part (&clients[index], SERVER_TAIL_LEFT);
+	}
+
+	// a PING has 8 bytes
+	for (unsigned int index = 0; index < SERVER_TAIL_CONNECTIONS; index++) {
+		http2_client_send_frame (&clients[index], HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping, HTTP2_FRAME_WORD_SIZE);
+	}
+
+	const double elapsed = server_tail_wait_ended (server);
+	if (elapsed > test_milliseconds (SERVER_TAIL_READ_MOST)) {
+		(void) fprintf (stderr, "the connections ended after %.0f milliseconds\n", elapsed);
+	}
+
+	test_check_unsigned_eq (server_test_stats (server).n_connection_errors, SERVER_TAIL_CONNECTIONS, NULL);
+	test_check_true (elapsed <= test_milliseconds (SERVER_TAIL_READ_MOST));
+
+	for (unsigned int index = 0; index < SERVER_TAIL_CONNECTIONS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
 // a client that stops reading for ever keeps its connection only for a while
 static void test_server_tail_unread (void) {
 
@@ -8682,6 +8711,7 @@ static void server_tests_tail (void) {
 	test_run (test_server_tail_stop_unread);
 	test_run (test_server_tail_idle);
 	test_run (test_server_tail_sends);
+	test_run (test_server_tail_error);
 	test_run (test_server_tail_unread);
 	test_run (test_server_tail_read);
 	test_run (test_server_tail_full);
