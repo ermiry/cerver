@@ -917,6 +917,10 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	Thpool *thpool = http_receive ? http_pressure_pool (http_receive) : NULL;
 	if (!thpool || !http_receive->http_cerver) return false;
 
+	// a thread of the application, or of another pool, that sends a response that was deferred is not one that the
+	// pool of its connection gets back: its wait is not counted with the ones of that pool, and it is never ended
+	if (!thpool_is_of_thread (thpool)) return false;
+
 	watch->owner = http_receive;
 	watch->http_cerver = http_receive->http_cerver;
 	watch->thpool = thpool;
