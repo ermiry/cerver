@@ -3379,45 +3379,6 @@ static bool http_response_file_is_missing (const int error) {
 
 }
 
-// the header was already sent, so only the bytes of the file are added to the stats,
-// the response ends where its header said when the file still has the expected bytes
-// The loop of a connection sends the file after this returns: the descriptor is given to it, instead of a
-// copy that would be made and closed in each response, and the caller has none to close (HTTP_RESPONSE_FILE_GIVEN)
-static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive, int *file_fd, const HttpRange *range
-) {
-
-	size_t total_sent = 0;
-	u8 retval = 1;
-
-	HttpConnection *connection = http_receive->connection;
-	if (connection) {
-		const int given = *file_fd;
-		*file_fd = HTTP_RESPONSE_FILE_GIVEN;
-
-		int error = 0;
-		retval = http_connection_send_file_given (connection, given, range->start, range->length, &error);
-
-		if (!retval) total_sent = range->length;
-
-		else http_response_send_failed (http_receive, "sendfile", error, range->length);
-	}
-
-	else {
-		off_t offset = range->start;
-		retval = http_response_send_file_pipe (
-			http_receive, *file_fd, &offset, range->length, &total_sent
-		);
-	}
-
-	http_response_sent_bytes (http_receive, total_sent);
-
-	if (!retval) http_response_body_sent (http_receive, total_sent, range->length);
-
-	return retval;
-
-}
-
 // the file that is sent, once it was opened
 typedef struct HttpResponseFile {
 
@@ -3433,6 +3394,49 @@ typedef struct HttpResponseFile {
 	HttpRange range;
 
 } HttpResponseFile;
+
+// the header was already sent, so only the bytes of the file are added to the stats,
+// the response ends where its header said when the file still has the expected bytes
+// The loop of a connection sends the file after this returns: the descriptor is given to it, instead of a
+// copy that would be made and closed in each response, and the caller has none to close (HTTP_RESPONSE_FILE_GIVEN)
+static u8 http_response_send_file_actual (
+	const HttpReceive *http_receive, HttpResponseFile *file
+) {
+
+	const HttpRange *range = &file->range;
+
+	size_t total_sent = 0;
+	u8 retval = 1;
+
+	HttpConnection *connection = http_receive->connection;
+	if (connection) {
+		const int given = file->fd;
+		file->fd = HTTP_RESPONSE_FILE_GIVEN;
+
+		int error = 0;
+		retval = http_connection_send_file_given (
+			connection, given, file->filename, file->filestatus, range->start, range->length, &error
+		);
+
+		if (!retval) total_sent = range->length;
+
+		else http_response_send_failed (http_receive, "sendfile", error, range->length);
+	}
+
+	else {
+		off_t offset = range->start;
+		retval = http_response_send_file_pipe (
+			http_receive, file->fd, &offset, range->length, &total_sent
+		);
+	}
+
+	http_response_sent_bytes (http_receive, total_sent);
+
+	if (!retval) http_response_body_sent (http_receive, total_sent, range->length);
+
+	return retval;
+
+}
 
 // a response with its own Vary does not get the one that the application set for all the responses, nor the one of
 // CORS: the file has all of them
@@ -3607,7 +3611,7 @@ static u8 http_response_send_file_contents (
 		response->header, response->header_len, NULL, 0,
 		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 	)) {
-		retval = http_response_send_file_actual (http_receive, &file->fd, &file->range);
+		retval = http_response_send_file_actual (http_receive, file);
 	}
 
 	return retval;

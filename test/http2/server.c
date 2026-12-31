@@ -359,6 +359,9 @@
 // a body of more than the window of a stream (64 KiB) and than the one of its connection after some responses
 #define SERVER_TEST_LARGE_SIZE				((1 << 18) + (1 << 10) + 7)
 
+// the files that are asked together over the limit of the open ones
+#define SERVER_TEST_CLOSED_FILES				24
+
 // the bytes of a response that does not end in this test, and the ones of a response that a thread writes: more than
 // the ones that its output takes before the thread waits
 #define SERVER_ORDER_ENDLESS_SIZE			(1 << 25)
@@ -396,6 +399,7 @@ static const char server_test_status_name[] = ":status";
 #define SERVER_TEST_RANGE_SIZE				64
 
 static const char server_test_file_name[] = "/tmp/cerver-http2-test-file.txt";
+static const char server_test_file_kept[] = "/tmp/cerver-http2-test-kept.txt";
 
 // a form with one text field: its type, what comes before the value of the field and what ends it
 static const char server_test_form_type[] = "multipart/form-data; boundary=cerver-http2-test";
@@ -3175,6 +3179,78 @@ static void test_server_file_short (void) {
 
 }
 
+// a file that does not stay open is whole while it is the same one; when another one takes its name its stream is reset,
+// also with the same bytes, and the other ones go on
+static void test_server_file_closed (void) {
+
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server->http_cerver->output.max_files, 0, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = SERVER_TEST_FILE_SHORT_WINDOW;
+	http2_client_start (&client, &setting, &window, 1);
+	client.auto_window = true;
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/http2/file", &response);
+	test_check_true (response.ended && !response.reset);
+	test_check_true (response.body_size == SERVER_TEST_LARGE_SIZE);
+	test_check_true (server_test_body_check (response.body, response.body_size));
+	http2_client_response_end (&response);
+
+	// the window of the stream is less than the file: some of it is sent after the other one is there
+	client.auto_window = false;
+	http2_client_request (&client, 3, "GET", "/http2/file", NULL, 0, true);
+	server_test_completed_wait (server, 2);
+	test_check_unsigned_eq (__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_check_int_eq (rename (server_test_file_name, server_test_file_kept), 0, NULL);
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+
+	client.auto_window = true;
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, SERVER_TEST_LARGE_SIZE);
+
+	http2_client_response_init (&response, 3);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_true (response.reset);
+	test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+	test_check_true (response.body_size < SERVER_TEST_LARGE_SIZE);
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 5, "/http2/file", &response);
+	test_check_true (response.ended && (response.body_size == SERVER_TEST_LARGE_SIZE));
+	http2_client_response_end (&response);
+
+	// many at once: the frames of each one do not go into the parts of the other ones
+	u32 streams[SERVER_TEST_CLOSED_FILES];
+	Http2TestResponse responses[SERVER_TEST_CLOSED_FILES];
+	for (u32 i = 0; i < SERVER_TEST_CLOSED_FILES; i++) {
+		streams[i] = 7 + (i * 2);
+		http2_client_request (&client, streams[i], "GET", "/http2/file", NULL, 0, true);
+		http2_client_response_init (&responses[i], streams[i]);
+	}
+
+	test_check_true (http2_client_collect (&client, responses, SERVER_TEST_CLOSED_FILES, HTTP2_TEST_CLIENT_TIMEOUT));
+	for (u32 i = 0; i < SERVER_TEST_CLOSED_FILES; i++) {
+		test_check_true (responses[i].ended && !responses[i].reset && (responses[i].body_size == SERVER_TEST_LARGE_SIZE));
+		test_check_true (server_test_body_check (responses[i].body, responses[i].body_size));
+		http2_client_response_end (&responses[i]);
+	}
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+	(void) remove (server_test_file_kept);
+
+}
+
 // a request whose handler a test holds in a thread of the pool: returns when the handler is running
 static void server_test_held_request (Http2TestClient *client, const u32 stream_id, const char *path) {
 
@@ -5030,6 +5106,9 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 	http2_client_send_word (
 		&files->client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_MAX_SIZE - HTTP2_WINDOW_DEFAULT_SIZE
 	);
+
+	// all of them stay open, also the ones that fill the sockets
+	__atomic_store_n (&server->http_cerver->output.max_carrier_files, SERVER_TEST_FILES_STREAMS * 2, __ATOMIC_SEQ_CST);
 
 	for (unsigned int index = 0; index < SERVER_TEST_FILES_STREAMS; index++) {
 		streams[index] = server_test_files_open (files);
@@ -9040,6 +9119,7 @@ void http2_tests_server (void) {
 	test_run (test_server_file);
 	test_run (test_server_file_range);
 	test_run (test_server_file_short);
+	test_run (test_server_file_closed);
 
 	test_run (test_server_echo);
 	test_run (test_server_echo_pool);

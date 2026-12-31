@@ -143,6 +143,7 @@
 #define POOLS_SMALL_REQUESTS				(1 << 9)
 
 static const char *pools_large_name = { "/tmp/cerver-test-pools-large.bin" };
+static const char *pools_large_other = { "/tmp/cerver-test-pools-other.bin" };
 
 static const char *pools_cerver_name = { "pools" };
 static const char *pools_slow_name = { "slow" };
@@ -2270,7 +2271,53 @@ static void test_pools_readers_limit (void) {
 
 }
 
-// the same with the files that stay open
+// another file takes the name of the one that is sent, with other bytes and the same size
+static void pools_large_file_replace (void) {
+
+	char *other = (char *) malloc (POOLS_LARGE_SIZE);
+	test_check_ptr (other);
+	(void) memset (other, POOLS_LARGE_PERIOD, POOLS_LARGE_SIZE);
+
+	FILE *file = fopen (pools_large_other, "wb");
+	test_check_ptr (file);
+	test_check_unsigned_eq (fwrite (other, 1, POOLS_LARGE_SIZE, file), POOLS_LARGE_SIZE, NULL);
+	test_check_int_eq (fclose (file), 0, NULL);
+	test_check_int_eq (rename (pools_large_other, pools_large_name), 0, NULL);
+
+	free (other);
+
+}
+
+// its connection ends before the whole response, and all that came are bytes of the first file
+static void pools_large_read_cut (const int fd) {
+
+	pools_large_header (fd, pools_status_ok);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	size_t received = 0;
+	ssize_t bytes = 0;
+	while ((bytes = recv (fd, piece, POOLS_LARGE_PIECE, 0)) > 0) {
+		size_t wrong = 0;
+		for (size_t idx = 0; idx < (size_t) bytes; idx++) {
+			if (piece[idx] != (char) ((received + idx) % POOLS_LARGE_PERIOD)) wrong += 1;
+		}
+
+		test_check_unsigned_eq (wrong, 0, "bytes of another file");
+
+		received += (size_t) bytes;
+	}
+
+	test_check_unsigned_gt (received, 0);
+	test_check (received < POOLS_LARGE_SIZE, "a response of a file that is not there is whole");
+
+	free (piece);
+
+}
+
+// over the files that can stay open the next ones are opened each time that some of them is sent: no thread waits. One
+// that was replaced ends its response, and one that stays open does not know about it
 static void test_pools_readers_limit_files (void) {
 
 	pools_large_file_create ();
@@ -2287,17 +2334,22 @@ static void test_pools_readers_limit_files (void) {
 	pools_server_wait (server, pools_held_files, 1);
 
 	const int second = pools_large_ask (server, pools_large_file_request);
-	pools_server_wait (server, pools_slow_working, 1);
-	pools_server_stays (server, pools_slow_completed, 1);
+	pools_server_wait (server, pools_slow_completed, 2);
+	const int third = pools_large_ask (server, pools_large_file_request);
+	pools_server_wait (server, pools_slow_completed, 3);
+	test_check_unsigned_eq (pools_held_files (server), 1, NULL);
 
 	pools_large_read (second);
-	pools_server_wait (server, pools_slow_completed, 2);
+
+	pools_large_file_replace ();
+	pools_large_read_cut (third);
 
 	pools_large_read (first);
 	pools_server_wait (server, pools_held_files, 0);
 
 	(void) close (first);
 	(void) close (second);
+	(void) close (third);
 
 	pools_server_stop (server);
 

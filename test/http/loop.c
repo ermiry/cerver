@@ -3812,6 +3812,45 @@ static void test_loop_pipeline_files_limit (void) {
 
 }
 
+// the files that are not kept open, with the heads of a pipeline between them and a response without a file behind them:
+// the handlers run in the loop, so the head and its file are together in the output before anything is sent
+static void loop_files_closed_check (const char *request) {
+
+	loop_file_create ();
+
+	LoopServer *server = loop_server_start (true);
+	__atomic_store_n (&server->http_cerver->output.max_files, 0, __ATOMIC_SEQ_CST);
+
+	LoopClient *client = loop_client_connect (server);
+
+	char pipeline[LOOP_PIPELINE_SIZE];
+	loop_client_send_bytes (
+		client, pipeline, loop_pipeline_write (pipeline, request, LOOP_PIPELINE_REQUESTS, loop_count_close_request)
+	);
+
+	for (unsigned int idx = 0; idx < LOOP_PIPELINE_REQUESTS; idx++) {
+		LoopAnswer answer;
+		test_check_true (loop_client_answer (client, &answer));
+		test_check_unsigned_eq (answer.status, HTTP_STATUS_OK, NULL);
+		test_check_true (answer.body_length == LOOP_FILE_SIZE);
+		test_check_int_eq (memcmp (answer.body, loop_big_body, LOOP_FILE_SIZE), 0, NULL);
+	}
+
+	loop_client_expect_status (client, HTTP_STATUS_OK);
+	loop_client_expect_end (client);
+
+	loop_client_close (client);
+	loop_server_stop (server);
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
+static void test_loop_files_closed (void) { loop_files_closed_check (loop_file_request); }
+
+// a deferred response gives its head and its file in only one send
+static void test_loop_files_closed_deferred (void) { loop_files_closed_check (loop_pieces_file_request); }
+
 // an event loop does not write the disk: the body of a request that is saved there (a multipart one) is parsed
 // by the threads of the pool, one job for each read of its loop, also when its endpoint runs in the loop
 static void test_loop_files (void) {
@@ -5490,6 +5529,8 @@ void http_tests_loop (void) {
 	test_run (test_loop_verdict_static);
 	test_run (test_loop_files);
 	test_run (test_loop_pipeline_files_limit);
+	test_run (test_loop_files_closed);
+	test_run (test_loop_files_closed_deferred);
 	test_run (test_loop_uploads_directory);
 	test_run (test_loop_parts);
 	test_run (test_loop_stream_drained);

@@ -90,7 +90,7 @@ size_t http_secure_part_advance (HttpConnectionOutput *output, const size_t plai
 // reads the next bytes of the file of a part, at most a record of them; a read that a signal stopped is done again
 // returns 0 on success, HTTP_SECURE_FILE_SHORT when the file has less bytes than its part, the errno of the read
 static int http_secure_file_read (
-	const HttpConnectionOutput *output, const size_t skipped, char *buffer, size_t *read_size
+	const HttpConnectionOutput *output, const size_t skipped, HttpFileTaken *taken, char *buffer, size_t *read_size
 ) {
 
 	int error = 0;
@@ -98,10 +98,14 @@ static int http_secure_file_read (
 	const size_t left = output->file_length - skipped;
 	const size_t size = (left < TLS_RECORD_PLAINTEXT_SIZE) ? left : TLS_RECORD_PLAINTEXT_SIZE;
 
+	const int file = http_connection_output_file_take (output, taken);
+
 	ssize_t result = 0;
-	do {
-		result = pread (output->file, buffer, size, output->file_offset + (off_t) skipped);
-	} while ((result < 0) && (errno == EINTR));
+	if (file > -1) {
+		do {
+			result = pread (file, buffer, size, output->file_offset + (off_t) skipped);
+		} while ((result < 0) && (errno == EINTR));
+	}
 
 	if (result > 0) *read_size = (size_t) result;
 	else error = result ? errno : HTTP_SECURE_FILE_SHORT;
@@ -112,7 +116,8 @@ static int http_secure_file_read (
 
 // the next plaintext of a part: its own bytes first, then the ones of its file
 static int http_secure_part_plain (
-	const HttpConnectionOutput *output, const size_t done, char *file_buffer, const char **data, size_t *size
+	const HttpConnectionOutput *output, const size_t done, HttpFileTaken *taken, char *file_buffer,
+	const char **data, size_t *size
 ) {
 
 	int error = 0;
@@ -127,7 +132,7 @@ static int http_secure_part_plain (
 	else {
 		*data = file_buffer;
 
-		error = http_secure_file_read (output, done - bytes, file_buffer, size);
+		error = http_secure_file_read (output, done - bytes, taken, file_buffer, size);
 	}
 
 	return error;
@@ -140,6 +145,9 @@ int http_secure_fill (
 
 	int error = 0;
 
+	HttpFileTaken taken;
+	taken.descriptor = HTTP_FILE_CLOSED;
+
 	size_t done = 0;
 	HttpConnectionOutput *output = http_secure_cipher_part (head, *unsent, &done);
 
@@ -147,7 +155,7 @@ int http_secure_fill (
 		const char *data = NULL;
 		size_t size = 0;
 
-		error = http_secure_part_plain (output, done, file_buffer, &data, &size);
+		error = http_secure_part_plain (output, done, &taken, file_buffer, &data, &size);
 
 		// the mark was checked: a session that takes nothing failed, or its close_notify was written
 		size_t written = 0;
@@ -161,6 +169,8 @@ int http_secure_fill (
 			output = http_secure_cipher_skip (output, &done);
 		}
 	}
+
+	http_file_leave (&taken);
 
 	*whole = !error && !output;
 

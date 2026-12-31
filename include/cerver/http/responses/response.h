@@ -220,6 +220,12 @@ CERVER_EXPORT u8 cerver_http_response_send_json (
  * and its entity tag; a request that already has the file is answered with 304. A GET with a Range gets those bytes with
  * 206 when the status of the response is 200.
  *
+ * The file stays open until its client has it, so one that is replaced or removed in the meantime is sent whole. A
+ * connection keeps up to 32 of them open, and a cerver up to 1024, or a quarter of the descriptors that its process can
+ * have when it is less: over that, a file is opened again each time that some of it is sent, and one that was replaced,
+ * removed or changed since its response started ends it. In HTTP/2 and HTTP/3 only its stream ends; in HTTP/1.1, the
+ * connection.
+ *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the file
  * @retval 0 the file was given to the connection, or it does not have the bytes of the range and the request was

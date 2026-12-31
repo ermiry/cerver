@@ -245,6 +245,7 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->output.memory = 0;
 		http_cerver->output.files = 0;
 		http_cerver->output.max_files = http_cerver_output_max_files ();
+		http_cerver->output.max_carrier_files = HTTP_CONNECTION_OUTPUT_CARRIER_FILES;
 
 		http_cerver->web_sockets = NULL;
 
