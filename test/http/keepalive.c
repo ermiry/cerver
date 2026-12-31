@@ -80,6 +80,9 @@
 #define KEEPALIVE_STOP_TIMEOUT				(1 << 4)
 #define KEEPALIVE_DRAIN_TIMEOUT				(1 << 3)
 
+// the body of the response that cerver compresses
+#define KEEPALIVE_LARGE_SIZE				(1 << 13)
+
 #define KEEPALIVE_REQUESTS					(1 << 4)
 #define KEEPALIVE_MAX_REQUESTS				3
 #define KEEPALIVE_PIPELINED					3
@@ -201,6 +204,15 @@ static void keepalive_gate_wait_for (const unsigned int waiting) {
 static unsigned int keepalive_handled = 0;
 
 // GET /keepalive/ok
+static void keepalive_large_handler (CerverHttpContext *context) {
+
+	char body[KEEPALIVE_LARGE_SIZE];
+	(void) memset (body, 'a', KEEPALIVE_LARGE_SIZE);
+
+	(void) cerver_http_response_send_text (context, body, KEEPALIVE_LARGE_SIZE);
+
+}
+
 static void keepalive_ok_handler (CerverHttpContext *context) {
 
 	test_counter_add (&keepalive_handled);
@@ -295,6 +307,11 @@ static void keepalive_routes (CerverHttp *http_cerver) {
 
 	test_check_ptr (cerver_http_group_get (group, "ok", keepalive_ok_handler));
 	test_check_ptr (cerver_http_group_get (group, "items/:id", keepalive_items_handler));
+
+	CerverHttpEndpoint *large = cerver_http_group_get (group, "large", keepalive_large_handler);
+	test_check_ptr (large);
+	cerver_http_endpoint_set_compression (large, true);
+
 	test_check_ptr (cerver_http_group_get (group, "state", keepalive_state_handler));
 	test_check_ptr (cerver_http_group_post (group, "state", keepalive_state_handler));
 	test_check_ptr (cerver_http_group_get (group, "silent", keepalive_silent_handler));
@@ -1203,6 +1220,36 @@ static void test_keepalive_rejected (void) {
 
 }
 
+// a body that cerver compresses has the length of what is sent: its connection is kept
+static void test_keepalive_compressed (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_MAX_REQUESTS; idx++) {
+		keepalive_client_send (
+			&client, "GET /keepalive/large HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+		);
+
+		char response[KEEPALIVE_RESPONSE_SIZE];
+		keepalive_client_expect (&client, "HTTP/1.1 200", NULL, response);
+
+		test_check_ptr (strstr (response, "Content-Encoding: gzip\r\n"));
+		test_check (!keepalive_has (response, keepalive_connection_header), "a kept connection said something about it");
+	}
+
+	keepalive_client_send (&client, keepalive_ok_request);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a response with its own "Connection: close" closes its connection
 static void test_keepalive_own_close (void) {
 
@@ -1745,6 +1792,7 @@ static void keepalive_tests_connections (void) {
 	test_run (test_keepalive_unanswered);
 	test_run (test_keepalive_state);
 	test_run (test_keepalive_rejected);
+	test_run (test_keepalive_compressed);
 	test_run (test_keepalive_own_close);
 	test_run (test_keepalive_upgrade);
 	test_run (test_keepalive_disabled);
