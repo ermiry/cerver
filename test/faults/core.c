@@ -18,6 +18,11 @@
 #include <cerver/game/score.h>
 
 #include <cerver/handler/handler.h>
+
+#include <cerver/load/balancer.h>
+#include <cerver/load/route.h>
+
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/threads/bsem.h>
@@ -49,6 +54,14 @@
 #define FAULTS_CORE_SCORE_OTHER_TYPE	"kills"
 #define FAULTS_CORE_SCORE_TYPES_TWO		2
 #define FAULTS_CORE_SCORE_COPIES		2
+
+// the balancer of the routes: its name, its port and its services, a file descriptor that is never used, and the
+// times that its routes grow
+#define FAULTS_CORE_BALANCER			"faults-balancer"
+#define FAULTS_CORE_BALANCER_PORT		7000
+#define FAULTS_CORE_BALANCER_SERVICES	2
+#define FAULTS_CORE_ROUTES_FD			5
+#define FAULTS_CORE_ROUTES_GROWTHS		2
 
 #define FAULTS_CORE_BROADCAST_PORT		7999
 
@@ -349,6 +362,72 @@ static void faults_core_broadcast (void) {
 
 }
 
+// the table of the routes of a balancer grows again after an allocation that failed: the one of the ends of the
+// rests in a growth, the one of the routes in the next; the connection is not routed, and the next one is
+static void faults_core_routes (void) {
+
+	Balancer *balancer = balancer_create (
+		FAULTS_CORE_BALANCER, BALANCER_TYPE_ROUND_ROBIN, FAULTS_CORE_BALANCER_PORT,
+		CERVER_DEFAULT_CONNECTION_QUEUE, FAULTS_CORE_BALANCER_SERVICES
+	);
+
+	test_check_ptr (balancer);
+
+	Socket *socket = socket_create (FAULTS_CORE_ROUTES_FD);
+	test_check_ptr (socket);
+
+	for (u32 slot = 0; slot < BALANCER_DEFAULT_ROUTES_SIZE; slot++) {
+		test_check_unsigned_eq (balancer_route_id_slot (balancer_connection_start (balancer, socket)), slot, NULL);
+	}
+
+	u32 size = BALANCER_DEFAULT_ROUTES_SIZE;
+	for (unsigned int growth = 0; growth < FAULTS_CORE_ROUTES_GROWTHS; growth++) {
+		const u32 new_size = size * BALANCER_ROUTES_GROWTH_FACTOR;
+		const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+		// the ends are 8 bytes for each slot, and a route is larger
+		faults_arm (
+			FAULTS_FUNCTION_REALLOC, true, (size_t) new_size * (growth ? sizeof (BalancerRoute) : sizeof (u64))
+		);
+
+		test_check_unsigned_eq (balancer_connection_start (balancer, socket), 0, "a connection was routed");
+		faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+		test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, "the growth did not fail");
+		test_check_unsigned_eq (balancer->routes_size, size, NULL);
+		test_check_unsigned_eq (balancer->routes_used, size, NULL);
+
+		for (u32 slot = size; slot < new_size; slot++) {
+			test_check_unsigned_eq (balancer_route_id_slot (balancer_connection_start (balancer, socket)), slot, NULL);
+		}
+
+		test_check_unsigned_eq (balancer->routes_size, new_size, NULL);
+
+		size = new_size;
+	}
+
+	// every slot uses all of its generations and rests: the ends of the slots of both growths are written
+	for (u32 slot = 0; slot < size; slot++) {
+		for (u32 turn = BALANCER_ROUTE_FIRST_GENERATION; turn < BALANCER_ROUTE_GENERATION_MASK; turn++) {
+			balancer_connection_end (balancer, balancer_route_id (slot, (u16) turn));
+			test_check_unsigned_eq (balancer_route_id_slot (balancer_connection_start (balancer, socket)), slot, NULL);
+		}
+
+		balancer_connection_end (balancer, balancer_route_id (slot, BALANCER_ROUTE_GENERATION_MASK));
+	}
+
+	// none of them is taken before its rest ends
+	const u32 route_id = balancer_connection_start (balancer, socket);
+	test_check_unsigned_eq (balancer_route_id_slot (route_id), size, NULL);
+	balancer_connection_end (balancer, route_id);
+
+	socket->sock_fd = -1;
+	socket_delete (socket);
+
+	balancer_delete (balancer);
+
+}
+
 void faults_tests_core (void) {
 
 	(void) printf ("Testing FAULTS core...\n");
@@ -365,6 +444,7 @@ void faults_tests_core (void) {
 	faults_core_string_copy ();
 	faults_core_packet ();
 	faults_core_broadcast ();
+	faults_core_routes ();
 
 	(void) printf ("Done!\n");
 

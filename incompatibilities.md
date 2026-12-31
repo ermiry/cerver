@@ -3,6 +3,17 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.16 (from 2.0.15)
+
+An application does not need to be built again: nothing of the API changes, and `Balancer` and `BalancerRoute` keep
+their size.
+
+- **A slot of the routes of a load balancer rests for one hour after its last generation,** so the route id of a
+  connection that ended is not used again before. A response that a service sends more than one hour after its
+  connection ended is the only one that is not known to be late.
+- **A connection is not routed while every slot is taken or rests,** like before when every slot was taken: the
+  balancer says it in its log, and the slots that rest come back when their hour ends.
+
 ## 2.0.15 (from 2.0.14)
 
 An application does not need to be built again: nothing of the API changes.

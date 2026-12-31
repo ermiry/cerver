@@ -47,8 +47,15 @@ const char *balancer_type_to_string (const BalancerType type) {
 
 Balancer *balancer_new (void) {
 
-	Balancer *balancer = (Balancer *) malloc (sizeof (Balancer));
+	// the balancer is the first field of what it is created in: both are the same pointer
+	BalancerRests *rests = (BalancerRests *) malloc (sizeof (BalancerRests));
+	Balancer *balancer = (Balancer *) rests;
 	if (balancer) {
+		rests->first = BALANCER_ROUTE_NONE;
+		rests->last = BALANCER_ROUTE_NONE;
+		rests->rest = BALANCER_ROUTE_REST;
+		rests->ends = NULL;
+
 		balancer->name = NULL;
 		balancer->type = BALANCER_TYPE_NONE;
 
@@ -94,6 +101,13 @@ void balancer_routes_init (BalancerRoute *routes, const u32 count) {
 
 // releases the references of the routes that are left
 static void balancer_routes_delete (Balancer *balancer) {
+
+	BalancerRests *rests = (BalancerRests *) balancer;
+
+	free (rests->ends);
+	rests->ends = NULL;
+	rests->first = BALANCER_ROUTE_NONE;
+	rests->last = BALANCER_ROUTE_NONE;
 
 	if (balancer->routes) {
 		for (u32 i = 0; i < balancer->routes_used; i++) {
@@ -197,6 +211,10 @@ static bool balancer_create_values (
 	balancer->mutex = thread_mutex_new ();
 	balancer->cond = thread_cond_new ();
 
+	// every slot has its place in the ends of the rests
+	BalancerRests *rests = (BalancerRests *) balancer;
+	rests->ends = (u64 *) calloc (BALANCER_DEFAULT_ROUTES_SIZE, sizeof (u64));
+
 	balancer->routes = (BalancerRoute *) malloc (BALANCER_DEFAULT_ROUTES_SIZE * sizeof (BalancerRoute));
 	if (balancer->routes) {
 		balancer_routes_init (balancer->routes, BALANCER_DEFAULT_ROUTES_SIZE);
@@ -205,7 +223,7 @@ static bool balancer_create_values (
 
 	return balancer->cerver && balancer->client
 		&& balancer->services && balancer->stats
-		&& balancer->mutex && balancer->cond && balancer->routes;
+		&& balancer->mutex && balancer->cond && balancer->routes && rests->ends;
 
 }
 

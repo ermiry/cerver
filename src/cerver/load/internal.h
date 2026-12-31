@@ -22,9 +22,37 @@
 /** @internal @brief A routed packet is sent as its header and its body. */
 #define BALANCER_SEND_PARTS					2
 
+/** @internal @brief The milliseconds that a slot of the routes rests after its last generation, one hour. */
+#define BALANCER_ROUTE_REST					3600000
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @internal
+ * @brief A balancer as balancer_new () creates it: the public structure, that keeps its size, and behind it what
+ * the slots of its routes need to rest after their last generation. A resting slot is in a list of its own, by
+ * its BalancerRoute::next_free, until its rest ends.
+ *
+ * A balancer is only created by balancer_new (): the methods of the routes take every Balancer as the first field
+ * of one of these.
+ */
+typedef struct BalancerRests {
+
+	/** @internal @brief The balancer, always the first field. */
+	Balancer balancer;
+
+	/** @internal @brief The slot that rests since the longest, #BALANCER_ROUTE_NONE when there is none. */
+	u32 first;
+	/** @internal @brief The slot that rests since the shortest, #BALANCER_ROUTE_NONE when there is none. */
+	u32 last;
+	/** @internal @brief The milliseconds that a slot rests, #BALANCER_ROUTE_REST. */
+	u64 rest;
+	/** @internal @brief When a slot can be taken again, in milliseconds of the monotonic clock: one for each slot. */
+	u64 *ends;
+
+} BalancerRests;
 
 /**
  * @internal

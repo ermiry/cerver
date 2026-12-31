@@ -90,13 +90,15 @@ const char *balancer_type_to_string (
  * A reference to the socket is kept while the connection is alive, so a response is never sent to a socket that
  * was deleted. The generation of the slot changes every time that a connection ends, so a response for a
  * connection that ended is discarded even when its slot was given to another one. A free slot is in the list of
- * the free slots, and the one that was released last is taken first.
+ * the free slots, and the one that was released last is taken first. A slot that used its last generation rests
+ * for one hour before it is taken again, so the route id of a connection that ended is not used before: a response
+ * that takes longer than that is the only one that is not known to be late.
  */
 typedef struct BalancerRoute {
 
 	/** @brief A reference to the socket of the connection, NULL when the slot is free. */
 	Socket *socket;
-	/** @brief The next free slot, #BALANCER_ROUTE_NONE at the end of the list. */
+	/** @brief The next slot of its list, the free or the resting ones, #BALANCER_ROUTE_NONE at the end of the list. */
 	u32 next_free;
 	/** @brief The generation of the slot, never 0. */
 	u16 generation;
