@@ -13,6 +13,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/events/internal.h"
 
+#include "cerver/http/cache/internal.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiter.h"
@@ -962,6 +963,9 @@ static void http_metrics_events (String *metrics, const HttpCerver *http_cerver)
 
 }
 
+// a value of a cache of responses, with the name of its cache
+#define HTTP_METRICS_CACHE_FORMAT					"%s{cache=\"%s\"} %zu\n"
+
 #define HTTP_METRICS_AFTER_WAIT_NAME				"cerver_http_after_wait_seconds"
 // the histogram has the label of a pool, like the ones of the requests
 #define HTTP_METRICS_AFTER_POOL						"after"
@@ -997,6 +1001,78 @@ static const HttpMetricsAfter http_metrics_after_values[] = {
 static const size_t http_metrics_n_after_values = (
 	sizeof (http_metrics_after_values) / sizeof (HttpMetricsAfter)
 );
+
+// a value of the caches of responses
+typedef struct HttpMetricsCache {
+
+	const char *name;
+	const char *help;
+	bool gauge;
+	size_t offset;
+
+} HttpMetricsCache;
+
+static const HttpMetricsCache http_metrics_cache_values[] = {
+	{
+		"cerver_http_cache_hits_total", "The requests that got an answer that their cache had.",
+		false, offsetof (HttpCacheStats, hits)
+	},
+	{
+		"cerver_http_cache_misses_total", "The requests that did not find their answer in their cache.",
+		false, offsetof (HttpCacheStats, misses)
+	},
+	{
+		"cerver_http_cache_stored_total", "The answers that a cache kept.",
+		false, offsetof (HttpCacheStats, stored)
+	},
+	{
+		"cerver_http_cache_evictions_total", "The answers that left a cache to make room for others.",
+		false, offsetof (HttpCacheStats, evictions)
+	},
+	{
+		"cerver_http_cache_bytes", "The bytes of the answers that a cache has.",
+		true, offsetof (HttpCacheStats, bytes)
+	},
+	{
+		"cerver_http_cache_entries", "The answers that a cache has.",
+		true, offsetof (HttpCacheStats, entries)
+	}
+};
+
+static const size_t http_metrics_n_cache_values = (
+	sizeof (http_metrics_cache_values) / sizeof (HttpMetricsCache)
+);
+
+// the caches of responses of the cerver, each value with the name of its cache; nothing without a cache
+static void http_metrics_caches (String *metrics, const HttpCerver *http_cerver) {
+
+	char line[HTTP_METRICS_LINE_SIZE] = { 0 };
+	char label[HTTP_METRICS_LABEL_SIZE] = { 0 };
+
+	for (size_t index = 0; http_cerver->caches && (index < http_metrics_n_cache_values); index++) {
+		const HttpMetricsCache *value = &http_metrics_cache_values[index];
+
+		http_metrics_header (
+			metrics, value->name, value->help, value->gauge ? http_metrics_type_gauge : http_metrics_type_counter
+		);
+
+		for (HttpCache *cache = http_cerver->caches; cache; cache = cache->next) {
+			HttpCacheStats stats;
+			http_cache_get_stats (cache, &stats);
+
+			http_metrics_label_escape (cache->name, label);
+
+			http_metrics_append (
+				metrics, line,
+				snprintf (
+					line, HTTP_METRICS_LINE_SIZE, HTTP_METRICS_CACHE_FORMAT,
+					value->name, label, *(const size_t *) ((const char *) &stats + value->offset)
+				)
+			);
+		}
+	}
+
+}
 
 // the works that run after the responses, and the time that they waited for a thread
 static void http_metrics_after (String *metrics, const HttpCerver *http_cerver) {
@@ -1470,6 +1546,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			if (http_cerver->events) http_metrics_events (metrics, http_cerver);
 
 			http_metrics_after (metrics, http_cerver);
+
+			http_metrics_caches (metrics, http_cerver);
 
 			http_metrics_connection_requests (metrics, http_cerver);
 
