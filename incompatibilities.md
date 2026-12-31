@@ -27,9 +27,12 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
   responses that ended by it.
 - **The relief bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two
-  seconds and a half, so a request that arrives behind many of them still waits. A pool of its own for the large
+  seconds and a half, and one that is far away for around four and a half, or longer when it takes some of its
+  response before it stops, so a request that arrives behind many of them still waits. A pool of its own for the large
   responses, more threads, and `http_limiter_set_max_concurrent ()` in their routes are the ways to keep the other
   requests apart from them.
+- **A client that reads and is far away is judged only after two round trips to it**, two seconds and a half at most:
+  with a round trip of more than around 1.1 seconds it can still be taken for one that does not read.
 - **An endpoint can keep its answers** with `http_cerver_create_cache ()` and `http_endpoint_set_cache ()`. Without
   them nothing changes: no answer is kept by default.
 - **A kept answer skips the handler of its endpoint,** so a permission that the handler checks is not checked for the
