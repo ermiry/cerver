@@ -972,6 +972,9 @@ int main (void) {
 	// the time of the requests in the queues of the pools and in their endpoints, and the pool of the admin routes
 	http_tests_load ();
 
+	// the requests whose time ends while their handlers run
+	http_tests_answer ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 

@@ -98,6 +98,8 @@ extern void http_tests_leave (void);
 
 extern void http_tests_load (void);
 
+extern void http_tests_answer (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_features (void);
