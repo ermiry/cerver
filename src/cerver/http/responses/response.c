@@ -1400,6 +1400,13 @@ static const char http_response_vary_origin_and_encoding[] = { "Origin, Accept-E
 
 static const char http_response_vary_name[] = { "Vary" };
 
+// a response with it is never the one of another request
+static const char http_response_vary_any[] = { "*" };
+
+static const char http_response_etag_weak_prefix[] = { "W/" };
+
+static const char http_response_etag_quote = '"';
+
 static const char http_response_file_ranges_unit[] = { "bytes" };
 
 static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
@@ -1460,6 +1467,10 @@ typedef struct HttpResponseMessage {
 	char etag[HTTP_ETAG_SIZE];
 	size_t etag_length;
 	bool etag_in_header;
+
+	// the one that is sent instead of the strong one of the header, NULL for none
+	const char *weak_etag;
+	size_t weak_etag_length;
 
 	// the format that compresses the body, a CerverHttpPrecompressed, 0 for none
 	u32 compression;
@@ -1557,7 +1568,8 @@ static bool http_response_message_keeps (
 	size_t name_length = 0;
 	const char *name = http_headers_field_name (owner, field, &name_length);
 
-	return http_response_filter_keeps (message->filter, field->type, name, name_length);
+	return !(message->weak_etag && (field->type == HTTP_HEADER_ETAG))
+		&& http_response_filter_keeps (message->filter, field->type, name, name_length);
 
 }
 
@@ -1699,20 +1711,83 @@ static void http_response_extra_cors (
 
 }
 
+static bool http_response_vary_has (const char *value, const size_t length, const char *name) {
+
+	return cerver_http_web_socket_header_has_token (value, length, name)
+		|| cerver_http_web_socket_header_has_token (value, length, http_response_vary_any);
+
+}
+
+// one of the Vary of the response says it, or one of the cerver when the response has none
+static bool http_response_varies_in_lists (const HttpResponseMessage *message, const char *name) {
+
+	bool varies = false;
+
+	const size_t vary_length = sizeof (http_response_vary_name) - 1;
+
+	const HttpHeaders *owner = http_headers_count_with_name (message->headers, http_response_vary_name, vary_length) ?
+		message->headers : message->defaults;
+
+	const HttpHeaderField *field = NULL;
+	for (
+		unsigned int idx = 0;
+		!varies && (field = http_headers_find_with_name (owner, http_response_vary_name, vary_length, idx)) != NULL;
+		idx++
+	) {
+		size_t length = 0;
+		const char *value = http_headers_field_value (owner, field, &length);
+
+		varies = http_response_vary_has (value, length, name);
+	}
+
+	return varies;
+
+}
+
+static bool http_response_varies_in_bytes (const HttpResponseMessage *message, const char *name) {
+
+	bool varies = false;
+
+	const char *start = message->header;
+	const char *end = message->header + message->header_length;
+
+	const char *value = NULL;
+	size_t length = 0;
+	while (!varies && cerver_http_headers_buffer_find (
+		start, (size_t) (end - start),
+		http_response_vary_name, sizeof (http_response_vary_name) - 1, &value, &length
+	)) {
+		varies = http_response_vary_has (value, length, name);
+
+		// the first line is never searched: the next search starts after the one of this value
+		start = value;
+	}
+
+	return varies;
+
+}
+
+static bool http_response_varies (const HttpResponseMessage *message, const char *name) {
+
+	return message->headers ?
+		http_response_varies_in_lists (message, name) :
+		http_response_varies_in_bytes (message, name);
+
+}
+
+// a response with its own Vary gets another one with what it does not say: without it, a shared cache
+// gives the compressed body, or the one of an origin, to any other client
 static void http_response_extra_vary (
-	HttpResponseMessage *message, const bool origin, const bool encoding
+	HttpResponseMessage *message, const bool cors, const bool compression
 ) {
+
+	const bool origin = cors && !http_response_varies (message, http_response_vary_origin);
+	const bool encoding = compression && !http_response_varies (message, http_response_vary_encoding);
 
 	const char *vary = (origin && encoding) ? http_response_vary_origin_and_encoding :
 		(origin ? http_response_vary_origin : http_response_vary_encoding);
 
-	if (
-		(origin || encoding)
-		&& !http_response_message_find (
-			message, HTTP_HEADER_UNDEFINED,
-			http_response_vary_name, sizeof (http_response_vary_name) - 1, NULL, NULL
-		)
-	) {
+	if (origin || encoding) {
 		http_response_extra_add_with_name (
 			&message->extra,
 			http_response_vary_name, sizeof (http_response_vary_name) - 1,
@@ -1865,11 +1940,12 @@ static bool http_response_header_line_is (
 }
 
 // copies the lines of the header (without its empty line) into the arena,
-// the line of the length of the body is not copied, and without content the one of its encoding is not either
+// the line of the length of the body is not copied, without content the one of its encoding is not either,
+// and without its entity tag the one of it is not
 // returns NULL on error
 static char *http_response_header_copy_without_body (
 	Arena *arena, const char *header, const size_t header_length,
-	const bool no_content, size_t *copy_length
+	const bool no_content, const bool no_etag, size_t *copy_length
 ) {
 
 	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
@@ -1882,7 +1958,8 @@ static char *http_response_header_copy_without_body (
 				line_length + http_response_header_end_length : line_length;
 
 			const bool skipped = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
-				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING));
+				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING))
+				|| (no_etag && http_response_header_line_is (line, line_length, HTTP_HEADER_ETAG));
 
 			// the status line is always copied
 			if ((line == header) || !skipped) {
@@ -2080,6 +2157,57 @@ static void http_response_message_etag (HttpResponseMessage *message) {
 
 }
 
+// a strong entity tag says that every body with it has the same bytes (RFC 9110 section 8.8.3): the one that
+// the application set is sent as a weak one with a compressed body, and its client can still ask with it
+// returns 0 on success, 1 on error
+static u8 http_response_message_weaken_etag (Arena *arena, HttpResponseMessage *message) {
+
+	u8 retval = 0;
+
+	const char *value = NULL;
+	size_t length = 0;
+
+	if (
+		http_response_message_find_type (message, HTTP_HEADER_ETAG, &value, &length)
+		&& length && (*value == http_response_etag_quote)
+	) {
+		const size_t prefix_length = sizeof (http_response_etag_weak_prefix) - 1;
+
+		char *weak = arena ? (char *) arena_alloc (arena, prefix_length + length) : NULL;
+		if (weak) {
+			(void) memcpy (weak, http_response_etag_weak_prefix, prefix_length);
+			(void) memcpy (weak + prefix_length, value, length);
+
+			message->weak_etag = weak;
+			message->weak_etag_length = prefix_length + length;
+		}
+
+		else {
+			retval = 1;
+		}
+	}
+
+	return retval;
+
+}
+
+// the entity tag that is not in the header of the message
+static void http_response_extra_etag (HttpResponseMessage *message) {
+
+	if (message->weak_etag) {
+		http_response_extra_add_header (
+			&message->extra, HTTP_HEADER_ETAG, message->weak_etag, message->weak_etag_length
+		);
+	}
+
+	else if (message->etag_length && !message->etag_in_header) {
+		http_response_extra_add_header (
+			&message->extra, HTTP_HEADER_ETAG, message->etag, message->etag_length
+		);
+	}
+
+}
+
 static bool http_response_message_uses_etag (
 	const HttpReceive *http_receive, const HttpResponseMessage *message
 ) {
@@ -2117,12 +2245,18 @@ static void http_response_message_compress (
 	if (
 		done
 		&& (compressed_length < message->body_length)
+		&& !http_response_message_weaken_etag (arena, message)
 		// the header without the length of the plain body is the one that is sent
 		&& !http_response_message_filter (arena, message, HTTP_RESPONSE_FILTER_COMPRESSED)
 	) {
 		message->body = compressed;
 		message->body_length = compressed_length;
 		message->compressed = true;
+	}
+
+	// the plain body keeps the entity tag of its header
+	else {
+		message->weak_etag = NULL;
 	}
 
 }
@@ -2564,7 +2698,7 @@ static u8 http_response_message_send (
 }
 
 static bool http_response_not_modified_keeps (
-	const char *line, const size_t line_length
+	const char *line, const size_t line_length, const bool no_etag
 ) {
 
 	bool keeps = http_response_header_line_is_name (
@@ -2575,14 +2709,15 @@ static bool http_response_not_modified_keeps (
 		keeps = http_response_header_line_is (line, line_length, http_response_not_modified_headers[i]);
 	}
 
-	return keeps;
+	return keeps && !(no_etag && http_response_header_line_is (line, line_length, HTTP_HEADER_ETAG));
 
 }
 
 // copies the status line and the headers that a 304 keeps into the arena
 // returns NULL on error
 static char *http_response_not_modified_header (
-	Arena *arena, const char *header, const size_t header_length, size_t *copy_length
+	Arena *arena, const char *header, const size_t header_length,
+	const bool no_etag, size_t *copy_length
 ) {
 
 	char main_header[HTTP_RESPONSE_MAIN_HEADER_SIZE];
@@ -2601,7 +2736,7 @@ static char *http_response_not_modified_header (
 			const size_t with_end = ((size_t) (last - line) > line_length) ?
 				line_length + http_response_header_end_length : line_length;
 
-			if (http_response_not_modified_keeps (line, line_length)) {
+			if (http_response_not_modified_keeps (line, line_length, no_etag)) {
 				(void) memcpy (end, line, with_end);
 				end += with_end;
 			}
@@ -2622,11 +2757,13 @@ static char *http_response_message_filter_bytes (
 	const HttpResponseFilter filter, size_t *header_length
 ) {
 
+	const bool no_etag = (message->weak_etag != NULL);
+
 	return (filter == HTTP_RESPONSE_FILTER_NOT_MODIFIED) ?
-		http_response_not_modified_header (arena, message->header, message->header_length, header_length) :
+		http_response_not_modified_header (arena, message->header, message->header_length, no_etag, header_length) :
 		http_response_header_copy_without_body (
 			arena, message->header, message->header_length,
-			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, header_length
+			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, no_etag, header_length
 		);
 
 }
@@ -2678,19 +2815,19 @@ static u8 http_response_send_not_modified (
 	// and only the headers that a 304 keeps are sent
 	message->status = HTTP_STATUS_NOT_MODIFIED;
 
-	if (!http_response_message_filter (
-		http_request_get_arena (http_receive->request), message, HTTP_RESPONSE_FILTER_NOT_MODIFIED
-	)) {
+	Arena *arena = http_request_get_arena (http_receive->request);
+
+	// it has the entity tag of the response that it replaces, that would be compressed
+	if (
+		!(message->compression && http_response_message_weaken_etag (arena, message))
+		&& !http_response_message_filter (arena, message, HTTP_RESPONSE_FILTER_NOT_MODIFIED)
+	) {
 		message->body = NULL;
 		message->body_length = 0;
 
 		http_headers_reset (&message->extra);
 
-		if (!message->etag_in_header) {
-			http_response_extra_add_header (
-				&message->extra, HTTP_HEADER_ETAG, message->etag, message->etag_length
-			);
-		}
+		http_response_extra_etag (message);
 
 		// a 304 has the Vary of the response that it replaces
 		http_response_extra_common (http_receive, message);
@@ -2819,6 +2956,8 @@ static void http_response_message_init (
 	message->etag[0] = '\0';
 	message->etag_length = 0;
 	message->etag_in_header = false;
+	message->weak_etag = NULL;
+	message->weak_etag_length = 0;
 
 	message->compression = 0;
 	message->compressed = false;
@@ -2888,11 +3027,7 @@ static void http_response_message_extra (
 
 	if (message->compressed) http_response_extra_compression (message);
 
-	if (message->etag_length && !message->etag_in_header) {
-		http_response_extra_add_header (
-			&message->extra, HTTP_HEADER_ETAG, message->etag, message->etag_length
-		);
-	}
+	http_response_extra_etag (message);
 
 	http_response_extra_common (http_receive, message);
 
