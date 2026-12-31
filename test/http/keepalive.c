@@ -295,6 +295,15 @@ static unsigned int keepalive_authentication_handler (CerverHttpContext *context
 
 }
 
+// writes a response and accepts its request
+static unsigned int keepalive_accepted_authentication_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_text (context, keepalive_closing_body, strlen (keepalive_closing_body));
+
+	return 0;
+
+}
+
 static const CerverHttpWebSocketHandlers keepalive_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL
@@ -323,6 +332,11 @@ static void keepalive_routes (CerverHttp *http_cerver) {
 	test_check_ptr (private_endpoint);
 	cerver_http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (private_endpoint, keepalive_authentication_handler);
+
+	CerverHttpEndpoint *accepted_endpoint = cerver_http_group_post (group, "accepted", keepalive_silent_handler);
+	test_check_ptr (accepted_endpoint);
+	cerver_http_endpoint_set_auth (accepted_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_endpoint_set_authentication_handler (accepted_endpoint, keepalive_accepted_authentication_handler);
 
 	// GET /keepalive/socket, a WebSocket endpoint that only takes the connection
 	test_check_ptr (cerver_http_group_web_socket_add (group, "socket", &keepalive_web_socket_handlers));
@@ -1250,6 +1264,30 @@ static void test_keepalive_compressed (void) {
 
 }
 
+// an authentication that writes a response and accepts its request, before the body arrives: the response said that the
+// connection is closed, so it is closed when the body is complete, and the request behind it is not handled
+static void test_keepalive_accepted_answered (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+
+	keepalive_client_send (
+		&client,
+		"POST /keepalive/accepted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+		"POST /keepalive/accepted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+	);
+	keepalive_client_expect_close (&client, "HTTP/1.1 200", keepalive_closing_body);
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	keepalive_server_stop (server);
+
+}
+
 // a response with its own "Connection: close" closes its connection
 static void test_keepalive_own_close (void) {
 
@@ -1793,6 +1831,7 @@ static void keepalive_tests_connections (void) {
 	test_run (test_keepalive_state);
 	test_run (test_keepalive_rejected);
 	test_run (test_keepalive_compressed);
+	test_run (test_keepalive_accepted_answered);
 	test_run (test_keepalive_own_close);
 	test_run (test_keepalive_upgrade);
 	test_run (test_keepalive_disabled);
