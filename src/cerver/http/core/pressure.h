@@ -59,6 +59,9 @@ extern "C" {
 /** @internal @brief The milliseconds of a part of a wait: a response is looked at once in each one, after the first. */
 #define HTTP_PRESSURE_PART							250
 
+/** @internal @brief The most milliseconds between two looks at a response for the second one to follow the first. */
+#define HTTP_PRESSURE_FOLLOWS						(HTTP_PRESSURE_PART * 2)
+
 /** @internal @brief The responses that ended a moment ago that are remembered, of all the pools. */
 #define HTTP_PRESSURE_RECENT						64
 

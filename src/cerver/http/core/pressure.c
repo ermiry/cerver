@@ -434,17 +434,24 @@ static void http_pressure_count (
 
 }
 
-// the first part of a wait of a response asks for nothing but the time: most waits end in it
+// a wait of a response starts: when it was looked at last, and whether a request waited then, are of the response
+// and not of each of its waits, or a client that wakes up its thread again and again would never be looked at twice
 // returns true when the wait just started
 static bool http_pressure_wait_starts (HttpPressureWatch *watch) {
 
 	if (watch->wait_started) return false;
 
 	watch->wait_started = http_pressure_now ();
-	watch->looked = watch->wait_started;
-	watch->busy = false;
 
 	return true;
+
+}
+
+// a wait that just started asks for nothing but the time when its response was looked at a moment ago: most waits
+// end before the next look
+static bool http_pressure_looked_lately (const HttpPressureWatch *watch) {
+
+	return (watch->wait_started >= watch->looked) && ((watch->wait_started - watch->looked) < HTTP_PRESSURE_PART);
 
 }
 
@@ -459,6 +466,10 @@ static void http_pressure_starts (HttpPressureWatch *watch, const bool measured,
 
 	watch->measured = measured;
 	watch->first = first;
+
+	// its first look is a part after its first wait started
+	watch->looked = watch->started;
+	watch->busy = false;
 
 	watch->settled = false;
 	watch->discount = 0;
@@ -477,6 +488,9 @@ static bool http_pressure_part (
 	// closer than that, or a request that waited for an instant would seem one that keeps waiting
 	const u64 looks = http_pressure_now ();
 	if ((looks - watch->looked) < HTTP_PRESSURE_PART) return false;
+
+	// the look before this one is too old to say that a request kept waiting since then
+	const bool follows = ((looks - watch->looked) <= HTTP_PRESSURE_FOLLOWS);
 
 	watch->looked = looks;
 
@@ -500,7 +514,7 @@ static bool http_pressure_part (
 	http_pressure_list_add (watch);
 
 	// a request that waits in one part of a wait and is gone in the next one found a thread by itself
-	const bool was_busy = watch->busy;
+	const bool was_busy = watch->busy && follows;
 	watch->busy = (waiting_jobs > 0);
 
 	if (watch->judged && was_busy && waiting_jobs && http_pressure_relieves (watch->http_cerver)) {
@@ -641,9 +655,11 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 			const bool measured = http_pressure_acked (sock_fd, &acked, &closed);
 
 			http_pressure_starts (watch, measured, acked);
+
+			return false;
 		}
 
-		return false;
+		if (http_pressure_looked_lately (watch)) return false;
 	}
 
 	const bool measured = watch->measured && http_pressure_acked (sock_fd, &acked, &closed)
@@ -665,8 +681,8 @@ static void http_pressure_leave (SocketWaitWatch *base) {
 		(void) pthread_mutex_unlock (&http_pressure_mutex);
 	}
 
+	// when it was looked at and what was seen stay for its next wait
 	watch->wait_started = 0;
-	watch->busy = false;
 
 }
 
@@ -831,7 +847,7 @@ bool http_pressure_stream_wait (
 		watch->left = sent;
 	}
 
-	if (starts) return false;
+	if (starts && http_pressure_looked_lately (watch)) return false;
 
 	const bool measured = watch->measured && known && (taken >= watch->first);
 
