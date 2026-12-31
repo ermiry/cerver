@@ -3814,12 +3814,22 @@ static void server_test_pressure_reader_finish (ServerTestPressureReader *reader
 	const size_t whole = reader->whole ? reader->whole : SERVER_TEST_BIG_RESPONSE_SIZE;
 
 	ssize_t bytes = 1;
+	int failure = 0;
 	while ((bytes > 0) && (reader->read < whole)) {
 		bytes = recv (reader->fd, buffer, SERVER_TEST_PRESSURE_READ_SIZE, 0);
 		if (bytes > 0) reader->read += (size_t) bytes;
+		else failure = errno;
 	}
 
 	free (buffer);
+
+	// what ended it: the end of its connection (0), its reset, or nothing to read in all the time of a receive
+	if (reader->read < whole) {
+		(void) fprintf (
+			stderr, "READER took %zu of %zu bytes: its last recv () returned %zd, errno %d (%s)\n",
+			reader->read, whole, bytes, bytes ? failure : 0, bytes ? strerror (failure) : "its connection ended"
+		);
+	}
 
 	test_check (reader->read >= whole, "the response of the client that reads was cut");
 
@@ -4457,6 +4467,168 @@ static void test_server_pressure_queued_late (void) {
 
 }
 
+// the connections that keep arriving while a cerver stops, and the seconds that the stop can take: the drain of the
+// clients that do not read, the three seconds more that its teardown takes with them, and a margin
+#define SERVER_TEST_PRESSURE_STOP_WAITING		8
+#define SERVER_TEST_PRESSURE_STOP_SECONDS		(SERVER_TEST_DRAIN_TIMEOUT + (2 * SERVER_TEST_DRAIN_MARGIN))
+
+// the seconds of pressure before a cerver without the relief stops: what the relief takes to end a response
+#define SERVER_TEST_PRESSURE_LATE_PLAIN			3.0
+
+// the ones of them that stay open at a time, and the nanoseconds between two of them: few enough for the
+// descriptors of the process
+#define SERVER_TEST_PRESSURE_LATE_OPEN			64
+#define SERVER_TEST_PRESSURE_LATE_PAUSE			5000000L
+
+typedef struct ServerTestPressureLate {
+
+	u16 port;
+	bool stop;
+	unsigned int opened;
+
+} ServerTestPressureLate;
+
+// opens connections with a request, one after the other, until it is told to stop, and keeps the last ones open:
+// the ones of the last moment of a cerver are refused or left without an answer, and both are fine
+static void *server_test_pressure_late (void *late_ptr) {
+
+	ServerTestPressureLate *late = (ServerTestPressureLate *) late_ptr;
+
+	int open[SERVER_TEST_PRESSURE_LATE_OPEN];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_LATE_OPEN; idx++) open[idx] = -1;
+
+	unsigned int next = 0;
+	while (!__atomic_load_n (&late->stop, __ATOMIC_SEQ_CST)) {
+		const int fd = server_test_connect_once (late->port);
+		if (fd > -1) {
+			(void) send (fd, ok_request, strlen (ok_request), MSG_NOSIGNAL | MSG_DONTWAIT);
+
+			// the oldest one leaves its place
+			if (open[next] > -1) (void) close (open[next]);
+			open[next] = fd;
+			next = (next + 1) % SERVER_TEST_PRESSURE_LATE_OPEN;
+
+			(void) __atomic_add_fetch (&late->opened, 1, __ATOMIC_SEQ_CST);
+		}
+
+		server_test_sleep (SERVER_TEST_PRESSURE_LATE_PAUSE);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_LATE_OPEN; idx++) {
+		if (open[idx] > -1) (void) close (open[idx]);
+	}
+
+	return NULL;
+
+}
+
+// a cerver stops while its pool is under pressure: every thread waits for a client that does not read, requests wait
+// for a thread, responses end for them, and connections keep arriving until its last moment. It stops in its time,
+// and none of its threads is left. Without the relief the same cerver stops in its time too: its threads wait for
+// their clients until it does
+static void server_test_pressure_stop_late (const bool relief) {
+
+	const unsigned int before = server_test_count_threads ();
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	http_cerver_set_send_pressure_relief ((HttpCerver *) server->cerver->cerver_data, relief);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	// requests that wait for a thread, so the relief is at work when the cerver stops
+	int waiting[SERVER_TEST_PRESSURE_STOP_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_STOP_WAITING; idx++) {
+		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
+	}
+
+	ServerTestPressureLate late = { server->port, false, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_late, &late), 0, NULL);
+
+	// the relief did its work before the cerver stops: a response ended, so a thread that it freed is there for
+	// the connections that arrive. Without it, the same time passes
+	const double pressed = test_wait_now ();
+	while (
+		(relief ? !server_test_pressure_cuts (server) : ((test_wait_now () - pressed) < SERVER_TEST_PRESSURE_LATE_PLAIN))
+		&& ((test_wait_now () - pressed) < SERVER_TEST_PRESSURE_SOON)
+	) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const unsigned int cuts = (unsigned int) server_test_pressure_cuts (server);
+
+	if (relief) test_check (cuts >= 1, "no response ended to free a thread");
+	else test_check_unsigned_eq (cuts, 0, "a response ended without the relief");
+
+	test_check (
+		__atomic_load_n (&late.opened, __ATOMIC_SEQ_CST) > 0, "no connection arrived while the cerver was under pressure"
+	);
+
+	// each step of the stop has its time
+	const double start = test_wait_now ();
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	const double shut = test_wait_now ();
+
+	server_test_join (server);
+	const double joined = test_wait_now ();
+
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+	const double stopped = test_wait_now () - start;
+
+	(void) fprintf (
+		stderr, "STOP relief %d: shutdown %.2f s, join %.2f s, teardown %.2f s, %.2f s in all; %u connections, %u cuts\n",
+		relief, shut - start, joined - shut, (start + stopped) - joined, stopped,
+		__atomic_load_n (&late.opened, __ATOMIC_SEQ_CST), cuts
+	);
+
+	free (server);
+
+	free (big_response);
+	big_response = NULL;
+
+	__atomic_store_n (&late.stop, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check (stopped < SERVER_TEST_PRESSURE_STOP_SECONDS, "the cerver did not stop in its time");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_STOP_WAITING; idx++) (void) close (waiting[idx]);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	// a thread that was joined can be there for a moment
+	const double waited = test_wait_now ();
+	while ((server_test_count_threads () > before) && ((test_wait_now () - waited) < SERVER_TEST_DRAIN_MARGIN)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	// one of a test before this one can have ended meanwhile
+	test_check (server_test_count_threads () <= before, "a thread of the cerver was left after it stopped");
+
+}
+
+static void test_server_pressure_stop_late (void) {
+
+	server_test_pressure_stop_late (true);
+
+}
+
+static void test_server_pressure_stop_late_plain (void) {
+
+	server_test_pressure_stop_late (false);
+
+}
+
 // the bytes that a client takes fast before it stops, and the time that makes them old
 #define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 22)
 #define SERVER_TEST_PRESSURE_START_AGE			5
@@ -4684,6 +4856,8 @@ static void server_test_pressure_pause (const bool reads) {
 
 	__atomic_store_n (&pause_go, true, __ATOMIC_SEQ_CST);
 
+	const double went = test_wait_now ();
+
 	if (reads) {
 		server_test_pressure_quiet ();
 		server_test_pressure_quiet ();
@@ -4693,7 +4867,22 @@ static void server_test_pressure_pause (const bool reads) {
 		);
 		test_check_unsigned_eq (server_test_pressure_cuts (server), 0, NULL);
 
+		// what its response had when the rest of it is taken, and after it: a response that ended by the relief is
+		// in its count, one that ended by its send timeout only failed. What its client read is only told after it,
+		// when its thread was joined
+		(void) fprintf (
+			stderr, "PAUSE %.2f s after its handler went on: failed %u, ended %u, cuts %u\n",
+			test_wait_now () - went, __atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST),
+			__atomic_load_n (&pause_ended, __ATOMIC_SEQ_CST), (unsigned int) server_test_pressure_cuts (server)
+		);
+
 		server_test_pressure_reader_finish (&reader, thread);
+
+		(void) fprintf (
+			stderr, "PAUSE %.2f s after its handler went on: %zu bytes read, failed %u, ended %u, cuts %u\n",
+			test_wait_now () - went, reader.read, __atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST),
+			__atomic_load_n (&pause_ended, __ATOMIC_SEQ_CST), (unsigned int) server_test_pressure_cuts (server)
+		);
 
 		// the little that is left of it does not fit in the small buffer of its socket: its client takes it too
 		(void) server_test_drain (reader.fd);
@@ -7630,6 +7819,8 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_watched_queued);
 		test_run (test_server_pressure_queued);
 		test_run (test_server_pressure_queued_late);
+		test_run (test_server_pressure_stop_late);
+		test_run (test_server_pressure_stop_late_plain);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
