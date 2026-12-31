@@ -172,6 +172,7 @@ CERVER_EXPORT void cerver_http_gateway_set_max_connections (
  * @brief Sets whether the servers get the Host of the request, instead of the one of their url.
  *
  * The one of the request is always in X-Forwarded-Host. The certificate of a server is verified with its url.
+ * A request whose Host has more than 271 bytes is answered with 400 when it would be sent.
  *
  * @param[in,out] gateway the gateway, it can be NULL
  * @param[in] keep true to send the Host of the request; false by default

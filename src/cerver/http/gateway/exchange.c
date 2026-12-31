@@ -848,6 +848,15 @@ static CerverHttpStatus http_gateway_exchange_create (
 
 }
 
+// a Host that is sent to the servers has to fit in the request of the client
+static bool http_gateway_host_is_valid (const CerverHttpGateway *gateway, const CerverHttpHead *head) {
+
+	const CerverHttpView host = http_gateway_headers_host (head);
+
+	return host.data && (!gateway->keep_host || (host.length < HTTP_CLIENT_HOST_HEADER_SIZE));
+
+}
+
 void http_gateway_handler (CerverHttpContext *context) {
 
 	CerverHttpGateway *gateway = context->endpoint->gateway;
@@ -859,7 +868,7 @@ void http_gateway_handler (CerverHttpContext *context) {
 	size_t path_length = 0;
 	const char *target = head ? cerver_http_head_at (head, head->target) : NULL;
 	if (
-		target && http_gateway_headers_host (head).data
+		target && http_gateway_host_is_valid (gateway, head)
 		&& http_gateway_target_is_plain (
 			target, head->target.length, (context->request->query != NULL), &path_length
 		)

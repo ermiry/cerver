@@ -49,6 +49,11 @@
 
 #define EXCHANGE_POSTS						16
 
+// the longest Host that is sent to a server
+#define EXCHANGE_HOST_LENGTH				271
+#define EXCHANGE_HOST_SIZE					(EXCHANGE_HOST_LENGTH + 2)
+#define EXCHANGE_REQUEST_SIZE				(1 << 10)
+
 #define EXCHANGE_CORPUS						"test/http/gateway/corpus/requests"
 #define EXCHANGE_PATH_SIZE					512
 
@@ -313,6 +318,55 @@ static void exchange_test_head (void) {
 	exchange_check_status (response, "200");
 	exchange_check_has (response, "Content-Length: 4096\r\n");
 	exchange_check (!strcmp (response + strlen (response) - 4, "\r\n\r\n"), response);
+
+	exchange_stop (&exchange);
+	origin_stop (&origin);
+
+}
+
+static void exchange_ask_host (const Exchange *exchange, const char *path, const size_t length, char *response) {
+
+	char host[EXCHANGE_HOST_SIZE] = { 0 };
+	(void) memset (host, 'h', length);
+
+	char request[EXCHANGE_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		request, sizeof (request), "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host
+	);
+
+	exchange_ask (exchange, request, response);
+
+}
+
+// a Host that does not fit is a bad request only in a gateway that sends it
+static void exchange_test_host (void) {
+
+	Origin origin;
+	origin_start (&origin, exchange_origin_port++, exchange_ok);
+
+	Exchange exchange;
+	exchange_create (&exchange);
+	cerver_http_gateway_set_keep_host (exchange_gateway_add (&exchange, "/keeps", origin.port), true);
+	(void) exchange_gateway_add (&exchange, "/other", origin.port);
+	exchange_start (&exchange);
+
+	char response[EXCHANGE_SIZE] = { 0 };
+	char record[ORIGIN_RECORD_SIZE] = { 0 };
+
+	exchange_ask_host (&exchange, "/keeps", EXCHANGE_HOST_LENGTH + 1, response);
+	exchange_check_status (response, "400");
+	test_check_unsigned_eq (origin_requests (&origin), 0, NULL);
+
+	exchange_ask_host (&exchange, "/keeps", EXCHANGE_HOST_LENGTH, response);
+	exchange_check_status (response, "200");
+
+	origin_record (&origin, record);
+	exchange_check_has (record, "\r\nHost: hhhh");
+
+	exchange_ask_host (&exchange, "/other", EXCHANGE_HOST_LENGTH + 1, response);
+	exchange_check_status (response, "200");
+
+	test_check_unsigned_eq (origin_requests (&origin), 2, NULL);
 
 	exchange_stop (&exchange);
 	origin_stop (&origin);
@@ -1100,6 +1154,7 @@ void http_tests_gateway_exchange (void) {
 
 	test_run (exchange_test_pass);
 	test_run (exchange_test_head);
+	test_run (exchange_test_host);
 	test_run (exchange_test_refused);
 	test_run (exchange_test_failures);
 	test_run (exchange_test_cuts);
