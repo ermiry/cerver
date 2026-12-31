@@ -84,6 +84,12 @@
  */
 #define HTTP_REQUEST_BODY_RESERVE_LIMIT				(1 << 24)
 
+/**
+ * @brief The default bytes of the responses that their clients did not read yet over which a large one keeps its thread;
+ * 0 disables the limit.
+ */
+#define CERVER_HTTP_DEFAULT_MAX_OUTPUT_MEMORY		(1 << 26)
+
 /** @brief The milliseconds of a second. */
 #define HTTP_MILLISECONDS_PER_SECOND				1000
 

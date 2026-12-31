@@ -220,6 +220,12 @@ CERVER_EXPORT u8 cerver_http_response_send_json (
  * and its entity tag; a request that already has the file is answered with 304. A GET with a Range gets those bytes with
  * 206 when the status of the response is 200.
  *
+ * The file stays open until its client has it, so one that is replaced or removed in the meantime is sent whole. A
+ * connection of HTTP/2 keeps up to 64 of them open, and all the cervers of a process up to 1024, or a quarter of the
+ * descriptors that it can have when it is less: over that, a file is opened again each time that some of it is sent, and
+ * one that was replaced, removed or changed since its response started ends it, also when only its permissions, its name
+ * or its hard links changed. In HTTP/2 only its stream ends; in HTTP/1.1, the connection.
+ *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the file
  * @retval 0 the file was given to the connection, or it does not have the bytes of the range and the request was
@@ -235,6 +241,10 @@ CERVER_EXPORT u8 cerver_http_response_send_file (
 /**
  * @brief Sends a video as the response of a request: the range of bytes that the request asks for, with 206, or
  * the whole file. A HEAD request only gets the header of the whole file, without its range.
+ *
+ * It stays open until its client has it, or is opened again each time that some of it is sent, as the ones of
+ * cerver_http_response_send_file (): over the same limits, one that was replaced, removed or changed since its response
+ * started ends it.
  *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the video

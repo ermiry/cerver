@@ -8,6 +8,7 @@
 
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -582,6 +583,64 @@ static void http_connection_request_rest (HttpConnection *connection) {
 
 }
 
+// the files that the responses of all the cervers of the process keep open: they share its descriptors; atomic
+static size_t http_connection_output_open_files = 0;
+
+// what a part of the output keeps until its client reads it: the memory of a large one, and its file. The frames that a
+// carrier has on their way are not counted: they are of responses that are, and each connection has its own limit of them
+static void http_connection_output_hold (HttpConnectionOutput *output) {
+
+	const HttpConnection *connection = output->connection;
+
+	const bool large = (output->capacity > HTTP_CONNECTION_OUTPUT_COUNTED);
+
+	if (connection->receive.http_cerver && !connection->http2 && (large || (output->file >= 0))) {
+		output->held = &((HttpCerver *) connection->receive.http_cerver)->output;
+		output->held_carrier = connection->carrier;
+
+		if (output->file >= 0) {
+			output->held_file = true;
+			(void) __atomic_add_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+			(void) __atomic_add_fetch (&http_connection_output_open_files, 1, __ATOMIC_SEQ_CST);
+
+			if (output->held_carrier) {
+				(void) __atomic_add_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
+			}
+		}
+
+		if (large) {
+			output->held_memory = output->capacity;
+			(void) __atomic_add_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
+
+			if (output->held_carrier) {
+				(void) __atomic_add_fetch (&output->held_carrier->output_held, output->held_memory, __ATOMIC_SEQ_CST);
+			}
+		}
+	}
+
+}
+
+static void http_connection_output_unhold (const HttpConnectionOutput *output) {
+
+	if (output->held) {
+		if (output->held_file) {
+			(void) __atomic_sub_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+			(void) __atomic_sub_fetch (&http_connection_output_open_files, 1, __ATOMIC_SEQ_CST);
+
+			if (output->held_carrier) {
+				(void) __atomic_sub_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
+			}
+		}
+
+		if (output->held_memory) (void) __atomic_sub_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
+
+		if (output->held_carrier) {
+			(void) __atomic_sub_fetch (&output->held_carrier->output_held, output->held_memory, __ATOMIC_SEQ_CST);
+		}
+	}
+
+}
+
 // a part whose file is still sent by a frame of its carrier stays until the last one of them,
 // with its stream ended or not
 static void http_connection_output_release (HttpConnectionOutput *output) {
@@ -591,7 +650,10 @@ static void http_connection_output_release (HttpConnectionOutput *output) {
 	}
 
 	else {
+		http_connection_output_unhold (output);
+
 		if (output->file >= 0) (void) close (output->file);
+		http_file_delete (output->closed_file);
 
 		http_recycle_buffer_give_back (output, output->capacity);
 	}
@@ -1257,11 +1319,63 @@ static void http_connection_output_wait (HttpConnection *connection) {
 
 }
 
+// whether the responses of the process, or the ones of the streams of one connection, keep all the files that they can
+static bool http_connection_output_files_are_full (const HttpConnection *connection) {
+
+	const HttpOutputHeld *held = connection->receive.http_cerver ? &connection->receive.http_cerver->output : NULL;
+	const HttpConnection *carrier = connection->carrier;
+
+	return held && (
+		(
+			__atomic_load_n (&http_connection_output_open_files, __ATOMIC_SEQ_CST)
+			>= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED)
+		) || (
+			carrier && (
+				__atomic_load_n (&carrier->output_held_files, __ATOMIC_SEQ_CST)
+				>= __atomic_load_n (&held->max_carrier_files, __ATOMIC_RELAXED)
+			)
+		)
+	);
+
+}
+
+// whether the thread that writes a part has to wait for its client when it has too much to read. The one of a stream does:
+// its handler writes more. The one of a whole response would only wait: its loop ends it. It stays with it when what was
+// kept before it is already the most, so many responses that nobody reads do not take all the memory or all the files
+static bool http_connection_output_keeps_thread (
+	const HttpConnection *connection, const HttpConnectionOutput *output
+) {
+
+	bool keeps = (connection->receive.stream.state == HTTP_STREAM_STATE_STARTED) || !connection->receive.http_cerver;
+
+	if (!keeps) {
+		const HttpOutputHeld *held = &connection->receive.http_cerver->output;
+		const HttpConnection *carrier = connection->carrier;
+
+		// one that is not kept open keeps nothing
+		if (output->closed_file) keeps = false;
+
+		else if (output->file >= 0) keeps = http_connection_output_files_are_full (connection);
+
+		else {
+			keeps = (held->max_memory && (__atomic_load_n (&held->memory, __ATOMIC_SEQ_CST) >= held->max_memory))
+				|| (carrier && (__atomic_load_n (&carrier->output_held, __ATOMIC_SEQ_CST) >= HTTP_CONNECTION_OUTPUT_LIMIT));
+		}
+	}
+
+	return keeps;
+
+}
+
 // a part of the output that a thread wrote for the loop to send: a thread of a pool gives it through the
-// queue of the loop, and waits when its client has too much to read; the loop adds it to its output itself
+// queue of the loop, and can wait when its client has too much to read; the loop adds it to its output itself
 static void http_connection_output_give (HttpConnection *connection, HttpConnectionOutput *output, const size_t bytes) {
 
+	const bool keeps = http_connection_output_keeps_thread (connection, output);
+
 	(void) __atomic_add_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
+
+	http_connection_output_hold (output);
 
 	if (http_connection_is_loop_owned (connection)) {
 		http_connection_output_append (connection, output);
@@ -1271,7 +1385,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 		event_loop_give (connection->loop, &output->node);
 
 		if (
-			http_connection_output_can_wait (connection)
+			keeps && http_connection_output_can_wait (connection)
 			&& (__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST) > HTTP_CONNECTION_OUTPUT_LIMIT)
 		) {
 			http_connection_output_wait (connection);
@@ -1318,13 +1432,27 @@ static size_t http_connection_output_reserve (const HttpConnection *connection) 
 
 }
 
+// the frames of a carrier have the file of the part that they are of
+static const HttpFile *http_connection_output_closed_file (const HttpConnectionOutput *output) {
+
+	return output->source ? output->source->closed_file : output->closed_file;
+
+}
+
+// whether some bytes of a part are the ones of a file: they are sent after its own ones, so it takes no other ones
+static bool http_connection_output_is_file (const HttpConnectionOutput *output) {
+
+	return (output->file >= 0) || http_connection_output_closed_file (output);
+
+}
+
 // what the loop writes fits in the last part of its output: the responses of a pipeline are one send.
 // Only the loop writes there: its memory does not move, so the bytes of that part that are being sent stay
 static bool http_connection_output_joins (const HttpConnection *connection, const size_t bytes) {
 
 	const HttpConnectionOutput *tail = connection->output_tail;
 
-	return http_connection_is_loop_owned (connection) && tail && (tail->file < 0)
+	return http_connection_is_loop_owned (connection) && tail && !http_connection_output_is_file (tail)
 		&& (tail->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES)
 		&& ((tail->capacity - sizeof (HttpConnectionOutput) - tail->length) >= bytes);
 
@@ -1407,7 +1535,8 @@ u8 http_connection_send (
 }
 
 u8 http_connection_send_file_given (
-	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
+	HttpConnection *connection, const int file, const char *path, const struct stat *status,
+	const off_t offset, const size_t length, int *error
 ) {
 
 	u8 retval = 1;
@@ -1426,7 +1555,11 @@ u8 http_connection_send_file_given (
 		// the file is of the connection: its loop sends it later and closes it, without a copy of it
 		HttpConnectionOutput *output = http_connection_output_new (connection, 0, 0);
 		if (output) {
-			output->file = file;
+			if (http_connection_output_files_are_full (connection)) output->closed_file = http_file_create (path, status);
+
+			if (output->closed_file) (void) close (file);
+			else output->file = file;
+
 			output->file_offset = offset;
 			output->file_length = length;
 
@@ -1927,7 +2060,16 @@ static HttpConnectionProgress http_connection_output_file_once (
 	const size_t chunk = (output->file_length < HTTP_CONNECTION_FILE_CHUNK) ?
 		output->file_length : HTTP_CONNECTION_FILE_CHUNK;
 
-	const ssize_t sent = sendfile (http_connection_fd (connection), output->file, &output->file_offset, chunk);
+	// one that is not the same anymore is as one that ended before its length
+	HttpFileTaken taken;
+	taken.descriptor = HTTP_FILE_CLOSED;
+	const int file = http_connection_output_file_take (output, &taken);
+	const ssize_t sent = (file > -1) ?
+		sendfile (http_connection_fd (connection), file, &output->file_offset, chunk) : 0;
+
+	const int error = errno;
+	http_file_leave (&taken);
+	errno = error;
 
 	if (sent > 0) {
 		output->file_length -= (size_t) sent;
@@ -2059,9 +2201,10 @@ static void http_connection_output_rested (HttpConnection *connection) {
 
 }
 
+// a part whose file is not kept open has no bytes of its own, but it is not only bytes either
 static bool http_connection_output_is_bytes (const HttpConnectionOutput *output) {
 
-	return (output->file < 0) && (output->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES);
+	return !http_connection_output_is_file (output) && (output->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES);
 
 }
 
@@ -3228,10 +3371,18 @@ static unsigned int http_connection_pending_keep (
 
 }
 
+int http_connection_output_file_take (const HttpConnectionOutput *output, HttpFileTaken *taken) {
+
+	const HttpFile *closed = http_connection_output_closed_file (output);
+
+	return closed ? http_file_take (taken, closed) : output->file;
+
+}
+
 static bool http_connection_output_has_file (const HttpConnection *connection) {
 
 	const HttpConnectionOutput *output = connection->output_head;
-	while (output && (output->file < 0)) output = output->next;
+	while (output && !http_connection_output_is_file (output)) output = output->next;
 
 	return output != NULL;
 

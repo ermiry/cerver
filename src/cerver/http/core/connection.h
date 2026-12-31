@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 
@@ -23,6 +24,7 @@
 #include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
 
+#include "cerver/http/core/files.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/requests/body.h"
@@ -52,6 +54,22 @@ struct _TlsConnection;
  * them has to wait for its client: a handler that writes faster than its client reads does not fill the memory.
  */
 #define HTTP_CONNECTION_OUTPUT_LIMIT				(1 << 20)
+
+/**
+ * @internal
+ * @brief The smallest part of the output that is counted in the memory of the responses of its cerver: the smaller ones
+ * are most of them, and they do not change it.
+ */
+#define HTTP_CONNECTION_OUTPUT_COUNTED				(1 << 14)
+
+/** @internal @brief The files that the responses of a process keep open, of all its cervers: the next ones are opened each time that some of them is sent. */
+#define HTTP_CONNECTION_OUTPUT_FILES				(1 << 10)
+
+/** @internal @brief The part of the descriptors of the process that those files are at most: one of each of these. */
+#define HTTP_CONNECTION_OUTPUT_FILES_PART			(1 << 2)
+
+/** @internal @brief The same for the ones of the streams of one connection, so one client does not use the ones of all. */
+#define HTTP_CONNECTION_OUTPUT_CARRIER_FILES		(1 << 6)
 
 /** @internal @brief The bytes to be sent that a thread that waited for the client of its connection goes on with. */
 #define HTTP_CONNECTION_OUTPUT_RESUME				(1 << 19)
@@ -356,10 +374,21 @@ typedef struct HttpConnectionOutput {
 
 	/** @internal @brief The file whose bytes are sent after its own, that it owns; -1 without one. */
 	int file;
+	/** @internal @brief The same file when it is opened each time that some of it is sent, instead of #file; NULL when it is not. */
+	HttpFile *closed_file;
 	/** @internal @brief The position of the next byte of the file. */
 	off_t file_offset;
 	/** @internal @brief The bytes of the file that are left to send. */
 	size_t file_length;
+
+	/** @internal @brief Where its memory and its file are counted, NULL when they are not. */
+	struct HttpOutputHeld *held;
+	/** @internal @brief The bytes that it counted there, 0 for a small part. */
+	size_t held_memory;
+	/** @internal @brief It counted a file there, also when it closed it since then. */
+	bool held_file;
+	/** @internal @brief The connection that carries its stream, that counts the same bytes and files; NULL without one. */
+	struct HttpConnection *held_carrier;
 
 	/** @internal @brief Its file is the payload of a frame of a carrier, that counts the ones that it holds. */
 	bool framed;
@@ -847,6 +876,10 @@ struct HttpConnection {
 	HttpConnectionOutput *output_tail;
 	/** @internal @brief The bytes of its responses that were written and not sent; atomic: the thread that writes adds, its loop takes. */
 	size_t output_queued;
+	/** @internal @brief The bytes of the large parts of the output of its streams, when it carries them; atomic, like #output_queued. */
+	size_t output_held;
+	/** @internal @brief The files that the output of its streams keeps open; atomic, like #output_held. */
+	size_t output_held_files;
 	/** @internal @brief The frames of its output whose payload is a file, each one with a descriptor of its own; atomic. */
 	size_t output_files;
 	/** @internal @brief A send failed, nothing more is sent and the connection ends; atomic: its loop sets it, the thread that writes reads it. */
@@ -1592,8 +1625,10 @@ CERVER_HIDDEN void http_connection_interim_sent (HttpConnection *connection);
  * @brief Takes the parts of a response to be sent by the loop of the connection, without waiting for its socket:
  * their bytes are copied, so they only have to be valid during the call.
  *
- * The thread of a pool that has written more than #HTTP_CONNECTION_OUTPUT_LIMIT bytes that its client has not
- * read waits here until the loop sent some, at most the send timeout of the cerver.
+ * The thread of a pool that writes a stream and has more than #HTTP_CONNECTION_OUTPUT_LIMIT bytes that its client has
+ * not read waits here until the loop sent some, at most the send timeout of the cerver. The one of a response that is
+ * whole does not: its loop ends it, and the thread is free for other requests. Only when the responses of its connection
+ * or of its cerver already kept as much as they can does it wait as the one of a stream.
  *
  * @param[in,out] connection the connection
  * @param[in] parts the parts
@@ -1622,6 +1657,8 @@ CERVER_PRIVATE u8 http_connection_send (
  * @threadsafety The thread that owns the request of the connection.
  * @warning The loop reads the file as it sends it: a file that is not in the memory of the system keeps the
  * loop until it is read.
+ * @note Its path is not known, so it can not be opened again: over the limit of open files it is still kept open, and
+ * a thread of a pool waits for its client.
  */
 CERVER_PRIVATE u8 http_connection_send_file (
 	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
@@ -1635,16 +1672,33 @@ CERVER_PRIVATE u8 http_connection_send_file (
  * @param[in,out] connection the connection
  * @param[in] file the fd of the file, that is of the connection from the call: it is closed after its part
  * was sent, and here when it was not taken
+ * @param[in] path the path that opened it
+ * @param[in] status its status, taken from the fd
  * @param[in] offset the position of its first byte
  * @param[in] length the bytes to send
  * @param[out] error the errno when it was not taken
  * @return 0 on success, 1 on error
  * @threadsafety The thread that owns the request of the connection.
  * @warning The caller never uses the fd again, whatever is returned.
+ * @warning Over the limits of the files that the responses of its cerver, or of its carrier, keep open, it is closed and
+ * opened again each time that some of it is sent: from there on, a file that was replaced or that changed ends its
+ * response as one that is shorter than its length.
  */
 CERVER_PRIVATE u8 http_connection_send_file_given (
-	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
+	HttpConnection *connection, const int file, const char *path, const struct stat *status,
+	const off_t offset, const size_t length, int *error
 );
+
+/**
+ * @internal
+ * @brief Gives the descriptor of the file of a part of the output, to read some of it now.
+ *
+ * @param[in] output the part
+ * @param[in,out] taken the last file that was opened again: the caller ends it with http_file_leave ()
+ * @return the descriptor, that the caller does not close; #HTTP_FILE_CLOSED when the file is not the one that its response
+ * started with
+ */
+CERVER_HIDDEN int http_connection_output_file_take (const HttpConnectionOutput *output, HttpFileTaken *taken);
 
 /**
  * @internal

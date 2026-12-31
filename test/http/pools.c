@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -115,6 +116,35 @@
 // the bucket of a connection that ended with one request
 #define POOLS_SINGLE_BUCKET					0
 
+// a response that the sockets of both sides never take whole, more than 2^20 bytes, that its thread waited for: 2^23 bytes
+#define POOLS_LARGE_SIZE					(1 << 23)
+// its bytes repeat after a prime, so a piece that is lost or out of its order is found
+#define POOLS_LARGE_PERIOD					251
+// the pieces of the stream with the same bytes
+#define POOLS_LARGE_PIECE					(1 << 16)
+#define POOLS_LARGE_RECEIVE_BUFFER			(1 << 16)
+
+// the clients that do not read, more than the threads of the slow pool
+#define POOLS_READERS						6
+
+// the milliseconds that the clients that do not read have, far more than the waits of the tests: only a thread that does
+// not wait for them ends before that
+#define POOLS_READERS_NO_TIMEOUT			(1 << 20)
+
+// the milliseconds that a client that does not read has, in the test of its timeout
+#define POOLS_READERS_SEND_TIMEOUT			2000
+
+// the times that a value that must not change is read
+#define POOLS_READERS_LOOKS					(1 << 6)
+
+// the requests of a pipeline whose responses are too small to be counted in the memory of the cerver, and together more
+// than the sockets of both sides take
+#define POOLS_SMALL_SIZE					15000
+#define POOLS_SMALL_REQUESTS				(1 << 9)
+
+static const char *pools_large_name = { "/tmp/cerver-test-pools-large.bin" };
+static const char *pools_large_other = { "/tmp/cerver-test-pools-other.bin" };
+
 static const char *pools_cerver_name = { "pools" };
 static const char *pools_slow_name = { "slow" };
 static const char *pools_fast_name = { "fast" };
@@ -221,6 +251,31 @@ static const char *pools_slow_fast_request = {
 static const char *pools_slow_private_request = {
 	"GET /pools/slow/private HTTP/1.1\r\nHost: localhost\r\nAuthorization: valid\r\nConnection: close\r\n\r\n"
 };
+
+static const char *pools_large_request = {
+	"GET /pools/slow/large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+static const char *pools_large_file_request = {
+	"GET /pools/slow/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+static const char *pools_large_video_request = {
+	"GET /pools/slow/video HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+static const char *pools_large_stream_request = {
+	"GET /pools/slow/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+// a large response, and the ones of the requests that follow it in its connection
+static const char *pools_large_pipeline = {
+	"GET /pools/slow/large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	"GET /pools/slow/file HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	"GET /pools/slow/ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+static const char *pools_small_request = { "GET /pools/slow/small HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *pools_old_request = {
 	"GET /old HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -429,6 +484,64 @@ static void pools_block_handler (CerverHttpContext *context) {
 
 }
 
+static char *pools_large_create (void) {
+
+	char *large = (char *) malloc (POOLS_LARGE_SIZE);
+	test_check_ptr (large);
+
+	for (size_t idx = 0; idx < POOLS_LARGE_SIZE; idx++) large[idx] = (char) (idx % POOLS_LARGE_PERIOD);
+
+	return large;
+
+}
+
+static void pools_large_handler (CerverHttpContext *context) {
+
+	char *large = pools_large_create ();
+
+	(void) cerver_http_response_send_text (context, large, POOLS_LARGE_SIZE);
+
+	free (large);
+
+}
+
+static void pools_small_handler (CerverHttpContext *context) {
+
+	char *large = pools_large_create ();
+
+	(void) cerver_http_response_send_text (context, large, POOLS_SMALL_SIZE);
+
+	free (large);
+
+}
+
+static void pools_large_file_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_file (context, pools_large_name);
+
+}
+
+static void pools_large_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, pools_large_name);
+
+}
+
+static void pools_large_stream_handler (CerverHttpContext *context) {
+
+	char *large = pools_large_create ();
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (size_t sent = 0; !failed && (sent < POOLS_LARGE_SIZE); sent += POOLS_LARGE_PIECE) {
+		failed = cerver_http_response_stream_write (context, large + sent, POOLS_LARGE_PIECE);
+	}
+
+	(void) cerver_http_response_stream_end (context);
+
+	free (large);
+
+}
+
 // only with the valid authorization, and tells which thread checked it
 static unsigned int pools_authentication_handler (CerverHttpContext *context) {
 
@@ -460,6 +573,11 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "ok", pools_ok_handler));
 	test_check_ptr (cerver_http_group_get (slow, "block", pools_block_handler));
 	test_check_ptr (cerver_http_group_get (slow, "thread", pools_thread_handler));
+	test_check_ptr (cerver_http_group_get (slow, "large", pools_large_handler));
+	test_check_ptr (cerver_http_group_get (slow, "small", pools_small_handler));
+	test_check_ptr (cerver_http_group_get (slow, "file", pools_large_file_handler));
+	test_check_ptr (cerver_http_group_get (slow, "video", pools_large_video_handler));
+	test_check_ptr (cerver_http_group_get (slow, "stream", pools_large_stream_handler));
 	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
 	CerverHttpEndpoint *fast_endpoint = cerver_http_group_get (slow, "fast", pools_ok_handler);
@@ -509,6 +627,12 @@ typedef struct PoolsOptions {
 	// the event loops of the cerver, 0 keeps the ones of the run of the tests
 	unsigned int io_threads;
 
+	// the milliseconds that the clients have to read their responses, 0 keeps the default ones
+	unsigned int send_timeout;
+
+	// the bytes of the responses that are not read, 0 keeps the default ones
+	size_t max_output_memory;
+
 } PoolsOptions;
 
 typedef struct PoolsServer {
@@ -528,7 +652,8 @@ static PoolsOptions pools_options_default (void) {
 		0, 0, CERVER_OVERLOAD_POLICY_NONE,
 		0, 0, CERVER_OVERLOAD_POLICY_NONE, POOLS_WAIT_NOT_SET,
 		CERVER_DRAIN_POLICY_NONE,
-		0
+		0,
+		0, 0
 	};
 
 	return options;
@@ -627,6 +752,12 @@ static PoolsServer *pools_server_start (const PoolsOptions *options) {
 
 	cerver_http_set_health_route (http_cerver, pools_health_route);
 	cerver_http_set_ready_route (http_cerver, pools_ready_route);
+
+	if (options->send_timeout) {
+		cerver_http_set_send_timeout_milliseconds (http_cerver, options->send_timeout * (unsigned int) test_time_scale ());
+	}
+
+	if (options->max_output_memory) cerver_http_set_max_output_memory (http_cerver, options->max_output_memory);
 
 	server->cerver = cerver;
 	server->http_cerver = http_cerver;
@@ -1925,6 +2056,559 @@ static void test_pools_health_busy (void) {
 
 }
 
+#pragma region readers
+
+static void pools_large_file_create (void) {
+
+	char *large = pools_large_create ();
+
+	FILE *file = fopen (pools_large_name, "wb");
+	test_check_ptr (file);
+	test_check_unsigned_eq (fwrite (large, 1, POOLS_LARGE_SIZE, file), POOLS_LARGE_SIZE, NULL);
+	test_check_int_eq (fclose (file), 0, NULL);
+
+	free (large);
+
+}
+
+// the bytes of the responses that their clients did not read, and their files
+static unsigned int pools_held_memory (const PoolsServer *server) {
+
+	return (unsigned int) __atomic_load_n (&server->http_cerver->output.memory, __ATOMIC_SEQ_CST);
+
+}
+
+static unsigned int pools_held_files (const PoolsServer *server) {
+
+	return (unsigned int) __atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST);
+
+}
+
+static unsigned int pools_slow_working (const PoolsServer *server) {
+
+	return thpool_get_num_threads_working (server->slow->thpool);
+
+}
+
+// a value of the cerver stays as it is
+static void pools_server_stays (
+	const PoolsServer *server, unsigned int (*value) (const PoolsServer *), const unsigned int expected
+) {
+
+	for (unsigned int look = 0; look < POOLS_READERS_LOOKS; look++) {
+		test_check_unsigned_eq (value (server), expected, NULL);
+
+		pools_pause ();
+	}
+
+}
+
+// asks and does not read
+static int pools_large_ask (const PoolsServer *server, const char *request) {
+
+	const int fd = pools_connect (server->port);
+
+	const int size = POOLS_LARGE_RECEIVE_BUFFER;
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (size)), 0, NULL);
+
+	const size_t length = strlen (request);
+	test_check (send (fd, request, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	return fd;
+
+}
+
+// reads the header of a response, and leaves its body in the socket
+static void pools_large_header (const int fd, const char *status) {
+
+	char header[POOLS_RESPONSE_SIZE] = { 0 };
+	size_t length = 0;
+
+	while (!strstr (header, pools_header_end)) {
+		test_check (length < (POOLS_RESPONSE_SIZE - 1), "the header of the response is too long");
+		test_check (recv (fd, header + length, 1, 0) == 1, "the response ended in its header");
+
+		length += 1;
+	}
+
+	pools_expect_status (header, status);
+
+}
+
+// reads a large response, whole and in its order
+static void pools_large_read_size (const int fd, const size_t size) {
+
+	pools_large_header (fd, pools_status_ok);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	size_t received = 0;
+	while (received < size) {
+		const size_t left = size - received;
+
+		const ssize_t bytes = recv (fd, piece, (left < POOLS_LARGE_PIECE) ? left : POOLS_LARGE_PIECE, 0);
+		test_check (bytes > 0, "the response is not whole");
+
+		size_t wrong = 0;
+		for (size_t idx = 0; idx < (size_t) bytes; idx++) {
+			if (piece[idx] != (char) ((received + idx) % POOLS_LARGE_PERIOD)) wrong += 1;
+		}
+
+		test_check_unsigned_eq (wrong, 0, NULL);
+
+		received += (size_t) bytes;
+	}
+
+	free (piece);
+
+}
+
+static void pools_large_read (const int fd) {
+
+	pools_large_read_size (fd, POOLS_LARGE_SIZE);
+
+}
+
+// more clients than threads ask for a response and do not read it: the threads are free for the other requests, and
+// each client gets its whole response when it reads
+static void pools_readers_free (const char *request, unsigned int (*held) (const PoolsServer *)) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	int fds[POOLS_READERS];
+	for (unsigned int idx = 0; idx < POOLS_READERS; idx++) {
+		fds[idx] = pools_large_ask (server, request);
+
+		pools_server_wait (server, pools_slow_completed, idx + 1);
+	}
+
+	test_check_unsigned_gt (held (server), 0);
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+
+	for (unsigned int idx = 0; idx < POOLS_READERS; idx++) {
+		pools_large_read (fds[idx]);
+
+		(void) close (fds[idx]);
+	}
+
+	// nothing of them is left
+	pools_server_wait (server, pools_held_memory, 0);
+	pools_server_wait (server, pools_held_files, 0);
+
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
+static void test_pools_readers_body (void) {
+
+	pools_readers_free (pools_large_request, pools_held_memory);
+
+}
+
+static void test_pools_readers_file (void) {
+
+	pools_readers_free (pools_large_file_request, pools_held_files);
+
+}
+
+// a stream still keeps its thread while its client does not read: its handler has more to write
+static void test_pools_readers_stream (void) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	const int fd = pools_large_ask (server, pools_large_stream_request);
+
+	pools_server_wait (server, pools_slow_working, 1);
+	pools_server_stays (server, pools_slow_completed, 0);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	while (recv (fd, piece, POOLS_LARGE_PIECE, 0) > 0);
+
+	free (piece);
+
+	(void) close (fd);
+
+	pools_server_wait (server, pools_slow_completed, 1);
+	pools_server_wait (server, pools_held_memory, 0);
+
+	pools_server_stop (server);
+
+}
+
+// over the limit of the memory the thread of a response stays with it until its client reads
+static void test_pools_readers_limit (void) {
+
+	PoolsOptions options = pools_options_default ();
+	options.max_output_memory = POOLS_LARGE_SIZE / 2;
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	// the first one was under the limit when it was written
+	const int first = pools_large_ask (server, pools_large_request);
+	pools_server_wait (server, pools_slow_completed, 1);
+
+	const int second = pools_large_ask (server, pools_large_request);
+	pools_server_wait (server, pools_slow_working, 1);
+	pools_server_stays (server, pools_slow_completed, 1);
+
+	pools_large_read (second);
+	pools_server_wait (server, pools_slow_completed, 2);
+
+	pools_large_read (first);
+	pools_server_wait (server, pools_held_memory, 0);
+
+	// and there is place again
+	const int third = pools_large_ask (server, pools_large_request);
+	pools_server_wait (server, pools_slow_completed, 3);
+	pools_large_read (third);
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (third);
+
+	pools_server_stop (server);
+
+}
+
+// another file takes the name of the one that is sent, with other bytes and the same size
+static void pools_large_file_replace (void) {
+
+	char *other = (char *) malloc (POOLS_LARGE_SIZE);
+	test_check_ptr (other);
+	(void) memset (other, POOLS_LARGE_PERIOD, POOLS_LARGE_SIZE);
+
+	FILE *file = fopen (pools_large_other, "wb");
+	test_check_ptr (file);
+	test_check_unsigned_eq (fwrite (other, 1, POOLS_LARGE_SIZE, file), POOLS_LARGE_SIZE, NULL);
+	test_check_int_eq (fclose (file), 0, NULL);
+	test_check_int_eq (rename (pools_large_other, pools_large_name), 0, NULL);
+
+	free (other);
+
+}
+
+// its connection ends before the whole response, and all that came are bytes of the first file
+static void pools_large_read_cut (const int fd) {
+
+	pools_large_header (fd, pools_status_ok);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	size_t received = 0;
+	ssize_t bytes = 0;
+	while ((bytes = recv (fd, piece, POOLS_LARGE_PIECE, 0)) > 0) {
+		size_t wrong = 0;
+		for (size_t idx = 0; idx < (size_t) bytes; idx++) {
+			if (piece[idx] != (char) ((received + idx) % POOLS_LARGE_PERIOD)) wrong += 1;
+		}
+
+		test_check_unsigned_eq (wrong, 0, "bytes of another file");
+
+		received += (size_t) bytes;
+	}
+
+	test_check_unsigned_gt (received, 0);
+	test_check (received < POOLS_LARGE_SIZE, "a response of a file that is not there is whole");
+
+	free (piece);
+
+}
+
+// over the files that can stay open the next ones are opened each time that some of them is sent: no thread waits. One
+// that was replaced ends its response, and one that stays open does not know about it
+static void pools_readers_limit (const char *request) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	test_check_unsigned_gt (server->http_cerver->output.max_files, 0);
+	__atomic_store_n (&server->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	const int first = pools_large_ask (server, request);
+	pools_server_wait (server, pools_slow_completed, 1);
+	pools_server_wait (server, pools_held_files, 1);
+
+	const int second = pools_large_ask (server, request);
+	pools_server_wait (server, pools_slow_completed, 2);
+	const int third = pools_large_ask (server, request);
+	pools_server_wait (server, pools_slow_completed, 3);
+	test_check_unsigned_eq (pools_held_files (server), 1, NULL);
+
+	pools_large_read (second);
+
+	pools_large_file_replace ();
+	pools_large_read_cut (third);
+
+	pools_large_read (first);
+	pools_server_wait (server, pools_held_files, 0);
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (third);
+
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
+static void test_pools_readers_limit_files (void) { pools_readers_limit (pools_large_file_request); }
+
+static void test_pools_readers_limit_video (void) { pools_readers_limit (pools_large_video_request); }
+
+// two cervers share the descriptors of their process: the files of one count in the limit of the other
+static void test_pools_readers_limit_cervers (void) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+	PoolsServer *other = pools_server_start (&options);
+	__atomic_store_n (&other->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	const int first = pools_large_ask (server, pools_large_file_request);
+	pools_server_wait (server, pools_slow_completed, 1);
+	pools_server_wait (server, pools_held_files, 1);
+
+	const int second = pools_large_ask (other, pools_large_file_request);
+	pools_server_wait (other, pools_slow_completed, 1);
+	test_check_unsigned_eq (pools_held_files (other), 0, "the files of the other cerver are not counted");
+
+	pools_large_read (second);
+	pools_large_read (first);
+	pools_server_wait (server, pools_held_files, 0);
+
+	// with the ones of the other cerver closed, it keeps its own
+	const int third = pools_large_ask (other, pools_large_file_request);
+	pools_server_wait (other, pools_slow_completed, 2);
+	pools_server_wait (other, pools_held_files, 1);
+	pools_large_read (third);
+	pools_server_wait (other, pools_held_files, 0);
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (third);
+	pools_server_stop (other);
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
+// the requests that follow a large response in its connection wait for it: every response is whole and in its order
+static void test_pools_readers_pipeline (void) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	const int fd = pools_large_ask (server, pools_large_pipeline);
+
+	// the second one does not start before the first one left
+	pools_server_wait (server, pools_slow_completed, 1);
+	pools_server_stays (server, pools_slow_completed, 1);
+
+	pools_large_read (fd);
+	pools_large_read (fd);
+	pools_expect_answer (fd, pools_status_ok);
+
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
+// the same with small responses, that no limit counts: only the ones that left let the next ones start
+static void test_pools_readers_pipeline_small (void) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	const size_t length = strlen (pools_small_request);
+	char *requests = (char *) malloc ((length * POOLS_SMALL_REQUESTS) + 1);
+	test_check_ptr (requests);
+	for (size_t idx = 0; idx < POOLS_SMALL_REQUESTS; idx++) (void) memcpy (requests + (idx * length), pools_small_request, length);
+	requests[length * POOLS_SMALL_REQUESTS] = '\0';
+
+	const int fd = pools_large_ask (server, requests);
+	free (requests);
+
+	// the ones that the sockets took ended: it is over when nothing changes in some looks
+	unsigned int completed = 0;
+	unsigned int looks = 0;
+	while (looks < POOLS_READERS_LOOKS) {
+		const unsigned int now = pools_slow_completed (server);
+
+		looks = (now && (now == completed)) ? (looks + 1) : 0;
+		completed = now;
+
+		pools_pause ();
+	}
+
+	test_check (completed < POOLS_SMALL_REQUESTS, "the responses that nobody reads did not stop the next ones");
+
+	for (unsigned int idx = 0; idx < POOLS_SMALL_REQUESTS; idx++) pools_large_read_size (fd, POOLS_SMALL_SIZE);
+
+	pools_server_wait (server, pools_slow_completed, POOLS_SMALL_REQUESTS);
+
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+// a client that never reads loses its connection after the send timeout, and what it kept is released
+static void test_pools_readers_timeout (void) {
+
+	pools_large_file_create ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_SEND_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	const int body = pools_large_ask (server, pools_large_request);
+	const int file = pools_large_ask (server, pools_large_file_request);
+
+	pools_server_wait (server, pools_slow_completed, 2);
+	test_check_unsigned_eq (pools_held_files (server), 1, NULL);
+	test_check_unsigned_gt (pools_held_memory (server), 0);
+
+	pools_server_wait (server, pools_held_files, 0);
+	pools_server_wait (server, pools_held_memory, 0);
+	pools_server_wait (server, pools_loop_connections, 0);
+
+	(void) close (body);
+	(void) close (file);
+
+	pools_server_stop (server);
+
+	(void) remove (pools_large_name);
+
+}
+
+// a cerver that stops waits for the client of a response whose thread ended: it reads all of it
+static void test_pools_readers_drain (void) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	const int fd = pools_large_ask (server, pools_large_request);
+	pools_server_wait (server, pools_slow_completed, 1);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	pools_server_join (server);
+
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, pools_end_thread, server), 0, NULL);
+
+	const struct timespec interval = { 0, POOLS_LATE_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	pools_large_read (fd);
+
+	(void) close (fd);
+
+	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+
+}
+
+static unsigned int pools_descriptors (void) {
+
+	unsigned int count = 0;
+
+	DIR *directory = opendir ("/proc/self/fd");
+	test_check_ptr (directory);
+
+	while (readdir (directory)) count += 1;
+
+	(void) closedir (directory);
+
+	return count;
+
+}
+
+// a cerver that stops ends in the time of its drain with clients that never read: their files are closed, and what they
+// kept is released before their connections are closed by them
+static void test_pools_readers_stop (void) {
+
+	pools_large_file_create ();
+
+	const unsigned int descriptors = pools_descriptors ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+	cerver_set_drain_timeout (server->cerver, POOLS_SHORT_DRAIN_TIMEOUT);
+
+	int fds[POOLS_READERS];
+	for (unsigned int idx = 0; idx < POOLS_READERS; idx++) {
+		fds[idx] = pools_large_ask (server, (idx & 1) ? pools_large_file_request : pools_large_request);
+
+		pools_server_wait (server, pools_slow_completed, idx + 1);
+	}
+
+	test_check_unsigned_eq (pools_held_files (server), POOLS_READERS / 2, NULL);
+
+	const double started = test_wait_now ();
+	pools_server_stop (server);
+	test_check_true ((test_wait_now () - started) < (double) (
+		POOLS_SHORT_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT + (POOLS_WAIT_TIMEOUT * test_time_scale ())
+	));
+
+	// only the sockets of the clients are left
+	test_check_unsigned_eq (pools_descriptors (), descriptors + POOLS_READERS, NULL);
+
+	for (unsigned int idx = 0; idx < POOLS_READERS; idx++) (void) close (fds[idx]);
+
+	(void) remove (pools_large_name);
+
+}
+
+#pragma endregion
+
+// the tests of the clients that ask for a large response and do not read it
+static void pools_tests_readers (void) {
+
+	(void) alarm (POOLS_ALARM * test_time_scale ());
+
+	test_run (test_pools_readers_body);
+	test_run (test_pools_readers_file);
+	test_run (test_pools_readers_stream);
+	test_run (test_pools_readers_limit);
+	test_run (test_pools_readers_limit_files);
+	test_run (test_pools_readers_limit_video);
+	test_run (test_pools_readers_limit_cervers);
+	test_run (test_pools_readers_pipeline);
+	test_run (test_pools_readers_pipeline_small);
+	test_run (test_pools_readers_timeout);
+	test_run (test_pools_readers_drain);
+	test_run (test_pools_readers_stop);
+
+	(void) alarm (0);
+
+}
+
 // the tests of the routes that cerver answers
 static void pools_tests_routes (void) {
 
@@ -1978,6 +2662,8 @@ void http_tests_pools (void) {
 	(void) alarm (0);
 
 	pools_tests_events ();
+
+	pools_tests_readers ();
 
 	pools_tests_routes ();
 

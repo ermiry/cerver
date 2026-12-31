@@ -47,6 +47,22 @@ struct HttpPool;
  * @{
  */
 
+/** @internal @brief What the responses of a cerver keep until their clients read them. */
+typedef struct HttpOutputHeld {
+
+	/** @internal @brief The bytes over which a large response keeps its thread until its client reads it, 0 for no limit. */
+	size_t max_memory;
+	/** @internal @brief The bytes of the large parts of the responses; atomic: who writes one adds it, who releases it takes it. */
+	size_t memory;
+	/** @internal @brief The files that the responses keep open; atomic, like #memory. */
+	size_t files;
+	/** @internal @brief The files of all the cervers of the process over which the next ones of this one do not stay open. */
+	size_t max_files;
+	/** @internal @brief The same for the ones of the streams of one connection. */
+	size_t max_carrier_files;
+
+} HttpOutputHeld;
+
 /**
  * @brief The HTTP data of a cerver of type CERVER_TYPE_WEB: its routes, its limits, its timeouts, its security and
  * its stats.
@@ -229,6 +245,9 @@ struct _HttpCerver {
 
 	/** @brief The most milliseconds that all the sends of a response take together, 0 uses the send timeout of the cerver (seconds). */
 	unsigned int send_timeout;
+
+	/** @brief What the responses that their clients did not read yet keep: only its limit is set before the cerver starts. */
+	HttpOutputHeld output;
 
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct CerverHttpWebSocketRegistry *web_sockets;

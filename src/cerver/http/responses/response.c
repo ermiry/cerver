@@ -3379,45 +3379,6 @@ static bool http_response_file_is_missing (const int error) {
 
 }
 
-// the header was already sent, so only the bytes of the file are added to the stats,
-// the response ends where its header said when the file still has the expected bytes
-// The loop of a connection sends the file after this returns: the descriptor is given to it, instead of a
-// copy that would be made and closed in each response, and the caller has none to close (HTTP_RESPONSE_FILE_GIVEN)
-static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive, int *file_fd, const HttpRange *range
-) {
-
-	size_t total_sent = 0;
-	u8 retval = 1;
-
-	HttpConnection *connection = http_receive->connection;
-	if (connection) {
-		const int given = *file_fd;
-		*file_fd = HTTP_RESPONSE_FILE_GIVEN;
-
-		int error = 0;
-		retval = http_connection_send_file_given (connection, given, range->start, range->length, &error);
-
-		if (!retval) total_sent = range->length;
-
-		else http_response_send_failed (http_receive, "sendfile", error, range->length);
-	}
-
-	else {
-		off_t offset = range->start;
-		retval = http_response_send_file_pipe (
-			http_receive, *file_fd, &offset, range->length, &total_sent
-		);
-	}
-
-	http_response_sent_bytes (http_receive, total_sent);
-
-	if (!retval) http_response_body_sent (http_receive, total_sent, range->length);
-
-	return retval;
-
-}
-
 // the file that is sent, once it was opened
 typedef struct HttpResponseFile {
 
@@ -3433,6 +3394,49 @@ typedef struct HttpResponseFile {
 	HttpRange range;
 
 } HttpResponseFile;
+
+// the header was already sent, so only the bytes of the file are added to the stats,
+// the response ends where its header said when the file still has the expected bytes
+// The loop of a connection sends the file after this returns: the descriptor is given to it, instead of a
+// copy that would be made and closed in each response, and the caller has none to close (HTTP_RESPONSE_FILE_GIVEN)
+static u8 http_response_send_file_actual (
+	const HttpReceive *http_receive, HttpResponseFile *file
+) {
+
+	const HttpRange *range = &file->range;
+
+	size_t total_sent = 0;
+	u8 retval = 1;
+
+	HttpConnection *connection = http_receive->connection;
+	if (connection) {
+		const int given = file->fd;
+		file->fd = HTTP_RESPONSE_FILE_GIVEN;
+
+		int error = 0;
+		retval = http_connection_send_file_given (
+			connection, given, file->filename, file->filestatus, range->start, range->length, &error
+		);
+
+		if (!retval) total_sent = range->length;
+
+		else http_response_send_failed (http_receive, "sendfile", error, range->length);
+	}
+
+	else {
+		off_t offset = range->start;
+		retval = http_response_send_file_pipe (
+			http_receive, file->fd, &offset, range->length, &total_sent
+		);
+	}
+
+	http_response_sent_bytes (http_receive, total_sent);
+
+	if (!retval) http_response_body_sent (http_receive, total_sent, range->length);
+
+	return retval;
+
+}
 
 // a response with its own Vary does not get the one that the application set for all the responses, nor the one of
 // CORS: the file has all of them
@@ -3607,7 +3611,7 @@ static u8 http_response_send_file_contents (
 		response->header, response->header_len, NULL, 0,
 		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 	)) {
-		retval = http_response_send_file_actual (http_receive, &file->fd, &file->range);
+		retval = http_response_send_file_actual (http_receive, file);
 	}
 
 	return retval;
@@ -3916,37 +3920,23 @@ static void http_response_add_video_whole_headers (
 
 }
 
-// pipes the bytes of the range after the header was sent
-static u8 http_response_handle_video_pipe (
-	const HttpReceive *http_receive, const int video_fd,
-	CerverHttpBytesRange *bytes_range
+// the bytes of the range after the header was sent, as the ones of any other file: its connection takes the file
+static u8 http_response_handle_video_send (
+	const HttpReceive *http_receive, HttpResponseFile *file, const CerverHttpBytesRange *bytes_range
 ) {
 
-	size_t total_sent = 0;
-	const u8 retval = http_response_send_file_pipe (
-		http_receive, video_fd,
-		&bytes_range->start, (size_t) bytes_range->chunk_size,
-		&total_sent
-	);
+	file->range.start = (off_t) bytes_range->start;
+	file->range.length = (size_t) bytes_range->chunk_size;
+	file->range.file_size = (off_t) bytes_range->file_size;
 
-	// the header was already added to the stats
-	http_response_sent_bytes (http_receive, total_sent);
-
-	if (!retval) {
-		http_response_body_sent (
-			http_receive, total_sent, (size_t) bytes_range->chunk_size
-		);
-	}
-
-	return retval;
+	return http_response_send_file_actual (http_receive, file);
 
 }
 
 // a 206 with the range, or a 200 with the whole video
 static u8 http_response_handle_video_internal (
-	const HttpReceive *http_receive,
-	const char *filename, const int video_fd,
-	CerverHttpBytesRange *bytes_range,
+	const HttpReceive *http_receive, HttpResponseFile *file,
+	const CerverHttpBytesRange *bytes_range,
 	const CerverHttpStatus status
 ) {
 
@@ -3956,7 +3946,7 @@ static u8 http_response_handle_video_internal (
 	if (response) {
 		response->status = status;
 
-		const CerverHttpContentType content_type = http_response_handle_video_content (filename);
+		const CerverHttpContentType content_type = http_response_handle_video_content (file->filename);
 		if (status == HTTP_STATUS_PARTIAL_CONTENT) http_response_add_video_headers (response, content_type, bytes_range);
 		else http_response_add_video_whole_headers (response, content_type, bytes_range);
 
@@ -3967,9 +3957,9 @@ static u8 http_response_handle_video_internal (
 			response->header, response->header_len, NULL, 0,
 			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		)) {
-			// an empty video has no bytes to pipe, and a HEAD request only receives the header
+			// an empty video has no bytes to send, and a HEAD request only receives the header
 			retval = (bytes_range->chunk_size && !http_response_is_head (http_receive)) ?
-				http_response_handle_video_pipe (http_receive, video_fd, bytes_range) : 0;
+				http_response_handle_video_send (http_receive, file, bytes_range) : 0;
 		}
 
 		http_response_return (response);
@@ -4073,20 +4063,19 @@ static void http_response_video_range_resolve (CerverHttpBytesRange *bytes_range
 // RFC 9110: without a valid range the whole video with 200, a range inside the video with 206,
 // and one that starts after its end with 416 (it sent a 206 for everything)
 static u8 http_response_handle_video_answer (
-	const HttpReceive *http_receive,
-	const char *filename, const int video_fd,
-	CerverHttpBytesRange *bytes_range
+	const HttpReceive *http_receive, HttpResponseFile *file,
+	const CerverHttpBytesRange *bytes_range
 ) {
 
 	u8 retval = 1;
 
 	if (bytes_range->type == HTTP_RANGE_TYPE_NONE) {
-		retval = http_response_handle_video_internal (http_receive, filename, video_fd, bytes_range, HTTP_STATUS_OK);
+		retval = http_response_handle_video_internal (http_receive, file, bytes_range, HTTP_STATUS_OK);
 	}
 
 	else if (bytes_range->start < bytes_range->file_size) {
 		retval = http_response_handle_video_internal (
-			http_receive, filename, video_fd, bytes_range, HTTP_STATUS_PARTIAL_CONTENT
+			http_receive, file, bytes_range, HTTP_STATUS_PARTIAL_CONTENT
 		);
 	}
 
@@ -4134,9 +4123,11 @@ u8 http_response_handle_video (
 		http_response_video_range_check (&bytes_range);
 		http_response_video_range_resolve (&bytes_range, (long) http_receive->http_cerver->video_chunk_size);
 
-		retval = http_response_handle_video_answer (http_receive, filename, video_fd, &bytes_range);
+		HttpResponseFile file = { HTTP_STATUS_OK, filename, video_fd, &filestats, NULL, { 0, 0, 0 } };
+		retval = http_response_handle_video_answer (http_receive, &file, &bytes_range);
 
-		(void) close (video_fd);
+		// a video that was given to its connection is closed by it
+		if (file.fd != HTTP_RESPONSE_FILE_GIVEN) (void) close (file.fd);
 	}
 
 	return retval;

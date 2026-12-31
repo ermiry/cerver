@@ -239,6 +239,12 @@ void cerver_http_set_send_timeout_milliseconds (
 
 }
 
+void cerver_http_set_max_output_memory (HttpCerver *http_cerver, const size_t max_memory) {
+
+	if (http_cerver) http_cerver->output.max_memory = max_memory;
+
+}
+
 void cerver_http_set_keep_alive (
 	HttpCerver *http_cerver, const bool keep_alive
 ) {

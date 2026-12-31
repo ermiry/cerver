@@ -813,26 +813,20 @@ static void server_test_gone_handler (CerverHttpContext *context) {
 // the result of the last response sent by a handler with a non blocking socket
 static unsigned int nonblocking_done = 0;
 static unsigned int nonblocking_failed = 0;
-static unsigned long nonblocking_milliseconds = 0;
 
 static char server_test_file[SERVER_TEST_FILENAME_SIZE] = { 0 };
 
 static double server_test_now (void);
 
 // the handler's socket stops blocking, so a full socket buffer answers send () with EAGAIN
-static double server_test_nonblocking_start (const CerverHttpContext *context) {
+static void server_test_nonblocking_start (const CerverHttpContext *context) {
 
 	(void) sock_set_blocking (cerver_http_context_socket (context), false);
 
-	return server_test_now ();
-
 }
 
-static void server_test_nonblocking_end (const double start, const u8 result) {
+static void server_test_nonblocking_end (const u8 result) {
 
-	const double milliseconds = (server_test_now () - start) * SERVER_TEST_MILLISECONDS_PER_SECOND;
-
-	__atomic_store_n (&nonblocking_milliseconds, (unsigned long) milliseconds, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&nonblocking_failed, (unsigned int) (result != 0), __ATOMIC_SEQ_CST);
 	(void) __atomic_add_fetch (&nonblocking_done, 1, __ATOMIC_SEQ_CST);
 
@@ -843,19 +837,18 @@ static u8 server_test_large_send (CerverHttpContext *context);
 // GET /nonblocking/large
 static void server_test_nonblocking_large_handler (CerverHttpContext *context) {
 
-	const double start = server_test_nonblocking_start (context);
+	server_test_nonblocking_start (context);
 
-	server_test_nonblocking_end (start, server_test_large_send (context));
+	server_test_nonblocking_end (server_test_large_send (context));
 
 }
 
 // GET /nonblocking/big, the client never reads it
 static void server_test_nonblocking_big_handler (CerverHttpContext *context) {
 
-	const double start = server_test_nonblocking_start (context);
+	server_test_nonblocking_start (context);
 
 	server_test_nonblocking_end (
-		start,
 		cerver_http_response_send_text (context, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
 	);
 
@@ -864,9 +857,9 @@ static void server_test_nonblocking_big_handler (CerverHttpContext *context) {
 // GET /nonblocking/file
 static void server_test_nonblocking_file_handler (CerverHttpContext *context) {
 
-	const double start = server_test_nonblocking_start (context);
+	server_test_nonblocking_start (context);
 
-	server_test_nonblocking_end (start, cerver_http_response_send_file (context, server_test_file));
+	server_test_nonblocking_end (cerver_http_response_send_file (context, server_test_file));
 
 }
 
@@ -891,19 +884,16 @@ static void server_test_zero_video_handler (CerverHttpContext *context) {
 // GET /nonblocking/video
 static void server_test_nonblocking_video_handler (CerverHttpContext *context) {
 
-	const double start = server_test_nonblocking_start (context);
+	server_test_nonblocking_start (context);
 
-	server_test_nonblocking_end (start, cerver_http_response_send_video (context, server_test_file));
+	server_test_nonblocking_end (cerver_http_response_send_video (context, server_test_file));
 
 }
 
 // GET /deadline/big, in the blocking socket of the connection, the client never reads it
 static void server_test_deadline_big_handler (CerverHttpContext *context) {
 
-	const double start = server_test_now ();
-
 	server_test_nonblocking_end (
-		start,
 		cerver_http_response_send_text (context, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
 	);
 
@@ -912,9 +902,7 @@ static void server_test_deadline_big_handler (CerverHttpContext *context) {
 // GET /deadline/video, its header and its file are sent with the same deadline
 static void server_test_deadline_video_handler (CerverHttpContext *context) {
 
-	const double start = server_test_now ();
-
-	server_test_nonblocking_end (start, cerver_http_response_send_video (context, server_test_file));
+	server_test_nonblocking_end (cerver_http_response_send_video (context, server_test_file));
 
 }
 
@@ -2175,7 +2163,7 @@ static void test_server_send_timeout (void) {
 	// to the request that is complete first, not to the connection that was accepted first
 	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
 
-	// the only thread is free again after the send timeout
+	// the only thread does not wait for the client of a response that is whole
 	server_test_request (server->port, ok_request, status_ok);
 
 	server_test_expect_failed (server, failed_responses);
@@ -2492,8 +2480,8 @@ static void test_server_nonblocking (void) {
 
 }
 
-// a non blocking socket that never drains fails when the cerver's send timeout ends,
-// before, it failed right away after a few retries
+// a non blocking socket that never drains fails when the cerver's send timeout ends, it failed right away after a few
+// retries before. Its handler does not wait for it: the response is whole, and its loop ends it
 static void test_server_nonblocking_timeout (void) {
 
 	// the handler reads the response in a thread of the cerver, so it is written before the cerver creates its
@@ -2509,6 +2497,8 @@ static void test_server_nonblocking_timeout (void) {
 	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
 	const u64 failed_responses = server_test_failed_responses (server);
 
+	const double start = server_test_now ();
+
 	int fd = server_test_connect_small (server->port);
 	server_test_send (fd, nonblocking_big_request);
 
@@ -2516,13 +2506,14 @@ static void test_server_nonblocking_timeout (void) {
 
 	// a client that leaves would fail the send at once
 	server_test_expect_failed (server, failed_responses);
-	(void) close (fd);
 
-	const unsigned long milliseconds = __atomic_load_n (&nonblocking_milliseconds, __ATOMIC_SEQ_CST);
+	const double milliseconds = (server_test_now () - start) * SERVER_TEST_MILLISECONDS_PER_SECOND;
 	test_check (
 		milliseconds >= ((SERVER_TEST_SEND_TIMEOUT * SERVER_TEST_MILLISECONDS_PER_SECOND) - SERVER_TEST_SEND_TIMEOUT_MARGIN),
 		"the non blocking response did not wait for its send timeout"
 	);
+
+	(void) close (fd);
 
 	// the only thread is free again
 	server_test_request (server->port, ok_request, status_ok);
