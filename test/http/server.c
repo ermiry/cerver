@@ -4271,18 +4271,24 @@ static void test_server_pressure_full_reader (void) {
 #define SERVER_TEST_PRESSURE_WATCHED_PARTS		15
 #define SERVER_TEST_PRESSURE_WATCHED_MORE		30
 
+// the most clients that do not read in it: twice the threads of the pool
+#define SERVER_TEST_PRESSURE_WATCHED_MOST		8
+
 // every thread of a pool waits for a client that does not read, and twice as many requests as the pool has threads
 // wait right away: a client without room a moment after its first wait is watched for two seconds more, however
 // many requests wait and whatever its kernel confirmed since that wait, so none of their responses ends before
-// that, and one does after it
-static void test_server_pressure_watched (void) {
+// that, and one does after it. With more of those clients than threads, the ones that wait for a thread have their
+// requests in the queue too
+static void server_test_pressure_watched (const unsigned int n_clients) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+	static const char *addresses[SERVER_TEST_PRESSURE_WATCHED_MOST] = {
+		"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.7", "127.0.0.8", "127.0.0.9", "127.0.0.10"
+	};
 
-	int clients[SERVER_TEST_PRESSURE_THREADS];
-	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+	int clients[SERVER_TEST_PRESSURE_WATCHED_MOST];
+	for (unsigned int idx = 0; idx < n_clients; idx++) {
 		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
 	}
 
@@ -4311,9 +4317,21 @@ static void test_server_pressure_watched (void) {
 	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) (void) close (waiting[idx]);
-	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+	for (unsigned int idx = 0; idx < n_clients; idx++) (void) close (clients[idx]);
 
 	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_watched (void) {
+
+	server_test_pressure_watched (SERVER_TEST_PRESSURE_THREADS);
+
+}
+
+static void test_server_pressure_watched_queued (void) {
+
+	server_test_pressure_watched (SERVER_TEST_PRESSURE_WATCHED_MOST);
 
 }
 
@@ -7492,6 +7510,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_buffered_reader);
 		test_run (test_server_pressure_full_reader);
 		test_run (test_server_pressure_watched);
+		test_run (test_server_pressure_watched_queued);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
