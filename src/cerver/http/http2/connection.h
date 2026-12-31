@@ -300,6 +300,8 @@ struct Http2Stream {
 	HttpDeferred deferred;
 	struct Http2Stream *deferred_next;
 	bool deferred_told;
+	// its handler runs and the loop has the time of its endpoint: the rest of the deferral is of the thread of the handler
+	bool guarding;
 
 	// without an event loop, nobody completed its request in time: it keeps its place until its thread ends
 	bool deferred_abandoned;

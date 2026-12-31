@@ -518,6 +518,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 	connection->output_failed = false;
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 	connection->deferred_answering = false;
+	connection->guarding = false;
 
 	connection->closing_deadline = 0;
 	connection->unread = false;
@@ -2410,7 +2411,16 @@ static bool http_connection_work_deferred (HttpConnection *connection) {
 
 	bool handles = false;
 
-	if (http_deferred_is_completed (deferred)) {
+	// the loop already has the connection of a guarded request, that is ended like one that is completed later
+	if (deferred->attached && http_deferred_is_completed (deferred)) {
+		http_deferred_notice_close (deferred);
+
+		http_connection_deferred_end (connection);
+
+		http_deferred_ended (http_cerver);
+	}
+
+	else if (http_deferred_is_completed (deferred)) {
 		http_deferred_notice_close (deferred);
 
 		http_receive_dispatch_end (&connection->receive);
@@ -2899,7 +2909,7 @@ static void http_connection_deferred_complete (HttpDeferred *deferred) {
 
 static void http_connection_deferred_guard (HttpDeferred *deferred) {
 
-	event_loop_task_push (((const HttpConnection *) deferred->owner)->loop, &deferred->wait_task);
+	event_loop_task_push (((const HttpConnection *) deferred->owner)->loop, &deferred->guard_task);
 
 }
 
@@ -2927,16 +2937,41 @@ static void http_connection_deferred_watch (HttpConnection *connection) {
 
 }
 
-// the handler left the request to who completes it, that can have done it already
-static void http_connection_deferred_waiting (EventTask *task) {
-
-	HttpConnection *connection = (HttpConnection *) task->owner;
+static void http_connection_deferred_attach (HttpConnection *connection) {
 
 	connection->job = HTTP_CONNECTION_JOB_NONE;
 
 	event_loop_connection_attach (connection->loop, connection);
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_DEFERRED);
+
+}
+
+// the handler of the request starts to run: the loop only has the time of its endpoint
+static void http_connection_deferred_guarding (EventTask *task) {
+
+	HttpConnection *connection = (HttpConnection *) task->owner;
+
+	http_connection_deferred_attach (connection);
+
+	connection->guarding = true;
+
+	http_connection_deadline_set (connection, connection->deferred.guard_deadline);
+
+}
+
+// the handler left the request to who completes it, that can have done it already
+static void http_connection_deferred_waiting (EventTask *task) {
+
+	HttpConnection *connection = (HttpConnection *) task->owner;
+
+	if (connection->guarding) {
+		connection->guarding = false;
+
+		http_connection_deadline_clear (connection);
+	}
+
+	else http_connection_deferred_attach (connection);
 
 	if (http_deferred_has_events (&connection->deferred)) http_events_loop_attached (connection->deferred.events);
 
@@ -2955,6 +2990,8 @@ static void http_connection_deferred_completed (EventTask *task) {
 
 	const u64 deadline = connection->deadline;
 	http_connection_deadline_clear (connection);
+
+	connection->guarding = false;
 
 	http_deferred_clear (&connection->deferred);
 
@@ -2988,6 +3025,7 @@ static void http_connection_deferred_init (HttpConnection *connection) {
 
 	http_deferred_init (&connection->deferred, &http_connection_deferred_transport, connection);
 
+	connection->deferred.guard_task.run = http_connection_deferred_guarding;
 	connection->deferred.wait_task.run = http_connection_deferred_waiting;
 	connection->deferred.complete_task.run = http_connection_deferred_completed;
 
@@ -3146,7 +3184,7 @@ static void http_connection_deferred_expired (HttpConnection *connection) {
 
 	if (connection->deferred_answering) http_connection_deferred_answer_expired (connection);
 
-	else if (connection->deferred.guarded && !stops) http_connection_guard_expired (connection);
+	else if (connection->guarding && !stops) http_connection_guard_expired (connection);
 
 	else {
 		http_connection_deferred_give_up (
@@ -3185,7 +3223,10 @@ static void http_connection_deferred_ready (HttpConnection *connection, const un
 void http_connection_deferred_stop (HttpConnection *connection) {
 
 	// the live events already end by themselves
-	if ((connection->state == HTTP_CONNECTION_STATE_DEFERRED) && !http_deferred_has_events (&connection->deferred)) {
+	if (
+		(connection->state == HTTP_CONNECTION_STATE_DEFERRED)
+		&& (connection->guarding || !http_deferred_has_events (&connection->deferred))
+	) {
 		http_connection_deferred_give_up (connection, HTTP_DEFERRED_ABANDON_STOP);
 
 		// the 503 of one that was abandoned before the stop

@@ -635,8 +635,9 @@ CERVER_EXPORT void http_endpoint_set_timeout (
  * before: this answers the clients, it does not free the threads.
  * @note It works with CERVER_HANDLER_TYPE_EVENTS. It is ignored without a time, with the other handler types, and for a
  * WebSocket or a body that is read by pieces. A connection of HTTP/1.1 is closed after it; one of HTTP/2 goes on, and
- * the stream keeps its place in it until its handler returns. The handler of an endpoint with it can not defer its
- * response (http_receive_defer ()) nor open live events.
+ * the stream keeps its place in it until its handler returns.
+ * @note A handler that defers its response before the time ends (http_receive_defer ()) leaves this time: the one of the
+ * deferred requests starts then. A handler can not open live events in an endpoint with it.
  * @note Its event loop looks at the time every 256 milliseconds, so the 503 can leave that much later.
  * @note Each request costs two more steps of its event loop, and its thread does not follow its connection to the next
  * request.

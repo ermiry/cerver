@@ -78,7 +78,15 @@ typedef enum HttpDeferredOutput {
 	 *
 	 * @since 2.2
 	 */
-	HTTP_DEFERRED_OUTPUT_EVENTS			= 3
+	HTTP_DEFERRED_OUTPUT_EVENTS			= 3,
+	/**
+	 * @internal
+	 * @brief Nobody started to write it, and the time of its endpoint can still end it: only the loop of a guarded
+	 * request takes it from here for cerver, so a handler that defers it leaves that time with one exchange.
+	 *
+	 * @since 2.4
+	 */
+	HTTP_DEFERRED_OUTPUT_GUARDED		= 4
 
 } HttpDeferredOutput;
 
@@ -172,11 +180,26 @@ typedef struct HttpDeferred {
 	/**
 	 * @internal
 	 * @brief Cerver deferred the request, not its handler: its loop has the time of its endpoint while the handler runs
-	 * (http_endpoint_set_timeout_answer ()), whose thread completes it when it returns. Written before the loop has it.
+	 * (http_endpoint_set_timeout_answer ()), whose thread completes it when it returns. Only the thread of the handler
+	 * reads it, until it defers its response: the loop has a mark of its own.
 	 *
 	 * @since 2.4
 	 */
 	bool guarded;
+	/**
+	 * @internal
+	 * @brief The loop already has the owner of the request, because it was guarded; of the thread of the handler.
+	 *
+	 * @since 2.4
+	 */
+	bool attached;
+	/**
+	 * @internal
+	 * @brief When the time of the endpoint of a guarded request ends; of its loop, #deadline can change meanwhile.
+	 *
+	 * @since 2.4
+	 */
+	u64 guard_deadline;
 	/**
 	 * @internal
 	 * @brief The stats of the endpoint of a guarded request: its loop can not read them from the receive, that the
@@ -201,6 +224,13 @@ typedef struct HttpDeferred {
 
 	/** @internal @brief Tells the loop that the request waits. */
 	EventTask wait_task;
+	/**
+	 * @internal
+	 * @brief Tells the loop that the handler of the request runs, before #wait_task if it defers its response.
+	 *
+	 * @since 2.4
+	 */
+	EventTask guard_task;
 	/** @internal @brief Tells the loop that the request was completed; both go through the same queue, in order. */
 	EventTask complete_task;
 

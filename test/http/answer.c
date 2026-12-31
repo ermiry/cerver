@@ -78,6 +78,8 @@ static unsigned int answer_ended = 0;
 // the handlers that saw that their client was answered, and the sends that failed after it
 static unsigned int answer_gone = 0;
 static unsigned int answer_refused = 0;
+// the deferred requests that their threads could not complete
+static unsigned int answer_incomplete = 0;
 static unsigned int answer_race_turn = 0;
 
 static void answer_count (unsigned int *counter) {
@@ -177,16 +179,76 @@ static void answer_race (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
-// a request that cerver deferred is not of its handler: it can not complete it, nor defer it
+// a request that is not deferred by its handler can not be completed by it; one that is completed before the handler
+// returns ends like any other one
 static void answer_defer (const HttpReceive *receive, const HttpRequest *request) {
 
 	(void) request;
 
-	const bool refused = http_receive_complete (receive) && http_receive_defer (receive);
+	const bool ok = http_receive_complete (receive) && !http_receive_defer (receive);
 
-	(void) http_response_json_msg_send (
-		receive, refused ? HTTP_STATUS_OK : HTTP_STATUS_INTERNAL_SERVER_ERROR, "defer"
+	(void) http_response_json_msg_send (receive, ok ? HTTP_STATUS_OK : HTTP_STATUS_INTERNAL_SERVER_ERROR, "defer");
+
+	test_check_unsigned_eq (http_receive_complete (receive), 0, NULL);
+
+}
+
+// completes the request when the time of its endpoint already passed
+static void *answer_later_thread (void *receive_ptr) {
+
+	const HttpReceive *receive = (const HttpReceive *) receive_ptr;
+
+	answer_gate_wait ();
+
+	if (!http_response_json_msg_send (receive, HTTP_STATUS_OK, "later")) answer_count (&answer_ended);
+	if (http_receive_complete (receive)) answer_count (&answer_incomplete);
+
+	return NULL;
+
+}
+
+static void answer_later (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, answer_later_thread, (void *) receive), 0, NULL);
+	(void) pthread_detach (thread);
+
+	answer_count (&answer_started);
+
+}
+
+// the time of its endpoint ends after it defers its response and before it returns: the response is still its own
+static void answer_defer_stay (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	(void) usleep (
+		(useconds_t) test_milliseconds (ANSWER_TIMEOUT_MILLISECONDS + (ANSWER_RACE_WINDOW * 2)) * ANSWER_MICROSECONDS
 	);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "stay");
+	test_check_unsigned_eq (http_receive_complete (receive), 0, NULL);
+
+}
+
+// the client already has its 503: the response can not be deferred anymore
+static void answer_defer_late (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	answer_count (&answer_started);
+
+	answer_gate_wait ();
+
+	if (http_receive_defer (receive)) answer_count (&answer_refused);
+
+	answer_count (&answer_ended);
 
 }
 
@@ -275,7 +337,7 @@ static void answer_server_start_threads (
 	AnswerServer *server, const CerverHandlerType type, const unsigned int threads
 ) {
 
-	answer_started = answer_ended = answer_gone = answer_refused = answer_race_turn = 0;
+	answer_started = answer_ended = answer_gone = answer_refused = answer_incomplete = answer_race_turn = 0;
 	answer_gate_set (false);
 
 	server->port = answer_port++;
@@ -298,6 +360,9 @@ static void answer_server_start_threads (
 	(void) answer_route (server, "nothing", answer_nothing, ANSWER_TIMEOUT_LONG_MILLISECONDS);
 	(void) answer_route (server, "stream", answer_stream, timeout);
 	(void) answer_route (server, "defer", answer_defer, ANSWER_TIMEOUT_LONG_MILLISECONDS);
+	(void) answer_route (server, "defer/late", answer_defer_late, timeout);
+	(void) answer_route (server, "defer/stay", answer_defer_stay, timeout);
+	(void) answer_route (server, "later", answer_later, timeout);
 	server->race = answer_route (server, "race", answer_race, (u32) test_milliseconds (ANSWER_RACE_TIMEOUT));
 	test_check_unsigned_eq (
 		http_endpoint_add_before (answer_route (server, "before", answer_fast, timeout), answer_before), 0, NULL
@@ -453,6 +518,42 @@ static void answer_test_stuck (void) {
 
 }
 
+// a handler that defers its response leaves the time of its endpoint, one that is late can not do it
+static void answer_test_defer (void) {
+
+	AnswerServer server;
+	answer_server_start (&server, CERVER_HANDLER_TYPE_EVENTS);
+
+	const int late = answer_ask (&server, "GET", "/defer/late");
+	const int later = answer_ask (&server, "GET", "/later");
+	answer_wait (&answer_started, 2);
+
+	answer_check (late, HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+	answer_check_end (late);
+
+	// the loop would have answered it by now: its time, and two looks of the loop at its timers
+	(void) usleep (
+		(useconds_t) test_milliseconds (ANSWER_TIMEOUT_MILLISECONDS + (ANSWER_RACE_WINDOW * 2)) * ANSWER_MICROSECONDS
+	);
+
+	answer_gate_set (true);
+	answer_check (later, HTTP_STATUS_OK, "later");
+	answer_wait (&answer_ended, 2);
+	test_check_unsigned_eq (__atomic_load_n (&answer_refused, __ATOMIC_ACQUIRE), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&answer_incomplete, __ATOMIC_ACQUIRE), 0, NULL);
+
+	// its connection goes on
+	answer_send (later, "GET", "/fast", 1);
+	answer_check (later, HTTP_STATUS_OK, "fast");
+
+	answer_send (later, "GET", "/defer/stay", 1);
+	answer_check (later, HTTP_STATUS_OK, "stay");
+	(void) close (later);
+
+	answer_server_stop (&server);
+
+}
+
 // a handler that ends in its time answers like any other one, and its connection goes on
 static void answer_test_in_time (void) {
 
@@ -467,8 +568,11 @@ static void answer_test_in_time (void) {
 	answer_send (fd, "GET", "/fast", ANSWER_PIECES);
 	for (unsigned int idx = 0; idx < ANSWER_PIECES; idx++) answer_check (fd, HTTP_STATUS_OK, "fast");
 
+	// also after one that its handler deferred and completed
 	answer_send (fd, "GET", "/defer", 1);
 	answer_check (fd, HTTP_STATUS_OK, "defer");
+	answer_send (fd, "GET", "/fast", 1);
+	answer_check (fd, HTTP_STATUS_OK, "fast");
 	(void) close (fd);
 
 	const int nothing = answer_ask (&server, "GET", "/nothing");
@@ -740,6 +844,7 @@ void http_tests_answer (void) {
 	(void) printf ("Testing HTTP answers of the time of an endpoint...\n");
 
 	answer_test_stuck ();
+	answer_test_defer ();
 	answer_test_in_time ();
 	answer_test_started ();
 	answer_test_before ();

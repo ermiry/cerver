@@ -1698,7 +1698,8 @@ static void http2_loop_deferred_unlink (Http2Connection *connection, Http2Stream
 
 static double http2_loop_deferred_deadline (const Http2Stream *stream) {
 
-	return http_deferred_is_pending (&stream->deferred) ? http2_loop_seconds (stream->deferred.deadline) : 0;
+	return http_deferred_is_pending (&stream->deferred) ?
+		http2_loop_seconds (stream->guarding ? stream->deferred.guard_deadline : stream->deferred.deadline) : 0;
 
 }
 
@@ -1742,10 +1743,34 @@ static void http2_loop_deferred_abandoned (Http2Connection *connection, Http2Str
 // called with the mutex of the connection
 static void http2_loop_guard_expired (Http2Connection *connection, Http2Stream *stream) {
 
-	stream->deferred.deadline = 0;
+	stream->deferred.guard_deadline = 0;
 
 	if (http_deferred_guard_expired (&stream->deferred) && !http2_loop_is_gone (stream)) {
 		http2_loop_deferred_answer (connection, stream);
+	}
+
+}
+
+// a request whose handler runs: a cerver that stops does not wait for it, and one that was deferred meanwhile is tried
+// again; its client is not told, the notice is of who defers it
+// called with the mutex of the connection
+static void http2_loop_guard_check (Http2Connection *connection, Http2Stream *stream) {
+
+	HttpDeferred *deferred = &stream->deferred;
+
+	const u64 now = connection->loop->now;
+
+	if (http_cerver_drain_is_expired (connection->http_cerver)) {
+		if (http_deferred_abandon (deferred)) http2_loop_deferred_abandoned (connection, stream);
+
+		else if (http_deferred_is_pending (deferred)) {
+			deferred->guard_deadline = now + EVENT_WHEEL_TICK;
+			http2_loop_deadline_add (connection, http2_loop_seconds (deferred->guard_deadline));
+		}
+	}
+
+	else if (deferred->guard_deadline && (now >= deferred->guard_deadline)) {
+		http2_loop_guard_expired (connection, stream);
 	}
 
 }
@@ -1770,9 +1795,7 @@ static HttpDeferredAbandon http2_loop_deferred_check_stream (Http2Connection *co
 
 	// the live events of a stream end by themselves
 	else if ((stops || expired) && !http_deferred_has_events (deferred) && http_deferred_is_pending (deferred)) {
-		if (deferred->guarded && !stops) http2_loop_guard_expired (connection, stream);
-
-		else if (http_deferred_abandon (deferred)) {
+		if (http_deferred_abandon (deferred)) {
 			http2_loop_deferred_abandoned (connection, stream);
 			reason = stops ? HTTP_DEFERRED_ABANDON_STOP : HTTP_DEFERRED_ABANDON_TIMEOUT;
 		}
@@ -1797,7 +1820,8 @@ static bool http2_loop_deferred_notify (Http2Connection *connection) {
 
 	Http2Stream *found = NULL;
 	for (Http2Stream *stream = connection->deferred; stream && !found; stream = stream->deferred_next) {
-		reason = http2_loop_deferred_check_stream (connection, stream);
+		if (stream->guarding) http2_loop_guard_check (connection, stream);
+		else reason = http2_loop_deferred_check_stream (connection, stream);
 		if (reason) found = stream;
 	}
 
@@ -1886,6 +1910,8 @@ static void http2_loop_deferred_guard (HttpDeferred *deferred) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
+	stream->guarding = true;
+
 	http2_loop_deferred_link (connection, stream);
 	http2_loop_deadline_add (connection, http2_loop_deferred_deadline (stream));
 
@@ -1917,7 +1943,10 @@ static void http2_loop_deferred_give (Http2Stream *stream) {
 
 	http2_stream_stopped (stream);
 
-	http2_loop_deferred_link (connection, stream);
+	// the loop already has the stream of a guarded request
+	if (stream->guarding) stream->guarding = false;
+	else http2_loop_deferred_link (connection, stream);
+
 	http2_loop_deadline_add (connection, http2_loop_deferred_deadline (stream));
 
 	http2_loop_request (connection, HTTP2_LOOP_REQUEST_JOB);

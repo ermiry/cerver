@@ -137,6 +137,46 @@ static void load_stream (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
+// completes the request when the time of its endpoint already passed
+static void *load_later_thread (void *receive_ptr) {
+
+	const HttpReceive *receive = (const HttpReceive *) receive_ptr;
+
+	while (!__atomic_load_n (&load_gate, __ATOMIC_ACQUIRE)) (void) usleep (LOAD_MICROSECONDS);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "later");
+	(void) http_receive_complete (receive);
+
+	return NULL;
+
+}
+
+static void load_later (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, load_later_thread, (void *) receive), 0, NULL);
+	(void) pthread_detach (thread);
+
+}
+
+// the time of its endpoint ends after it defers its response and before it returns: the response is still its own
+static void load_stay (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	(void) usleep ((useconds_t) test_milliseconds (LOAD_RACE_WINDOW * 2) * LOAD_MICROSECONDS);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "stay");
+	test_check_unsigned_eq (http_receive_complete (receive), 0, NULL);
+
+}
+
 #pragma region server
 
 static void *load_server_thread (void *server_ptr) {
@@ -334,6 +374,8 @@ static void load_test_answer (void) {
 	http_group_set_timeout (root, (u32) test_milliseconds (LOAD_TIMEOUT_MILLISECONDS));
 	http_group_set_timeout_answer (root, true);
 	(void) http_group_get (root, "slow", load_slow);
+	(void) http_group_get (root, "later", load_later);
+	(void) http_group_get (root, "stay", load_stay);
 
 	const HttpEndpoint *stream = http_group_get (root, "stream", load_stream);
 	test_check_ptr (stream);
@@ -361,15 +403,29 @@ static void load_test_answer (void) {
 	http_route_stats_snapshot (stream->stats, &stats);
 	test_check_unsigned_eq ((unsigned int) stats.n_timed_out, 0, NULL);
 
-	http2_client_get (&client, 5, "/fast", &response);
+	http2_client_get (&client, 5, "/timed/stay", &response);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
+	// it leaves the time of its endpoint, that ends before it is completed
+	http2_client_request (&client, 7, "GET", "/timed/later", NULL, 0, true);
+	(void) usleep ((useconds_t) test_milliseconds (LOAD_RACE_WINDOW * 2) * LOAD_MICROSECONDS);
+
+	http2_client_get (&client, 9, "/fast", &response);
 	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
 	http2_client_response_end (&response);
 
 	// what the handler sends now does not reach the connection
 	__atomic_store_n (&load_gate, true, __ATOMIC_RELEASE);
+
+	http2_client_response_init (&response, 7);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
 	(void) usleep ((useconds_t) test_milliseconds (LOAD_SETTLE_MILLISECONDS) * LOAD_MICROSECONDS);
 
-	http2_client_get (&client, 7, "/fast", &response);
+	http2_client_get (&client, 11, "/fast", &response);
 	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
 	http2_client_response_end (&response);
 
