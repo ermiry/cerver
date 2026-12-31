@@ -110,6 +110,8 @@ extern void http_tests_cache_people (void);
 
 extern void http_tests_cache_variants (void);
 
+extern void http_tests_cache_routes (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_features (void);
