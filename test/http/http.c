@@ -832,6 +832,9 @@ static void http_tests_main (void) {
 // the responses cache runs alone to be repeated, its requests race with its invalidations
 #define CACHE_ONLY_VARIABLE					"CACHE_ONLY"
 
+// the relief of the pools whose clients do not read runs alone to be repeated
+#define PRESSURE_ONLY_VARIABLE				"PRESSURE_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -849,6 +852,11 @@ int main (void) {
 
 	if (getenv (POOLS_ONLY_VARIABLE)) {
 		http_tests_pools ();
+		return 0;
+	}
+
+	if (getenv (PRESSURE_ONLY_VARIABLE)) {
+		http_tests_pressure ();
 		return 0;
 	}
 

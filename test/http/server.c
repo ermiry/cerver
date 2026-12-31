@@ -3341,6 +3341,436 @@ static void test_server_send_timeout_ends (void) {
 
 }
 
+// the clients that ask for a big response and do not read it keep the threads of the pool that send them. With
+// as many of them as the pool has threads nothing else is handled until their send timeout, unless the cerver
+// relieves the pool: under pressure, the responses of the clients that do not read end before their send timeout
+#define SERVER_TEST_PRESSURE_THREADS			4
+#define SERVER_TEST_PRESSURE_QUEUE				16
+
+// a send timeout that no test waits for, and the secs in which a request is answered once its pool is relieved
+#define SERVER_TEST_PRESSURE_SEND_TIMEOUT		30
+#define SERVER_TEST_PRESSURE_SOON				8.0
+
+// the send timeout of a cerver that does not relieve its pools, and the least that a request waits behind it
+#define SERVER_TEST_PRESSURE_SHORT_TIMEOUT		3
+#define SERVER_TEST_PRESSURE_SHORT_LEAST		2.0
+
+// longer than the time before a response can be judged, in milliseconds
+#define SERVER_TEST_PRESSURE_QUIET				2500
+
+// a client that reads: the bytes that it takes each time, and its pause, that are more than 8 KiB per second
+#define SERVER_TEST_PRESSURE_READ_SIZE			16384
+#define SERVER_TEST_PRESSURE_READ_PAUSE			100000000L
+
+// the time in which a response that waits is judged, and more
+static void server_test_pressure_quiet (void) {
+
+	struct timespec interval = { SERVER_TEST_PRESSURE_QUIET / 1000, (SERVER_TEST_PRESSURE_QUIET % 1000) * 1000000L };
+	while (nanosleep (&interval, &interval) && (errno == EINTR));
+
+}
+
+// a client that connects from an address of the loopback and asks for the big response, that it does not read
+static int server_test_pressure_client (const u16 port, const char *address) {
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	const int size = 4096;
+	(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	struct sockaddr_in source;
+	(void) memset (&source, 0, sizeof (struct sockaddr_in));
+	source.sin_family = AF_INET;
+	(void) inet_pton (AF_INET, address, &source.sin_addr);
+	test_check_int_eq (bind (fd, (const struct sockaddr *) &source, sizeof (struct sockaddr_in)), 0, address);
+
+	struct sockaddr_in target;
+	(void) memset (&target, 0, sizeof (struct sockaddr_in));
+	target.sin_family = AF_INET;
+	target.sin_port = htons (port);
+	(void) inet_pton (AF_INET, "127.0.0.1", &target.sin_addr);
+	test_check_int_eq (
+		connect (fd, (const struct sockaddr *) &target, sizeof (struct sockaddr_in)), 0,
+		"failed to connect to the test cerver"
+	);
+
+	server_test_send (fd, big_request);
+
+	return fd;
+
+}
+
+static ServerTest *server_test_pressure_start (const u16 threads, const u32 send_timeout) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = threads;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.send_timeout = send_timeout;
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	__atomic_store_n (&big_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
+
+	return server_test_start (&options);
+
+}
+
+static void server_test_pressure_stop (ServerTest *server) {
+
+	server_test_stop (server);
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
+static u64 server_test_pressure_cuts (const ServerTest *server) {
+
+	return http_cerver_get_send_pressure_cuts ((const HttpCerver *) server->cerver->cerver_data);
+
+}
+
+// the secs that a short request takes
+static double server_test_pressure_request (const ServerTest *server) {
+
+	const double start = test_wait_now ();
+
+	server_test_request (server->port, ok_request, status_ok);
+
+	return test_wait_now () - start;
+
+}
+
+// every thread of a pool waits for a client that does not read, each one from its own address: nothing ends while
+// no request waits for a thread, and a request that arrives is answered long before the send timeout
+static void test_server_pressure_relief (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	test_check_true (http_cerver_get_send_pressure_relief ((const HttpCerver *) server->cerver->cerver_data));
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	// without a request that waits, a client that does not read has its whole send timeout
+	server_test_pressure_quiet ();
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_check (
+		server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON,
+		"a request waited for the send timeout of the clients that do not read"
+	);
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+	test_check (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST) >= 1, "no response failed");
+
+	// and the ones after it do not wait either
+	test_check (server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a cerver that does not relieve its pools is the one of before: the request waits for a send timeout
+static void test_server_pressure_off (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SHORT_TIMEOUT);
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_send_pressure_relief (http_cerver, false);
+	test_check_false (http_cerver_get_send_pressure_relief (http_cerver));
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	test_check (
+		server_test_pressure_request (server) > SERVER_TEST_PRESSURE_SHORT_LEAST,
+		"a request did not wait for the send timeout in a cerver without relief"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the clients of one address keep half of the threads of a pool at most, also when no request waits
+static void test_server_pressure_address (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	// two of them are half of the pool
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	clients[0] = server_test_pressure_client (server->port, "127.0.0.2");
+	clients[1] = server_test_pressure_client (server->port, "127.0.0.2");
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	server_test_pressure_quiet ();
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "half of the pool is not too much for an address");
+
+	// the third and the fourth are
+	clients[2] = server_test_pressure_client (server->port, "127.0.0.2");
+	clients[3] = server_test_pressure_client (server->port, "127.0.0.2");
+
+	test_check_unsigned_eq (test_wait_counter (&big_failed, 2, TEST_WAIT_SECONDS), 2, "the address kept its threads");
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 2, NULL);
+
+	// the two that are left stay
+	server_test_pressure_quiet ();
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 2, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+typedef struct ServerTestPressureReader {
+
+	int fd;
+	bool stop;
+	bool ended;
+	size_t read;
+
+} ServerTestPressureReader;
+
+// a client that reads slowly, but more than the minimum
+static void *server_test_pressure_reader (void *reader_ptr) {
+
+	ServerTestPressureReader *reader = (ServerTestPressureReader *) reader_ptr;
+
+	char *buffer = (char *) malloc (SERVER_TEST_PRESSURE_READ_SIZE);
+	test_check_ptr (buffer);
+
+	while (!__atomic_load_n (&reader->stop, __ATOMIC_SEQ_CST)) {
+		const ssize_t bytes = recv (reader->fd, buffer, SERVER_TEST_PRESSURE_READ_SIZE, MSG_DONTWAIT);
+		if (bytes > 0) reader->read += (size_t) bytes;
+		else if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) {
+			__atomic_store_n (&reader->ended, true, __ATOMIC_SEQ_CST);
+			break;
+		}
+
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	free (buffer);
+
+	return NULL;
+
+}
+
+// the client that read slowly takes the rest of its response at once: it has it whole. A response that was ended
+// to free its thread is cut, however much of it was still on its way to its client when it ended
+static void server_test_pressure_reader_finish (ServerTestPressureReader *reader, const pthread_t thread) {
+
+	__atomic_store_n (&reader->stop, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	(void) sock_set_timeout (reader->fd, SERVER_TEST_RECEIVE_TIMEOUT);
+
+	char *buffer = (char *) malloc (SERVER_TEST_PRESSURE_READ_SIZE);
+	test_check_ptr (buffer);
+
+	ssize_t bytes = 1;
+	while ((bytes > 0) && (reader->read < SERVER_TEST_BIG_RESPONSE_SIZE)) {
+		bytes = recv (reader->fd, buffer, SERVER_TEST_PRESSURE_READ_SIZE, 0);
+		if (bytes > 0) reader->read += (size_t) bytes;
+	}
+
+	free (buffer);
+
+	test_check (
+		reader->read >= SERVER_TEST_BIG_RESPONSE_SIZE, "the response of the client that reads slowly was cut"
+	);
+
+}
+
+// under pressure, the response of the client that reads goes on, and the ones of the clients that do not read end
+static void test_server_pressure_reader (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	ServerTestPressureReader reader = { -1, false, false, 0 };
+	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_reader, &reader), 0, NULL);
+
+	int clients[SERVER_TEST_PRESSURE_THREADS - 1];
+	clients[0] = server_test_pressure_client (server->port, "127.0.0.3");
+	clients[1] = server_test_pressure_client (server->port, "127.0.0.4");
+	clients[2] = server_test_pressure_client (server->port, "127.0.0.5");
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	// some requests in a row: each one finds every thread waiting again only if a client that does not read is left
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		test_check (server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON, NULL);
+	}
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+
+	server_test_pressure_quiet ();
+
+	server_test_pressure_reader_finish (&reader, thread);
+
+	(void) close (reader.fd);
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the bytes that a client takes fast before it stops, and the time that makes them old
+#define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 22)
+#define SERVER_TEST_PRESSURE_START_AGE			5
+
+// reads the start of a response at once
+static void server_test_pressure_take (const int fd, const size_t size) {
+
+	char *buffer = (char *) malloc (SERVER_TEST_PRESSURE_READ_SIZE);
+	test_check_ptr (buffer);
+
+	size_t taken = 0;
+	while (taken < size) {
+		const ssize_t bytes = recv (fd, buffer, SERVER_TEST_PRESSURE_READ_SIZE, 0);
+		test_check (bytes > 0, "the start of the big response did not arrive");
+		taken += (size_t) bytes;
+	}
+
+	free (buffer);
+
+}
+
+// clients that take the start of their responses fast and then stop are slower than the one that reads slowly all
+// the time: under pressure they are the ones that end, whatever they did at first
+static void test_server_pressure_started_fast (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	ServerTestPressureReader reader = { -1, false, false, 0 };
+	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_reader, &reader), 0, NULL);
+
+	int clients[SERVER_TEST_PRESSURE_THREADS - 1];
+	clients[0] = server_test_pressure_client (server->port, "127.0.0.3");
+	clients[1] = server_test_pressure_client (server->port, "127.0.0.4");
+	clients[2] = server_test_pressure_client (server->port, "127.0.0.5");
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		(void) sock_set_timeout (clients[idx], SERVER_TEST_RECEIVE_TIMEOUT);
+		server_test_pressure_take (clients[idx], SERVER_TEST_PRESSURE_START_SIZE);
+	}
+
+	// what they took is old now
+	(void) sleep (SERVER_TEST_PRESSURE_START_AGE);
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		test_check (server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON, NULL);
+	}
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+
+	server_test_pressure_quiet ();
+
+	server_test_pressure_reader_finish (&reader, thread);
+
+	(void) close (reader.fd);
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a client with a large buffer that does not read: what its kernel takes is confirmed, and it ends there
+static void test_server_pressure_large_buffer (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	const int client = server_test_pressure_client (server->port, "127.0.0.2");
+
+	// as large as the kernel gives
+	const int size = 1 << 22;
+	(void) setsockopt (client, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// its buffer is full, and what filled it is old
+	(void) sleep (SERVER_TEST_PRESSURE_START_AGE);
+
+	test_check (
+		server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON,
+		"a request waited for the send timeout of the client with a large buffer"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a pool with a single thread: the response of a client that does not read ends when another request waits
+static void test_server_pressure_single (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	const int client = server_test_pressure_client (server->port, "127.0.0.2");
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	server_test_pressure_quiet ();
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+
+	test_check (
+		server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON,
+		"a request waited for the send timeout of the client that does not read"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
 #pragma endregion
 
 #pragma region responses
@@ -5944,6 +6374,13 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
 	test_run (test_server_send_timeout_ends);
+	test_run (test_server_pressure_relief);
+	test_run (test_server_pressure_off);
+	test_run (test_server_pressure_address);
+	test_run (test_server_pressure_reader);
+	test_run (test_server_pressure_started_fast);
+	test_run (test_server_pressure_large_buffer);
+	test_run (test_server_pressure_single);
 
 	test_run (test_server_pieces);
 	test_run (test_server_pieces_kept);
@@ -6012,6 +6449,39 @@ static void server_tests_children_model (const CerverHandlerType handler_type) {
 
 // the cervers that run in a child of the process: they are the first ones, because a child that is created while a
 // thread of another test still ends can not create its own with TSan
+// the relief of the pools runs alone to be repeated, with each way of handling the connections
+void http_tests_pressure (void) {
+
+	(void) printf ("Testing HTTP pressure relief...\n");
+
+	static const CerverHandlerType types[] = { CERVER_HANDLER_TYPE_THREADS, CERVER_HANDLER_TYPE_EVENTS };
+
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		server_test_handler_type = types[idx];
+
+		(void) printf ("%s\n", cerver_handler_type_to_string (types[idx]));
+
+		(void) alarm (SERVER_TEST_ALARM);
+
+		test_run (test_server_send_timeout);
+		test_run (test_server_send_timeout_ends);
+		test_run (test_server_pressure_relief);
+		test_run (test_server_pressure_off);
+		test_run (test_server_pressure_address);
+		test_run (test_server_pressure_reader);
+		test_run (test_server_pressure_started_fast);
+		test_run (test_server_pressure_large_buffer);
+		test_run (test_server_pressure_single);
+
+		(void) alarm (0);
+	}
+
+	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+	(void) printf ("Done!\n");
+
+}
+
 void http_tests_server_children (void) {
 
 	(void) printf ("Testing HTTP server in a child...\n");
