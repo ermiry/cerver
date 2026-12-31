@@ -4326,7 +4326,7 @@ static void http_connection_idle_close (HttpConnection *connection) {
 
 void http_connection_evict (HttpConnection *connection) {
 
-	if (connection->state == HTTP_CONNECTION_STATE_IDLE) http_connection_close (connection);
+	if ((connection->state == HTTP_CONNECTION_STATE_IDLE) || connection->tail) http_connection_close (connection);
 
 }
 
