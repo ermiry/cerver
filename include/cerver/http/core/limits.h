@@ -241,6 +241,27 @@ CERVER_EXPORT void cerver_http_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets how much memory the responses that their clients did not read yet take before they keep their threads.
+ *
+ * A thread of a pool that sends a whole response does not wait for its client: the event loop of its connection ends it,
+ * and the thread takes the next request. The bytes of the response stay in memory until its client reads them, or until
+ * the send timeout. Once the responses of the cerver keep this much, the thread of one of more than 1 MB waits for its
+ * client to read most of it.
+ *
+ * The files are not in memory, so they are not counted. A stream (cerver_http_response_stream_write ()) always waits,
+ * with more than 1 MB that its client did not read.
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] max_memory the bytes, 0 for no limit; the default is #CERVER_HTTP_DEFAULT_MAX_OUTPUT_MEMORY
+ * @warning It is not a limit of the memory of the cerver: the smaller responses and the ones of the handlers that run in
+ * an event loop never wait, and each thread can keep one more over it.
+ * @since 3.0b-44
+ */
+CERVER_EXPORT void cerver_http_set_max_output_memory (
+	CerverHttp *http_cerver, const size_t max_memory
+);
+
+/**
  * @brief Sets whether a connection is kept after a request for the next one of its client, when the client
  * asked for it and its response tells where it ends.
  *

@@ -582,6 +582,48 @@ static void http_connection_request_rest (HttpConnection *connection) {
 
 }
 
+// what a part of the output keeps until its client reads it: the memory of a large one, and its file
+static void http_connection_output_hold (HttpConnectionOutput *output) {
+
+	const HttpConnection *connection = output->connection;
+
+	const bool large = (output->capacity > HTTP_CONNECTION_OUTPUT_COUNTED);
+
+	if (connection->receive.http_cerver && (large || (output->file >= 0))) {
+		output->held = &((HttpCerver *) connection->receive.http_cerver)->output;
+
+		if (output->file >= 0) {
+			output->held_file = true;
+			(void) __atomic_add_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+		}
+
+		if (large) {
+			output->held_memory = output->capacity;
+			(void) __atomic_add_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
+
+			output->held_carrier = connection->carrier;
+			if (output->held_carrier) {
+				(void) __atomic_add_fetch (&output->held_carrier->output_held, output->held_memory, __ATOMIC_SEQ_CST);
+			}
+		}
+	}
+
+}
+
+static void http_connection_output_unhold (const HttpConnectionOutput *output) {
+
+	if (output->held) {
+		if (output->held_file) (void) __atomic_sub_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+
+		if (output->held_memory) (void) __atomic_sub_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
+
+		if (output->held_carrier) {
+			(void) __atomic_sub_fetch (&output->held_carrier->output_held, output->held_memory, __ATOMIC_SEQ_CST);
+		}
+	}
+
+}
+
 // a part whose file is still sent by a frame of its carrier stays until the last one of them,
 // with its stream ended or not
 static void http_connection_output_release (HttpConnectionOutput *output) {
@@ -591,6 +633,8 @@ static void http_connection_output_release (HttpConnectionOutput *output) {
 	}
 
 	else {
+		http_connection_output_unhold (output);
+
 		if (output->file >= 0) (void) close (output->file);
 
 		http_recycle_buffer_give_back (output, output->capacity);
@@ -1257,11 +1301,44 @@ static void http_connection_output_wait (HttpConnection *connection) {
 
 }
 
+// whether the thread that writes a part has to wait for its client when it has too much to read. The one of a stream does:
+// its handler writes more. The one of a whole response would only wait: its loop ends it. It stays with it when what was
+// kept before it is already the most, so many responses that nobody reads do not take all the memory or all the files
+static bool http_connection_output_keeps_thread (
+	const HttpConnection *connection, const HttpConnectionOutput *output
+) {
+
+	bool keeps = (connection->receive.stream.state == HTTP_STREAM_STATE_STARTED) || !connection->receive.http_cerver;
+
+	if (!keeps) {
+		const HttpOutputHeld *held = &connection->receive.http_cerver->output;
+
+		if (output->file >= 0) {
+			keeps = (__atomic_load_n (&held->files, __ATOMIC_SEQ_CST) >= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED));
+		}
+
+		else {
+			keeps = (held->max_memory && (__atomic_load_n (&held->memory, __ATOMIC_SEQ_CST) >= held->max_memory))
+				|| (
+					connection->carrier
+					&& (__atomic_load_n (&connection->carrier->output_held, __ATOMIC_SEQ_CST) >= HTTP_CONNECTION_OUTPUT_LIMIT)
+				);
+		}
+	}
+
+	return keeps;
+
+}
+
 // a part of the output that a thread wrote for the loop to send: a thread of a pool gives it through the
-// queue of the loop, and waits when its client has too much to read; the loop adds it to its output itself
+// queue of the loop, and can wait when its client has too much to read; the loop adds it to its output itself
 static void http_connection_output_give (HttpConnection *connection, HttpConnectionOutput *output, const size_t bytes) {
 
+	const bool keeps = http_connection_output_keeps_thread (connection, output);
+
 	(void) __atomic_add_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
+
+	http_connection_output_hold (output);
 
 	if (http_connection_is_loop_owned (connection)) {
 		http_connection_output_append (connection, output);
@@ -1271,7 +1348,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 		event_loop_give (connection->loop, &output->node);
 
 		if (
-			http_connection_output_can_wait (connection)
+			keeps && http_connection_output_can_wait (connection)
 			&& (__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST) > HTTP_CONNECTION_OUTPUT_LIMIT)
 		) {
 			http_connection_output_wait (connection);

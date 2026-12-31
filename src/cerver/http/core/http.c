@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,6 +36,7 @@
 
 #include "cerver/crypto/memory.h"
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/https.h"
@@ -115,6 +117,18 @@ static DoubleList *http_cervers = NULL;
 static pthread_mutex_t http_cervers_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #pragma region http
+
+// the files that clients that do not read can keep open: a part of the ones of the process, whose connections need them
+static size_t http_cerver_output_max_files (void) {
+
+	struct rlimit limit;
+
+	const bool less = !getrlimit (RLIMIT_NOFILE, &limit) && (limit.rlim_cur != RLIM_INFINITY)
+		&& ((limit.rlim_cur / HTTP_CONNECTION_OUTPUT_FILES_PART) < HTTP_CONNECTION_OUTPUT_FILES);
+
+	return less ? (size_t) (limit.rlim_cur / HTTP_CONNECTION_OUTPUT_FILES_PART) : HTTP_CONNECTION_OUTPUT_FILES;
+
+}
 
 HttpCerver *cerver_http_new (void) {
 
@@ -226,6 +240,11 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->idle_timeout = CERVER_HTTP_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 		http_cerver->send_timeout = 0;
+
+		http_cerver->output.max_memory = CERVER_HTTP_DEFAULT_MAX_OUTPUT_MEMORY;
+		http_cerver->output.memory = 0;
+		http_cerver->output.files = 0;
+		http_cerver->output.max_files = http_cerver_output_max_files ();
 
 		http_cerver->web_sockets = NULL;
 
