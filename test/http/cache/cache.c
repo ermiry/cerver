@@ -220,6 +220,89 @@ static void cache_twice (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
+// the body of a response that is rendered: who it was computed for and in which run of the handler
+static size_t cache_render_body (const HttpRequest *request, char *body) {
+
+	const char *identity = cache_identity (request);
+
+	return (size_t) snprintf (
+		body, CACHE_BODY_SIZE, "identity=%s;run=%u;",
+		identity ? identity : "", __atomic_add_fetch (&cache_runs, 1, __ATOMIC_SEQ_CST)
+	);
+
+}
+
+static void cache_render_text (const HttpReceive *receive, const HttpRequest *request) {
+
+	char body[CACHE_BODY_SIZE];
+	const size_t length = cache_render_body (request, body);
+
+	(void) http_response_render_text (receive, HTTP_STATUS_OK, body, length);
+
+}
+
+static void cache_render_json (const HttpReceive *receive, const HttpRequest *request) {
+
+	char body[CACHE_BODY_SIZE];
+	const size_t length = cache_render_body (request, body);
+
+	(void) http_response_render_json (receive, HTTP_STATUS_OK, body, length);
+
+}
+
+// the requests that a thread of the application answers and completes, one for each one who asks
+#define CACHE_RENDER_JOBS					(1 << 1)
+#define CACHE_RENDER_TIMEOUT				(1 << 14)
+static pthread_t cache_render_threads[CACHE_RENDER_JOBS];
+static unsigned int cache_render_jobs = 0;
+
+static void *cache_render_work (void *receive_ptr) {
+
+	const HttpReceive *receive = (const HttpReceive *) receive_ptr;
+
+	cache_render_text (receive, receive->request);
+
+	(void) http_receive_complete (receive);
+
+	return NULL;
+
+}
+
+static void cache_render_later (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const unsigned int idx = __atomic_fetch_add (&cache_render_jobs, 1, __ATOMIC_SEQ_CST);
+	test_check_true (idx < CACHE_RENDER_JOBS);
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+	test_check_int_eq (
+		pthread_create (&cache_render_threads[idx % CACHE_RENDER_JOBS], NULL, cache_render_work, (void *) receive), 0, NULL
+	);
+
+}
+
+// handlers that refuse who asks, forget to return and answer it: what follows the refusal is not an answer
+static void cache_denied_text (const HttpReceive *receive, const HttpRequest *request) {
+
+	static const char denied[] = { "denied" };
+
+	(void) http_response_render_text (receive, HTTP_STATUS_FORBIDDEN, denied, sizeof (denied) - 1);
+
+	cache_answer (receive, request);
+
+}
+
+static void cache_denied_json (const HttpReceive *receive, const HttpRequest *request) {
+
+	static const char denied[] = { "{}" };
+
+	(void) http_response_render_json (receive, HTTP_STATUS_FORBIDDEN, denied, sizeof (denied) - 1);
+
+	cache_answer (receive, request);
+
+}
+
 // a tag that can not be kept
 static void cache_long_tag (const HttpReceive *receive, const HttpRequest *request) {
 
@@ -364,7 +447,20 @@ static HttpCerver *cache_server_prepare (CacheServer *server, const CerverHandle
 	(void) cache_route (root, "fill", cache_boards, server->small, CACHE_SECONDS, cache_scope);
 	(void) cache_route (root, "large", cache_large, server->small, CACHE_SECONDS, cache_scope);
 
+	(void) cache_route (root, "render/text", cache_render_text, server->cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "render/json", cache_render_json, server->cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "render/later", cache_render_later, server->cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "denied/text", cache_denied_text, server->cache, CACHE_SECONDS, cache_scope);
+	(void) cache_route (root, "denied/json", cache_denied_json, server->cache, CACHE_SECONDS, cache_scope);
+
+	HttpEndpoint *timed = cache_route (
+		root, "render/timed", cache_render_text, server->cache, CACHE_SECONDS, cache_scope
+	);
+	http_endpoint_set_timeout (timed, CACHE_RENDER_TIMEOUT * test_time_scale ());
+	http_endpoint_set_timeout_answer (timed, true);
+
 	(void) http_group_get (root, "plain", cache_boards);
+	(void) http_group_get (root, "render/plain", cache_render_text);
 
 	return http_cerver;
 
@@ -906,6 +1002,94 @@ static void cache_test_refused (void) {
 
 }
 
+// a response that is rendered is kept as any other one, with its own type: also when a thread of the application sends
+// it, and in an endpoint that has a time to answer. One without a cache is sent as always
+static void cache_test_render (void) {
+
+	static const char *targets[] = { "render/text", "render/json", "render/timed", "render/later" };
+	static const char *types[] = { "text/html", "application/json", "text/html", "text/html" };
+
+	CacheServer server;
+	CacheResponse first;
+	CacheResponse second;
+
+	__atomic_store_n (&cache_render_jobs, 0, __ATOMIC_SEQ_CST);
+
+	cache_server_start (&server, CERVER_HANDLER_TYPE_EVENTS);
+
+	const int fd = cache_connect (server.port);
+
+	for (unsigned int idx = 0; idx < (sizeof (targets) / sizeof (targets[0])); idx++) {
+		const unsigned int before = cache_count ();
+
+		char type[CACHE_TARGET_SIZE];
+		(void) snprintf (type, sizeof (type), "Content-Type: %s", types[idx]);
+
+		cache_get (fd, targets[idx], CACHE_FIRST_ADMIN, &first);
+		test_check_true (cache_has (&first, "X-Cache: miss"));
+		test_check_true (cache_has (&first, type));
+		cache_check_identity (&first, CACHE_FIRST_ADMIN);
+
+		cache_get (fd, targets[idx], CACHE_FIRST_ADMIN, &second);
+		test_check (cache_has (&second, "X-Cache: hit"), "a rendered response was not kept");
+		test_check_true (cache_has (&second, type));
+		test_check_str_eq (second.body, first.body, NULL);
+		test_check_unsigned_eq (cache_count (), before + 1, targets[idx]);
+
+		// someone else has an answer of its own
+		cache_get (fd, targets[idx], CACHE_SECOND_ADMIN, &second);
+		test_check_true (cache_has (&second, "X-Cache: miss"));
+		cache_check_identity (&second, CACHE_SECOND_ADMIN);
+		test_check_unsigned_eq (cache_count (), before + 2, targets[idx]);
+	}
+
+	cache_check_never (fd, "render/plain", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+
+	(void) close (fd);
+
+	for (unsigned int idx = 0; idx < CACHE_RENDER_JOBS; idx++) {
+		test_check_int_eq (pthread_join (cache_render_threads[idx], NULL), 0, NULL);
+	}
+
+	cache_server_stop (&server);
+
+}
+
+// a refusal that is rendered is the response of its request: what its handler sent after it is never kept, so the next
+// one that asks is refused too
+static void cache_test_render_denied (void) {
+
+	static const char *targets[] = { "denied/text", "denied/json" };
+
+	CacheServer server;
+	CacheResponse response;
+
+	cache_server_start (&server, CERVER_HANDLER_TYPE_EVENTS);
+
+	for (unsigned int idx = 0; idx < (sizeof (targets) / sizeof (targets[0])); idx++) {
+		const unsigned int before = cache_count ();
+		const u64 stored = cache_stored (server.cache);
+
+		// each one in a connection of its own: what follows its first response is not read
+		for (unsigned int request = 0; request < 2; request++) {
+			const int fd = cache_connect (server.port);
+
+			cache_exchange (fd, "GET", targets[idx], CACHE_FIRST_ADMIN, NULL, NULL, &response);
+			test_check_unsigned_eq (response.status, HTTP_STATUS_FORBIDDEN, "what followed a refusal was kept");
+
+			(void) close (fd);
+
+			(void) usleep (CACHE_STORED_PAUSE);
+		}
+
+		test_check_unsigned_eq (cache_count (), before + 2, targets[idx]);
+		test_check_true (cache_stored (server.cache) == stored);
+	}
+
+	cache_server_stop (&server);
+
+}
+
 // an answer leaves when its tag is invalidated, when all of them are, and when its time ends
 static void cache_test_invalidate (void) {
 
@@ -1041,6 +1225,8 @@ static void cache_test_threads (void) {
 	const int fd = cache_connect (server.port);
 
 	cache_check_never (fd, "boards", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "render/text", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
+	cache_check_never (fd, "render/json", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
 
 	(void) close (fd);
 
@@ -1422,6 +1608,8 @@ void http_tests_cache (void) {
 	test_run (cache_test_files);
 	test_run (cache_test_requests);
 	test_run (cache_test_refused);
+	test_run (cache_test_render);
+	test_run (cache_test_render_denied);
 	test_run (cache_test_invalidate);
 	test_run (cache_test_full);
 	test_run (cache_test_threads);

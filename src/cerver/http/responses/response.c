@@ -3929,6 +3929,8 @@ static const HttpHeaders http_response_without_headers = {
 // the only headers of the response are the ones that cerver writes, and nothing changes its body,
 // so its header can be written without the list of a response; the one of a deferred request too: its output is
 // taken where the bytes leave, in http_response_send_vector ()
+// not the one of a request that the cache of its endpoint waits for: the cache takes the response, or knows that the
+// request was already answered, in http_response_send_message ()
 static bool http_response_renders_directly (
 	const HttpReceive *http_receive, const http_status status
 ) {
@@ -3942,7 +3944,10 @@ static bool http_response_renders_directly (
 		&& (status <= HTTP_RESPONSE_STATUS_MAX) && !http_response_status_has_no_body (status)
 		&& !(
 			endpoint
-			&& (endpoint->resolved.etag || endpoint->resolved.compression || endpoint->resolved.cors)
+			&& (
+				endpoint->resolved.etag || endpoint->resolved.compression || endpoint->resolved.cors
+				|| http_receive->cache
+			)
 		);
 
 }
