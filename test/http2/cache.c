@@ -40,6 +40,12 @@
 #define CACHE_BYTES							((size_t) 1 << 22)
 #define CACHE_SECONDS						60
 
+// the times of the endpoints that answer when they end, and how long a handler waits for that answer
+#define CACHE_LONG_TIMEOUT					8000
+#define CACHE_LATE_TIMEOUT					500
+#define CACHE_LATE_ATTEMPTS					(1 << 12)
+#define CACHE_LATE_INTERVAL					(1 << 12)
+
 #define CACHE_ROUNDS						(1 << 5)
 #define CACHE_BODY_SIZE						(1 << 8)
 
@@ -99,6 +105,25 @@ static void cache_boards (const HttpReceive *receive, const HttpRequest *request
 
 }
 
+// whether the handler waits until the time of its endpoint ended, and the ones that ended
+static bool cache_slow = false;
+static unsigned int cache_ended = 0;
+
+static void cache_late (const HttpReceive *receive, const HttpRequest *request) {
+
+	// until cerver answered it, whenever its loop looks at its times
+	if (__atomic_load_n (&cache_slow, __ATOMIC_SEQ_CST)) {
+		for (unsigned int attempt = 0; (attempt < CACHE_LATE_ATTEMPTS) && !http_receive_is_client_gone (receive); attempt++) {
+			(void) usleep (CACHE_LATE_INTERVAL);
+		}
+	}
+
+	cache_boards (receive, request);
+
+	test_counter_add (&cache_ended);
+
+}
+
 #pragma endregion
 
 #pragma region server
@@ -136,6 +161,17 @@ static void cache_server_start (CacheServer *server) {
 	HttpEndpoint *boards = http_group_get (root, "boards", cache_boards);
 	test_check_unsigned_eq (http_endpoint_set_cache (boards, server->cache, CACHE_SECONDS, cache_scope), 0, NULL);
 
+	// the endpoints that answer the requests whose time ended
+	HttpEndpoint *timed = http_group_get (root, "timed", cache_boards);
+	test_check_unsigned_eq (http_endpoint_set_cache (timed, server->cache, CACHE_SECONDS, cache_scope), 0, NULL);
+	http_endpoint_set_timeout (timed, CACHE_LONG_TIMEOUT * test_time_scale ());
+	http_endpoint_set_timeout_answer (timed, true);
+
+	HttpEndpoint *late = http_group_get (root, "late", cache_late);
+	test_check_unsigned_eq (http_endpoint_set_cache (late, server->cache, CACHE_SECONDS, cache_scope), 0, NULL);
+	http_endpoint_set_timeout (late, CACHE_LATE_TIMEOUT * test_time_scale ());
+	http_endpoint_set_timeout_answer (late, true);
+
 	test_check_int_eq (pthread_create (&server->thread, NULL, cache_server_thread, server), 0, NULL);
 	(void) close (raw_connect (server->port));
 
@@ -153,11 +189,19 @@ static void cache_server_stop (CacheServer *server) {
 
 #pragma region tests
 
-static void cache_send (Http2TestClient *client, const u32 stream_id, const char *method, const char *identity) {
+static void cache_send_to (
+	Http2TestClient *client, const u32 stream_id, const char *method, const char *path, const char *identity
+) {
 
 	const Http2TestField fields[] = { { "authorization", identity } };
 
-	http2_client_request (client, stream_id, method, "/boards", fields, 1, true);
+	http2_client_request (client, stream_id, method, path, fields, 1, true);
+
+}
+
+static void cache_send (Http2TestClient *client, const u32 stream_id, const char *method, const char *identity) {
+
+	cache_send_to (client, stream_id, method, "/boards", identity);
 
 }
 
@@ -188,6 +232,84 @@ static void cache_get (Http2TestClient *client, const u32 stream_id, const char 
 	cache_check (&response, identity, from);
 
 	http2_client_response_end (&response);
+
+}
+
+// the response of a stream of a path, and where it came from; NULL when it did not come from the handler nor the cache
+static void cache_get_from (
+	Http2TestClient *client, const u32 stream_id, const char *path, const unsigned int status, const char *from
+) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+
+	cache_send_to (client, stream_id, "GET", path, CACHE_FIRST);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, status, path);
+	test_check_false (response.reset);
+
+	const char *field = http2_client_response_field (&response, "x-cache");
+	if (from) test_check_true (field && !strcmp (field, from));
+	else test_check_null_ptr (field);
+
+	http2_client_response_end (&response);
+
+}
+
+// an endpoint that answers the requests whose time ended keeps its answers like any other
+static void cache_test_timed (void) {
+
+	CacheServer server;
+	Http2TestClient client;
+
+	cache_server_start (&server);
+
+	http2_client_connect (&client, server.port);
+
+	cache_get_from (&client, 1, "/timed", HTTP_STATUS_OK, "miss");
+	cache_get_from (&client, 3, "/timed", HTTP_STATUS_OK, "hit");
+
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 1, "its handler ran once");
+
+	http2_client_close (&client);
+
+	cache_server_stop (&server);
+
+}
+
+// the answer of cerver to a stream that took too long is not kept, and neither is what its handler sent later
+static void cache_test_expired (void) {
+
+	CacheServer server;
+	Http2TestClient client;
+
+	__atomic_store_n (&cache_slow, true, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&cache_ended, 0, __ATOMIC_SEQ_CST);
+
+	cache_server_start (&server);
+
+	http2_client_connect (&client, server.port);
+
+	cache_get_from (&client, 1, "/late", HTTP_STATUS_SERVICE_UNAVAILABLE, NULL);
+
+	for (unsigned int attempt = 0; (attempt < CACHE_LATE_ATTEMPTS) && !__atomic_load_n (&cache_ended, __ATOMIC_SEQ_CST); attempt++) {
+		(void) usleep (CACHE_LATE_INTERVAL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&cache_ended, __ATOMIC_SEQ_CST), 1, NULL);
+
+	__atomic_store_n (&cache_slow, false, __ATOMIC_SEQ_CST);
+
+	cache_get_from (&client, 3, "/late", HTTP_STATUS_OK, "miss");
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 2, "nothing was kept of the stream that took too long");
+
+	cache_get_from (&client, 5, "/late", HTTP_STATUS_OK, "hit");
+	test_check_unsigned_eq (__atomic_load_n (&cache_runs, __ATOMIC_SEQ_CST), 2, NULL);
+
+	http2_client_close (&client);
+
+	cache_server_stop (&server);
 
 }
 
@@ -282,6 +404,8 @@ void http2_tests_cache (void) {
 
 	test_run (cache_test_streams);
 	test_run (cache_test_shared);
+	test_run (cache_test_timed);
+	test_run (cache_test_expired);
 
 	(void) printf ("Done!\n");
 

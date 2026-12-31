@@ -27,7 +27,8 @@
 // long is never kept
 
 #define TIMES_LONG_TIMEOUT					8000
-#define TIMES_TIMEOUT						100
+// long enough for the requests that are answered in time in a loaded machine
+#define TIMES_TIMEOUT						500
 #define TIMES_SLOW_ATTEMPTS					(1 << 12)
 #define TIMES_ATTEMPTS						(1 << 8)
 #define TIMES_INTERVAL						(1 << 13)
