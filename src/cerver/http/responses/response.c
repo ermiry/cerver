@@ -30,6 +30,7 @@
 #include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/cache/internal.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/deferred.h"
 #include "cerver/http/core/handler.h"
@@ -1626,6 +1627,10 @@ static const char http_response_etag_weak_prefix[] = { "W/" };
 
 static const char http_response_etag_quote = '"';
 
+static const char http_response_cache_name[] = { "X-Cache" };
+static const char http_response_cache_hit[] = { "hit" };
+static const char http_response_cache_miss[] = { "miss" };
+
 static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
 
 static const char http_response_file_encoding[] = { "gzip" };
@@ -2097,6 +2102,37 @@ static void http_response_extra_hsts (
 
 }
 
+// what the cache of the endpoint says of the response, when it was asked to: an answer that was kept and its age,
+// or one that its handler computed
+static void http_response_extra_cache (
+	const HttpReceive *http_receive, HttpResponseMessage *message
+) {
+
+	const HttpCacheHit *hit = http_cache_receive_hit (http_receive);
+
+	if (hit) {
+		char age[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
+		const size_t age_length = http_response_content_length_value ((size_t) hit->age, age);
+
+		http_response_extra_add_header (&message->extra, HTTP_HEADER_AGE, age, age_length);
+
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_cache_name, sizeof (http_response_cache_name) - 1,
+			http_response_cache_hit, sizeof (http_response_cache_hit) - 1
+		);
+	}
+
+	else if (http_cache_receive_missed (http_receive)) {
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_cache_name, sizeof (http_response_cache_name) - 1,
+			http_response_cache_miss, sizeof (http_response_cache_miss) - 1
+		);
+	}
+
+}
+
 // the headers that every response of the request has
 static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
@@ -2121,6 +2157,8 @@ static void http_response_extra_common (
 	http_response_extra_request_id (http_receive, message);
 
 	http_response_extra_hsts (http_receive, message);
+
+	http_response_extra_cache (http_receive, message);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	const bool cors = endpoint && endpoint->resolved.cors;
@@ -3188,6 +3226,16 @@ u8 http_response_send_message (
 	const size_t body_len = no_body ? 0 : data_len;
 
 	if (no_body && data && data_len) http_response_body_ignored (sent);
+
+	// the cache of the endpoint only keeps a whole response of its handler, with the status & the body that are sent
+	http_cache_receive_capture (
+		http_receive, sent, headers, body, body_len,
+		(options & HTTP_RESPONSE_SEND_OPTION_TRANSFORM)
+		&& http_receive->endpoint && http_receive->request
+		&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT)
+		&& (http_receive->stream.state == HTTP_STREAM_STATE_NONE)
+		&& http_response_header_is_complete (header, header_len)
+	);
 
 	// the request is still not answered, so the client gets a 500
 	if (!header) {
