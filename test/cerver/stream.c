@@ -3420,6 +3420,15 @@ static void *stream_broadcast_thread (void *broadcast_ptr) {
 
 }
 
+// a client has the information of its cerver a moment before it is ready: until then a broadcast leaves it out, and its
+// socket can still be held by that packet
+static void stream_expect_welcomed (const Cerver *cerver, const unsigned int count) {
+
+	stream_expect_clients (cerver, count);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, count);
+
+}
+
 // every client gets the packet, and the node of another tree gets nothing
 static void test_stream_broadcast (void) {
 
@@ -3431,7 +3440,7 @@ static void test_stream_broadcast (void) {
 
 	int fds[STREAM_BROADCAST_CLIENTS];
 	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) fds[i] = stream_connect (port);
-	stream_expect_clients (cerver, STREAM_BROADCAST_CLIENTS);
+	stream_expect_welcomed (cerver, STREAM_BROADCAST_CLIENTS);
 
 	Packet *packet = packet_create_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST);
 	test_check_ptr (packet);
@@ -3472,7 +3481,7 @@ static void test_stream_broadcast_slow (void) {
 	stream_cerver_start (&stream, cerver, port);
 
 	const int slow = stream_connect (port);
-	stream_expect_clients (cerver, 1);
+	stream_expect_welcomed (cerver, 1);
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
@@ -3582,7 +3591,7 @@ static void test_stream_broadcast_welcome (void) {
 	stream_wait_packet (slow, PACKET_TYPE_CERVER);
 	Packet *packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, NULL, 0);
 	test_check_ptr (packet);
-	stream_expect_clients (cerver, 2);
+	stream_expect_welcomed (cerver, 2);
 	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &broadcast.sent), 0, NULL);
 	test_check_unsigned_eq (broadcast.sent, 2, NULL);
 	stream_wait_packet (slow, PACKET_TYPE_APP);
@@ -3708,7 +3717,7 @@ static void test_stream_poll_busy (void) {
 
 	const int slow = stream_connect (port);
 	stream_wait_packet (slow, PACKET_TYPE_CERVER);
-	stream_expect_clients (cerver, 1);
+	stream_expect_welcomed (cerver, 1);
 
 	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
 	test_check_ptr (data);
