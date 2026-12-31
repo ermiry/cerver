@@ -171,12 +171,27 @@ static bool tls_blocking_wait (
 
 }
 
+// waits to send until the socket can be written, the deadline expires or the stop of the cerver ends the send
+static bool tls_blocking_wait_send (TlsBlocking *blocking, const struct timespec *deadline) {
+
+	bool ready = false;
+
+	while (
+		!ready && !tls_blocking_expired (deadline) && !tls_blocking_detached (blocking) && !socket_send_stop_expired ()
+	) {
+		ready = tls_blocking_wait (blocking, POLLOUT, deadline, true);
+	}
+
+	return ready;
+
+}
+
 // waits to send until the socket can be written, while its peer takes bytes when idle is not 0
 static bool tls_blocking_wait_output (
 	TlsBlocking *blocking, const u32 idle, const struct timespec *deadline
 ) {
 
-	if (!idle) return tls_blocking_wait (blocking, POLLOUT, deadline, false);
+	if (!idle) return tls_blocking_wait_send (blocking, deadline);
 
 	bool ready = false;
 	bool waiting = true;
@@ -187,8 +202,8 @@ static bool tls_blocking_wait_output (
 		struct timespec piece = { 0, 0 };
 		socket_deadline_piece (&piece, idle, deadline);
 
-		ready = tls_blocking_wait (blocking, POLLOUT, &piece, false);
-		waiting = !ready && !tls_blocking_expired (deadline)
+		ready = tls_blocking_wait_send (blocking, &piece);
+		waiting = !ready && !tls_blocking_expired (deadline) && !socket_send_stop_expired ()
 			&& (socket_get_queued (__atomic_load_n (&blocking->fd, __ATOMIC_ACQUIRE)) < before)
 			&& !tls_blocking_detached (blocking);
 	}

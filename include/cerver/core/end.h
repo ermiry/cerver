@@ -47,8 +47,9 @@ CERVER_PRIVATE void cerver_stop_request (Cerver *cerver);
  * @note It is async-signal-safe, like cerver_stop_request (): it does not log, cerver_start () logs the stop with
  * CERVER_DEBUG in its own thread.
  * @note With CERVER_HANDLER_TYPE_POLL the direct handlers run in the thread of cerver_start (), so it returns when
- * the one that is running does: one that sends to a client that does not read, after the send timeout
- * (cerver_set_send_timeout ()).
+ * the one that is running does: one that sends to a client that does not read ends its send with its own limit
+ * (cerver_set_poll_send_timeout_milliseconds (), cerver_set_send_timeout ()), or with the drain timeout after the stop
+ * (cerver_set_drain_timeout ()) when it is less.
  */
 CERVER_EXPORT u8 cerver_shutdown (Cerver *cerver);
 
