@@ -4311,6 +4311,67 @@ static int server_test_pressure_kept (const ServerTest *server) {
 
 }
 
+// a client that reads less than the least that is asked, in bytes each tenth of a second; the tenths of a second
+// that another one waits before it reads, more than the time before a response can be judged in a pool with many
+// requests waiting; those requests; and the seconds that they are watched
+#define SERVER_TEST_PRESSURE_LATE_SLOW			512
+#define SERVER_TEST_PRESSURE_LATE_PARTS			3
+#define SERVER_TEST_PRESSURE_LATE_WAITING		(SERVER_TEST_PRESSURE_THREADS * 2)
+#define SERVER_TEST_PRESSURE_LATE_SECONDS		3
+
+// three threads of a pool wait for clients that read too little and one for a client that starts to read a moment
+// late and then reads fast, with twice as many requests waiting as the pool has threads. One of the slow ones
+// looks right after the late one started, when what is known of it is still what it had in its own last look,
+// nothing, and tells it: it looks at itself with what its client took since then, and its response goes on
+static void test_server_pressure_late (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	ServerTestPressureReader slow[SERVER_TEST_PRESSURE_THREADS - 1];
+	pthread_t slow_threads[SERVER_TEST_PRESSURE_THREADS - 1];
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		slow[idx] = (ServerTestPressureReader) { -1, false, false, 0, SERVER_TEST_PRESSURE_LATE_SLOW, 0, false, 0, 0, 0, false };
+		slow[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
+
+		test_check_int_eq (pthread_create (&slow_threads[idx], NULL, server_test_pressure_reader, &slow[idx]), 0, NULL);
+	}
+
+	// the slow ones wait first: one of them looks between two looks of the late one
+	server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
+	ServerTestPressureReader late = { -1, false, false, 0, 0, 0, false, 0, 0, SERVER_TEST_PRESSURE_LATE_PARTS, false };
+	late.fd = server_test_pressure_client (server->port, "127.0.0.2");
+
+	pthread_t late_thread;
+	test_check_int_eq (pthread_create (&late_thread, NULL, server_test_pressure_reader, &late), 0, NULL);
+
+	int waiting[SERVER_TEST_PRESSURE_LATE_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_LATE_WAITING; idx++) {
+		waiting[idx] = server_test_connect (server->port);
+		server_test_send (waiting[idx], ok_request);
+	}
+
+	(void) sleep (SERVER_TEST_PRESSURE_LATE_SECONDS);
+
+	test_check_false (__atomic_load_n (&late.ended, __ATOMIC_SEQ_CST));
+
+	server_test_pressure_reader_finish (&late, late_thread);
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		__atomic_store_n (&slow[idx].stop, true, __ATOMIC_SEQ_CST);
+		test_check_int_eq (pthread_join (slow_threads[idx], NULL), 0, NULL);
+		(void) close (slow[idx].fd);
+	}
+
+	(void) close (late.fd);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_LATE_WAITING; idx++) (void) close (waiting[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
 #define SERVER_TEST_PRESSURE_IDLE				2
 #define SERVER_TEST_PRESSURE_IDLE_SECONDS		5
 
@@ -7044,6 +7105,7 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_pressure_buffered_reader);
 	test_run (test_server_pressure_idle);
 	test_run (test_server_pressure_kept);
+	test_run (test_server_pressure_late);
 	test_run (test_server_pressure_single);
 
 	test_run (test_server_pieces);
@@ -7145,6 +7207,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_buffered_reader);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
+		test_run (test_server_pressure_late);
 		test_run (test_server_pressure_single);
 
 		(void) alarm (0);
