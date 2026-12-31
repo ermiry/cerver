@@ -719,8 +719,22 @@ static void cache_test_refused (void) {
 	// greater than what an answer can take in its cache
 	cache_check_never (fd, "large", CACHE_FIRST_ADMIN, HTTP_STATUS_OK);
 
-	// an answer for everyone is not the one of a request that says who asks
+	// the handler that answers twice, each time in a connection of its own: what follows its first response is not read
 	unsigned int before = cache_count ();
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		const int twice = cache_connect (server.port);
+
+		cache_exchange (twice, "GET", "twice", CACHE_FIRST_ADMIN, NULL, NULL, &response);
+		test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+		test_check_false (cache_has (&response, "X-Cache: hit"));
+
+		(void) close (twice);
+	}
+
+	test_check_unsigned_eq (cache_count (), before + 2, "none of its two responses was kept");
+
+	// an answer for everyone is not the one of a request that says who asks
+	before = cache_count ();
 	cache_get (fd, "public", NULL, &response);
 	cache_get (fd, "public", NULL, &response);
 	test_check_true (cache_has (&response, "X-Cache: hit"));
