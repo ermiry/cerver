@@ -454,6 +454,21 @@ static bool http_receive_resources_are_complete (const HttpReceiveResources *res
 
 }
 
+void http_receive_prepare_resting (
+	HttpReceive *http_receive, CerverReceive *cerver_receive, String *head_buffer
+) {
+
+	http_receive_init (http_receive);
+
+	http_receive->borrowed_buffers = true;
+	http_receive_borrow_buffer (&http_receive->head_buffer, head_buffer);
+
+	http_receive_connection_set (http_receive, cerver_receive);
+
+	http_receive_request_begin (http_receive);
+
+}
+
 // the receive is not in the arena of its request, so the arena can be released
 // after each one of them while the receive stays with its connection
 u8 http_receive_prepare (
@@ -464,21 +479,11 @@ u8 http_receive_prepare (
 	u8 retval = 1;
 
 	if (http_receive && cerver_receive && http_receive_resources_are_complete (resources)) {
-		http_receive_init (http_receive);
-
-		http_receive->arena = resources->arena;
-
-		http_receive->borrowed_buffers = true;
-		http_receive_borrow_buffer (&http_receive->head_buffer, resources->head_buffer);
-
-		http_receive_connection_set (http_receive, cerver_receive);
-
-		retval = http_receive_request_create (http_receive);
-
-		if (!retval) http_receive_request_begin (http_receive);
+		http_receive_prepare_resting (http_receive, cerver_receive, resources->head_buffer);
 
 		// what a request that could not be created left in the arena
-		else arena_wipe (resources->arena);
+		retval = http_receive_wake (http_receive, resources->arena);
+		if (retval) arena_wipe (resources->arena);
 	}
 
 	return retval;
@@ -655,11 +660,7 @@ u8 http_receive_wake (HttpReceive *http_receive, struct Arena *arena) {
 
 	http_receive->arena = arena;
 
-	const u8 retval = http_receive_request_create (http_receive);
-
-	if (!retval) http_receive_request_begin (http_receive);
-
-	return retval;
+	return http_receive_request_create (http_receive);
 
 }
 

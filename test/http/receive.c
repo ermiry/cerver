@@ -6040,8 +6040,10 @@ static void test_receive_loop_idle_arena (Cerver *cerver) {
 
 	const HttpConnection *connection = receive_loop->active;
 	test_check_ptr (connection);
-	test_check_ptr (connection->arena);
-	test_check_unsigned_eq (receive_loop->n_arenas, 0, NULL);
+	// one that was accepted waits for its first bytes without it too
+	test_check_null_ptr (connection->arena);
+	test_check_null_ptr (connection->receive.request);
+	test_check_unsigned_eq (receive_loop->n_arenas, kept, NULL);
 
 	// a large request full of a mark and a small one behind it: the last one uses less of the arena
 	char mark[TEST_RECEIVE_IDLE_MARK_SIZE + 1];
