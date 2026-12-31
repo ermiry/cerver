@@ -239,6 +239,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->responded = false;
 	http_receive->framed = false;
 
+	http_receive->authenticating = false;
 	http_receive->authentication_deferred = false;
 	http_receive->authentication_verdict = HTTP_RECEIVE_VERDICT_NONE;
 
