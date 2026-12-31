@@ -228,6 +228,11 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
  * A request that gets a kept answer does not run its handler; its authentication and its before and after
  * middlewares do run. Date, X-Request-Id, Connection and the headers of CORS are the ones of each request.
  *
+ * What is only checked in the handler is not checked for a kept answer: an application that blocks a key, a user or
+ * a certificate there keeps answering who was blocked until the answer ends. That check goes in the authentication of
+ * the endpoint, in a before middleware or in its scope, that run for every request: a scope that returns false makes
+ * the handler run and answer.
+ *
  * @param[in,out] endpoint the endpoint of a GET
  * @param[in] cache the cache, of the cerver of the endpoint
  * @param[in] seconds how long an answer is kept, from the moment that its handler started, up to
