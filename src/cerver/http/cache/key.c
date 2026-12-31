@@ -176,7 +176,9 @@ bool http_cache_scope_credentials (
 
 	(void) http_receive;
 
+	// who presents a certificate is not known by its headers
 	return request && key
+		&& !request->tls.client_certificate
 		&& !http_cache_key_add_digest (key, request->headers[HTTP_HEADER_AUTHORIZATION])
 		&& !http_cache_key_add_digest (key, request->headers[HTTP_HEADER_COOKIE]);
 

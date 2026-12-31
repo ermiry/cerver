@@ -165,11 +165,17 @@ CERVER_EXPORT bool http_cache_scope_public (
  * It needs nothing from the application, and it shares less than a scope by organization or by role: two users with
  * the same permissions never share an answer. The requests without any of the two headers share theirs.
  *
+ * A cerver does not start when an endpoint with this scope has HTTP_ROUTE_AUTH_TYPE_CUSTOM or
+ * HTTP_ROUTE_AUTH_TYPE_CERTIFICATE, or requires the certificate of its clients: who asks is not known by those two
+ * headers, and every client would share one answer. Such an endpoint needs a scope of its own. A request that
+ * presents a certificate that was not required never uses the cache of an endpoint with this scope.
+ *
  * @param[in] http_receive the receive of the request
  * @param[in] request the request
  * @param[in,out] key the key
- * @return true; false with a NULL request
- * @warning It does not see what the handler reads from another place: a certificate of the client, its address.
+ * @return true; false with a NULL request or with one that presented a certificate
+ * @warning It does not see what the handler reads from another place: a header of its own, the address of its
+ * client.
  * @since 2.4
  */
 CERVER_EXPORT bool http_cache_scope_credentials (
@@ -216,8 +222,10 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
  * answers the same to everyone says it with http_cache_scope_public ()
  * @return 0 on success; 1 with a NULL endpoint, cache or scope, an endpoint that is not of a GET, 0 seconds or more
  * than #HTTP_CACHE_MAX_SECONDS: then nothing of the endpoint is kept
- * @note The cerver does not start when the endpoint reads its body by pieces or is a WebSocket, or when its scope is
- * http_cache_scope_public () and it has an authentication.
+ * @note The cerver does not start when the endpoint reads its body by pieces or is a WebSocket, when its scope is
+ * http_cache_scope_public () and it has an authentication, or when its scope is http_cache_scope_credentials () and
+ * its authentication is a custom one or the certificate of its clients. The authentication and the certificate are
+ * the ones that the endpoint has when the cerver starts, with what it inherits from its groups.
  * @since 2.4
  */
 CERVER_EXPORT u8 http_endpoint_set_cache (

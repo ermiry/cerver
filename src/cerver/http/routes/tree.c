@@ -1995,6 +1995,19 @@ static const char *http_tree_resolve_cache_error (const HttpTree *tree, const Ht
 		error = "http_cache_scope_public () gives the answers of an endpoint with an authentication to everyone";
 	}
 
+	// the scope of the credentials only reads two headers: who is known by anything else would share its answers
+	else if (
+		(resolved->cache_scope == http_cache_scope_credentials)
+		&& (
+			(resolved->auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM)
+			|| (resolved->auth_type == HTTP_ROUTE_AUTH_TYPE_CERTIFICATE)
+			|| (resolved->client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		)
+	) {
+		error = "http_cache_scope_credentials () only separates by the Authorization and the Cookie, an endpoint with "
+			"a custom authentication or with the certificate of its clients needs a scope of its own (HttpCacheScope)";
+	}
+
 	return error;
 
 }
