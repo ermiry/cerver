@@ -530,6 +530,14 @@ typedef struct EventLoop {
 	 * loop can have slept longer than a deadline before it, and what a completion arms counts from now.
 	 */
 	bool now_read;
+	/**
+	 * @internal
+	 * @brief Its last looks before its timers ended with their time, not because nothing was left: what is ready and
+	 * was not read waits for the next step.
+	 *
+	 * @since 3.0b-48
+	 */
+	bool behind;
 
 	/** @internal @brief Its lanes: the first one is the one of the default pool, the others are set with event_loop_lane_set (). */
 	EventLane lanes[EVENT_LOOP_LANES_SIZE];

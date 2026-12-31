@@ -1933,6 +1933,8 @@ static int event_loop_ready_look (EventLoop *loop) {
 			if (completions > 0) handled += completions;
 		}
 
+		loop->behind = (completions > 0);
+
 		// what the looks gave to the loop goes before the timers too: a request that was completed in one of
 		// them would expire with its response already written
 		handled += event_loop_queue_handle (loop);
