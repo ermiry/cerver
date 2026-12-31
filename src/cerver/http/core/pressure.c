@@ -52,6 +52,9 @@ typedef struct HttpPressureWatch {
 	HttpCerver *http_cerver;
 	Thpool *thpool;
 
+	// the rest was set for its response: most of them never wait, so the one of a socket is set in its first wait
+	bool ready;
+
 	// what its client took is known, so it can be the one that ends: a thread that waits for the socket that
 	// another one writes is only counted
 	bool judged;
@@ -919,7 +922,7 @@ static Thpool *http_pressure_pool (const HttpReceive *http_receive) {
 
 // what does not change in the waits of a response
 // returns false for a response without a pool or without an HTTP cerver, that is not watched
-static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http_receive) {
+static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http_receive, const u64 began) {
 
 	Thpool *thpool = http_receive ? http_pressure_pool (http_receive) : NULL;
 	if (!thpool || !http_receive->http_cerver) return false;
@@ -934,7 +937,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 
 	watch->judged = false;
 
-	watch->began = http_pressure_now ();
+	watch->began = began;
 	watch->started = 0;
 	watch->wait_started = 0;
 	watch->looked = 0;
@@ -965,8 +968,42 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 
 }
 
+// before each part of a wait of the thread for its socket, also the first one of its response: true ends it
+static bool http_pressure_socket_tick (SocketWaitWatch *base, const int sock_fd) {
+
+	HttpPressureWatch *watch = (HttpPressureWatch *) base;
+
+	if (!watch->ready) {
+		// its deadline is the one of this wait, so its response is still the one that the thread sends
+		if (watch->owner) watch->ready = http_pressure_set (watch, watch->owner, watch->began);
+
+		if (!watch->ready) {
+			watch->owner = NULL;
+			return false;
+		}
+	}
+
+	return http_pressure_tick (base, sock_fd);
+
+}
+
+// a wait that is not watched leaves nothing
+static void http_pressure_socket_leave (SocketWaitWatch *base) {
+
+	if (((const HttpPressureWatch *) base)->ready) http_pressure_leave (base);
+
+}
+
+// when a response started, in milliseconds: its deadline was just set, that long after it
+static u64 http_pressure_began (const struct timespec *deadline, const u32 timeout) {
+
+	return ((u64) deadline->tv_sec * HTTP_PRESSURE_MILLISECONDS_PER_SECOND)
+		+ ((u64) deadline->tv_nsec / HTTP_PRESSURE_NANOSECONDS_PER_MILLISECOND) - timeout;
+
+}
+
 void http_pressure_watch (
-	const HttpReceive *http_receive, const struct timespec *deadline, const bool starts
+	const HttpReceive *http_receive, const struct timespec *deadline, const u32 timeout, const bool starts
 ) {
 
 	HttpPressureWatch *watch = &http_pressure_watch_of_thread;
@@ -986,18 +1023,24 @@ void http_pressure_watch (
 
 	// a watch is never in the list between two waits
 	watch->owner = NULL;
+	watch->ready = false;
 
 	if (
 		!deadline || !http_receive || !http_receive->cr || !http_receive->cr->connection
-		|| !http_receive->cr->connection->socket || !http_pressure_set (watch, http_receive)
+		|| !http_receive->cr->connection->socket
 	) {
 		socket_wait_watch_set (NULL);
 		return;
 	}
 
+	// what the other waits of the thread ask of a response that did not wait for its socket yet
+	watch->owner = http_receive;
+	watch->began = starts ? http_pressure_began (deadline, timeout) : http_pressure_now ();
+	watch->started = 0;
+
 	watch->base.deadline = deadline;
-	watch->base.tick = http_pressure_tick;
-	watch->base.leave = http_pressure_leave;
+	watch->base.tick = http_pressure_socket_tick;
+	watch->base.leave = http_pressure_socket_leave;
 
 	socket_wait_watch_set (&watch->base);
 
@@ -1012,7 +1055,7 @@ bool http_pressure_stream_wait (
 	if (!http_receive) return false;
 
 	if (watch->owner != http_receive) {
-		if (!http_pressure_set (watch, http_receive)) {
+		if (!http_pressure_set (watch, http_receive, http_pressure_now ())) {
 			watch->owner = NULL;
 			return false;
 		}
@@ -1112,7 +1155,7 @@ void http_pressure_blocked (const HttpReceive *http_receive, const bool blocked)
 		// what its handler took before this wait is not of its client, the wait itself is
 		http_pressure_pause_ends (http_receive, http_pressure_now ());
 
-		if (http_pressure_set (watch, http_receive)) {
+		if (http_pressure_set (watch, http_receive, http_pressure_now ())) {
 			(void) pthread_mutex_lock (&http_pressure_mutex);
 
 			watch->started = http_pressure_now ();

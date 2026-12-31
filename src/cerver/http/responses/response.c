@@ -1304,15 +1304,18 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 	// the pieces of a stream renew its deadline, and what its client took so far still counts
 	const bool starts = !receive->send_deadline_set;
 
+	u32 timeout = 0;
+
 	const bool fresh = starts || (receive->stream.state == HTTP_STREAM_STATE_STARTED);
 	if (fresh) {
-		socket_deadline_create_milliseconds (&receive->send_deadline, http_response_send_timeout (http_receive));
+		timeout = http_response_send_timeout (http_receive);
+		socket_deadline_create_milliseconds (&receive->send_deadline, timeout);
 		receive->send_deadline_set = true;
 	}
 
 	// the waits of its thread for the client of this response are compared with the ones of the other threads of
 	// its pool: one that does not read does not keep its thread when the pool has no more of them
-	http_pressure_watch (http_receive, &receive->send_deadline, starts);
+	http_pressure_watch (http_receive, &receive->send_deadline, timeout, starts);
 
 	return &receive->send_deadline;
 

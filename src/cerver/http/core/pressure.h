@@ -92,10 +92,11 @@ extern "C" {
  *
  * @param[in] http_receive the request of the response
  * @param[in] deadline the deadline of its sends
+ * @param[in] timeout the milliseconds of that deadline when it was set
  * @param[in] starts the response starts: the pieces of a stream are one response
  */
 CERVER_HIDDEN void http_pressure_watch (
-	const HttpReceive *http_receive, const struct timespec *deadline, const bool starts
+	const HttpReceive *http_receive, const struct timespec *deadline, const u32 timeout, const bool starts
 );
 
 /**
