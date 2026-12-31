@@ -587,6 +587,9 @@ static void people_test_deferred (void) {
 	cache_check_identity (&response, CACHE_SECOND_VIEWER);
 	test_check_unsigned_eq (cache_count (), 2, NULL);
 
+	// the answer of a deferred request is kept after it was sent: the one of the second person, before its tag ends
+	cache_wait_stored (server.cache, 2);
+
 	// the tag that the other thread added
 	http_cache_invalidate (server.cache, CACHE_TAG);
 
