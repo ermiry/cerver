@@ -99,7 +99,10 @@ typedef struct SocketWaitWatch {
 	/** @brief The deadline of the sends that are watched: the waits with any other one are not. */
 	const struct timespec *deadline;
 
-	/** @brief Called before each part of a wait; true ends the wait, as a deadline that passed. */
+	/**
+	 * @brief Called before each part of a wait; true ends the wait, as a deadline that passed. A watch that finds in
+	 * the first one that the wait is not its own sets its #deadline to NULL, and it is not called for it any more.
+	 */
 	bool (*tick) (struct SocketWaitWatch *watch, const int sock_fd);
 
 	/** @brief Called once when a wait that was asked about ends, however it ended. */

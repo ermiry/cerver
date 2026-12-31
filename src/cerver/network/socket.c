@@ -468,6 +468,12 @@ bool socket_wait_writable_or_cancelled (
 		if (watch && !is_cancelled) {
 			watched = true;
 			if (watch->tick (watch, sock_fd)) break;
+
+			// it found that this wait is not one of its own: it goes on as one without a watch
+			if (watch->deadline != deadline) {
+				watch = NULL;
+				watched = false;
+			}
 		}
 
 		struct pollfd poll_fd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };

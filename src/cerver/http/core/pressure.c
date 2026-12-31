@@ -977,20 +977,15 @@ static bool http_pressure_socket_tick (SocketWaitWatch *base, const int sock_fd)
 		// its deadline is the one of this wait, so its response is still the one that the thread sends
 		if (watch->owner) watch->ready = http_pressure_set (watch, watch->owner, watch->began);
 
+		// a thread that is not of the pool of the response waits as one that nobody watches
 		if (!watch->ready) {
 			watch->owner = NULL;
+			watch->base.deadline = NULL;
 			return false;
 		}
 	}
 
 	return http_pressure_tick (base, sock_fd);
-
-}
-
-// a wait that is not watched leaves nothing
-static void http_pressure_socket_leave (SocketWaitWatch *base) {
-
-	if (((const HttpPressureWatch *) base)->ready) http_pressure_leave (base);
 
 }
 
@@ -1040,7 +1035,7 @@ void http_pressure_watch (
 
 	watch->base.deadline = deadline;
 	watch->base.tick = http_pressure_socket_tick;
-	watch->base.leave = http_pressure_socket_leave;
+	watch->base.leave = http_pressure_leave;
 
 	socket_wait_watch_set (&watch->base);
 
