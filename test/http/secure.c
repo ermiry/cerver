@@ -117,6 +117,8 @@
 
 // the handshake of a cerver whose client never speaks ends after these milliseconds
 #define SECURE_HANDSHAKE_TIMEOUT			512
+// the seconds that a loop reads nothing: more than its deadlines, with the ticks of their timers
+#define SECURE_BEHIND_TIME					1.5
 
 // a record of application data with a body that was never encrypted: its type, its version and its size
 #define SECURE_GARBAGE_SIZE					32
@@ -264,6 +266,7 @@ static const char secure_medium_request[] = "GET /secure/pool/medium HTTP/1.1\r\
 static const char secure_gate_request[] = "GET /secure/pool/gate HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_parts_request[] = "GET /secure/pool/parts HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_early_request[] = "GET /secure/pool/early HTTP/1.1\r\nHost: localhost\r\n\r\n";
+static const char secure_behind_request[] = "GET /secure/behind HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_order_request[] = "GET /secure/order HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_loop_gate_request[] = "GET /secure/gate HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_file_request[] = "GET /secure/file HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -470,6 +473,48 @@ static void secure_loop_gate_handler (CerverHttpContext *context) {
 	while (!__atomic_load_n (&secure_loop_gate_open, __ATOMIC_SEQ_CST)) secure_pause ();
 
 	secure_thread_handler (context);
+
+}
+
+// the loop that a request leaves behind, that its test sets before it
+static EventLoop *secure_behind_loop = NULL;
+
+// what that loop waits with while it reads nothing, and until when: only its loop uses them
+static int (*secure_behind_wait) (EventBackend *, const int, const EventCompletionHandler, void *) = NULL;
+static double secure_behind_until = 0;
+
+// the requests that left their loop behind
+static unsigned int secure_behind_count = 0;
+
+static int secure_behind_wait_busy (
+	EventBackend *backend, const int timeout, const EventCompletionHandler handler, void *args
+) {
+
+	if (test_wait_now () < secure_behind_until) {
+		secure_pause ();
+		return 1;
+	}
+
+	backend->wait = secure_behind_wait;
+
+	return secure_behind_wait (backend, timeout, handler, args);
+
+}
+
+// a handler that leaves its loop with waits that give what others have, and nothing of its connections, for some time
+static void secure_behind_handler (CerverHttpContext *context) {
+
+	EventLoop *loop = __atomic_load_n (&secure_behind_loop, __ATOMIC_SEQ_CST);
+	test_check_ptr (loop);
+	test_check_true (event_loop_is_current (loop));
+
+	secure_behind_wait = loop->backend->wait;
+	secure_behind_until = test_wait_now () + (SECURE_BEHIND_TIME * test_time_scale ());
+	loop->backend->wait = secure_behind_wait_busy;
+
+	secure_thread_handler (context);
+
+	test_counter_add (&secure_behind_count);
 
 }
 
@@ -918,6 +963,7 @@ static void secure_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (pool_early, HTTP_POOL_DEFAULT_NAME);
 
 	test_check_ptr (cerver_http_group_get (group, "gate", secure_loop_gate_handler));
+	test_check_ptr (cerver_http_group_get (group, "behind", secure_behind_handler));
 	test_check_ptr (cerver_http_group_get (group, "order", secure_order_handler));
 
 	test_check_ptr (cerver_http_group_get (group, "tls", secure_tls_handler));
@@ -2004,6 +2050,96 @@ static void test_secure_handshake_timeout (void) {
 
 }
 
+static double secure_server_connections_wait (const SecureServer *server, const unsigned int count);
+
+// the hello of a client, the last flight of another one, and the request of one that ended its handshake, that arrive
+// while their loop reads nothing for longer than their deadlines: they are read when it goes on, and are answered
+static void test_secure_handshake_behind (void) {
+
+	secure_idle_timeout = SECURE_HANDSHAKE_TIMEOUT * (unsigned int) test_time_scale ();
+	const SecureOptions options = {
+		NULL, SECURE_HANDSHAKE_TIMEOUT * (unsigned int) test_time_scale (), 0, 0, 0, 1, 0, false
+	};
+	SecureServer *server = secure_server_start (&options);
+	secure_idle_timeout = 0;
+
+	const unsigned int count = __atomic_load_n (&secure_behind_count, __ATOMIC_SEQ_CST);
+
+	SecureClient *busy = secure_client_connect (server);
+	SecureClient *asks = secure_client_connect (server);
+	SecureClient *starts = secure_client_create (server, NULL, 0);
+
+	// this one has the flight of the cerver, and its own one waits in its session
+	SecureClient *ends = secure_client_create (server, NULL, 0);
+	test_check_int_eq (secure_client_handshake (ends, false), RAW_TLS_STEP_DONE, "the handshake did not end");
+	(void) secure_server_connections_wait (server, 4);
+
+	__atomic_store_n (&secure_behind_loop, secure_server_loops (server)->loops[0], __ATOMIC_SEQ_CST);
+
+	secure_client_send (busy, secure_behind_request);
+	while (__atomic_load_n (&secure_behind_count, __ATOMIC_SEQ_CST) == count) secure_pause ();
+
+	secure_client_send (asks, secure_thread_request);
+	secure_client_flush (ends);
+	test_check_int_eq (secure_client_handshake (starts, true), RAW_TLS_STEP_DONE, "the handshake did not end");
+
+	SecureAnswer answer;
+	(void) memset (&answer, 0, sizeof (SecureAnswer));
+	test_check_true (secure_client_answer (asks, &answer));
+	test_check_unsigned_eq (answer.status, SECURE_STATUS_OK, NULL);
+
+	secure_client_thread (starts, secure_thread_request, "");
+	secure_client_thread (ends, secure_thread_request, "");
+
+	secure_client_delete (ends);
+	secure_client_delete (starts);
+	secure_client_delete (asks);
+	secure_client_delete (busy);
+
+	secure_server_stop (server);
+
+}
+
+// half of a request that comes with the end of a handshake is the start of it: with more bytes that its loop does not
+// read in time it ends as always
+static void test_secure_half_behind (void) {
+
+	secure_idle_timeout = SECURE_HANDSHAKE_TIMEOUT * (unsigned int) test_time_scale ();
+	const SecureOptions options = {
+		NULL, SECURE_HANDSHAKE_TIMEOUT * (unsigned int) test_time_scale (), 0, 0, 0, 1, 0, false
+	};
+	SecureServer *server = secure_server_start (&options);
+	secure_idle_timeout = 0;
+
+	const unsigned int count = __atomic_load_n (&secure_behind_count, __ATOMIC_SEQ_CST);
+
+	SecureClient *busy = secure_client_connect (server);
+	SecureClient *half = secure_client_create (server, NULL, 0);
+	test_check_int_eq (secure_client_handshake (half, false), RAW_TLS_STEP_DONE, "the handshake did not end");
+
+	__atomic_store_n (&secure_behind_loop, secure_server_loops (server)->loops[0], __ATOMIC_SEQ_CST);
+
+	// its last flight and the half are sent together, and they were read when a request after them is answered
+	secure_client_send (half, "GET /secure/thread HTTP/1.1\r\nHost: ");
+	secure_client_thread (busy, secure_thread_request, "");
+
+	secure_client_send (busy, secure_behind_request);
+	while (__atomic_load_n (&secure_behind_count, __ATOMIC_SEQ_CST) == count) secure_pause ();
+
+	secure_client_send (half, "localhost\r\n\r\n");
+
+	SecureAnswer answer;
+	(void) memset (&answer, 0, sizeof (SecureAnswer));
+	const bool answered = secure_client_answer (half, &answer);
+	test_check_true (!answered || (answer.status != SECURE_STATUS_OK));
+
+	secure_client_delete (half);
+	secure_client_delete (busy);
+
+	secure_server_stop (server);
+
+}
+
 // a client that sends its hello a byte at a time: each byte is a read of its connection that goes on with its
 // handshake, and none of them gives it more time. The handshake ends at its deadline, counted from its accept,
 // long before its hello arrived whole
@@ -2715,7 +2851,6 @@ typedef struct SecureFrame {
 
 } SecureFrame;
 
-static double secure_server_connections_wait (const SecureServer *server, const unsigned int count);
 static bool secure_client_update (SecureClient *client, const bool requested);
 
 // writes a whole frame of a client, with its mask
@@ -7011,6 +7146,8 @@ void http_tests_secure (void) {
 	test_run (test_secure_held_wakes);
 	test_run (test_secure_plaintext);
 	test_run (test_secure_handshake_timeout);
+	test_run (test_secure_handshake_behind);
+	test_run (test_secure_half_behind);
 	test_run (test_secure_handshake_trickle);
 	test_run (test_secure_client_close);
 	test_run (test_secure_garbage);
