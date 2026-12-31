@@ -895,8 +895,9 @@ CERVER_PUBLIC void client_broadcast_to_all_avl (
  * @brief Sends a packet to every connection of every client of the cerver.
  *
  * The clients can connect and leave meanwhile: no lock of the cerver is held while it waits for a client that does not
- * read, up to the send timeout of its connection. The clients of an UDP cerver are not in its tree, so the packet is not
- * sent and an error is logged.
+ * read, up to the send timeout of its connection. One that connects gets it only after the information of the
+ * cerver, and after the answer of its authentication. The clients of an UDP cerver are not in its tree, so the packet is
+ * not sent and an error is logged.
  *
  * @param[in] cerver the cerver
  * @param[in,out] packet the packet, the caller keeps it; two threads can not send the same one

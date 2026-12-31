@@ -1845,10 +1845,10 @@ static void client_broadcast_size (ClientBroadcast *broadcast, Client *client, C
 }
 
 // the TCP ones can wait for a client that does not read, so they are sent without the locks
-// one that arrives after the count is left out
+// one that arrives after the count is left out, and one that waits for the first packet of the cerver too
 static void client_broadcast_add (ClientBroadcast *broadcast, Client *client, Connection *connection) {
 
-	if (!connection->socket) return;
+	if (!connection->socket || __atomic_load_n (&connection->welcoming, __ATOMIC_SEQ_CST)) return;
 
 	if (connection->protocol != PROTOCOL_TCP) {
 		packet_set_network_values (broadcast->packet, broadcast->cerver, client, connection, NULL);

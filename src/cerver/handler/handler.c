@@ -2890,10 +2890,15 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
+		// a broadcast to a client that does not read would hold its socket, and this thread with it
+		__atomic_store_n (&connection->welcoming, true, __ATOMIC_SEQ_CST);
+
 		if (!cerver_register_new_connection_normal_default_register (cerver, client, connection)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
+
+			__atomic_store_n (&connection->welcoming, false, __ATOMIC_SEQ_CST);
 
 			retval = cerver_register_new_connection_normal_default_start (cerver, client, connection);
 		}
