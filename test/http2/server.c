@@ -11950,7 +11950,9 @@ static void server_test_pressure_pause (const bool takes) {
 	http2_client_open (&client, server->port);
 	http2_client_start (&client, NULL, NULL, 0);
 
-	// the cerver asks the connections that are quiet for some seconds whether they are there
+	// the cerver asks the connections that are quiet for some seconds whether they are there: its clients keep
+	// those frames, and answer them
+	client.keep_goaways = true;
 	client.answer_pings = true;
 
 	Http2TestResponse response;
@@ -11959,6 +11961,7 @@ static void server_test_pressure_pause (const bool takes) {
 	// the stream starts without a window: its first piece waits for its client, that takes it a moment later
 	Http2TestClient taker;
 	server_events_open_closed (&taker, server->port);
+	taker.keep_goaways = true;
 	taker.answer_pings = true;
 	http2_client_request (&taker, 1, "GET", "/pause", NULL, 0, true);
 
@@ -11979,6 +11982,7 @@ static void server_test_pressure_pause (const bool takes) {
 	for (unsigned int index = 0; index < (SERVER_TEST_THREADS - 1); index++) {
 		http2_client_open (&clients[index], server->port);
 		http2_client_start (&clients[index], NULL, NULL, 0);
+		clients[index].keep_goaways = true;
 		clients[index].answer_pings = true;
 
 		http2_client_request (&clients[index], 1, "GET", "/whole", NULL, 0, true);
