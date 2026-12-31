@@ -92,7 +92,8 @@ CERVER_PRIVATE void key_value_pairs_print (
  *
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
- * @return the new list of KeyValuePair, released with dlist_delete (); NULL for a NULL argument
+ * @return the new list of KeyValuePair, released with dlist_delete (), that is empty for a query without pairs; NULL
+ * for a NULL argument, and for a query with more pairs than cerver_http_pairs_get_max (), that is not parsed
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE DoubleList *http_parse_query_into_pairs (

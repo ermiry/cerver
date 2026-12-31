@@ -36,6 +36,7 @@
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limits.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/headers/fields.h"
@@ -258,13 +259,57 @@ static void cerver_http_query_pairs_insert (
 
 }
 
+// a pair is a piece with a '=', like the ones that are inserted
+static void cerver_http_query_count_piece (
+	void *count_ptr,
+	const char *key_first, const char *key_after,
+	const char *value_first, const char *value_after
+) {
+
+	if (key_first && key_after && value_first && value_after) *((size_t *) count_ptr) += 1;
+
+}
+
+// the pairs that a query has, without reserving anything for them
+static size_t cerver_http_query_pairs_count (const char *first, const char *last) {
+
+	size_t count = 0;
+
+	cerver_http_query_split (first, last, cerver_http_query_count_piece, &count);
+
+	return count;
+
+}
+
+static size_t cerver_http_pairs_max = CERVER_HTTP_PAIRS_DEFAULT_MAX;
+
+void cerver_http_pairs_set_max (const size_t max) {
+
+	__atomic_store_n (&cerver_http_pairs_max, max, __ATOMIC_RELAXED);
+
+}
+
+size_t cerver_http_pairs_get_max (void) {
+
+	return __atomic_load_n (&cerver_http_pairs_max, __ATOMIC_RELAXED);
+
+}
+
+static bool cerver_http_pairs_are_too_many (const size_t count) {
+
+	const size_t max = cerver_http_pairs_get_max ();
+
+	return max && (count > max);
+
+}
+
 DoubleList *http_parse_query_into_pairs (
 	const char *first, const char *last
 ) {
 
 	DoubleList *pairs = NULL;
 
-	if (first && last) {
+	if (first && last && !cerver_http_pairs_are_too_many (cerver_http_query_pairs_count (first, last))) {
 		pairs = dlist_init (key_value_pair_delete, NULL);
 
 		if (pairs) cerver_http_query_split (first, last, cerver_http_query_pairs_insert, pairs);
@@ -274,7 +319,7 @@ DoubleList *http_parse_query_into_pairs (
 
 }
 
-// the pairs of a query in an arena: at most one for each piece between its '&'
+// the pairs of a query in an arena: one for each piece with a '='
 typedef struct HttpQueryArena {
 
 	struct Arena *arena;
@@ -287,18 +332,6 @@ typedef struct HttpQueryArena {
 	bool failed;
 
 } HttpQueryArena;
-
-// the pieces of a query, one more than its '&'
-static size_t cerver_http_query_pieces_count (const char *first, const char *last) {
-
-	size_t pieces = 1;
-	for (const char *walk = first; walk < last; walk++) {
-		if (*walk == '&') pieces += 1;
-	}
-
-	return pieces;
-
-}
 
 static String *cerver_http_query_arena_piece (struct Arena *arena, const char *first, const char *after) {
 
@@ -328,18 +361,29 @@ static void cerver_http_query_arena_insert (
 }
 
 KeyValuePair *cerver_http_query_pairs_arena (
-	struct Arena *arena, const char *first, const char *last, size_t *n_pairs
+	struct Arena *arena, const char *first, const char *last, size_t *n_pairs, bool *refused
 ) {
 
 	KeyValuePair *pairs = NULL;
 
 	if (n_pairs) *n_pairs = 0;
+	if (refused) *refused = false;
 
 	if (arena && first && last && n_pairs) {
-		const size_t size = cerver_http_query_pieces_count (first, last);
+		// they are counted before anything is reserved for them, and exactly the ones that are created
+		const size_t count = cerver_http_query_pairs_count (first, last);
+
+		if (cerver_http_pairs_are_too_many (count)) {
+			if (refused) *refused = true;
+
+			return NULL;
+		}
+
+		// a query without pairs has its empty list
+		const size_t size = count ? count : 1;
 
 		HttpQueryArena query = {
-			arena, (KeyValuePair *) arena_alloc (arena, size * sizeof (KeyValuePair)), 0, size, false
+			arena, (KeyValuePair *) arena_alloc (arena, size * sizeof (KeyValuePair)), 0, count, false
 		};
 
 		if (query.pairs) {
