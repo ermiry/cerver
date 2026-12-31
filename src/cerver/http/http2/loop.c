@@ -704,7 +704,9 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 			connection->n_senders += 1;
 
 			// a pool that needs the thread ends the wait, as the time of the send does
-			const int waited = http_pressure_stream_wait (stream->receive) ?
+			const int waited = http_pressure_stream_wait (
+				stream->receive, stream->send_window <= 0, stream->response_sent
+			) ?
 				ETIMEDOUT : http2_connection_wait_part (connection, &connection->condition, stream->send_until);
 
 			stream->send_error = (waited == ETIMEDOUT) ? EAGAIN : waited;

@@ -276,8 +276,8 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  *
  * The waits of the streams of HTTP/2 are the same: for the socket, for the window of the client or the turn of the
  * stream, and for room in what an event loop sends. What the client takes is counted for its whole connection: a
- * stream that waits behind the other ones of a client that reads them keeps its thread, and so does one whose window
- * is closed by a client that reads other streams of its connection.
+ * stream that waits behind the other ones of a client that reads them keeps its thread. A stream whose own window
+ * was closed by its client is counted by itself: the other streams of its connection do not speak for it.
  *
  * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for half a second at
  * least before its response can end. With a pool of 4 threads and 1,000 clients that do not read and come back, a

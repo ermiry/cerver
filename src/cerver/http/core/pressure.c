@@ -69,6 +69,9 @@ typedef struct HttpPressureWatch {
 	// requests waited for a thread in the part before this one of its wait
 	bool busy;
 
+	// of a stream: its client closed its window, so what it takes is counted for the stream and not for its connection
+	bool own;
+
 	// what its client had taken when its first wait started, and what it took since then, also while its thread
 	// sent: the bytes that its kernel confirmed, or the ones of its stream that left
 	bool measured;
@@ -524,9 +527,8 @@ static void http_pressure_log (void) {
 		}
 	}
 
-	// the ones that are left are said after the next response that ends
-	(void) left;
-	__atomic_store_n (&http_pressure_unlogged, false, __ATOMIC_RELAXED);
+	// the ones that are left are asked about again by the next response that starts
+	__atomic_store_n (&http_pressure_unlogged, left, __ATOMIC_RELAXED);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
@@ -633,6 +635,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->looked = 0;
 	watch->patience = 0;
 	watch->busy = false;
+	watch->own = false;
 
 	watch->measured = false;
 	watch->first = 0;
@@ -684,37 +687,65 @@ void http_pressure_watch (
 
 }
 
-bool http_pressure_stream_wait (const HttpReceive *http_receive) {
+bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own, const u64 sent) {
 
 	HttpPressureWatch *watch = &http_pressure_stream_of_thread;
 
 	if (!http_receive) return false;
 
-	if ((watch->owner != http_receive) && !http_pressure_set (watch, http_receive)) {
-		watch->owner = NULL;
-		return false;
+	if (watch->owner != http_receive) {
+		if (!http_pressure_set (watch, http_receive)) {
+			watch->owner = NULL;
+			return false;
+		}
+
+		watch->own = own;
+
+		// its response started when its sends did, not in its first wait for something that is not its socket
+		const HttpPressureWatch *sends = &http_pressure_watch_of_thread;
+		if (sends->owner == http_receive) watch->began = sends->began;
 	}
 
-	// what the client takes of its whole connection: a stream that waits for its turn behind the other ones of a
-	// client that reads them is not one of a client that does not read
+	// with its window open, what the client takes of its whole connection: a stream that waits for its turn behind
+	// the other ones of a client that reads them is not one of a client that does not read
 	const bool has_socket = http_receive->cr && http_receive->cr->connection && http_receive->cr->connection->socket;
 	const int sock_fd = has_socket ? http_receive->cr->connection->socket->sock_fd : -1;
 
-	u64 acked = 0;
+	u64 taken = sent;
+	const bool known = own || http_pressure_acked (sock_fd, &taken);
 
-	if (http_pressure_wait_starts (watch)) {
-		if (!watch->started) {
-			const bool measured = http_pressure_acked (sock_fd, &acked);
+	const bool starts = http_pressure_wait_starts (watch);
 
-			http_pressure_starts (watch, measured, acked);
-		}
+	// what is counted changed: it is counted again from here. The others can be reading it
+	if (watch->own != own) {
+		(void) pthread_mutex_lock (&http_pressure_mutex);
+
+		watch->own = own;
+
+		watch->confirmed = 0;
+		watch->window_first = 0;
+		watch->previous_confirmed = 0;
+		watch->previous_time = 0;
+		watch->has_previous = false;
+
+		http_pressure_starts (watch, known, taken);
+
+		(void) pthread_mutex_unlock (&http_pressure_mutex);
 
 		return false;
 	}
 
-	const bool measured = watch->measured && http_pressure_acked (sock_fd, &acked) && (acked >= watch->first);
+	if (!watch->started) {
+		http_pressure_starts (watch, known, taken);
 
-	return http_pressure_part (watch, measured, measured ? (acked - watch->first) : 0);
+		return false;
+	}
+
+	if (starts) return false;
+
+	const bool measured = watch->measured && known && (taken >= watch->first);
+
+	return http_pressure_part (watch, measured, measured ? (taken - watch->first) : 0);
 
 }
 

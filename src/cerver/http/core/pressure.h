@@ -73,12 +73,15 @@ CERVER_HIDDEN void http_pressure_watch (
  *
  * The wait is counted with the ones of the pool of the thread, and it ends as any of them. What its client takes is
  * what its kernel confirmed of its whole connection: a stream that waits behind the other ones of a client that reads
- * them is not one of a client that does not read.
+ * them is not one of a client that does not read. A stream whose own window was closed by its client is counted by
+ * itself, with the bytes of its response that left: the other streams of its connection do not speak for it.
  *
  * @param[in] http_receive the request of the stream
+ * @param[in] own the window of the stream has no room: its client is what it waits for
+ * @param[in] sent the bytes of the response that left the stream so far
  * @return true to end the wait as one whose deadline passed
  */
-CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive);
+CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive, const bool own, const u64 sent);
 
 /** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */
 CERVER_HIDDEN void http_pressure_stream_leave (void);
