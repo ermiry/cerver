@@ -28,6 +28,23 @@
 // the low bit of Socket.reader_next while the socket waits in the queue of a reader
 #define SOCKET_READER_QUEUED			((uintptr_t) 1)
 
+// pthread_mutex_clocklock () is an extension of glibc
+#ifdef __GLIBC_PREREQ
+	#if __GLIBC_PREREQ (2, 30)
+		#define SOCKET_SEND_CLOCK_LOCK
+	#endif
+#endif
+
+// the first wait for a write mutex with a limit, each one is twice the one before until the longest
+#define SOCKET_SEND_LOCK_NANOSECONDS		50000L
+#define SOCKET_SEND_LOCK_MAX_NANOSECONDS	1000000L
+
+// the longest that a send without a limit lets the ones that have it go first
+#define SOCKET_SEND_TURN_MILLISECONDS		1000
+
+// the milliseconds that a send of this thread waits for a client of a cerver, 0 for no limit
+static __thread u32 socket_send_limit = 0;
+
 // what a write to the eventfd of a reader adds to it
 static const u64 socket_reader_wake_value = 1;
 
@@ -104,6 +121,10 @@ Socket *socket_new (void) {
 
 		socket->tls = NULL;
 		socket->reader_next = NULL;
+
+		socket->accepted = false;
+		socket->send_skipped = false;
+		socket->send_waiting = 0;
 	}
 
 	return socket;
@@ -430,6 +451,143 @@ bool socket_send_can_retry (
 
 }
 
+void socket_deadline_piece (
+	struct timespec *piece, const u32 idle, const struct timespec *deadline
+) {
+
+	if ((u32) socket_deadline_remaining (deadline) > idle) socket_deadline_create_milliseconds (piece, idle);
+	else *piece = *deadline;
+
+}
+
+int socket_get_queued (const int sock_fd) {
+
+	int queued = 0;
+
+	return ioctl (sock_fd, SIOCOUTQ, &queued) ? -1 : queued;
+
+}
+
+bool socket_wait_writable_idle (
+	const int sock_fd, const u32 idle, const struct timespec *deadline
+) {
+
+	if (!idle) return socket_wait_writable (sock_fd, deadline);
+
+	bool writable = false;
+	bool waiting = true;
+
+	while (waiting) {
+		const int before = socket_get_queued (sock_fd);
+
+		struct timespec piece = { 0, 0 };
+		socket_deadline_piece (&piece, idle, deadline);
+
+		writable = socket_wait_writable (sock_fd, &piece);
+		waiting = !writable && (socket_get_queued (sock_fd) < before) && (socket_deadline_remaining (deadline) > 0);
+	}
+
+	return writable;
+
+}
+
+void socket_send_set_limit (const u32 limit) {
+
+	socket_send_limit = limit;
+
+}
+
+u32 socket_send_get_limit (const Socket *socket) {
+
+	return socket->accepted ? socket_send_limit : 0;
+
+}
+
+void socket_send_deadline (
+	const Socket *socket, struct timespec *deadline, const time_t timeout
+) {
+
+	socket_deadline_create (deadline, timeout);
+
+	const u32 limit = socket_send_get_limit (socket);
+	if (limit) socket_deadline_piece (deadline, limit, deadline);
+
+}
+
+// waits for the mutex until the deadline, returns true with it locked
+static bool socket_send_lock_until (pthread_mutex_t *mutex, const struct timespec *deadline) {
+
+	#ifdef SOCKET_SEND_CLOCK_LOCK
+	// each unlock wakes it up, so a thread that sends one packet after another leaves it a turn
+	return !pthread_mutex_clocklock (mutex, CLOCK_MONOTONIC, deadline);
+	#else
+	bool locked = false;
+
+	struct timespec interval = { 0, SOCKET_SEND_LOCK_NANOSECONDS };
+	while (!locked && (socket_deadline_remaining (deadline) > 0)) {
+		(void) nanosleep (&interval, NULL);
+		locked = !pthread_mutex_trylock (mutex);
+
+		if (interval.tv_nsec < SOCKET_SEND_LOCK_MAX_NANOSECONDS) interval.tv_nsec *= 2;
+	}
+
+	return locked;
+	#endif
+
+}
+
+// a thread that sends to the client can have the mutex for as long as the send timeout
+static bool socket_send_lock_limited (Socket *socket, const time_t timeout) {
+
+	bool locked = !pthread_mutex_trylock (socket->write_mutex);
+
+	if (!locked && !__atomic_load_n (&socket->send_skipped, __ATOMIC_ACQUIRE)) {
+		struct timespec deadline = { 0, 0 };
+		socket_send_deadline (socket, &deadline, timeout);
+
+		(void) __atomic_add_fetch (&socket->send_waiting, 1, __ATOMIC_SEQ_CST);
+		locked = socket_send_lock_until (socket->write_mutex, &deadline);
+		(void) __atomic_sub_fetch (&socket->send_waiting, 1, __ATOMIC_SEQ_CST);
+	}
+
+	__atomic_store_n (&socket->send_skipped, !locked, __ATOMIC_RELEASE);
+
+	return locked;
+
+}
+
+static void socket_send_wait_turn (const Socket *socket) {
+
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create_milliseconds (&deadline, SOCKET_SEND_TURN_MILLISECONDS);
+
+	struct timespec interval = { 0, SOCKET_SEND_LOCK_NANOSECONDS };
+	while (__atomic_load_n (&socket->send_waiting, __ATOMIC_ACQUIRE) && (socket_deadline_remaining (&deadline) > 0)) {
+		(void) nanosleep (&interval, NULL);
+
+		if (interval.tv_nsec < SOCKET_SEND_LOCK_MAX_NANOSECONDS) interval.tv_nsec *= 2;
+	}
+
+}
+
+void socket_send_give_turn (const Socket *socket) {
+
+	if (__atomic_load_n (&socket->send_waiting, __ATOMIC_ACQUIRE)) socket_send_wait_turn (socket);
+
+}
+
+bool socket_send_lock (Socket *socket, const time_t timeout) {
+
+	if (socket_send_get_limit (socket)) return socket_send_lock_limited (socket, timeout);
+
+	socket_send_give_turn (socket);
+
+	(void) pthread_mutex_lock (socket->write_mutex);
+
+	return true;
+
+}
+
 // skips the parts that were sent completely and moves the start of a partial one
 static void socket_send_parts_advance (
 	struct iovec **parts, int *n_parts, size_t sent
@@ -460,7 +618,7 @@ static void socket_send_result (
 // a send with MSG_DONTWAIT never blocks, so a full socket (EAGAIN) waits for space
 // until the deadline in poll (), in blocking and in non blocking sockets
 static bool socket_send_until_can_retry (
-	const int sock_fd, const int error, const struct timespec *deadline
+	const int sock_fd, const int error, const u32 idle, const struct timespec *deadline
 ) {
 
 	bool retry = false;
@@ -470,7 +628,7 @@ static bool socket_send_until_can_retry (
 	}
 
 	else if ((error == EAGAIN) || (error == EWOULDBLOCK)) {
-		retry = socket_wait_writable (sock_fd, deadline);
+		retry = socket_wait_writable_idle (sock_fd, idle, deadline);
 	}
 
 	return retry;
@@ -509,7 +667,7 @@ u8 socket_send_vector_until (
 
 		if (result < 0) {
 			failure = errno;
-			if (socket_send_until_can_retry (socket->sock_fd, failure, deadline)) continue;
+			if (socket_send_until_can_retry (socket->sock_fd, failure, 0, deadline)) continue;
 
 			retval = 1;
 			break;
@@ -577,18 +735,21 @@ u8 socket_send_buffer (
 }
 
 // sendfile () has no MSG_DONTWAIT, so in a blocking socket
-// SO_SNDTIMEO is limited to what is left of the deadline before each call
+// SO_SNDTIMEO is limited to what is left of the deadline before each call, and to the time that a peer has to take
+// some bytes, 0 for no limit of it
 // returns false if the deadline has expired
 static bool socket_send_file_limit (
-	const int sock_fd, const bool blocking, const struct timespec *deadline
+	const int sock_fd, const bool blocking, const u32 idle, const struct timespec *deadline
 ) {
 
 	const int remaining = socket_deadline_remaining (deadline);
 
 	if (blocking && (remaining > 0)) {
+		const int wait = (idle && ((u32) remaining > idle)) ? (int) idle : remaining;
+
 		struct timeval limit = CERVER_ZERO_INITIALIZER;
-		limit.tv_sec = remaining / SOCKET_MILLISECONDS_PER_SECOND;
-		limit.tv_usec = (remaining % SOCKET_MILLISECONDS_PER_SECOND) * SOCKET_MICROSECONDS_PER_MILLISECOND;
+		limit.tv_sec = wait / SOCKET_MILLISECONDS_PER_SECOND;
+		limit.tv_usec = (wait % SOCKET_MILLISECONDS_PER_SECOND) * SOCKET_MICROSECONDS_PER_MILLISECOND;
 
 		(void) setsockopt (sock_fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof (struct timeval));
 	}
@@ -625,34 +786,31 @@ static size_t socket_send_file_room (const int sock_fd, const size_t pending) {
 // it waits until the socket can be written before the deadline, and sends only what fits in its buffer
 // returns the bytes to send, 0 if the deadline expired
 static size_t socket_send_file_ready (
-	const int sock_fd, const bool blocking,
+	const int sock_fd, const bool blocking, const u32 idle,
 	const struct timespec *deadline, const size_t pending
 ) {
 
 	size_t count = 0;
 
-	if (socket_send_file_limit (sock_fd, blocking, deadline)) {
+	if (socket_send_file_limit (sock_fd, blocking, idle, deadline)) {
 		if (!blocking) count = pending;
-		else if (socket_wait_writable (sock_fd, deadline)) count = socket_send_file_room (sock_fd, pending);
+		else if (socket_wait_writable_idle (sock_fd, idle, deadline)) count = socket_send_file_room (sock_fd, pending);
 	}
 
 	return count;
 
 }
 
-// sends size bytes of a file with sendfile (), from offset (NULL for its current offset),
-// sharing the deadline with any other send of the caller
-// returns 0 on success, 1 on error
-u8 socket_send_file_until (
+static u8 socket_send_file_actual (
 	const Socket *socket,
 	const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline,
+	const u32 idle, const struct timespec *deadline,
 	size_t *sent, int *error
 ) {
 
 	// there is no sendfile () with TLS: the file is read and encrypted
 	if (socket->tls) {
-		return tls_blocking_send_file_until (socket->tls, file_fd, offset, size, deadline, sent, error);
+		return tls_blocking_send_file_until (socket->tls, file_fd, offset, size, idle, deadline, sent, error);
 	}
 
 	u8 retval = 0;
@@ -671,7 +829,7 @@ u8 socket_send_file_until (
 	);
 
 	while (total < size) {
-		const size_t count = socket_send_file_ready (sock_fd, blocking, deadline, size - total);
+		const size_t count = socket_send_file_ready (sock_fd, blocking, idle, deadline, size - total);
 		if (!count) {
 			failure = EAGAIN;
 			retval = 1;
@@ -681,7 +839,7 @@ u8 socket_send_file_until (
 		const ssize_t result = sendfile (sock_fd, file_fd, offset, count);
 		if (result < 0) {
 			failure = errno;
-			if (socket_send_until_can_retry (sock_fd, failure, deadline)) continue;
+			if (socket_send_until_can_retry (sock_fd, failure, idle, deadline)) continue;
 
 			retval = 1;
 			break;
@@ -706,6 +864,22 @@ u8 socket_send_file_until (
 
 }
 
+// sends size bytes of a file with sendfile (), from offset (NULL for its current offset),
+// sharing the deadline with any other send of the caller
+// returns 0 on success, 1 on error
+u8 socket_send_file_until (
+	const Socket *socket,
+	const int file_fd, off_t *offset, const size_t size,
+	const struct timespec *deadline,
+	size_t *sent, int *error
+) {
+
+	return socket_send_file_actual (
+		socket, file_fd, offset, size, 0, deadline, sent, error
+	);
+
+}
+
 // sends size bytes of a file with sendfile (), from its current offset
 // returns 0 on success, 1 on error
 u8 socket_send_file (
@@ -718,8 +892,8 @@ u8 socket_send_file (
 	struct timespec deadline = { 0, 0 };
 	socket_deadline_create (&deadline, timeout);
 
-	return socket_send_file_until (
-		socket, file_fd, NULL, size, &deadline, sent, error
+	return socket_send_file_actual (
+		socket, file_fd, NULL, size, socket_send_get_limit (socket), &deadline, sent, error
 	);
 
 }

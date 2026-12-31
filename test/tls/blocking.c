@@ -1198,7 +1198,7 @@ static void test_blocking_send_file (void) {
 	int error = 0;
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), &offset, BLOCKING_TEST_FILE_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), &offset, BLOCKING_TEST_FILE_SIZE, 0, &deadline, &sent, &error
 		), 0, NULL
 	);
 
@@ -1212,7 +1212,7 @@ static void test_blocking_send_file (void) {
 	error = -1;
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), &offset, BLOCKING_TEST_SMALL_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), &offset, BLOCKING_TEST_SMALL_SIZE, 0, &deadline, &sent, &error
 		), 1, NULL
 	);
 
@@ -1227,7 +1227,7 @@ static void test_blocking_send_file (void) {
 
 	test_check_unsigned_eq (
 		tls_blocking_send_file_until (
-			pair.server, fileno (file), NULL, BLOCKING_TEST_SMALL_SIZE, &deadline, &sent, &error
+			pair.server, fileno (file), NULL, BLOCKING_TEST_SMALL_SIZE, 0, &deadline, &sent, &error
 		), 0, NULL
 	);
 
