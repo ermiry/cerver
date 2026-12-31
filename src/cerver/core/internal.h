@@ -32,6 +32,9 @@
 /** @internal @brief The ends of Cerver::stop_pipe. */
 #define CERVER_STOP_PIPE_ENDS			2
 
+/** @internal @brief The seconds that all the clients, or all the admins, have to take the packet of the teardown. */
+#define CERVER_TEARDOWN_NOTICE_TIMEOUT	1
+
 /** @internal @brief The index of PACKET_TYPE_APP in the request stats and handlers. */
 #define CERVER_REQUEST_APP				0
 /** @internal @brief The index of PACKET_TYPE_APP_ERROR in the request stats and handlers. */
