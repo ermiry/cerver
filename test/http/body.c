@@ -1831,6 +1831,80 @@ static void body_test_reset (void) {
 
 }
 
+// the descriptors of the process right now
+static unsigned int body_reset_descriptors_now (void) {
+
+	unsigned int descriptors = 0;
+
+	DIR *directory = opendir ("/proc/self/fd");
+	test_check_ptr (directory);
+	while (readdir (directory)) descriptors += 1;
+	(void) closedir (directory);
+
+	return descriptors;
+
+}
+
+// clients of TLS that end their session right after its handshake, with their close_notify and a reset behind it:
+// what the session of the cerver wrote by itself can not be sent, and nothing is left to read. Their connections
+// end at once: none waits for the time that a client has to take the end of the cerver
+#define BODY_RESET_CLOSED_MILLISECONDS		500
+
+static void body_test_reset_closed (void) {
+
+	TestCertificates certificates;
+	test_certificates_create (&certificates);
+
+	BodyOptions options = body_options ();
+	BodyServer *server = body_server_create (body_port++, &options);
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_ptr (settings);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates.server_chain, certificates.server_key), 0, NULL
+	);
+	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
+
+	body_server_run (server);
+
+	// a connection first, so the cerver has everything that it opens once
+	BodySecure first = body_secure_connect (server, &certificates);
+	body_secure_close (&first);
+
+	const unsigned int descriptors = body_reset_descriptors ();
+
+	for (unsigned int run = 0; run < BODY_RESET_RUNS; run++) {
+		BodySecure client = body_secure_connect (server, &certificates);
+
+		const int nodelay = 1;
+		(void) setsockopt (client.fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof (int));
+
+		raw_tls_close (client.raw);
+		body_secure_flush (&client);
+
+		const struct linger linger = { 1, 0 };
+		(void) setsockopt (client.fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+
+		body_secure_close (&client);
+	}
+
+	const struct timespec interval = { 0, 10 * TEST_WAIT_POLL_NANOSECONDS };
+	unsigned int waited = 0;
+	while ((body_reset_descriptors_now () > descriptors) && (waited < BODY_RESET_CLOSED_MILLISECONDS)) {
+		(void) nanosleep (&interval, NULL);
+		waited += 10;
+	}
+
+	test_check (
+		body_reset_descriptors_now () <= descriptors, "connections whose clients ended their sessions wait for a time"
+	);
+
+	body_server_stop (server);
+
+	test_certificates_delete (&certificates);
+
+}
+
 #pragma endregion
 
 #pragma region stop
@@ -2137,6 +2211,7 @@ void http_tests_body (void) {
 	test_run (body_test_secure);
 	test_run (body_test_secure_failed);
 	test_run (body_test_reset);
+	test_run (body_test_reset_closed);
 	test_run (body_test_stop);
 	test_run (body_test_stop_unread);
 	test_run (body_test_stop_late);
