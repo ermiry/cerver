@@ -1,28 +1,26 @@
 ## General
-- Giving the wiped arenas of the requests back to their loop
-- Wiping everything that an arena had, also before its resets
-- Saying that an arena wipes only the chunks that it still has
-- Looking at sixteen idle connections at most to take a place
-- Added the changes of this 3.0b-46 to the incompatibilities
+- Limiting the open files of the responses in a whole process
+- Moving the description of the HTTP cerver back to its type
+- Added the changes of this 3.0b-47 to the incompatibilities
 
 ## HTTP
-- Creating the requests of a connection with their first bytes
-- Sharing the small buffers of each loop with its connections
-- Saying what the shared buffers of a loop have and cleanse
+- Freeing the threads whose client does not read responses
+- Added a limit to the files that each connection keeps open
+- Sending the files over the limit without keeping them open
+- Documenting the open files that a whole process can keep
+- Raised to 64 the open files that each connection can keep
+- Sending a video as other files are, without a thread waiting
+- Documenting what a video does over the limit of open files
 
 ## HTTP/2
-- Giving the places of idle HTTP/2 connections to new ones
-- Growing the HPACK tables of a connection with their fields
-- Refusing to grow an HPACK table that is already at its limit
-
-## TLS
-- Taking the TLS output blocks of a connection from its loop
-- Added a note on the loop that owns the TLS output blocks
+- Counting each file of HTTP/2 once and not in all its frames
 
 ## Tests
-- Added the tests of the idle HTTP/2 connections at the limit
-- Added the test of an idle connection that still has a reader
-- Testing the request heads that make an HPACK table grow
-- Testing the responses that make the table of a client grow
-- Making the video of a send timeout larger than any socket
-- Suppressing two false warnings of the arenas & of HPACK
+- Added the tests of the clients that do not read a response
+- Added the tests of the slow readers for HTTP/2 responses
+- Testing the stops with some clients who do not read them
+- Moving the tests of the send timeouts to their connections
+- Waiting for the thread of the last reader before the checks
+- Testing the videos that are sent over the limit of open files
+- Testing the descriptors that the responses of videos close
+- Fixed the broadcast tests to wait for clients that are ready
