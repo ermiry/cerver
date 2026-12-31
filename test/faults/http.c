@@ -1045,9 +1045,9 @@ static void faults_http_admin_pool (void) {
 		);
 
 		const char *start_name = fails ? "without its pool" : "with its pool";
+		test_check_unsigned_eq (start.result, 0, start_name);
 		test_check_int_eq (status, HTTP_STATUS_OK, start_name);
 		test_check_bool_eq (start.failed, fails != 0, NULL);
-		test_check_unsigned_eq (start.result, 0, start_name);
 	}
 
 	cerver_log_end ();
