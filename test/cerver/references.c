@@ -38,6 +38,7 @@
 #include <cerver/load/end.h>
 #include <cerver/load/service.h>
 #include <cerver/load/start.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/threads/jobs.h>
@@ -76,6 +77,9 @@
 #define QUEUE_BROADCAST_SIZE		(1 << 23)
 #define QUEUE_BROADCAST_SECONDS		6
 #define QUEUE_HELD_PACKETS			4
+#define QUEUE_UNREAD_SEND_TIMEOUT	40
+#define QUEUE_FULL_LOOKS			20
+#define QUEUE_FULL_PAUSE			10000
 
 #define QUEUE_CLIENTS				4
 #define QUEUE_PACKETS				3
@@ -1135,6 +1139,51 @@ static void test_references_admin_self (void) { queue_admin_self (false); }
 
 static void test_references_admin_self_direct (void) { queue_admin_self (true); }
 
+// fills the socket of the first admin, that does not read
+static void queue_admin_fill (const QueueCerver *queue) {
+
+	const Admin *admin = (const Admin *) dlist_start (queue->cerver->admin->admins)->data;
+	const int fd = ((const Connection *) dlist_start (admin->client->connections)->data)->socket->sock_fd;
+
+	char bytes[QUEUE_BUFFER_SIZE] = { 0 };
+
+	// the kernel can move bytes to the other side for a while
+	unsigned int full = 0;
+	while (full < QUEUE_FULL_LOOKS) {
+		if (send (fd, bytes, 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1) {
+			full = 0;
+			while (send (fd, bytes, QUEUE_BUFFER_SIZE, MSG_DONTWAIT | MSG_NOSIGNAL) > 0);
+		}
+
+		else full += 1;
+
+		(void) usleep (QUEUE_FULL_PAUSE);
+	}
+
+}
+
+// the packet of the teardown does not wait for the send timeout of an admin that does not read
+static void test_references_admin_unread (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	cerver_set_send_timeout (queue.cerver, QUEUE_UNREAD_SEND_TIMEOUT);
+	queue_cerver_run (&queue);
+
+	const int fd = queue_admin_login (&queue);
+	queue_admin_fill (&queue);
+
+	const double start = test_wait_now ();
+	queue_cerver_stop (&queue);
+	test_check (
+		(test_wait_now () - start) < (double) (QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()),
+		"cerver_teardown () waited for an admin that does not read"
+	);
+
+	(void) close (fd);
+
+}
+
 // a client and an admin that do not end: the stop has a limit for each one of them
 static void test_references_admin_wait_client (void) {
 
@@ -1625,6 +1674,7 @@ int main (void) {
 	test_run (test_references_admin_stop);
 	test_run (test_references_admin_wait);
 	test_run (test_references_admin_wait_direct);
+	test_run (test_references_admin_unread);
 	test_run (test_references_admin_wait_client);
 	test_run (test_references_admin_self);
 	test_run (test_references_admin_self_direct);
