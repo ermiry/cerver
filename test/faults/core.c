@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +56,13 @@
 // the characters of the strings are not the size of their String
 #define FAULTS_CORE_STRING_ROOM			64
 #define FAULTS_CORE_STRING_BYTES		"cerver bytes"
+
+// more than what glibc keeps of the stacks of the threads that ended, so each thread with it asks for all its memory
+#define FAULTS_CORE_THREAD_STACK		(64 * 1024 * 1024)
+
+// the sizes of the calls of a thread that starts, a multiple of 16 bytes
+#define FAULTS_CORE_THREAD_SIZE			16
+#define FAULTS_CORE_THREAD_SIZES		64
 
 static void faults_core_handler (void *data) {
 
@@ -349,6 +357,37 @@ static void faults_core_broadcast (void) {
 
 }
 
+static void *faults_core_thread_work (void *data) {
+
+	return data;
+
+}
+
+// the memory that the system asks for to create a thread does not take the failure of a size, that is for the library
+static void faults_core_thread (void) {
+
+	pthread_attr_t attributes;
+	test_check_int_eq (pthread_attr_init (&attributes), 0, NULL);
+	test_check_int_eq (pthread_attr_setstacksize (&attributes, FAULTS_CORE_THREAD_STACK), 0, NULL);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	for (size_t count = 1; count <= FAULTS_CORE_THREAD_SIZES; count++) {
+		faults_arm (FAULTS_FUNCTION_CALLOC, true, count * FAULTS_CORE_THREAD_SIZE);
+
+		pthread_t thread;
+		test_check_int_eq (pthread_create (&thread, &attributes, faults_core_thread_work, NULL), 0, NULL);
+
+		faults_disarm (FAULTS_FUNCTION_CALLOC);
+		test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	}
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered, NULL);
+
+	(void) pthread_attr_destroy (&attributes);
+
+}
+
 void faults_tests_core (void) {
 
 	(void) printf ("Testing FAULTS core...\n");
@@ -365,6 +404,7 @@ void faults_tests_core (void) {
 	faults_core_string_copy ();
 	faults_core_packet ();
 	faults_core_broadcast ();
+	faults_core_thread ();
 
 	(void) printf ("Done!\n");
 

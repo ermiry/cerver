@@ -127,11 +127,16 @@ unsigned int faults_triggered (const FaultsFunction function) {
 
 }
 
+// the thread is inside of the pthread_create () of the system, that asks for memory of its own when it has no stack to
+// use again: a test that names a size waits for the one of the library, and both can be the same
+static __thread bool faults_thread_creates = false;
+
 // a call matches its arm in its thread and its size
 static bool faults_matches (const FaultsArm *arm, const size_t size) {
 
 	const bool thread = !arm->this_thread || pthread_equal (arm->thread, pthread_self ());
-	const bool sized = (arm->size == FAULTS_ANY_SIZE) || (arm->size == size);
+	const bool sized = (arm->size == FAULTS_ANY_SIZE)
+		|| ((arm->size == size) && !faults_thread_creates);
 
 	return thread && sized;
 
@@ -314,7 +319,8 @@ void *faults_watch_alive_first (void) {
 // the watched size, or any size with FAULTS_ANY_SIZE
 static bool faults_watch_sized (const size_t size) {
 
-	return (faults_watch.size == FAULTS_ANY_SIZE) || (size == faults_watch.size);
+	return (faults_watch.size == FAULTS_ANY_SIZE)
+		|| ((size == faults_watch.size) && !faults_thread_creates);
 
 }
 
@@ -455,7 +461,10 @@ FAULTS_LINKAGE int pthread_create (
 
 	if (!faults_fails (FAULTS_FUNCTION_THREAD, FAULTS_ANY_SIZE)) {
 		FaultsThreadCreate next = faults_thread_create_next ();
+
+		faults_thread_creates = true;
 		result = next ? next (thread, attributes, work, arguments) : EAGAIN;
+		faults_thread_creates = false;
 
 		if (!result && faults_thread_created_work) faults_thread_created_work (faults_thread_created_arguments);
 	}
