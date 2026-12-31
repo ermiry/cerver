@@ -7329,8 +7329,6 @@ static void server_tests_children_model (const CerverHandlerType handler_type) {
 
 }
 
-// the cervers that run in a child of the process: they are the first ones, because a child that is created while a
-// thread of another test still ends can not create its own with TSan
 // the relief of the pools is a group of its own, with its own alarm for each way of handling the connections: its
 // tests are long, and with the other ones of a cerver they would leave no time for a hang to be told from them. It
 // also runs alone, to be repeated
@@ -7379,6 +7377,8 @@ void http_tests_pressure (void) {
 
 }
 
+// the cervers that run in a child of the process: they are the first ones, because a child that is created while a
+// thread of another test still ends can not create its own with TSan
 void http_tests_server_children (void) {
 
 	(void) printf ("Testing HTTP server in a child...\n");
