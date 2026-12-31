@@ -47,6 +47,11 @@
 // the bytes of a table are kept twice its largest size, so they are moved to its start half of the times
 #define HTTP2_HPACK_TABLE_BYTES_FACTOR			2
 
+// the first bytes and the first entries of a table, asked for with its first field; they double up to its largest size
+#define HTTP2_HPACK_TABLE_INITIAL_BYTES			(1 << 9)
+#define HTTP2_HPACK_TABLE_INITIAL_ENTRIES		8
+#define HTTP2_HPACK_TABLE_GROWTH				2
+
 // a string decoded from its Huffman code has at most 8 bits for each 5 of its code
 #define HTTP2_HPACK_BITS_PER_BYTE				8
 
@@ -396,6 +401,11 @@ typedef struct Http2HpackTable {
 
 	Http2HpackEntry *entries;
 	unsigned int entries_size;
+
+	// what they never pass
+	size_t bytes_limit;
+	unsigned int entries_limit;
+
 	unsigned int oldest;
 	unsigned int count;
 
@@ -405,24 +415,14 @@ typedef struct Http2HpackTable {
 
 } Http2HpackTable;
 
-// a table that can grow to a size: an entry takes at least its overhead, so the entries are bounded too
-static bool http2_hpack_table_init (Http2HpackTable *table, const size_t largest_size) {
+// a table that can grow to a size: an entry takes at least its overhead, so the entries are bounded too.
+// Most peers use a small part of it, so its memory grows with its fields
+static void http2_hpack_table_init (Http2HpackTable *table, const size_t largest_size) {
 
 	(void) memset (table, 0, sizeof (Http2HpackTable));
 
-	bool retval = true;
-
-	if (largest_size) {
-		table->bytes_size = largest_size * HTTP2_HPACK_TABLE_BYTES_FACTOR;
-		table->bytes = (u8 *) malloc (table->bytes_size);
-
-		table->entries_size = (unsigned int) (largest_size / HTTP2_HPACK_ENTRY_OVERHEAD) + 1;
-		table->entries = (Http2HpackEntry *) calloc (table->entries_size, sizeof (Http2HpackEntry));
-
-		retval = table->bytes && table->entries;
-	}
-
-	return retval;
+	table->bytes_limit = largest_size * HTTP2_HPACK_TABLE_BYTES_FACTOR;
+	table->entries_limit = (unsigned int) (largest_size / HTTP2_HPACK_ENTRY_OVERHEAD) + 1;
 
 }
 
@@ -501,12 +501,70 @@ static void http2_hpack_table_compact (Http2HpackTable *table) {
 
 }
 
+// the ring is copied from its oldest entry, that is the first one of the new one
+static bool http2_hpack_table_grow_entries (Http2HpackTable *table) {
+
+	unsigned int size = table->entries_size ?
+		(table->entries_size * HTTP2_HPACK_TABLE_GROWTH) : HTTP2_HPACK_TABLE_INITIAL_ENTRIES;
+	if (size > table->entries_limit) size = table->entries_limit;
+
+	Http2HpackEntry *entries = (Http2HpackEntry *) malloc (size * sizeof (Http2HpackEntry));
+	if (entries) {
+		for (unsigned int index = 0; index < table->count; index++) {
+			entries[index] = table->entries[(table->oldest + index) % table->entries_size];
+		}
+
+		free (table->entries);
+
+		table->entries = entries;
+		table->entries_size = size;
+		table->oldest = 0;
+	}
+
+	return entries != NULL;
+
+}
+
+static bool http2_hpack_table_grow_bytes (Http2HpackTable *table, const size_t needed) {
+
+	size_t size = table->bytes_size ? table->bytes_size : HTTP2_HPACK_TABLE_INITIAL_BYTES;
+	while (size < needed) size *= HTTP2_HPACK_TABLE_GROWTH;
+	if (size > table->bytes_limit) size = table->bytes_limit;
+
+	u8 *bytes = (u8 *) realloc (table->bytes, size);
+	if (bytes) {
+		table->bytes = bytes;
+		table->bytes_size = size;
+	}
+
+	return bytes != NULL;
+
+}
+
+// the room of a new entry: the bytes grow until they are twice what the entries use, as the ones of a table of
+// the largest size, so they are not moved with every field
+static bool http2_hpack_table_reserve (Http2HpackTable *table, const size_t length) {
+
+	bool reserved = (table->count < table->entries_size) || http2_hpack_table_grow_entries (table);
+
+	if (reserved && (!table->bytes || ((table->bytes_end + length) > table->bytes_size))) {
+		if (table->bytes) http2_hpack_table_compact (table);
+
+		const size_t needed = (table->bytes_end + length) * HTTP2_HPACK_TABLE_BYTES_FACTOR;
+		if (!table->bytes || ((needed > table->bytes_size) && (table->bytes_size < table->bytes_limit))) {
+			reserved = http2_hpack_table_grow_bytes (table, needed);
+		}
+	}
+
+	return reserved;
+
+}
+
 static void http2_hpack_table_write (
 	Http2HpackTable *table, const Http2HpackField *field
 ) {
 
 	const size_t length = field->name_length + field->value_length;
-	if ((table->bytes_end + length) > table->bytes_size) http2_hpack_table_compact (table);
 
 	Http2HpackEntry *entry = &table->entries[(table->oldest + table->count) % table->entries_size];
 	entry->offset = table->bytes_end;
@@ -527,9 +585,12 @@ static void http2_hpack_table_write (
 
 // a new entry is the first one of the table, after the oldest ones left to make its room; an entry larger
 // than the table empties it and is not added (RFC 7541 section 4.4). The field must not be in the table
-static void http2_hpack_table_add (
+// returns false without memory: the table is not the one of the peer anymore
+static bool http2_hpack_table_add (
 	Http2HpackTable *table, const Http2HpackField *field
 ) {
+
+	bool added = true;
 
 	const size_t size = http2_hpack_field_size (field->name_length, field->value_length);
 
@@ -537,8 +598,12 @@ static void http2_hpack_table_add (
 
 	else {
 		http2_hpack_table_shrink (table, table->max_size - size);
-		http2_hpack_table_write (table, field);
+
+		added = http2_hpack_table_reserve (table, field->name_length + field->value_length);
+		if (added) http2_hpack_table_write (table, field);
 	}
+
+	return added;
 
 }
 
@@ -647,14 +712,8 @@ Http2HpackDecoder *http2_hpack_decoder_create (
 		decoder->largest_size = (bounded > HTTP2_HPACK_DEFAULT_TABLE_SIZE) ? bounded : HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 		decoder->limit = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 
-		if (http2_hpack_table_init (&decoder->table, decoder->largest_size)) {
-			decoder->table.max_size = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
-		}
-
-		else {
-			http2_hpack_decoder_delete (decoder);
-			decoder = NULL;
-		}
+		http2_hpack_table_init (&decoder->table, decoder->largest_size);
+		decoder->table.max_size = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 	}
 
 	return decoder;
@@ -944,9 +1003,11 @@ static Http2HpackError http2_hpack_reader_incremental_field (
 
 	field->sensitive = false;
 
-	const Http2HpackError error = http2_hpack_reader_literal (reader, HTTP2_HPACK_INCREMENTAL_PREFIX, field);
+	Http2HpackError error = http2_hpack_reader_literal (reader, HTTP2_HPACK_INCREMENTAL_PREFIX, field);
 
-	if (error == HTTP2_HPACK_ERROR_NONE) http2_hpack_table_add (&reader->decoder->table, field);
+	if ((error == HTTP2_HPACK_ERROR_NONE) && !http2_hpack_table_add (&reader->decoder->table, field)) {
+		error = HTTP2_HPACK_ERROR_MEMORY;
+	}
 
 	return error;
 
@@ -1109,17 +1170,12 @@ Http2HpackEncoder *http2_hpack_encoder_create (
 		encoder->largest_size = http2_hpack_size_bounded (max_table_size);
 		encoder->told_size = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 
-		if (http2_hpack_table_init (&encoder->table, encoder->largest_size)) {
-			// the peer starts with the default size: a smaller table is told in the first block
-			http2_hpack_encoder_resize (
-				encoder, http2_hpack_encoder_allowed_size (encoder, HTTP2_HPACK_DEFAULT_TABLE_SIZE)
-			);
-		}
+		http2_hpack_table_init (&encoder->table, encoder->largest_size);
 
-		else {
-			http2_hpack_encoder_delete (encoder);
-			encoder = NULL;
-		}
+		// the peer starts with the default size: a smaller table is told in the first block
+		http2_hpack_encoder_resize (
+			encoder, http2_hpack_encoder_allowed_size (encoder, HTTP2_HPACK_DEFAULT_TABLE_SIZE)
+		);
 	}
 
 	return encoder;
@@ -1279,7 +1335,7 @@ static bool http2_hpack_encoder_new_field (
 		);
 
 		// the name can be the one of an entry of the table: it was written before the entry leaves
-		http2_hpack_table_add (&encoder->table, field);
+		written = written && http2_hpack_table_add (&encoder->table, field);
 	}
 
 	return written;
