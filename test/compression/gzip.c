@@ -61,6 +61,10 @@
 #define GZIP_TEST_EXTRA_SIZE				300
 
 #define GZIP_TEST_TRAILING					9
+#define GZIP_TEST_CRC_LENGTHS				300
+#define GZIP_TEST_CRC_ALIGNMENTS			16
+#define GZIP_TEST_CRC_ROUNDS				50
+
 #define GZIP_TEST_TRAILING_BYTE				0xA5
 
 #define GZIP_TEST_CUT_SIZE					3000
@@ -154,6 +158,52 @@ static void test_gzip_crc_pieces (void) {
 		test_check_unsigned_eq (
 			cerver_crc32 (first, gzip_test_plain + split, GZIP_TEST_CRC_SIZE - split), expected, NULL
 		);
+	}
+
+}
+
+// each length in each alignment, with only the memory of the bytes: a read before or after them is found
+static void test_gzip_crc_alignments (void) {
+
+	for (size_t offset = 0; offset < GZIP_TEST_CRC_ALIGNMENTS; offset++) {
+		for (size_t size = 0; size <= GZIP_TEST_CRC_LENGTHS; size++) {
+			u8 *bytes = (u8 *) malloc (offset + size + 1);
+			test_check_ptr (bytes);
+
+			// the bytes end where the memory ends
+			u8 *start = bytes + 1 + offset;
+			compression_test_fill_random (bytes, offset + size + 1, &gzip_test_state);
+
+			const u32 before = (u32) (size * GZIP_TEST_CRC_START);
+			test_check_unsigned_eq (cerver_crc32 (before, start, size), gzip_test_crc (before, start, size), NULL);
+
+			free (bytes);
+		}
+	}
+
+}
+
+// a big block, in pieces of any size
+static void test_gzip_crc_big (void) {
+
+	compression_test_fill_random (gzip_test_plain, GZIP_TEST_PLAIN_SIZE, &gzip_test_state);
+
+	const u32 expected = gzip_test_crc (0, gzip_test_plain, GZIP_TEST_PLAIN_SIZE);
+	test_check_unsigned_eq (cerver_crc32 (0, gzip_test_plain, GZIP_TEST_PLAIN_SIZE), expected, NULL);
+
+	for (size_t round = 1; round <= GZIP_TEST_CRC_ROUNDS; round++) {
+		u32 crc = 0;
+		size_t done = 0;
+
+		for (size_t piece = round; done < GZIP_TEST_PLAIN_SIZE; piece = 1 + (((piece * 7) + round) % 1000)) {
+			const size_t left = GZIP_TEST_PLAIN_SIZE - done;
+			const size_t size = (piece < left) ? piece : left;
+
+			crc = cerver_crc32 (crc, gzip_test_plain + done, size);
+			done += size;
+		}
+
+		test_check_unsigned_eq (crc, expected, NULL);
 	}
 
 }
@@ -980,6 +1030,8 @@ void compression_tests_gzip (void) {
 
 	test_run (test_gzip_crc);
 	test_run (test_gzip_crc_pieces);
+	test_run (test_gzip_crc_alignments);
+	test_run (test_gzip_crc_big);
 
 	test_run (test_gzip_levels);
 	test_run (test_gzip_extra_flags);
