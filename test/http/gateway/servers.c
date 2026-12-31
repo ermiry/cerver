@@ -15,6 +15,8 @@
 #define TEST_THREADS			4
 #define TEST_REQUESTS			20000
 
+#define TEST_LIMIT				8
+
 static u64 test_random_next (u64 *state) {
 
 	*state ^= *state << 13;
@@ -259,6 +261,22 @@ static void test_gateway_servers_threads (void) {
 
 }
 
+// a gateway always has a limit of connections: 0 does not change the one that it has
+static void test_gateway_servers_limit (void) {
+
+	CerverHttpGateway gateway;
+	(void) memset (&gateway, 0, sizeof (CerverHttpGateway));
+
+	cerver_http_gateway_set_max_connections (&gateway, TEST_LIMIT);
+	test_check_unsigned_eq (gateway.max_connections, TEST_LIMIT, NULL);
+
+	cerver_http_gateway_set_max_connections (&gateway, 0);
+	test_check_unsigned_eq (gateway.max_connections, TEST_LIMIT, NULL);
+
+	cerver_http_gateway_set_max_connections (NULL, TEST_LIMIT);
+
+}
+
 void http_tests_gateway_servers (void) {
 
 	test_gateway_servers_weights ();
@@ -272,5 +290,7 @@ void http_tests_gateway_servers (void) {
 	test_gateway_servers_none ();
 
 	test_gateway_servers_threads ();
+
+	test_gateway_servers_limit ();
 
 }
