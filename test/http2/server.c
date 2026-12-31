@@ -11817,7 +11817,7 @@ static void server_test_pressure_drip_wait (const double first, const unsigned i
 
 	const double left = first + (((double) (turn + 1) * step) / SERVER_TEST_MILLISECONDS_PER_SECOND) - test_wait_now ();
 
-	if (left > 0) (void) usleep ((useconds_t) (left * SERVER_TEST_MILLISECONDS_PER_SECOND * SERVER_TEST_MILLISECONDS_PER_SECOND));
+	if (left > 0) (void) usleep ((useconds_t) (left * SERVER_TEST_MILLISECONDS_PER_SECOND * SERVER_TEST_MICROSECONDS));
 
 }
 
@@ -11869,7 +11869,8 @@ static void server_test_pressure_drip (
 	unsigned int turn = 0;
 
 	const double first = test_wait_now ();
-	const double before = first + (((double) every * SERVER_TEST_PRESSURE_DRIP_BEFORE) / SERVER_TEST_MILLISECONDS_PER_SECOND);
+	const double before = first
+		+ (((double) every * SERVER_TEST_PRESSURE_DRIP_BEFORE) / SERVER_TEST_MILLISECONDS_PER_SECOND);
 	for (; test_wait_now () < before; turn++) {
 		const unsigned int index = turn % SERVER_TEST_THREADS;
 
@@ -11907,8 +11908,8 @@ static void server_test_pressure_drip (
 		if (!answered) server_test_pressure_drip_wait (first, turn, step);
 	}
 
-	// the clients did read what they opened after their first windows, and their pace was the one that the test says: the bytes that each
-	// one opened in a second are on its side of the least
+	// the clients did read what they opened after their first windows, and their pace was the one that the test
+	// says: the bytes that each one opened in a second are on its side of the least
 	const u64 pace = (u64) (((double) bytes * turn) / SERVER_TEST_THREADS / (test_wait_now () - first));
 	const u64 least = http_cerver_get_send_pressure_min_rate (server->http_cerver);
 
@@ -11927,6 +11928,10 @@ static void server_test_pressure_drip (
 	}
 
 	else {
+		// the relief is off from here: the clients do not open their windows while what is left on its way to them
+		// is read, with the request still waiting, and a response that ended then would be right to end
+		http_cerver_set_send_pressure_relief (server->http_cerver, false);
+
 		test_check_false (answered);
 		test_check_unsigned_eq (
 			(unsigned int) http_cerver_get_send_pressure_cuts (server->http_cerver), 0,
