@@ -509,6 +509,14 @@ typedef struct HttpConnectionSecure {
 	/** @internal @brief Its client ended its session while a send was in the backend: it is answered after it. */
 	bool peer_closed;
 
+	/**
+	 * @internal
+	 * @brief The errno of a send that failed with nothing but what its session wrote by itself (the tickets after its
+	 * handshake, the answer to a key update) and without a response: its client can have left after it sent a
+	 * request, that the connection still reads. Nothing more is sent, and its first response fails with it.
+	 */
+	int write_error;
+
 	/** @internal @brief When its handshake ends, in the milliseconds of the loop, from its accept. */
 	u64 handshake_deadline;
 

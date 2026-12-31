@@ -5723,6 +5723,19 @@ static bool http_connection_secure_output_fail (HttpConnection *connection, cons
 	// http_connection_output_fail () ends these ones by itself
 	const bool ends = (state == HTTP_CONNECTION_STATE_WRITE) || (state == HTTP_CONNECTION_STATE_MULTIPLEXED);
 
+	// what could not be sent is only what its session wrote by itself, and no response waits: a client that sent
+	// its request and left with a reset has it in the socket of the connection, with the bytes that arrived before
+	// the reset. The connection goes on reading: its read tells that its client left, after those bytes, and a
+	// response that it gets before that fails here, once
+	if (
+		((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_IDLE))
+		&& !connection->output_head && !connection->secure.flushing && !connection->secure.write_error
+	) {
+		connection->secure.write_error = error;
+
+		return true;
+	}
+
 	// the client of a request that was being read, or that waited for a place, left
 	if ((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_PARKED)) {
 		http_receive_client_left (&connection->receive, error);
@@ -5961,6 +5974,14 @@ static bool http_connection_secure_output_send (HttpConnection *connection) {
 
 	// an output that failed sends nothing more, also what was already encrypted
 	if (http_connection_output_is_failed (connection)) return true;
+
+	// neither does one whose session could not send what it wrote by itself; its first response fails as its send
+	// would have
+	if (secure->write_error) {
+		if (!connection->output_head && !secure->flushing) return true;
+
+		return http_connection_secure_output_fail (connection, secure->write_error);
+	}
 
 	// a session that failed only has its alert to send
 	const int error = secure->failed ? 0 : http_connection_secure_fill (connection);
