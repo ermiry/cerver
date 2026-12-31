@@ -3799,6 +3799,11 @@ static void *server_test_pressure_reader (void *reader_ptr) {
 
 }
 
+// the cerver of the reader that takes the rest of its response, and when its handler went on: what a reader that
+// did not get all of it says of them
+static const ServerTest *reader_server = NULL;
+static double reader_went = 0;
+
 // the client that read slowly takes the rest of its response at once: it has it whole. A response that was ended
 // to free its thread is cut, however much of it was still on its way to its client when it ended
 static void server_test_pressure_reader_finish (ServerTestPressureReader *reader, const pthread_t thread) {
@@ -3826,10 +3831,20 @@ static void server_test_pressure_reader_finish (ServerTestPressureReader *reader
 	// what ended it: the end of its connection (0), its reset, or nothing to read in all the time of a receive
 	if (reader->read < whole) {
 		(void) fprintf (
-			stderr, "READER took %zu of %zu bytes: its last recv () returned %zd, errno %d (%s)\n",
-			reader->read, whole, bytes, bytes ? failure : 0, bytes ? strerror (failure) : "its connection ended"
+			stderr, "READER took %zu of %zu bytes: its last recv () returned %zd, errno %d (%s); the pieces that failed %u\n",
+			reader->read, whole, bytes, bytes ? failure : 0, bytes ? strerror (failure) : "its connection ended",
+			__atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST)
 		);
+
+		if (reader_server) {
+			(void) fprintf (
+				stderr, "READER ended %.2f s after its handler went on, with %u cuts of the relief\n",
+				test_wait_now () - reader_went, (unsigned int) server_test_pressure_cuts (reader_server)
+			);
+		}
 	}
+
+	reader_server = NULL;
 
 	test_check (reader->read >= whole, "the response of the client that reads was cut");
 
@@ -4804,7 +4819,12 @@ static int server_test_pressure_kept (const ServerTest *server) {
 // keeps its thread and has its whole stream, and one that reads nothing more ends as any other
 static void server_test_pressure_pause (const bool reads) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	// a client that reads takes the whole piece inside its send timeout: with a machine that is many times slower,
+	// like under valgrind, the piece needs that many times more
+	ServerTest *server = server_test_pressure_start (
+		SERVER_TEST_PRESSURE_THREADS,
+		reads ? (SERVER_TEST_PRESSURE_SEND_TIMEOUT * test_time_scale ()) : SERVER_TEST_PRESSURE_SEND_TIMEOUT
+	);
 
 	__atomic_store_n (&pause_ready, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&pause_go, false, __ATOMIC_SEQ_CST);
@@ -4875,6 +4895,9 @@ static void server_test_pressure_pause (const bool reads) {
 			test_wait_now () - went, __atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST),
 			__atomic_load_n (&pause_ended, __ATOMIC_SEQ_CST), (unsigned int) server_test_pressure_cuts (server)
 		);
+
+		reader_server = server;
+		reader_went = went;
 
 		server_test_pressure_reader_finish (&reader, thread);
 
