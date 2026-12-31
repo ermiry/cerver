@@ -47,12 +47,6 @@ struct HttpPool;
  * @{
  */
 
-/**
- * @brief The HTTP data of a cerver of type CERVER_TYPE_WEB: its routes, its limits, its timeouts, its security and
- * its stats.
- *
- * The fields are set with the setters of HTTP before the cerver starts and read by the parts of HTTP.
- */
 /** @internal @brief What the responses of a cerver keep until their clients read them. */
 typedef struct HttpOutputHeld {
 
@@ -69,6 +63,12 @@ typedef struct HttpOutputHeld {
 
 } HttpOutputHeld;
 
+/**
+ * @brief The HTTP data of a cerver of type CERVER_TYPE_WEB: its routes, its limits, its timeouts, its security and
+ * its stats.
+ *
+ * The fields are set with the setters of HTTP before the cerver starts and read by the parts of HTTP.
+ */
 struct _HttpCerver {
 
 	/** @brief The cerver that owns it. */
