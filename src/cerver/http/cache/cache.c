@@ -444,6 +444,8 @@ void http_cerver_caches_delete (HttpCerver *http_cerver) {
 #pragma region receive
 
 // a GET or the HEAD of a GET, without a body, that nobody answered and that is handled as a whole request
+// one that has the time of its endpoint (http_endpoint_set_timeout_answer ()) is deferred for its loop while its
+// thread still has it: it is a whole request too
 static bool http_cache_receive_can_use (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	const HttpReceiveMessage *message = &http_receive->message;
@@ -453,7 +455,7 @@ static bool http_cache_receive_can_use (const HttpReceive *http_receive, const H
 		&& !http_receive->responded
 		&& !http_receive->web_socket && !http_receive->body_streaming
 		&& !request->body && !message->length && !message->unbounded
-		&& !http_receive_is_deferred (http_receive);
+		&& (!http_receive_is_deferred (http_receive) || http_receive_is_guarded (http_receive));
 
 }
 
