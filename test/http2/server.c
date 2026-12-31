@@ -53,6 +53,10 @@
 #define SERVER_TEST_PORT_BASE				((1 << 13) + (1 << 12) + (1 << 10))
 
 #define SERVER_TEST_THREADS					4
+
+// the clients that do not open their windows, more than the threads, and their response: 3 * 2^20 bytes
+#define SERVER_TEST_READERS					6
+#define SERVER_TEST_HUGE_SIZE				(3 << 20)
 #define SERVER_TEST_QUEUE_SIZE				(1 << 4)
 #define SERVER_TEST_DRAIN_TIMEOUT			(1 << 3)
 #define SERVER_TEST_STOP_TIMEOUT			(1 << 4)
@@ -532,6 +536,12 @@ static void server_test_large_handler (CerverHttpContext *context) {
 
 }
 
+static void server_test_huge_handler (CerverHttpContext *context) {
+
+	server_test_body_send (context, SERVER_TEST_HUGE_SIZE);
+
+}
+
 // a response without a body: its head says so
 static void server_test_empty_handler (CerverHttpContext *context) {
 
@@ -998,6 +1008,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *large = cerver_http_group_get (group, "large/pool", server_test_large_handler);
 	test_check_ptr (large);
 	cerver_http_endpoint_set_pool (large, HTTP_POOL_DEFAULT_NAME);
+
+	CerverHttpEndpoint *huge = cerver_http_group_get (group, "huge", server_test_huge_handler);
+	test_check_ptr (huge);
+	cerver_http_endpoint_set_pool (huge, HTTP_POOL_DEFAULT_NAME);
 
 	CerverHttpEndpoint *file = cerver_http_group_get (group, "file", server_test_file_handler);
 	test_check_ptr (file);
@@ -2666,6 +2680,93 @@ static void test_server_large (void) {
 static void test_server_large_pool (void) {
 
 	server_test_large_path ("/http2/large/pool");
+
+}
+
+static u64 server_test_completed (const ServerTest *server) {
+
+	ThpoolStats stats;
+	thpool_get_stats (server->cerver->thpool, &stats);
+
+	return (u64) stats.completed_jobs;
+
+}
+
+static void server_test_completed_wait (const ServerTest *server, const u64 completed) {
+
+	const struct timespec pause = { 0, 1000000L };
+
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while ((server_test_completed (server) < completed) && (test_wait_now () < deadline)) (void) nanosleep (&pause, NULL);
+
+	test_check_unsigned_eq (server_test_completed (server), completed, NULL);
+
+}
+
+// more clients than threads do not open their windows for a response that is whole: their threads are free for the other
+// requests. The responses of one connection keep a part of the memory: over it, the thread of the next one waits
+static void test_server_readers (void) {
+
+	// far more than the waits of the test: only a thread that does not wait for its client ends before that
+	server_test_send_timeout = SERVER_TEST_UNREAD_SEND_TIMEOUT * SERVER_TEST_MILLISECONDS;
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient clients[SERVER_TEST_READERS];
+	for (unsigned int index = 0; index < SERVER_TEST_READERS; index++) {
+		http2_client_connect (&clients[index], server->port);
+		http2_client_request (&clients[index], 1, "GET", "/http2/huge", NULL, 0, true);
+
+		server_test_completed_wait (server, index + 1);
+	}
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	other.auto_window = true;
+
+	Http2TestResponse response;
+	http2_client_get (&other, 1, "/http2/pool", &response);
+	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+	http2_client_close (&other);
+	server_test_completed_wait (server, SERVER_TEST_READERS + 1);
+
+	http2_client_request (&clients[0], 3, "GET", "/http2/huge", NULL, 0, true);
+	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L };
+	(void) nanosleep (&pause, NULL);
+	server_test_completed_wait (server, SERVER_TEST_READERS + 1);
+	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), 1, NULL);
+
+	// each response is whole once its client opens its windows
+	size_t received = 0;
+	for (unsigned int index = 0; index < SERVER_TEST_READERS; index++) {
+		const unsigned int streams = index ? 1 : 2;
+
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_HUGE_SIZE * 2);
+		for (unsigned int stream = 0; stream < streams; stream++) {
+			http2_client_send_word (
+				&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, (stream * 2) + 1, SERVER_TEST_HUGE_SIZE
+			);
+		}
+
+		unsigned int ended = 0;
+		while (ended < streams) {
+			Http2TestFrame frame;
+			http2_client_expect (&clients[index], &frame);
+
+			test_check_true (frame.header.type != HTTP2_FRAME_TYPE_RST_STREAM);
+			if (frame.header.type == HTTP2_FRAME_TYPE_DATA) received += frame.header.length;
+			if (frame.header.stream_id && (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM)) ended += 1;
+
+			http2_client_frame_delete (&frame);
+		}
+
+		http2_client_close (&clients[index]);
+	}
+
+	test_check_unsigned_eq (received, (size_t) SERVER_TEST_HUGE_SIZE * (SERVER_TEST_READERS + 1), NULL);
+
+	server_test_stop (server);
 
 }
 
@@ -8925,6 +9026,7 @@ void http2_tests_server (void) {
 	test_run (test_server_same_heads);
 	test_run (test_server_large);
 	test_run (test_server_large_pool);
+	test_run (test_server_readers);
 	test_run (test_server_concurrent_pool);
 	test_run (test_server_empty);
 	test_run (test_server_no_body);
