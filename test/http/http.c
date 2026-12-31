@@ -886,6 +886,7 @@ int main (void) {
 		http_tests_cache_key ();
 		http_tests_cache ();
 		http_tests_cache_rules ();
+		http_tests_cache_people ();
 		return 0;
 	}
 
@@ -991,6 +992,7 @@ int main (void) {
 	http_tests_cache_key ();
 	http_tests_cache ();
 	http_tests_cache_rules ();
+	http_tests_cache_people ();
 
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
