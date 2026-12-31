@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## The relief of the pools (in 2.4)
+
+An application does not need to be built again: only functions are added, and no structure changes.
+
+- **A response whose client takes less than 8 KiB per second can end before its send timeout.** It only happens while
+  all the threads of a pool but one wait for their clients and a request waits for a thread: then the response whose
+  client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
+  kept its thread until the send timeout.
+- **That client sees its connection reset in HTTP/1.x,** so the system keeps nothing of what it did not read, the
+  responses before it included; in HTTP/2 only its stream ends, with the others of its connection untouched.
+- **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
+  four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads slowly
+  from a large buffer of its own is seen as slow until it has emptied it.
+- **It is on by default.** `http_cerver_set_send_pressure_relief ()` turns it off, and
+  `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
+  responses that ended by it.
+- **It bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two seconds
+  and a half, so a request that arrives behind many of them still waits. A pool of its own for the large responses,
+  more threads, and `http_limiter_set_max_concurrent ()` in their routes are the ways to keep the other requests
+  apart from them.
 ## 2.4 (from 2.3)
 
 - **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
