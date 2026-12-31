@@ -320,6 +320,18 @@ static const char *file_request = {
 	"\r\n"
 };
 
+static const char *held_request = {
+	"GET /held HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *busy_request = {
+	"GET /busy HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
 static const char *large_request = {
 	"GET /group/large HTTP/1.1\r\n"
 	"Host: localhost\r\n"
@@ -772,6 +784,79 @@ static char *big_response = NULL;
 static unsigned int big_started = 0;
 static unsigned int big_sent = 0;
 static unsigned int big_failed = 0;
+
+// the requests whose responses were deferred, for the threads of the test that send them; the ones that were
+// deferred, the responses that failed, and the ones that were sent
+#define SERVER_TEST_HELD_REQUESTS				3
+static const HttpReceive *held_receives[SERVER_TEST_HELD_REQUESTS] = { NULL, NULL, NULL };
+static unsigned int held_started = 0;
+static unsigned int held_failed = 0;
+static unsigned int held_sent = 0;
+
+// GET /held: its response is deferred, a thread of the test sends it
+static void server_test_held_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+
+	const unsigned int idx = __atomic_fetch_add (&held_started, 1, __ATOMIC_SEQ_CST);
+	if (idx < SERVER_TEST_HELD_REQUESTS) __atomic_store_n (&held_receives[idx], http_receive, __ATOMIC_SEQ_CST);
+
+}
+
+// a thread of the application, that is not one of any pool: it sends the big response of a request that was
+// deferred, and completes it
+static void *server_test_held_thread (void *idx_ptr) {
+
+	const unsigned int idx = (unsigned int) (uintptr_t) idx_ptr;
+
+	const HttpReceive *http_receive = NULL;
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (!http_receive && (test_wait_now () < deadline)) {
+		http_receive = __atomic_exchange_n (&held_receives[idx], NULL, __ATOMIC_SEQ_CST);
+		if (!http_receive) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	if (http_receive) {
+		if (http_response_render_text (http_receive, HTTP_STATUS_OK, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)) {
+			(void) __atomic_add_fetch (&held_failed, 1, __ATOMIC_SEQ_CST);
+		}
+
+		else {
+			(void) __atomic_add_fetch (&held_sent, 1, __ATOMIC_SEQ_CST);
+		}
+
+		(void) http_receive_complete (http_receive);
+	}
+
+	return NULL;
+
+}
+
+// the handlers that are busy, and whether they still are
+static unsigned int busy_started = 0;
+static bool busy_on = false;
+
+// GET /busy: its handler works, without a client to wait for, until the test lets it end
+static void server_test_busy_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) __atomic_add_fetch (&busy_started, 1, __ATOMIC_SEQ_CST);
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (__atomic_load_n (&busy_on, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
 
 // GET /big, the client never reads it
 static void server_test_big_handler (
@@ -1765,6 +1850,12 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *big_route = http_route_create (REQUEST_METHOD_GET, "big", server_test_big_handler);
 	http_cerver_route_register (http_cerver, big_route);
+
+	HttpRoute *held_route = http_route_create (REQUEST_METHOD_GET, "held", server_test_held_handler);
+	http_cerver_route_register (http_cerver, held_route);
+
+	HttpRoute *busy_route = http_route_create (REQUEST_METHOD_GET, "busy", server_test_busy_handler);
+	http_cerver_route_register (http_cerver, busy_route);
 
 	HttpRoute *file_route = http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler);
 	http_cerver_route_register (http_cerver, file_route);
@@ -4233,6 +4324,83 @@ static void test_server_pressure_buffered_reader (void) {
 
 	(void) close (reader.fd);
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the seconds that the responses of the threads of the application are looked at: more than the ones after which a
+// response that waits for a client that takes nothing is ended
+#define SERVER_TEST_PRESSURE_HELD_SECONDS		5.0
+
+// three responses were deferred, and threads of the application, that are not of the pool, send them to clients that
+// do not read. The threads of the pool are busy in their handlers, that wait for no client, or wait for those
+// requests to be completed without event loops, and a request waits. The waits of the threads of the application are
+// not counted with the ones of the pool: no response ends
+static void test_server_pressure_held (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	__atomic_store_n (&held_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&held_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&held_sent, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_on, true, __ATOMIC_SEQ_CST);
+
+	static const char *addresses[SERVER_TEST_HELD_REQUESTS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4" };
+
+	pthread_t threads[SERVER_TEST_HELD_REQUESTS];
+	int clients[SERVER_TEST_HELD_REQUESTS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_HELD_REQUESTS; idx++) {
+		__atomic_store_n (&held_receives[idx], NULL, __ATOMIC_SEQ_CST);
+
+		test_check_int_eq (
+			pthread_create (&threads[idx], NULL, server_test_held_thread, (void *) (uintptr_t) idx), 0, NULL
+		);
+
+		clients[idx] = server_test_pressure_connect (
+			server->port, addresses[idx], held_request, SERVER_TEST_PRESSURE_BUFFER
+		);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&held_started, SERVER_TEST_HELD_REQUESTS, TEST_WAIT_SECONDS), SERVER_TEST_HELD_REQUESTS, NULL
+	);
+
+	// as many requests as the pool has threads, for handlers that end when the test says
+	int busy[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		busy[idx] = server_test_connect (server->port);
+		server_test_send (busy[idx], busy_request);
+	}
+
+	test_check (test_wait_counter (&busy_started, 1, TEST_WAIT_SECONDS) >= 1, NULL);
+
+	// and one more, that waits for a thread
+	const int waiting = server_test_connect (server->port);
+	server_test_send (waiting, ok_request);
+
+	const double start = test_wait_now ();
+	while ((test_wait_now () - start) < SERVER_TEST_PRESSURE_HELD_SECONDS) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const u64 cuts = server_test_pressure_cuts (server);
+	const unsigned int failed = __atomic_load_n (&held_failed, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (cuts, 0, "a response that a thread of the application sends ended");
+	test_check_unsigned_eq (failed, 0, NULL);
+
+	__atomic_store_n (&busy_on, false, __ATOMIC_SEQ_CST);
+
+	// their clients leave: the threads of the application stop sending and complete their requests
+	for (unsigned int idx = 0; idx < SERVER_TEST_HELD_REQUESTS; idx++) (void) close (clients[idx]);
+	for (unsigned int idx = 0; idx < SERVER_TEST_HELD_REQUESTS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+	}
+
+	(void) close (waiting);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (busy[idx]);
 
 	server_test_pressure_stop (server);
 
@@ -7841,6 +8009,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_large_buffer);
 		test_run (test_server_pressure_buffered);
 		test_run (test_server_pressure_buffered_reader);
+		test_run (test_server_pressure_held);
 		test_run (test_server_pressure_full_reader);
 		test_run (test_server_pressure_watched);
 		test_run (test_server_pressure_watched_queued);
