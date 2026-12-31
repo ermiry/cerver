@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -1381,7 +1382,7 @@ u8 http_connection_send_file (
 
 	else {
 		// the caller closes its file when it returns, the loop sends it later
-		const int own = dup (file);
+		const int own = fcntl (file, F_DUPFD_CLOEXEC, 0);
 
 		HttpConnectionOutput *output = (own >= 0) ? http_connection_output_new (connection, 0, 0) : NULL;
 		if (output) {
@@ -1459,7 +1460,7 @@ u8 http_connection_send_frame_file (
 	u8 retval = 1;
 
 	if (!http_connection_output_is_failed (carrier)) {
-		const int own = dup (file);
+		const int own = fcntl (file, F_DUPFD_CLOEXEC, 0);
 
 		HttpConnectionOutput *output = (own >= 0) ? http_connection_output_new (carrier, header_length, 0) : NULL;
 		if (output) {
