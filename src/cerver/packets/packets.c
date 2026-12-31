@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,6 +38,9 @@
 
 // a datagram has the header and the data of the packet, and the token of the connection
 #define PACKET_DATAGRAM_MAX_PARTS			3
+
+// how often a send with a deadline looks at a write mutex that another thread has
+#define PACKET_SEND_LOCK_NANOSECONDS		5000000
 
 #pragma region packets
 
@@ -1457,6 +1461,74 @@ static void packet_send_failed_stats (
 	#endif
 
 	if (total_sent) *total_sent = 0;
+
+}
+
+// macOS does not have pthread_mutex_timedlock ()
+// returns true with the mutex locked
+static bool packet_send_lock_until (pthread_mutex_t *mutex, const struct timespec *deadline) {
+
+	const struct timespec interval = { 0, PACKET_SEND_LOCK_NANOSECONDS };
+
+	bool locked = !pthread_mutex_trylock (mutex);
+	while (!locked && (socket_deadline_remaining (deadline) > 0)) {
+		(void) nanosleep (&interval, NULL);
+		locked = !pthread_mutex_trylock (mutex);
+	}
+
+	return locked;
+
+}
+
+static u8 packet_send_tcp_until (
+	const Packet *packet, const struct timespec *deadline,
+	Connection *connection, size_t *sent
+) {
+
+	u8 retval = 1;
+
+	if (packet_send_lock_until (connection->socket->write_mutex, deadline)) {
+		u8 header[PACKET_HEADER_SIZE];
+		int error = 0;
+
+		retval = socket_send_buffer_until (
+			connection->socket,
+			packet_send_buffer (packet, header), packet->packet_size,
+			0, deadline,
+			sent, &error
+		);
+
+		// what follows a part of a packet, or of a record of TLS, can not be read
+		if (retval && (*sent || connection->socket->tls)) (void) socket_end_on_send_timeout (connection->socket, error);
+
+		(void) pthread_mutex_unlock (connection->socket->write_mutex);
+	}
+
+	return retval;
+
+}
+
+u8 packet_send_to_until (
+	const Packet *packet, const struct timespec *deadline,
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	// a datagram never waits
+	if (connection->protocol == PROTOCOL_UDP) {
+		retval = packet_send_to (packet, NULL, false, cerver, client, connection, NULL);
+	}
+
+	else {
+		size_t sent = 0;
+		retval = packet_send_tcp_until (packet, deadline, connection, &sent);
+
+		if (!retval) packet_send_update_stats (packet->packet_type, sent, cerver, client, connection, NULL);
+		else packet_send_failed_stats (cerver, client, connection, NULL);
+	}
+
+	return retval;
 
 }
 
