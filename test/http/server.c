@@ -1350,6 +1350,9 @@ typedef struct ServerTestOptions {
 	// the milliseconds that an idle connection is kept, 0 keeps the default
 	unsigned int keep_alive_timeout;
 
+	// the milliseconds that a request can wait for a thread, 0 for no time
+	u32 queue_timeout;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -1382,6 +1385,7 @@ static ServerTestOptions server_test_options_default (void) {
 		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0,
 		false,
 		false,
+		0,
 		0
 	};
 
@@ -1843,6 +1847,8 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
 
 	if (options->max_body_size) http_cerver_set_max_body_size (http_cerver, options->max_body_size);
+
+	if (options->queue_timeout) http_cerver_set_queue_timeout (http_cerver, options->queue_timeout);
 
 	if (options->default_header) {
 		test_check_unsigned_eq (
@@ -4333,6 +4339,121 @@ static void test_server_pressure_watched (void) {
 static void test_server_pressure_watched_queued (void) {
 
 	server_test_pressure_watched (SERVER_TEST_PRESSURE_WATCHED_MOST);
+
+}
+
+// the milliseconds that a request can wait for a thread: less and more than what the relief takes to free one
+#define SERVER_TEST_PRESSURE_QUEUED_SHORT		500
+#define SERVER_TEST_PRESSURE_QUEUED_LONG		8000
+
+// the requests of the pool of a cerver whose time ended, in its metrics
+#define SERVER_TEST_PRESSURE_EXPIRED_METRIC		"cerver_http_pool_expired_total{pool=\"default\"} "
+
+// the requests of the pool of a cerver that were answered with 503 because their time ended, -1 without them
+static int server_test_pressure_expired (const ServerTest *server) {
+
+	String *metrics = http_cerver_metrics_generate ((const HttpCerver *) server->cerver->cerver_data);
+	test_check_ptr (metrics);
+
+	const char *expired = strstr (metrics->str, SERVER_TEST_PRESSURE_EXPIRED_METRIC);
+	const int count = expired ? atoi (expired + strlen (SERVER_TEST_PRESSURE_EXPIRED_METRIC)) : -1;
+
+	str_delete (metrics);
+
+	return count;
+
+}
+
+// the responses that a text has
+static unsigned int server_test_pressure_responses (const char *text) {
+
+	unsigned int found = 0;
+	for (const char *next = strstr (text, "HTTP/1.1 "); next; next = strstr (next + 1, "HTTP/1.1 ")) found += 1;
+
+	return found;
+
+}
+
+// every thread of a pool waits for a client that does not read, with a time for the requests that wait for a thread
+// (http_cerver_set_queue_timeout ()): a response ends all the same to free a thread, and the request that waited
+// gets one answer: its response when its time did not pass, the 503 of its pool when it did, never both
+static void server_test_pressure_queued (const u32 timeout, const char *status, const int expired) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_PRESSURE_THREADS;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.send_timeout = SERVER_TEST_PRESSURE_SEND_TIMEOUT;
+	options.queue_timeout = timeout;
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	__atomic_store_n (&big_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
+
+	ServerTest *server = server_test_start (&options);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	int clients[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		clients[idx] = server_test_pressure_client (server->port, addresses[idx]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	const double start = test_wait_now ();
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, ok_request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+
+	test_check (
+		(test_wait_now () - start) < SERVER_TEST_PRESSURE_SOON,
+		"a request waited for the send timeout of the clients that do not read"
+	);
+
+	if (!server_test_starts_with (response, status)) {
+		(void) fprintf (stderr, "expected %s - received: %s\n", status, response);
+	}
+
+	test_check (server_test_starts_with (response, status), "unexpected response status");
+	test_check_unsigned_eq (server_test_pressure_responses (response), 1, "the request that waited got two answers");
+
+	test_check (server_test_pressure_cuts (server) >= 1, "no response ended to free a thread");
+
+	(void) close (fd);
+
+	// the 503 is the one of the time of its pool, and only then
+	test_check_int_eq (server_test_pressure_expired (server), expired, "the requests whose time ended are not these");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// only a cerver with event loops has a queue of requests
+static void test_server_pressure_queued (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	server_test_pressure_queued (SERVER_TEST_PRESSURE_QUEUED_LONG, status_ok, 0);
+
+}
+
+static void test_server_pressure_queued_late (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	server_test_pressure_queued (SERVER_TEST_PRESSURE_QUEUED_SHORT, status_service_unavailable, 1);
 
 }
 
@@ -7507,6 +7628,8 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_full_reader);
 		test_run (test_server_pressure_watched);
 		test_run (test_server_pressure_watched_queued);
+		test_run (test_server_pressure_queued);
+		test_run (test_server_pressure_queued_late);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
