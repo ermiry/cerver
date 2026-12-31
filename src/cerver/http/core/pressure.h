@@ -34,6 +34,12 @@ extern "C" {
 /** @internal @brief The milliseconds of each of the two windows where what a client confirmed lately is counted. */
 #define HTTP_PRESSURE_WINDOW						2000
 
+/** @internal @brief The milliseconds of a part of a wait: a response is looked at once in each one, after the first. */
+#define HTTP_PRESSURE_PART							250
+
+/** @internal @brief The responses that ended a moment ago that are remembered, of all the pools. */
+#define HTTP_PRESSURE_RECENT						64
+
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
 #define HTTP_PRESSURE_LOG_INTERVAL					5000
 
@@ -44,17 +50,46 @@ extern "C" {
  * @internal
  * @brief Watches the waits of the thread that calls for the sends of a response, that share a deadline.
  *
- * While all the threads of its pool but one wait for clients that do not read and requests wait for a thread, the
- * responses whose clients confirm less than #HTTP_PRESSURE_MIN_RATE end as the ones whose deadline passed; with every
- * thread waiting, the slowest one does. A client address never keeps more than half of the threads waiting.
+ * While all the threads of its pool but one wait for their clients and a request keeps waiting for a thread, one
+ * response at a time ends as one whose deadline passed: the one whose client takes the least, when that is less than
+ * #HTTP_PRESSURE_MIN_RATE; with every thread waiting and none that slow, the slowest of an address whose clients
+ * keep more than half of the threads, or the slowest of all. The address of a client is never a reason to end its
+ * response. What a client takes is what its kernel confirmed since the first wait of the response, also while the
+ * thread sent.
  *
  * @param[in] http_receive the request of the response
  * @param[in] deadline the deadline of its sends
- * @param[in] fresh the deadline was just created: the response, or the piece of its stream, starts
+ * @param[in] starts the response starts: the pieces of a stream are one response
  */
 CERVER_HIDDEN void http_pressure_watch (
-	const HttpReceive *http_receive, const struct timespec *deadline, const bool fresh
+	const HttpReceive *http_receive, const struct timespec *deadline, const bool starts
 );
+
+/**
+ * @internal
+ * @brief Before each part of a wait of the thread of a stream for something that is not its socket: the window of
+ * its client, its turn, or room in what its event loop sends.
+ *
+ * The wait is counted with the ones of the pool of the thread, and it ends as any of them.
+ *
+ * @param[in] http_receive the request of the stream
+ * @param[in] sent the bytes of the response that left the stream so far
+ * @return true to end the wait as one whose deadline passed
+ */
+CERVER_HIDDEN bool http_pressure_stream_wait (const HttpReceive *http_receive, const u64 sent);
+
+/** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */
+CERVER_HIDDEN void http_pressure_stream_leave (void);
+
+/**
+ * @internal
+ * @brief A thread of a pool waits for the socket that another thread writes, or stopped waiting for it: its wait is
+ * counted with the ones of its pool, and it never ends by it.
+ *
+ * @param[in] http_receive the request whose response waits
+ * @param[in] blocked the wait starts
+ */
+CERVER_HIDDEN void http_pressure_blocked (const HttpReceive *http_receive, const bool blocked);
 
 /**
  * @internal

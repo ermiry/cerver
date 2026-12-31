@@ -463,10 +463,11 @@ bool socket_wait_writable_or_cancelled (
 	while ((remaining > 0) && !is_cancelled && !socket_send_stop_expired ()) {
 		is_cancelled = socket_wait_is_cancelled (cancelled);
 
-		// a wait that its watch ends is one whose deadline passed: the socket is read once more, without waiting
+		// a wait that its watch ends is one whose deadline passed, also when the socket could take more by now: its
+		// thread is the one that was needed
 		if (watch && !is_cancelled) {
 			watched = true;
-			is_cancelled = watch->tick (watch, sock_fd);
+			if (watch->tick (watch, sock_fd)) break;
 		}
 
 		struct pollfd poll_fd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };

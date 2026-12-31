@@ -257,24 +257,37 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  *
  * A thread that sends a response waits for its client until the send timeout. Clients that ask for large responses
  * and do not read them keep those threads, and with as many of them as the pool has threads no other request is
- * handled until the timeout. With the relief, and only while requests wait for a thread:
+ * handled until the timeout. With the relief, while a request keeps waiting for a thread and all the threads of the
+ * pool but one wait for their clients, one response at a time ends as if its send timeout had passed, and never more
+ * of them than requests wait:
  *
- * - when all the threads of a pool but one wait for their clients, the responses whose clients confirm less than
- * 8 KiB per second end, as if their send timeout had passed;
- * - when every thread waits, the slowest one ends, whatever its speed;
- * - the clients of one address never keep more than half of the threads waiting: the slowest of its responses ends.
+ * - the one whose client takes the least, when that is less than 8 KiB per second;
+ * - with every thread waiting and no client that slow, the slowest of an address whose clients keep more than half
+ * of the threads, when there is one, and the slowest of all without it.
  *
- * The speed of a client is the least of what it confirmed since the response started to wait for it and of what it
- * confirmed in the last seconds: taking a few bytes once in a while does not raise it, and neither does a fast start.
- * A response is judged after a second of waiting, a quarter of a second with twice as many requests waiting as the
- * pool has threads. A pool that is not under pressure changes nothing: a slow client has its whole send timeout.
+ * The address of a client is never a reason to end its response, as the clients behind a proxy, or behind the same
+ * operator, share one: it only chooses among responses when one of them has to end.
+ *
+ * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread
+ * was sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one
+ * since then and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither
+ * does a fast start. A response is looked at after a second of waiting, a quarter of a second with twice as many
+ * requests waiting as the pool has threads, and a request has to wait through two looks in a row. A pool that is not
+ * under pressure changes nothing: a slow client has its whole send timeout.
+ *
+ * The waits of the streams of HTTP/2 are the same: for the socket, for the window of the client or the turn of the
+ * stream, and for room in what an event loop sends. There, what the client takes are the bytes of the response that
+ * left its stream.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
- * @note Behind a proxy all the clients have its address: half of the threads is then the most that wait for it. A
- * proxy that keeps the responses for its clients (the default of nginx) never waits.
+ * @note A proxy that keeps the responses for its clients (the default of nginx, up to 1 GiB of each one) never
+ * waits: the clients behind it do not reach these threads.
+ * @note Without event loops, the streams of a connection of HTTP/2 share its socket: a response that ends while its
+ * thread writes in it ends the connection, and its other streams with it, as a send timeout does.
  * @note In a pool with a single thread, any response that waits for its client for more than a second ends when
- * another request waits.
+ * another request keeps waiting.
+ * @note A process tells the relief of 32 HTTP cervers apart: the ones after them keep the default.
  */
 CERVER_EXPORT void http_cerver_set_send_pressure_relief (
 	HttpCerver *http_cerver, const bool relief
