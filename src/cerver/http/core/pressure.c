@@ -31,6 +31,7 @@
 
 #define HTTP_PRESSURE_MILLISECONDS_PER_SECOND		1000
 #define HTTP_PRESSURE_NANOSECONDS_PER_MILLISECOND	1000000
+#define HTTP_PRESSURE_MICROSECONDS_PER_MILLISECOND	1000
 
 #pragma region types
 
@@ -71,6 +72,13 @@ typedef struct HttpPressureWatch {
 	// a response that went on for a while before its first wait had a client that took it: that long, and no more
 	// than two windows, is added to the time before it can end
 	u64 patience;
+
+	// two round trips to its client and a part more, when its connection was measured the first time: what it takes
+	// is not known before it. Written by its thread, also while it is with the ones that wait, with atomic operations
+	u64 far;
+
+	// its connection told a round trip: only its thread uses it
+	bool far_known;
 
 	// requests waited for a thread in the part before this one of its wait
 	bool busy;
@@ -379,7 +387,12 @@ static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 n
 	const bool observed = (watch->rated == watch->started)
 		|| ((now >= watch->rated) && ((now - watch->rated) >= HTTP_PRESSURE_OBSERVED));
 
-	return watch->judged && (now >= watch->started) && ((now - watch->started) >= (grace + watch->patience)) && observed;
+	// the time of its distance is not one more: a response that went on for a while has its patience already
+	const u64 patient = grace + watch->patience;
+	const u64 far = __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
+	const u64 least = (far > patient) ? far : patient;
+
+	return watch->judged && (now >= watch->started) && ((now - watch->started) >= least) && observed;
 
 }
 
@@ -505,7 +518,9 @@ static void http_pressure_count (
 	// counted from here. All of it can have been taken before the first wait, by the kernel of the client of a
 	// socket or with the window that a stream started with, so nothing was counted since: it is watched from here
 	// all the same. Only a stream that was given nothing is counted as it was, its window started closed
-	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= HTTP_PRESSURE_SETTLE)) {
+	const u64 far = __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
+	const u64 settles = (far > HTTP_PRESSURE_SETTLE) ? far : HTTP_PRESSURE_SETTLE;
+	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= settles)) {
 		watch->settled = true;
 
 		if (closed && (confirmed || !watch->own || watch->left)) {
@@ -812,9 +827,24 @@ static void http_pressure_log (void) {
 
 }
 
+// the distance of a client, once: a measure of later is one that it can make longer. A connection has none until its
+// client confirms something when the answer of its start was sent twice, that is what happens with one that is far
+// away: it is the longest one until then
+static void http_pressure_far (HttpPressureWatch *watch, const u32 round_trip) {
+
+	if (!watch->far_known) {
+		u64 far = (((u64) round_trip * 2) / HTTP_PRESSURE_MICROSECONDS_PER_MILLISECOND) + HTTP_PRESSURE_PART;
+		if (!round_trip || (far > HTTP_PRESSURE_FAR_MOST)) far = HTTP_PRESSURE_FAR_MOST;
+
+		__atomic_store_n (&watch->far, far, __ATOMIC_RELAXED);
+		watch->far_known = (round_trip > 0);
+	}
+
+}
+
 // the bytes that the peer of a socket confirmed since it was connected, and whether it says now that it has no room
 // for a segment more: a kernel that does not tell its window is one whose client always has room
-static bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed) {
+static bool http_pressure_acked (HttpPressureWatch *watch, const int sock_fd, u64 *acked, bool *closed) {
 
 	struct tcp_info info;
 	(void) memset (&info, 0, sizeof (struct tcp_info));
@@ -823,7 +853,11 @@ static bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed) {
 	const bool known = !getsockopt (sock_fd, IPPROTO_TCP, TCP_INFO, &info, &size)
 		&& (size >= (offsetof (struct tcp_info, tcpi_bytes_acked) + sizeof (info.tcpi_bytes_acked)));
 
-	if (known) *acked = (u64) info.tcpi_bytes_acked;
+	if (known) {
+		*acked = (u64) info.tcpi_bytes_acked;
+
+		http_pressure_far (watch, info.tcpi_rtt);
+	}
 
 	*closed = false;
 
@@ -851,7 +885,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 		http_pressure_wait_resumes (watch);
 
 		if (!watch->started) {
-			const bool measured = http_pressure_acked (sock_fd, &acked, &closed);
+			const bool measured = http_pressure_acked (watch, sock_fd, &acked, &closed);
 
 			http_pressure_starts (watch, measured, acked);
 
@@ -866,7 +900,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 
 	if (!told && starts && http_pressure_looked_lately (watch)) return false;
 
-	const bool measured = watch->measured && http_pressure_acked (sock_fd, &acked, &closed)
+	const bool measured = watch->measured && http_pressure_acked (watch, sock_fd, &acked, &closed)
 		&& (acked >= watch->first);
 
 	const u64 confirmed = measured ? (acked - watch->first) : 0;
@@ -942,6 +976,8 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->wait_started = 0;
 	watch->looked = 0;
 	watch->patience = 0;
+	__atomic_store_n (&watch->far, 0, __ATOMIC_RELAXED);
+	watch->far_known = false;
 	watch->busy = false;
 	watch->returns = false;
 	__atomic_store_n (&watch->ends, false, __ATOMIC_RELAXED);
@@ -1071,7 +1107,7 @@ bool http_pressure_stream_wait (
 	// stream just closed
 	u64 acked = 0;
 	bool full = false;
-	const bool confirmed = (!own || !watch->own) && http_pressure_acked (sock_fd, &acked, &full);
+	const bool confirmed = (!own || !watch->own) && http_pressure_acked (watch, sock_fd, &acked, &full);
 
 	const u64 taken = own ? sent : acked;
 	const bool known = own || confirmed;
@@ -1114,6 +1150,13 @@ bool http_pressure_stream_wait (
 	const bool told = __atomic_load_n (&watch->ends, __ATOMIC_RELAXED);
 
 	if (!told && starts && http_pressure_looked_lately (watch)) return false;
+
+	// one that only waited for its own window did not ask for its connection: it does once, for its distance
+	if (!watch->far_known) {
+		u64 of_connection = 0;
+		bool of_connection_full = false;
+		(void) http_pressure_acked (watch, sock_fd, &of_connection, &of_connection_full);
+	}
 
 	const bool measured = watch->measured && known && (taken >= watch->first);
 

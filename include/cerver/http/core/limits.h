@@ -266,9 +266,9 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
  * at any moment and since the response first waited for it, so one that takes its response in bursts needs around
  * twice as much, and when it took some of its response in the first second that it waited for it, half a second with
- * twice as many requests waiting as the pool has threads: a pool with more downloads than threads serves them in
- * turns, as without the relief. The address of a client is never looked at, as the clients behind a proxy, or behind
- * the same operator, share one.
+ * twice as many requests waiting as the pool has threads, or longer when it is far away (see below): a pool with more
+ * downloads than threads serves them in turns, as without the relief. The address of a client is never looked at, as
+ * the clients behind a proxy, or behind the same operator, share one.
  *
  * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread was
  * sending: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since
@@ -290,6 +290,12 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * buffers of Linux by default is after it read around 100 KiB: under pressure, one that reads less than that in
  * two seconds, around 50 KiB per second, can be taken for one that does not read. A client that its network keeps
  * slow is seen as it takes.
+ *
+ * What a client that is far away takes is not known before it is confirmed: the first second, or half a second, of
+ * its response, and the half a second after which it has no room, are at least as long as two round trips to it and
+ * a quarter of a second more, two seconds and a half at most. With a round trip of more than around 1.1 seconds, a
+ * client that reads can still end as one that does not. One that tells a false distance and takes nothing can
+ * end up to four seconds and a half after its response first waited, and one that takes some of it before that, later.
  *
  * The waits of the streams of HTTP/2 are the same: for the socket, for the window of the client or the turn of the
  * stream, and for room in what an event loop sends. What the client takes is counted for its whole connection: a

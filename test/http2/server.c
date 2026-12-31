@@ -13,7 +13,6 @@
 #include <sched.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -62,6 +61,7 @@
 #include "cerver/tls/internal.h"
 #include <cerver/tls/tls.h>
 
+#include "../far.h"
 #include "../late.h"
 #include "../test.h"
 #include "../tls/tls.h"
@@ -11402,6 +11402,67 @@ static void test_server_pressure (void) {
 
 }
 
+// a round trip that no client has, in microseconds; the secs of the test, that are more than it takes; and the ones in
+// which a stream ends: the most that a distance counts, and what its client can be watched after it
+#define SERVER_TEST_PRESSURE_FAR				10000000
+#define SERVER_TEST_PRESSURE_FAR_TIME			600.0
+#define SERVER_TEST_PRESSURE_FAR_LEAST			2.2
+#define SERVER_TEST_PRESSURE_FAR_MOST			6.0
+
+// the clients are far away and never open the windows of their streams, that wait for nothing else: their distance is
+// asked too, it puts off when one of them ends, and one of them ends all the same
+static void test_server_pressure_far (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_run (server);
+	server_counters_reset ();
+
+	test_far_start (SERVER_TEST_PRESSURE_FAR, true, SERVER_TEST_PRESSURE_FAR_TIME);
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		server_events_open_closed (&clients[index], server->port);
+		http2_client_request (&clients[index], 1, "GET", "/counted", NULL, 0, true);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
+	);
+
+	const double start = test_wait_now ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), NULL);
+
+	const double took = test_wait_now () - start;
+	(void) fprintf (stderr, "FAR the stream ended in %.2f s\n", took);
+
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	test_check (took >= SERVER_TEST_PRESSURE_FAR_LEAST, "the distance of a client that closed its window did not count");
+	test_check (
+		took <= (SERVER_TEST_PRESSURE_FAR_MOST * test_time_scale ()), "a client that is far away kept its thread"
+	);
+	test_check (http_cerver_get_send_pressure_cuts (server->http_cerver) >= 1, "no response ended to free a thread");
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	test_far_end ();
+
+	server_test_stop (server);
+
+}
+
 // the same in a pool of its own, the one of a group of routes: each of its threads waits for a client that never
 // opens the window of its stream, and a request for that pool waits. The threads of the default pool are free, and
 // they are not the ones that it needs: one of the streams ends, and the request is answered
@@ -12737,6 +12798,7 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	(void) printf ("%s - %u I/O threads\n", cerver_handler_type_to_string (handler_type), io_threads);
 
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_far);
 	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
 	test_run (test_server_pressure_closed);
@@ -12857,6 +12919,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_response_flow);
 	test_run (test_server_window_negative);
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_far);
 	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
 	test_run (test_server_pressure_closed);

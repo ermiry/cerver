@@ -33,6 +33,17 @@ extern "C" {
 
 /**
  * @internal
+ * @brief The most milliseconds that the distance of a client puts off when its response is judged.
+ *
+ * What a client takes is known a round trip later, and in the first one it is only given a few segments: before two
+ * of them, a client that reads all the time looks as one that takes nothing. The time is of the first measure of its
+ * connection, so a client can not make it longer as it waits. One that closes its window is watched for this long
+ * anyway: one that tells a false distance and confirms nothing gains no more than that.
+ */
+#define HTTP_PRESSURE_FAR_MOST						(HTTP_PRESSURE_SETTLE + HTTP_PRESSURE_OBSERVED)
+
+/**
+ * @internal
  * @brief The milliseconds that an idle connection that its thread gave back to the queue of its pool waits, at
  * least, to count as a request that waits for a thread: the time between two looks at a response.
  *

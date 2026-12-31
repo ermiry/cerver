@@ -47,6 +47,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include "../far.h"
 #include "../fork.h"
 #include "../test.h"
 #include "http.h"
@@ -5309,6 +5310,253 @@ static void test_server_pressure_single (void) {
 
 }
 
+// the round trips of the tests, in microseconds, and the secs before what a client that reads took is known: two of
+// the first one, and longer when its connection tells no round trip until then. No test waits for the last time
+#define SERVER_TEST_FAR_ROUND_TRIP				600000
+#define SERVER_TEST_FAR_LONGEST					10000000
+#define SERVER_TEST_FAR_CONFIRMS				1.2
+#define SERVER_TEST_FAR_UNKNOWN					2.0
+#define SERVER_TEST_FAR_NEVER					600.0
+
+// the requests that wait, more than twice the threads of a pool with one: its clients are judged as soon as they can be
+#define SERVER_TEST_FAR_WAITING					3
+
+// the secs in which the response of a client that is far away and takes nothing ends: with its distance, with the
+// most that a distance counts, and when its response went on for some seconds before
+#define SERVER_TEST_FAR_LEAST					1.2
+#define SERVER_TEST_FAR_MOST					3.0
+#define SERVER_TEST_FAR_LONGEST_LEAST			2.2
+#define SERVER_TEST_FAR_LONGEST_MOST			3.6
+#define SERVER_TEST_FAR_PATIENT_LEAST			3.5
+#define SERVER_TEST_FAR_PATIENT_MOST			5.6
+
+// the tenths of a second that the client of the pieces stops for
+#define SERVER_TEST_FAR_PATIENT_STOP			65
+
+static void server_test_far_wait (const ServerTest *server, int *waiting) {
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FAR_WAITING; idx++) {
+		waiting[idx] = server_test_connect (server->port);
+		server_test_send (waiting[idx], ok_request);
+	}
+
+}
+
+static void server_test_far_check (const double took, const double least, const double most) {
+
+	(void) fprintf (stderr, "FAR the response ended in %.2f s\n", took);
+
+	test_check (took >= least, "the response of a client that is far away ended before what it takes can be known");
+	test_check (took <= (most * test_time_scale ()), "a client that is far away and takes nothing kept its thread");
+
+}
+
+// every thread of a pool sends to a client that reads and is far away, with many requests waiting: what they took is
+// known only after two round trips, and none of their responses ends
+static void server_test_pressure_far (const bool known) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	test_far_start (SERVER_TEST_FAR_ROUND_TRIP, known, known ? SERVER_TEST_FAR_CONFIRMS : SERVER_TEST_FAR_UNKNOWN);
+
+	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
+	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	int naps[SERVER_TEST_PRESSURE_NAPS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_NAPS; idx++) {
+		naps[idx] = server_test_connect (server->port);
+		server_test_send (naps[idx], nap_request);
+	}
+
+	server_test_pressure_quiet ();
+
+	test_check_unsigned_eq (
+		server_test_pressure_cuts (server), 0, "the response of a client that reads and is far away ended"
+	);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+		(void) close (readers[idx].fd);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_NAPS; idx++) (void) close (naps[idx]);
+
+	test_far_end ();
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_far (void) {
+
+	server_test_pressure_far (true);
+
+}
+
+// the connection tells no round trip until its client confirms something: it is not taken for one that is near
+static void test_server_pressure_far_unknown (void) {
+
+	server_test_pressure_far (false);
+
+}
+
+// the only thread of a pool sends to a client that is far away and takes nothing: its response ends all the same
+static void server_test_pressure_far_stopped (const unsigned int round_trip, const double least, const double most) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	test_far_start (round_trip, true, SERVER_TEST_FAR_NEVER);
+
+	const int client = server_test_pressure_client (server->port, "127.0.0.2");
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const double start = test_wait_now ();
+
+	int waiting[SERVER_TEST_FAR_WAITING];
+	server_test_far_wait (server, waiting);
+
+	(void) server_test_pressure_request (server);
+	server_test_far_check (test_wait_now () - start, least, most);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	(void) close (client);
+	for (unsigned int idx = 0; idx < SERVER_TEST_FAR_WAITING; idx++) (void) close (waiting[idx]);
+
+	test_far_end ();
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_far_stopped (void) {
+
+	server_test_pressure_far_stopped (SERVER_TEST_FAR_ROUND_TRIP, SERVER_TEST_FAR_LEAST, SERVER_TEST_FAR_MOST);
+
+}
+
+// one that tells a distance that no client has gains no more than the most of them
+static void test_server_pressure_far_longest (void) {
+
+	server_test_pressure_far_stopped (
+		SERVER_TEST_FAR_LONGEST, SERVER_TEST_FAR_LONGEST_LEAST, SERVER_TEST_FAR_LONGEST_MOST
+	);
+
+}
+
+// a connection that never tells its round trip, of a client that takes nothing, is one of the longest
+static void test_server_pressure_far_untold (void) {
+
+	server_test_pressure_far_stopped (0, SERVER_TEST_FAR_LONGEST_LEAST, SERVER_TEST_FAR_LONGEST_MOST);
+
+}
+
+// a client that is far away took the pieces of a stream for some seconds, and stops in its first wait: the time of its
+// distance is not added to the one that it has for what it took before
+static void test_server_pressure_far_patient (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	__atomic_store_n (&parts_first, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_ready, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_go, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_ended, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&parts_failed, 0, __ATOMIC_SEQ_CST);
+
+	test_far_start (SERVER_TEST_FAR_LONGEST, true, SERVER_TEST_FAR_NEVER);
+
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	reader.piece = SERVER_TEST_PRESSURE_STREAM_SIZE;
+	reader.eager = true;
+	reader.stops_at = SERVER_TEST_PARTS * SERVER_TEST_PART_SIZE;
+	reader.stop_parts = SERVER_TEST_FAR_PATIENT_STOP;
+	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", parts_request, SERVER_TEST_PRESSURE_BUFFER);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_reader, &reader), 0, NULL);
+
+	test_check_unsigned_eq (test_wait_counter (&parts_ready, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	for (double waited = 0; !__atomic_load_n (&reader.stopped, __ATOMIC_SEQ_CST) && (waited < TEST_WAIT_SECONDS); waited += 0.01) {
+		server_test_sleep (SERVER_TEST_PARTS_POLL);
+	}
+	test_check_true (__atomic_load_n (&reader.stopped, __ATOMIC_SEQ_CST));
+
+	int waiting[SERVER_TEST_FAR_WAITING];
+	server_test_far_wait (server, waiting);
+
+	const double start = test_wait_now ();
+	__atomic_store_n (&parts_go, true, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (test_wait_counter (&parts_failed, 1, TEST_WAIT_SECONDS), 1, NULL);
+	server_test_far_check (test_wait_now () - start, SERVER_TEST_FAR_PATIENT_LEAST, SERVER_TEST_FAR_PATIENT_MOST);
+
+	__atomic_store_n (&reader.stop, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	(void) close (reader.fd);
+	for (unsigned int idx = 0; idx < SERVER_TEST_FAR_WAITING; idx++) (void) close (waiting[idx]);
+
+	test_far_end ();
+
+	server_test_pressure_stop (server);
+
+}
+
+// the client of the response before was near & read: the next one of its thread is far away and takes nothing, and it is
+// judged with its own round trip and with what it took itself
+static void test_server_pressure_next (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
+	reader.fd = server_test_pressure_connect (server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_FAST_BUFFER);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_pressure_reader, &reader), 0, NULL);
+
+	server_test_pressure_quiet ();
+
+	server_test_pressure_reader_finish (&reader, thread);
+	(void) close (reader.fd);
+
+	test_far_start (SERVER_TEST_FAR_ROUND_TRIP, true, SERVER_TEST_FAR_NEVER);
+
+	const int client = server_test_pressure_client (server->port, "127.0.0.3");
+	test_check_unsigned_eq (test_wait_counter (&big_started, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	const double start = test_wait_now ();
+
+	int waiting[SERVER_TEST_FAR_WAITING];
+	server_test_far_wait (server, waiting);
+
+	(void) server_test_pressure_request (server);
+	server_test_far_check (test_wait_now () - start, SERVER_TEST_FAR_LEAST, SERVER_TEST_FAR_MOST);
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FAR_WAITING; idx++) (void) close (waiting[idx]);
+
+	(void) close (client);
+
+	test_far_end ();
+
+	server_test_pressure_stop (server);
+
+}
+
 #pragma endregion
 
 #pragma region responses
@@ -8036,11 +8284,25 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_pause_stopped);
 		test_run (test_server_pressure_single);
 
+		const double paused = test_wait_now ();
+
+		// the ones of the clients that are far away, and of a thread that sends one response after another
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+		test_run (test_server_pressure_next);
+		test_run (test_server_pressure_far);
+		test_run (test_server_pressure_far_unknown);
+		test_run (test_server_pressure_far_stopped);
+		test_run (test_server_pressure_far_longest);
+		test_run (test_server_pressure_far_untold);
+		test_run (test_server_pressure_far_patient);
+
 		(void) alarm (0);
 
 		(void) printf (
-			"the parts of the group took %.0f, %.0f and %.0f seconds, with an alarm of %u\n",
-			waited - started, stopped - waited, test_wait_now () - stopped, SERVER_TEST_ALARM * test_time_scale ()
+			"the parts of the group took %.0f, %.0f, %.0f and %.0f seconds, with an alarm of %u\n",
+			waited - started, stopped - waited, paused - stopped, test_wait_now () - paused,
+			SERVER_TEST_ALARM * test_time_scale ()
 		);
 	}
 
