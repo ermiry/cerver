@@ -216,6 +216,11 @@
 // valid and the ones that its client waits
 #define SECURE_TLS_TEXT_SIZE				(1 << 8)
 #define SECURE_TLS_REQUEST_SIZE				(1 << 8)
+
+// the response of the handler that counts its requests, and a request to the one that asks for no certificate
+#define SECURE_COUNTED_TEXT					"counted"
+#define SECURE_COUNTED_OPEN					"GET /endpoints/open HTTP/1.1\r\nHost: localhost\r\n\r\n"
+#define SECURE_COUNTED_OPEN_LENGTH			"49"
 #define SECURE_SHORT_SECONDS				3
 #define SECURE_SHORT_WAIT					5
 // the static files of the web tests and one of them, and an admin route
@@ -293,6 +298,7 @@ static const char secure_upgrade_request[] =
 // a test writes and reads, the error of a peer that broke the protocol, and the stream of a first request
 #define SECURE_H2_PREFACE					"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define SECURE_H2_HEADER_SIZE				9
+#define SECURE_H2_FLAGS_OFFSET				4
 #define SECURE_H2_DATA						0x0
 #define SECURE_H2_HEADERS					0x1
 #define SECURE_H2_RST_STREAM				0x3
@@ -317,6 +323,7 @@ static const char secure_upgrade_request[] =
 // the fields of a request of HTTP/2 in its static table: GET, https, and the names of its path and its authority
 #define SECURE_H2_FIELD_GET					0x82
 #define SECURE_H2_FIELD_HTTPS				0x87
+#define SECURE_H2_FIELD_POST				0x83
 #define SECURE_H2_NAME_PATH					0x04
 #define SECURE_H2_NAME_AUTHORITY			0x01
 
@@ -513,6 +520,17 @@ static void secure_left_handler (CerverHttpContext *context) {
 	secure_thread_handler (context);
 
 	test_counter_add (&secure_left_done);
+
+}
+
+// the requests that ran: the status of a response does not tell it
+static unsigned int secure_counted_runs = 0;
+
+static void secure_counted_handler (CerverHttpContext *context) {
+
+	test_counter_add (&secure_counted_runs);
+
+	(void) cerver_http_response_send_text (context, SECURE_COUNTED_TEXT, sizeof (SECURE_COUNTED_TEXT) - 1);
 
 }
 
@@ -803,6 +821,28 @@ static void *secure_server_thread (void *server_ptr) {
 
 }
 
+// the endpoints that count their requests, in the event loop or in a thread of the pool
+static void secure_counted_routes (CerverHttpGroup *group, const bool pool, const bool required) {
+
+	test_check_ptr (group);
+
+	CerverHttpEndpoint *endpoints[] = {
+		cerver_http_group_get (group, "counted", secure_counted_handler),
+		cerver_http_group_post (group, "counted", secure_counted_handler),
+		cerver_http_group_post (group, "pieces", secure_counted_handler)
+	};
+
+	const unsigned int count = sizeof (endpoints) / sizeof (endpoints[0]);
+	for (unsigned int index = 0; index < count; index++) {
+		test_check_ptr (endpoints[index]);
+		if (pool) cerver_http_endpoint_set_pool (endpoints[index], HTTP_POOL_DEFAULT_NAME);
+		if (required) cerver_http_endpoint_set_client_certificate (endpoints[index], HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	}
+
+	cerver_http_endpoint_set_body_streaming (endpoints[count - 1], true);
+
+}
+
 static void secure_routes (CerverHttp *http_cerver) {
 
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "secure");
@@ -900,6 +940,16 @@ static void secure_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *mutual_open = cerver_http_group_get (mutual, "open", secure_tls_handler);
 	test_check_ptr (mutual_open);
 	cerver_http_endpoint_set_client_certificate (mutual_open, HTTP_CLIENT_CERTIFICATE_NONE);
+
+	CerverHttpGroup *endpoints = cerver_http_group_create (http_cerver, "endpoints");
+	test_check_ptr (endpoints);
+	test_check_ptr (cerver_http_group_get (endpoints, "open", secure_counted_handler));
+
+	// the certificate is asked by the group, by the one that has the group, and by each endpoint
+	secure_counted_routes (cerver_http_group_subgroup_add (mutual, "events"), false, false);
+	secure_counted_routes (cerver_http_group_subgroup_add (mutual, "threads"), true, false);
+	secure_counted_routes (cerver_http_group_subgroup_add (endpoints, "events"), false, true);
+	secure_counted_routes (cerver_http_group_subgroup_add (endpoints, "threads"), true, true);
 
 }
 
@@ -5006,6 +5056,162 @@ static void test_secure_certificates (void) {
 
 }
 
+// a request to an endpoint that counts, and how many run: it can have another one after it, or in its body
+typedef struct SecureCounted {
+
+	const char *method;
+	const char *endpoint;
+	const char *rest;
+	unsigned int runs;
+
+} SecureCounted;
+
+static const SecureCounted secure_counted[] = {
+	{ "GET", "counted", "\r\n", 1 },
+	{ "POST", "counted", "Content-Length: 4\r\n\r\nbody", 1 },
+	{ "POST", "counted", "Content-Length: 0\r\n\r\n", 1 },
+	{ "POST", "counted", "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", 1 },
+	{ "POST", "pieces", "Content-Length: 4\r\n\r\nbody", 1 },
+	{ "GET", "counted", "\r\n" SECURE_COUNTED_OPEN, 2 },
+	{ "POST", "counted", "Content-Length: " SECURE_COUNTED_OPEN_LENGTH "\r\n\r\n" SECURE_COUNTED_OPEN, 1 },
+	{ "POST", "pieces", "Content-Length: " SECURE_COUNTED_OPEN_LENGTH "\r\n\r\n" SECURE_COUNTED_OPEN, 1 }
+};
+
+static const char *secure_counted_groups[] = {
+	"/mutual/events", "/mutual/threads", "/endpoints/events", "/endpoints/threads"
+};
+
+// without its certificate the client reads one 403 until the cerver closes the connection, and nothing else
+static void secure_counted_refused (SecureClient *client, const char *request) {
+
+	secure_client_send (client, request);
+	test_check_int_eq (secure_client_end (client), SECURE_END_CLOSED, request);
+
+	static const char start[] = "HTTP/1.1 403";
+	const size_t line_size = sizeof ("HTTP/1.1 ") - 1;
+
+	test_check_true (client->length > sizeof (start));
+	test_check_int_eq (memcmp (client->plain, start, sizeof (start) - 1), 0, request);
+	test_check_null_ptr (memmem (client->plain + line_size, client->length - line_size, "HTTP/1.1 ", line_size));
+	test_check_null_ptr (
+		memmem (client->plain, client->length, SECURE_COUNTED_TEXT, sizeof (SECURE_COUNTED_TEXT) - 1)
+	);
+
+}
+
+static void secure_counted_requests (
+	const SecureServer *server, const char *group, const bool with, unsigned int *runs
+) {
+
+	const char *chain = with ? secure_certificates.client_chain : NULL;
+	const char *key = with ? secure_certificates.client_key : NULL;
+
+	for (unsigned int index = 0; index < (sizeof (secure_counted) / sizeof (secure_counted[0])); index++) {
+		const SecureCounted *counted = &secure_counted[index];
+
+		char buffer[SECURE_TLS_REQUEST_SIZE] = { 0 };
+		const char *request = buffer;
+		(void) snprintf (
+			buffer, sizeof (buffer), "%s %s/%s HTTP/1.1\r\nHost: localhost\r\n%s",
+			counted->method, group, counted->endpoint, counted->rest
+		);
+
+		SecureClient *client = secure_mutual_connect (server, chain, key, false);
+
+		if (!with) secure_counted_refused (client, request);
+
+		else {
+			secure_client_send (client, request);
+
+			SecureAnswer answer;
+			(void) memset (&answer, 0, sizeof (SecureAnswer));
+			for (unsigned int run = 0; run < counted->runs; run++) {
+				test_check_true (secure_client_answer (client, &answer));
+				test_check_unsigned_eq (answer.status, SECURE_STATUS_OK, request);
+			}
+		}
+
+		secure_client_delete (client);
+
+		if (with) *runs += counted->runs;
+		test_check_unsigned_eq (__atomic_load_n (&secure_counted_runs, __ATOMIC_SEQ_CST), *runs, request);
+	}
+
+}
+
+// the same with HTTP/2: a GET and a POST with a body, in the streams of one connection
+static void secure_counted_http2 (
+	const SecureServer *server, const char *group, const bool with, unsigned int *runs
+) {
+
+	static const char *const endpoints[] = { "counted", "counted", "pieces" };
+
+	const char *chain = with ? secure_certificates.client_chain : NULL;
+	const char *key = with ? secure_certificates.client_key : NULL;
+
+	for (unsigned int index = 0; index < (sizeof (endpoints) / sizeof (endpoints[0])); index++) {
+		char buffer[SECURE_H2_BODY_SIZE / 4] = { 0 };
+		const char *path = buffer;
+		(void) snprintf (buffer, sizeof (buffer), "%s/%s", group, endpoints[index]);
+
+		SecureClient *client = secure_mutual_connect (server, chain, key, true);
+
+		u8 bytes[SECURE_H2_BODY_SIZE * 2];
+		size_t length = sizeof (SECURE_H2_PREFACE) - 1;
+		(void) memcpy (bytes, SECURE_H2_PREFACE, length);
+		length += secure_h2_write (bytes + length, SECURE_H2_SETTINGS, 0, 0, NULL, 0);
+
+		u8 *headers = bytes + length;
+		length += secure_h2_get (headers, SECURE_H2_STREAM, path);
+		if (index) {
+			headers[SECURE_H2_FLAGS_OFFSET] = SECURE_H2_END_HEADERS;
+			headers[SECURE_H2_HEADER_SIZE] = SECURE_H2_FIELD_POST;
+			length += secure_h2_write (bytes + length, SECURE_H2_DATA, SECURE_H2_END_STREAM, SECURE_H2_STREAM, "body", 4);
+		}
+
+		test_check_int_eq (raw_tls_write (client->raw, bytes, length), RAW_TLS_STEP_DONE, NULL);
+		secure_client_flush (client);
+
+		char body[SECURE_H2_BODY_SIZE] = { 0 };
+		size_t size = 0;
+		test_check (secure_h2_response (client, SECURE_H2_STREAM, body, sizeof (body) - 1, &size, NULL), path);
+		test_check_int_eq (!strcmp (body, SECURE_COUNTED_TEXT), with, path);
+
+		secure_client_delete (client);
+
+		if (with) *runs += 1;
+		test_check_unsigned_eq (__atomic_load_n (&secure_counted_runs, __ATOMIC_SEQ_CST), *runs, path);
+	}
+
+}
+
+// the requests that their endpoints refuse because of the certificate of the client never get to a handler
+static void test_secure_certificates_refused (void) {
+
+	test_check_unsigned_eq (
+		(unsigned int) atoi (SECURE_COUNTED_OPEN_LENGTH), (unsigned int) strlen (SECURE_COUNTED_OPEN), NULL
+	);
+
+	for (unsigned int with = 0; with < 2; with++) {
+		unsigned int runs = 0;
+		__atomic_store_n (&secure_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+		secure_client_verify = true;
+		SecureServer *server = secure_h2_server_start (NULL);
+		secure_client_verify = false;
+
+		for (unsigned int index = 0; index < (sizeof (secure_counted_groups) / sizeof (secure_counted_groups[0])); index++) {
+			secure_counted_requests (server, secure_counted_groups[index], with, &runs);
+			secure_counted_http2 (server, secure_counted_groups[index], with, &runs);
+		}
+
+		// no request is left in a thread of the pool when the cerver ends
+		secure_server_stop (server);
+		test_check_unsigned_eq (__atomic_load_n (&secure_counted_runs, __ATOMIC_SEQ_CST), runs, NULL);
+	}
+
+}
+
 // a client of HTTP/2 that leaves at once, with its streams in the threads of a pool: its connection ended and left its
 // loop, and its name and its certificate are still there until the last one of them returns
 static void test_secure_certificates_left (void) {
@@ -6792,6 +6998,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_second_name);
 	test_run (test_secure_early);
 	test_run (test_secure_certificates);
+	test_run (test_secure_certificates_refused);
 	test_run (test_secure_certificates_left);
 	test_run (test_secure_certificates_expired);
 	test_run (test_secure_records_small);
