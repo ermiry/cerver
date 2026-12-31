@@ -638,6 +638,9 @@ CERVER_PRIVATE size_t tls_connection_output_waiting (const TlsConnection *connec
  * @internal
  * @brief Sets the blocks of its event loop to a connection that has not written anything yet.
  *
+ * The connection is deleted in that loop: a loop does not end while it has connections or sources, so nothing is
+ * written with the blocks of one that ended.
+ *
  * @param[in,out] connection the connection; from here on only the thread of the loop writes to it and sends
  * @param[in] blocks the blocks
  */
