@@ -592,17 +592,21 @@ static void http_connection_output_hold (HttpConnectionOutput *output) {
 
 	if (connection->receive.http_cerver && !connection->http2 && (large || (output->file >= 0))) {
 		output->held = &((HttpCerver *) connection->receive.http_cerver)->output;
+		output->held_carrier = connection->carrier;
 
 		if (output->file >= 0) {
 			output->held_file = true;
 			(void) __atomic_add_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+
+			if (output->held_carrier) {
+				(void) __atomic_add_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
+			}
 		}
 
 		if (large) {
 			output->held_memory = output->capacity;
 			(void) __atomic_add_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
 
-			output->held_carrier = connection->carrier;
 			if (output->held_carrier) {
 				(void) __atomic_add_fetch (&output->held_carrier->output_held, output->held_memory, __ATOMIC_SEQ_CST);
 			}
@@ -614,7 +618,13 @@ static void http_connection_output_hold (HttpConnectionOutput *output) {
 static void http_connection_output_unhold (const HttpConnectionOutput *output) {
 
 	if (output->held) {
-		if (output->held_file) (void) __atomic_sub_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+		if (output->held_file) {
+			(void) __atomic_sub_fetch (&output->held->files, 1, __ATOMIC_SEQ_CST);
+
+			if (output->held_carrier) {
+				(void) __atomic_sub_fetch (&output->held_carrier->output_held_files, 1, __ATOMIC_SEQ_CST);
+			}
+		}
 
 		if (output->held_memory) (void) __atomic_sub_fetch (&output->held->memory, output->held_memory, __ATOMIC_SEQ_CST);
 
@@ -1316,7 +1326,13 @@ static bool http_connection_output_keeps_thread (
 		const HttpConnection *carrier = connection->carrier;
 
 		if (output->file >= 0) {
-			keeps = (__atomic_load_n (&held->files, __ATOMIC_SEQ_CST) >= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED));
+			keeps = (
+				__atomic_load_n (&held->files, __ATOMIC_SEQ_CST) >= __atomic_load_n (&held->max_files, __ATOMIC_RELAXED)
+			) || (
+				carrier && (
+					__atomic_load_n (&carrier->output_held_files, __ATOMIC_SEQ_CST) >= HTTP_CONNECTION_OUTPUT_CARRIER_FILES
+				)
+			);
 		}
 
 		else {

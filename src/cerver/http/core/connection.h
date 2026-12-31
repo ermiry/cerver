@@ -66,6 +66,9 @@ struct _TlsConnection;
 /** @internal @brief The part of the descriptors of the process that those files are at most: one of each of these. */
 #define HTTP_CONNECTION_OUTPUT_FILES_PART			(1 << 2)
 
+/** @internal @brief The files of the streams of one connection over which the thread that sends the next one waits, so one client does not use the ones of all. */
+#define HTTP_CONNECTION_OUTPUT_CARRIER_FILES		(1 << 5)
+
 /** @internal @brief The bytes to be sent that a thread that waited for the client of its connection goes on with. */
 #define HTTP_CONNECTION_OUTPUT_RESUME				(1 << 19)
 
@@ -380,7 +383,7 @@ typedef struct HttpConnectionOutput {
 	size_t held_memory;
 	/** @internal @brief It counted a file there, also when it closed it since then. */
 	bool held_file;
-	/** @internal @brief The connection that carries its stream, that counts the same bytes; NULL without one. */
+	/** @internal @brief The connection that carries its stream, that counts the same bytes and files; NULL without one. */
 	struct HttpConnection *held_carrier;
 
 	/** @internal @brief Its file is the payload of a frame of a carrier, that counts the ones that it holds. */
@@ -871,6 +874,8 @@ struct HttpConnection {
 	size_t output_queued;
 	/** @internal @brief The bytes of the large parts of the output of its streams, when it carries them; atomic, like #output_queued. */
 	size_t output_held;
+	/** @internal @brief The files that the output of its streams keeps open; atomic, like #output_held. */
+	size_t output_held_files;
 	/** @internal @brief The frames of its output whose payload is a file, each one with a descriptor of its own; atomic. */
 	size_t output_files;
 	/** @internal @brief A send failed, nothing more is sent and the connection ends; atomic: its loop sets it, the thread that writes reads it. */
