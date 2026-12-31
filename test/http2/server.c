@@ -12140,14 +12140,14 @@ static void test_server_pressure_drip_mixed (void) {
 // wait and the seconds that they do
 #define SERVER_TEST_PRESSURE_WINDOW_BYTES		32768
 #define SERVER_TEST_PRESSURE_WINDOW_EVERY		640
-#define SERVER_TEST_PRESSURE_WINDOW_WAITING		8
+#define SERVER_TEST_PRESSURE_WINDOW_WAITING		12
 #define SERVER_TEST_PRESSURE_WINDOW_SECONDS		3.5
 
 // every thread of a pool waits for a client that spent the window that its stream started with before its thread
 // waited for it, and that opens half of it again each time that it read that much, well over the minimum: the first
 // time is after the response settled, so nothing left its stream since the first wait when it is looked at then.
-// With twice as many requests waiting as the pool has threads, it is watched for its two seconds all the same, and
-// none of their responses ends
+// With more than twice as many requests waiting as the pool has threads, it is watched for its two seconds all the
+// same, and none of their responses ends
 static void test_server_pressure_window_reader (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
@@ -12155,10 +12155,13 @@ static void test_server_pressure_window_reader (void) {
 	server_test_run (server);
 	server_counters_reset ();
 
-	// its connection is there before the threads of the pool are taken: only its requests wait for one
-	Http2TestClient client;
-	http2_client_open (&client, server->port);
-	http2_client_start (&client, NULL, NULL, 0);
+	// their connections are there before the threads of the pool are taken: only their requests wait for one, and
+	// each one has its own, as a connection only has a part of the pool for its streams
+	Http2TestClient waiting[SERVER_TEST_PRESSURE_WINDOW_WAITING];
+	for (unsigned int index = 0; index < SERVER_TEST_PRESSURE_WINDOW_WAITING; index++) {
+		http2_client_open (&waiting[index], server->port);
+		http2_client_start (&waiting[index], NULL, NULL, 0);
+	}
 
 	Http2TestClient clients[SERVER_TEST_THREADS];
 	Http2TestResponse taken[SERVER_TEST_THREADS];
@@ -12176,10 +12179,8 @@ static void test_server_pressure_window_reader (void) {
 
 	Http2TestResponse responses[SERVER_TEST_PRESSURE_WINDOW_WAITING];
 	for (unsigned int index = 0; index < SERVER_TEST_PRESSURE_WINDOW_WAITING; index++) {
-		const u32 stream_id = (index * 2) + 1;
-
-		http2_client_request (&client, stream_id, "GET", "/json", NULL, 0, true);
-		http2_client_response_init (&responses[index], stream_id);
+		http2_client_request (&waiting[index], 1, "GET", "/json", NULL, 0, true);
+		http2_client_response_init (&responses[index], 1);
 	}
 
 	const double every = (double) SERVER_TEST_PRESSURE_WINDOW_EVERY / SERVER_TEST_MILLISECONDS_PER_SECOND;
@@ -12201,7 +12202,9 @@ static void test_server_pressure_window_reader (void) {
 			(void) http2_client_collect_arrived (&clients[index], &taken[index], 1);
 		}
 
-		(void) http2_client_collect_arrived (&client, responses, SERVER_TEST_PRESSURE_WINDOW_WAITING);
+		for (unsigned int index = 0; index < SERVER_TEST_PRESSURE_WINDOW_WAITING; index++) {
+			(void) http2_client_collect_arrived (&waiting[index], &responses[index], 1);
+		}
 
 		(void) usleep ((useconds_t) (SERVER_TEST_PRESSURE_MIXED_TURN * SERVER_TEST_MICROSECONDS));
 	}
@@ -12224,9 +12227,9 @@ static void test_server_pressure_window_reader (void) {
 
 	for (unsigned int index = 0; index < SERVER_TEST_PRESSURE_WINDOW_WAITING; index++) {
 		http2_client_response_end (&responses[index]);
+		http2_client_close (&waiting[index]);
 	}
 
-	http2_client_close (&client);
 	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
 		http2_client_response_end (&taken[index]);
 		http2_client_close (&clients[index]);
