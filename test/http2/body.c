@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -23,6 +24,8 @@
 
 #define H2_BODY_BIG							((size_t) 1 << 20)
 #define H2_BODY_PIECE						1000
+// it fits in the window of a stream
+#define H2_BODY_AUTHENTICATED				((size_t) 40000)
 #define H2_BODY_LIMIT						1000
 
 #define H2_BODY_CROSS_REQUESTS				64
@@ -34,6 +37,9 @@
 #define H2_BODY_WAIT						(1 << 14)
 
 static u16 h2_body_port = H2_BODY_PORT_BASE;
+
+// the verdict of the request that waits for it is given
+static unsigned int h2_body_verdict = 0;
 
 static BodyServer *h2_body_start (const BodyOptions *options) {
 
@@ -141,6 +147,105 @@ static void h2_body_test_modes (void) {
 			http2_client_send_data (&client, stream_id, block, H2_BODY_BIG, true);
 			h2_body_expect (&client, stream_id, expected);
 		}
+
+		http2_client_close (&client);
+
+		body_server_stop (server);
+	}
+
+	free (block);
+
+}
+
+static void *h2_body_authentication_thread (void *context_ptr) {
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	const CerverHttpView header = cerver_http_request_header (context, HTTP_HEADER_AUTHORIZATION);
+	const bool valid = (header.data && !strcmp (header.data, "valid"));
+
+	(void) test_wait_counter (&h2_body_verdict, 1, TEST_WAIT_SECONDS);
+
+	(void) cerver_http_context_authentication_complete (context, valid);
+
+	(void) __atomic_sub_fetch (&body_threads, 1, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+static unsigned int h2_body_authentication (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_authentication_defer (context), 0, NULL);
+
+	test_counter_add (&body_threads);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, h2_body_authentication_thread, context), 0, NULL);
+	(void) pthread_detach (thread);
+
+	return 0;
+
+}
+
+// sends a request and the start of its body; the response of another stream says that the loop has it, and the
+// request is still without its verdict
+static void h2_body_authenticated_start (
+	Http2TestClient *client, const u32 stream_id, const char *token, const char *block, const size_t length
+) {
+
+	__atomic_store_n (&h2_body_verdict, 0, __ATOMIC_SEQ_CST);
+
+	const Http2TestField field = { "authorization", token };
+	http2_client_request (client, stream_id, "POST", "/body/take", &field, 1, false);
+	http2_client_send_data (client, stream_id, block, length, false);
+
+	h2_body_ping (client, stream_id + 2);
+
+	test_check_unsigned_eq (__atomic_load_n (&body_handled, __ATOMIC_SEQ_CST), 0, "handled without its verdict");
+
+	test_counter_add (&h2_body_verdict);
+
+}
+
+// the pieces of a body that arrive while its request waits for its verdict are of its handler, in their order; the
+// ones of a request that is rejected are of nobody, and its connection goes on
+static void h2_body_test_authentication (void) {
+
+	char *block = h2_body_block (H2_BODY_AUTHENTICATED);
+	const size_t half = H2_BODY_AUTHENTICATED / 2;
+
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		const bool pool = (idx & 1);
+		BodyOptions options = body_options ();
+		options.in_pool = pool;
+		options.authentication = h2_body_authentication;
+		BodyServer *server = h2_body_start (&options);
+
+		body_counters_reset (pool ? BODY_MODE_READ : BODY_MODE_TAKE);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+
+		h2_body_authenticated_start (&client, 1, "wrong", block, half);
+
+		Http2TestResponse response;
+		http2_client_response_init (&response, 1);
+		h2_body_collect (&client, &response);
+		test_check_unsigned_eq (response.status, 401, NULL);
+		http2_client_response_end (&response);
+
+		h2_body_authenticated_start (&client, 5, "valid", block, half);
+		http2_client_send_data (&client, 5, block + half, H2_BODY_AUTHENTICATED - half, true);
+
+		char expected[BODY_ANSWER_SIZE] = { 0 };
+		(void) snprintf (
+			expected, BODY_ANSWER_SIZE, BODY_ANSWER_FORMAT, pool ? "Read" : "End",
+			(size_t) H2_BODY_AUTHENTICATED,
+			(unsigned long long) body_hash (BODY_HASH_START, block, H2_BODY_AUTHENTICATED)
+		);
+
+		h2_body_expect (&client, 5, expected);
 
 		http2_client_close (&client);
 
@@ -496,6 +601,7 @@ void http2_tests_body (void) {
 
 	test_run (h2_body_test_cross);
 	test_run (h2_body_test_modes);
+	test_run (h2_body_test_authentication);
 	test_run (h2_body_test_external);
 	test_run (h2_body_test_paused_stream);
 	test_run (h2_body_test_early);
