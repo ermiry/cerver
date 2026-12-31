@@ -3,28 +3,6 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
-## The relief of the pools (in 2.4)
-
-An application does not need to be built again: only functions are added, and no structure changes.
-
-- **A response whose client takes less than 8 KiB per second can end before its send timeout.** It only happens while
-  all the threads of a pool but one wait for their clients and a request waits for a thread: then the response whose
-  client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
-  kept its thread until the send timeout.
-- **That client sees its connection reset in HTTP/1.x,** so the system keeps nothing of what it did not read, the
-  responses before it included; in HTTP/2 only its stream ends, except without event loops when its thread was writing
-  in the socket that the streams share: then the connection ends, as with a send timeout.
-- **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
-  four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads less
-  than around 50 KiB per second from a buffer of its own can be taken for one that does not read, while the pool is
-  under pressure.
-- **It is on by default.** `http_cerver_set_send_pressure_relief ()` turns it off, and
-  `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
-  responses that ended by it.
-- **It bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two seconds
-  and a half, so a request that arrives behind many of them still waits. A pool of its own for the large responses,
-  more threads, and `http_limiter_set_max_concurrent ()` in their routes are the ways to keep the other requests
-  apart from them.
 ## 2.4 (from 2.3)
 
 - **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
@@ -72,6 +50,24 @@ An application does not need to be built again: only functions are added, and no
   It can not open live events in an endpoint with the option.
 - **The metrics have new series** for each endpoint: `cerver_http_requests_timed_out_total`, and
   `cerver_http_requests_timed_out_running` with the ones whose handler has not returned.
+- **A response whose client takes less than 8 KiB per second can end before its send timeout.** It only happens while
+  all the threads of a pool but one wait for their clients and a request waits for a thread: then the response whose
+  client takes the least ends, one at a time and never more of them than requests wait. Before, each of those clients
+  kept its thread until the send timeout.
+- **That client sees its connection reset in HTTP/1.x,** so the system keeps nothing of what it did not read, the
+  responses before it included; in HTTP/2 only its stream ends, except without event loops when its thread was writing
+  in the socket that the streams share: then the connection ends, as with a send timeout.
+- **A client that reads, but slowly or in bursts, can be that one.** What it takes is measured over the last two to
+  four seconds, so one that takes its response in bursts needs around twice the minimum, and one that reads less
+  than around 50 KiB per second from a buffer of its own can be taken for one that does not read, while the pool is
+  under pressure.
+- **This relief of the pools is on by default.** `http_cerver_set_send_pressure_relief ()` turns it off, and
+  `http_cerver_set_send_pressure_min_rate ()` changes the minimum; `http_cerver_get_send_pressure_cuts ()` has the
+  responses that ended by it.
+- **The relief bounds what those clients cost, it does not remove it:** each one still keeps a thread for around two
+  seconds and a half, so a request that arrives behind many of them still waits. A pool of its own for the large
+  responses, more threads, and `http_limiter_set_max_concurrent ()` in their routes are the ways to keep the other
+  requests apart from them.
 
 ## 2.3 (from 2.2.3)
 
