@@ -545,7 +545,11 @@ static CerverDeflateResult deflate_test_call (
 
 	test_check_unsigned_ne (result, CERVER_DEFLATE_RESULT_ERROR);
 	test_check (*left <= available, NULL);
-	test_check (*input == (start + (available - *left)), "the input did not move by what was taken");
+
+	// without bytes both can be NULL, that can not be moved
+	const size_t taken = available - *left;
+	test_check (*input == (taken ? (start + taken) : start), "the input did not move by what was taken");
+
 	test_check (produced <= room, NULL);
 	test_check_unsigned_eq (output[room], COMPRESSION_TEST_GUARD, "a byte after the room was written");
 
