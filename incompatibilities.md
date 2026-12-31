@@ -3,6 +3,27 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-45 (from 3.0b-44)
+
+How the connections of HTTP/2 end when their clients are slow, and what an HTTP gateway refuses. The API does not
+change.
+
+- **A connection of HTTP/2 that ends waits for a client that still has 16 KB or more of its responses to read,** when
+  its idle timeout ends or the cerver stops, instead of 1 second: up to 262 seconds, while the client takes at least
+  16 KB in each 4 seconds. It does not wait for a client that has not sent anything for 4 seconds and whose system
+  already received almost everything. Before, a slow client lost the end of its last response.
+- **A cerver that stops with a short drain can take up to about 4 seconds more than it,** when a client of HTTP/2 does
+  not read the end of its response. Without a limit for the drain, it waits up to the send timeout.
+- **At the limit of connections, a connection that only waits for such a client gives its place to a new one,** when no
+  connection is idle.
+- **A request to a gateway that keeps the Host of its requests is answered with 400 when its Host has more than 271
+  bytes,** and it is not sent to any server. Before, the answer was 500.
+- **`cerver_http_gateway_set_max_connections ()` with 0 changes nothing:** a gateway always has a limit. Before, each
+  loop had only 1 connection to each server.
+- **A request to a gateway that can use HTTP/2 with its servers is answered with 503 when its time ends while it only
+  waits for a place in the connections,** and it is not a failure of its server. Before, the answer was 504 and it was
+  one. While a connection is being opened, it still is.
+
 ## 3.0b-44 (from 3.0b-43)
 
 How cerver ends what a client or a handler holds, and what the responses say about their body and their connection. The
