@@ -171,6 +171,9 @@ static __thread HttpPressureWatch http_pressure_watch_of_thread;
 static __thread HttpPressureWatch http_pressure_stream_of_thread;
 static __thread HttpPressureWatch http_pressure_blocked_of_thread;
 
+// of each thread: when its last wait for its client ended, of its socket or of its stream; 0 before the first one
+static __thread u64 http_pressure_waited_until = 0;
+
 static u64 http_pressure_now (void) {
 
 	struct timespec now = CERVER_ZERO_INITIALIZER;
@@ -538,6 +541,31 @@ static bool http_pressure_wait_starts (HttpPressureWatch *watch) {
 
 }
 
+// the time between two waits of a thread, when it is more than a part, is not of its client: the handler of its
+// response took it, or its client took all that there was. Its response started that much later, for the waits of
+// its socket and for the ones of its stream: a client that goes from ones to the others makes no time of its own
+static void http_pressure_wait_resumes (const HttpPressureWatch *watch) {
+
+	const u64 until = http_pressure_waited_until;
+
+	if (until && (watch->wait_started > until) && ((watch->wait_started - until) > HTTP_PRESSURE_PART)) {
+		const u64 pause = watch->wait_started - until;
+
+		HttpPressureWatch *of_thread[] = { &http_pressure_watch_of_thread, &http_pressure_stream_of_thread };
+		for (unsigned int idx = 0; idx < (sizeof (of_thread) / sizeof (of_thread[0])); idx++) {
+			HttpPressureWatch *other = of_thread[idx];
+
+			// a watch is not with the ones that wait between two waits: nobody else reads it now
+			if ((other->owner == watch->owner) && other->started) {
+				other->started += pause;
+				other->rated += pause;
+				other->window_started += pause;
+			}
+		}
+	}
+
+}
+
 // a wait that just started is with the ones of its pool again when the one before it was, a moment ago: the waits
 // of a client that wakes up its thread many times in a second are one for the others, that count the threads that
 // wait. A response that was never looked at does not take the mutex
@@ -803,6 +831,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 			return false;
 		}
 
+		http_pressure_wait_resumes (watch);
 		http_pressure_wait_returns (watch);
 	}
 
@@ -837,6 +866,11 @@ static void http_pressure_leave (SocketWaitWatch *base) {
 
 	// when it was looked at and what was seen stay for its next wait
 	watch->wait_started = 0;
+
+	// the waits for its client, not the one for the socket that another thread writes
+	if ((watch == &http_pressure_watch_of_thread) || (watch == &http_pressure_stream_of_thread)) {
+		http_pressure_waited_until = http_pressure_now ();
+	}
 
 }
 
@@ -1003,7 +1037,10 @@ bool http_pressure_stream_wait (
 		watch->left = sent;
 	}
 
-	if (starts) http_pressure_wait_returns (watch);
+	if (starts) {
+		http_pressure_wait_resumes (watch);
+		http_pressure_wait_returns (watch);
+	}
 
 	// one that was told looks at itself again with what its client took until now
 	const bool told = __atomic_load_n (&watch->ends, __ATOMIC_RELAXED);
