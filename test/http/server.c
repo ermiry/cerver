@@ -4297,12 +4297,15 @@ static bool server_test_pressure_answered (const int fd, const unsigned int seco
 
 }
 
-// a client whose request was answered and whose connection stays, without another request
-static int server_test_pressure_kept (const u16 port) {
+// a client whose request was answered and whose connection stays, without another request: a thread that gives
+// back its idle connection in that moment closes the new one after its response, so it is asked for until one stays
+static int server_test_pressure_kept (const ServerTest *server) {
 
-	const int fd = server_test_connect (port);
-	server_test_send (fd, ok_request);
-	test_check (server_test_pressure_answered (fd, TEST_WAIT_SECONDS), "the request of a kept connection was not answered");
+	const int fd = server_test_connect_kept (server);
+
+	char response[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+	server_test_kept_response (fd, response);
+	test_check (server_test_starts_with (response, status_ok), "the request of a kept connection was not answered");
 
 	return fd;
 
@@ -4322,7 +4325,7 @@ static void test_server_pressure_idle (void) {
 	ServerTest *server = server_test_pressure_start_kept (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
 	int kept[SERVER_TEST_PRESSURE_IDLE];
-	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_IDLE; idx++) kept[idx] = server_test_pressure_kept (server->port);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_IDLE; idx++) kept[idx] = server_test_pressure_kept (server);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -4368,7 +4371,7 @@ static void test_server_pressure_kept (void) {
 
 	ServerTest *server = server_test_pressure_start_kept (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
 
-	const int kept = server_test_pressure_kept (server->port);
+	const int kept = server_test_pressure_kept (server);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
