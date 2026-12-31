@@ -5095,6 +5095,17 @@ static bool http_response_writer_has_length (const CerverHttpStatus status) {
 
 }
 
+// a handler that answers a HEAD without the body keeps the length that it set: it is the one of the response to a GET
+// (RFC 9110 section 8.6)
+static bool http_response_writer_keeps_length (
+	const HttpReceive *http_receive, const HttpResponse *writer, const void *data
+) {
+
+	return !data && http_response_is_head (http_receive)
+		&& http_response_header_count (writer, HTTP_HEADER_CONTENT_LENGTH);
+
+}
+
 // sends what the handler wrote in its context with a body, and gives its response back:
 // the header is compiled in the response and the body is copied once, to the output of its connection
 static u8 http_response_writer_send (
@@ -5109,7 +5120,10 @@ static u8 http_response_writer_send (
 	if (writer) {
 		const size_t body_length = data ? length : 0;
 
-		if (http_response_writer_has_length (writer->status)) {
+		if (
+			http_response_writer_has_length (writer->status)
+			&& !http_response_writer_keeps_length (context, writer, data)
+		) {
 			(void) http_response_add_content_length_header (writer, body_length);
 		}
 
