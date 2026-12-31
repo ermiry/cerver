@@ -873,6 +873,8 @@ struct HttpConnection {
 	u64 output_since;
 	/** @internal @brief Its output waits for its client: that time is taken from #output_budget when it is sent. */
 	bool output_waits;
+	/** @internal @brief A thread waits for its client to take what it wrote (http_connection_output_wait ()). Atomic. */
+	bool output_thread;
 	/**
 	 * @internal
 	 * @brief The bytes of its output that its client took since its request started: a response that fails

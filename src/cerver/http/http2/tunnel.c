@@ -162,7 +162,7 @@ static void http2_tunnel_output_started (CerverHttpWebSocket *web_socket) {
 
 	stream->yielded = 0;
 
-	http2_output_deadline_armed (http2_tunnel_connection (web_socket), stream);
+	http2_output_deadline_armed (http2_tunnel_connection (web_socket), stream, true);
 
 }
 
@@ -171,10 +171,13 @@ static bool http2_tunnel_output_waits (CerverHttpWebSocket *web_socket) {
 	const Http2Connection *connection = http2_tunnel_connection (web_socket);
 	Http2Stream *stream = http2_tunnel_stream (web_socket);
 
-	const bool waits = stream->reset
-		|| (http2_output_deadline_expired (connection, stream, false) == HTTP2_OUTPUT_EXPIRED_REARM);
+	// its frames are only given more time with its windows open, whatever its client took
+	const bool open = (stream->send_window > 0) && (connection->send_window > 0);
 
-	if (waits) http2_output_deadline_armed (connection, stream);
+	const bool waits = stream->reset
+		|| (open && (http2_output_deadline_expired (connection, stream, false) == HTTP2_OUTPUT_EXPIRED_REARM));
+
+	if (waits) http2_output_deadline_armed (connection, stream, true);
 
 	return waits;
 

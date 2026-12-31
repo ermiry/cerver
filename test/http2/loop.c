@@ -930,6 +930,14 @@ static void test_loop_tunnel_output (void) {
 	test_check_unsigned_eq (stream->framed_armed, stream->framed, NULL);
 	test_check_false (web_socket->transport->output_waits (web_socket));
 
+	// with a window closed there is no other one, as much as its client took
+	const i64 window = stream->send_window;
+	stream->framed += HTTP2_OUTPUT_PROGRESS_BYTES;
+	stream->send_window = 0;
+	test_check_false (web_socket->transport->output_waits (web_socket));
+	stream->send_window = window;
+	test_check_true (web_socket->transport->output_waits (web_socket));
+
 	// the end of a client that left is told by its stream, never by the deadline
 	stream->reset = true;
 	test_check_true (web_socket->transport->output_waits (web_socket));

@@ -542,6 +542,8 @@ typedef struct Http2Stream {
 	/** @internal @brief The bytes of DATA of its response that are in frames, and the ones that were when its deadline was armed. */
 	u64 framed;
 	u64 framed_armed;
+	/** @internal @brief The ones that were when its whole send timeout started: its waits share it, and their progress. */
+	u64 framed_started;
 	/** @internal @brief The ones of the whole connection when its deadline was armed. */
 	u64 framed_connection;
 	/** @internal @brief The deadlines in a row that it got only because the other streams of its connection had the turns. */
@@ -935,12 +937,16 @@ typedef struct Http2Connection {
 
 /**
  * @internal
- * @brief The deadline to send of a stream starts: its progress counts from here.
+ * @brief The deadline to send of a stream starts: the turns of the other ones count from here, and so does its own
+ * progress when it has its whole send timeout again.
  *
  * @param[in] connection the connection
  * @param[in,out] stream the stream
+ * @param[in] whole it has its whole send timeout, and not what the waits before left of it
  */
-CERVER_PRIVATE void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream);
+CERVER_PRIVATE void http2_output_deadline_armed (
+	const Http2Connection *connection, Http2Stream *stream, const bool whole
+);
 
 /** @internal @brief The most deadlines in a row that a stream gets while the other ones of its connection have the turns. */
 #define HTTP2_OUTPUT_YIELDED_LIMIT				4
@@ -950,9 +956,10 @@ CERVER_PRIVATE void http2_output_deadline_armed (const Http2Connection *connecti
 
 /**
  * @internal
- * @brief Decides what happens with a stream whose deadline to send ended. It gets another one only with its window
- * and the one of its connection open, and with #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames since it was armed:
- * its own ones, or the ones of the other streams of its connection while it waits for its turn, a few times in a row.
+ * @brief Decides what happens with a stream whose deadline to send ended. It gets another one only with
+ * #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames: its own ones since its whole send timeout started, also when a window
+ * is closed now, because the one of a client that is slow is closed most of the time; or the ones of the other streams
+ * of its connection since it was armed, with both windows open, while it waits for its turn, a few times in a row.
  *
  * @param[in] connection the connection
  * @param[in,out] stream the stream, that counts the deadlines that it got without a turn

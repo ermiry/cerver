@@ -324,9 +324,10 @@ u32 http2_output_window_update (const i64 window, const size_t unacknowledged, c
 
 #pragma region deadlines
 
-void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream) {
+void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream, const bool whole) {
 
 	stream->framed_armed = stream->framed;
+	if (whole) stream->framed_started = stream->framed;
 	stream->framed_connection = connection->framed;
 
 }
@@ -347,16 +348,16 @@ Http2OutputExpired http2_output_deadline_expired (
 
 	Http2OutputExpired expired = HTTP2_OUTPUT_EXPIRED_CANCEL;
 
-	if ((stream->send_window > 0) && (connection->send_window > 0)) {
+	if (!thread && ((stream->framed - stream->framed_started) >= HTTP2_OUTPUT_PROGRESS_BYTES)) {
+		stream->yielded = 0;
+
+		expired = HTTP2_OUTPUT_EXPIRED_REARM;
+	}
+
+	else if ((stream->send_window > 0) && (connection->send_window > 0)) {
 		const unsigned int limit = thread ? HTTP2_OUTPUT_YIELDED_THREAD_LIMIT : HTTP2_OUTPUT_YIELDED_LIMIT;
 
-		if (!thread && ((stream->framed - stream->framed_armed) >= HTTP2_OUTPUT_PROGRESS_BYTES)) {
-			stream->yielded = 0;
-
-			expired = HTTP2_OUTPUT_EXPIRED_REARM;
-		}
-
-		else if ((stream->yielded < limit) && http2_output_deadline_yields (connection, stream)) {
+		if ((stream->yielded < limit) && http2_output_deadline_yields (connection, stream)) {
 			stream->yielded += 1;
 
 			expired = HTTP2_OUTPUT_EXPIRED_REARM;

@@ -411,6 +411,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->send_timeout = http_connection_send_timeout (connection);
 	connection->output_budget = connection->send_timeout;
 	connection->output_waits = false;
+	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
@@ -1193,6 +1194,8 @@ static void http_connection_output_wait (HttpConnection *connection) {
 	const u64 timeout = connection->stream ?
 		(connection->send_timeout * HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS) : http_connection_send_timeout (connection);
 
+	__atomic_store_n (&connection->output_thread, true, __ATOMIC_SEQ_CST);
+
 	if (
 		!event_loop_output_wait (
 			connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
@@ -1201,6 +1204,8 @@ static void http_connection_output_wait (HttpConnection *connection) {
 	) {
 		http_connection_output_refuse (connection, EAGAIN);
 	}
+
+	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 
 }
 
@@ -1979,7 +1984,11 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 		connection->output_since = connection->loop->now;
 
 		// its progress counts from when its wait starts
-		if (connection->stream) http2_output_deadline_armed (connection->carrier->http2, connection->stream);
+		if (connection->stream) {
+			http2_output_deadline_armed (
+				connection->carrier->http2, connection->stream, connection->output_budget == connection->send_timeout
+			);
+		}
 	}
 
 	const u64 deadline = connection->output_since + connection->output_budget;
@@ -5035,9 +5044,21 @@ static bool http_connection_stream_output_send (HttpConnection *connection) {
 
 }
 
+// a thread can write the response, and wait for its client. The loop writes the one that is complete, and the ones that
+// are told when some of it was sent; another thread can write those too, and it counts while it waits
+static bool http_connection_stream_has_thread (const HttpConnection *connection) {
+
+	return (connection->state != HTTP_CONNECTION_STATE_WRITE) && (
+		__atomic_load_n (&connection->output_thread, __ATOMIC_SEQ_CST)
+		|| (!connection->progress && !http_connection_stream_waits (connection))
+	);
+
+}
+
 // the deadline to send of a connection in the middle of its response ended. The response of a stream whose
-// client takes it, with its windows open and bytes of it in frames since the deadline started, gets its whole
-// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn.
+// client takes it, with bytes of it in frames since its send timeout started, gets its whole send timeout again:
+// it shares its connection with other streams, and each one sends a frame in its turn. What was sent while a thread
+// wrote it can give it one more once it is complete, when no thread waits.
 // One that waits for its turn while the other ones send also gets it, but only a few times
 // returns false when nothing moved, or for a connection with a socket whose request does not count its progress: its
 // output fails
@@ -5046,7 +5067,7 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 	bool rearmed = false;
 
 	if (connection->stream && (http2_output_deadline_expired (
-		connection->carrier->http2, connection->stream, (connection->state != HTTP_CONNECTION_STATE_WRITE)
+		connection->carrier->http2, connection->stream, http_connection_stream_has_thread (connection)
 	) == HTTP2_OUTPUT_EXPIRED_REARM)) {
 		connection->output_budget = connection->send_timeout;
 		connection->output_waits = false;
