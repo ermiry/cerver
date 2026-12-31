@@ -217,8 +217,10 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
  *
  * An answer is never kept longer than what its own response says (RFC 9111 section 4.2.1): the max-age and the
  * s-maxage of its Cache-Control and the date of its Expires shorten the seconds of the endpoint, and a response
- * with a max-age of 0, with an Expires that passed or with one of them that can not be read is not kept. An answer
- * is never served after its time ended, so a must-revalidate changes nothing (RFC 9111 section 5.2.2.2).
+ * with a max-age of 0, with an Expires that passed or with one of them that can not be read is not kept. A response
+ * with both is kept for the shortest one: the pair of a max-age with an Expires that already passed, that some
+ * applications send for old proxies, is never kept. An answer is never served after its time ended, so a
+ * must-revalidate changes nothing (RFC 9111 section 5.2.2.2).
  *
  * The key of an answer has the endpoint, what its scope adds, and the scheme, the host, the path and the query of
  * its request as they came: the same parameters in another order are another answer.
