@@ -33,9 +33,12 @@ extern "C" {
  * permission to get it. A scope that leaves one of them out gives the answer of a person to another one.
  *
  * ```c
- * // WRONG: the handler answers with the boards of the organization of the token, and the key does not have it
+ * // WRONG: the handler answers with the boards of the organization of the token, and the key only has the role:
+ * // the admin of an organization gets the boards that were computed for the admin of another one
  * static bool boards_scope (const HttpReceive *http_receive, const HttpRequest *request, HttpCacheKey *key) {
- * 	return true;
+ * 	const User *user = (const User *) http_request_get_decoded_data (request);
+ *
+ * 	return user && !http_cache_key_add_string (key, user->role);
  * }
  *
  * // right: the organization and the role that the handler looks at are parts of the key
