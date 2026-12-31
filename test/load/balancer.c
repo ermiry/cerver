@@ -4,7 +4,11 @@
 #include <string.h>
 #include <time.h>
 
+#include <pthread.h>
+#include <unistd.h>
+
 #include <cerver/load/balancer.h>
+#include <cerver/load/internal.h>
 #include <cerver/load/route.h>
 #include <cerver/load/service.h>
 
@@ -265,6 +269,11 @@ static void test_balancer_create_handler_id (void) {
 #define ROUTES_SLOT						0x12345u
 #define ROUTES_GENERATION				0x0abc
 
+// the times that the slots use all of their generations, and the rest of the ones that end it
+#define ROUTES_REST_ROUNDS				3
+#define ROUTES_REST_MILLISECONDS		256
+#define ROUTES_REST_THREADS				8
+
 // the id has the generation in its high bits and the slot in its low bits
 static void test_balancer_route_id (void) {
 
@@ -336,6 +345,136 @@ static void test_balancer_route_generation (void) {
 
 }
 
+// a connection starts and ends in the balancer
+static u32 test_balancer_route_cycle (Balancer *balancer, Socket *socket) {
+
+	const u32 route_id = balancer_connection_start (balancer, socket);
+	balancer_connection_end (balancer, route_id);
+
+	return route_id;
+
+}
+
+// the route ids do not come back while the slots that used all of theirs rest, that are not free
+static void test_balancer_route_rest (void) {
+
+	Balancer *balancer = test_balancer_create (BALANCER_TYPE_ROUND_ROBIN);
+
+	Socket *socket = socket_create (ROUTES_SOCK_FD);
+	test_check_ptr (socket);
+
+	bool *used = (bool *) calloc (ROUTES_REST_ROUNDS * (BALANCER_ROUTE_GENERATION_MASK + 1), sizeof (bool));
+	test_check_ptr (used);
+
+	for (u32 i = 0; i < (ROUTES_REST_ROUNDS * BALANCER_ROUTE_GENERATION_MASK); i++) {
+		const u32 route_id = test_balancer_route_cycle (balancer, socket);
+		test_check (route_id != 0, "a connection was not routed");
+
+		const u32 slot = balancer_route_id_slot (route_id);
+		test_check (slot < ROUTES_REST_ROUNDS, "more slots than the needed ones were used");
+
+		const u32 idx = (slot * (BALANCER_ROUTE_GENERATION_MASK + 1)) + balancer_route_id_generation (route_id);
+		test_check (!used[idx], "a route id came back");
+		used[idx] = true;
+	}
+
+	free (used);
+
+	socket->sock_fd = -1;
+	socket_delete (socket);
+
+	balancer_delete (balancer);
+
+}
+
+// a slot is taken again when its rest ends, and not before
+static void test_balancer_route_rest_end (void) {
+
+	Balancer *balancer = test_balancer_create (BALANCER_TYPE_ROUND_ROBIN);
+	((BalancerRests *) balancer)->rest = ROUTES_REST_MILLISECONDS;
+
+	Socket *socket = socket_create (ROUTES_SOCK_FD);
+	test_check_ptr (socket);
+
+	struct timespec start = { 0, 0 };
+	for (u32 i = 0; i < BALANCER_ROUTE_GENERATION_MASK; i++) {
+		(void) clock_gettime (CLOCK_MONOTONIC, &start);
+		test_check_unsigned_eq (balancer_route_id_slot (test_balancer_route_cycle (balancer, socket)), 0, NULL);
+	}
+
+	// the next connection takes a slot that was never used, unless this machine took longer than the rest
+	const u32 other = balancer_connection_start (balancer, socket);
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+	const double passed = ((double) (now.tv_sec - start.tv_sec) * 1e3) + ((double) (now.tv_nsec - start.tv_nsec) / 1e6);
+	if (passed < (ROUTES_REST_MILLISECONDS - 1)) {
+		test_check_unsigned_eq (balancer_route_id_slot (other), 1, "the slot was taken before the end of its rest");
+	}
+
+	(void) usleep ((ROUTES_REST_MILLISECONDS + 1) * 1000);
+
+	const u32 route_id = balancer_connection_start (balancer, socket);
+	if (balancer_route_id_slot (other) == 1) {
+		test_check_unsigned_eq (
+			route_id, balancer_route_id (0, BALANCER_ROUTE_FIRST_GENERATION), "the slot was not taken after its rest"
+		);
+	}
+
+	balancer_connection_end (balancer, route_id);
+	balancer_connection_end (balancer, other);
+
+	test_check_unsigned_eq (((const BalancerRests *) balancer)->first, BALANCER_ROUTE_NONE, NULL);
+	test_check_unsigned_eq (((const BalancerRests *) balancer)->last, BALANCER_ROUTE_NONE, NULL);
+
+	socket->sock_fd = -1;
+	socket_delete (socket);
+
+	balancer_delete (balancer);
+
+}
+
+static void *test_balancer_route_rest_thread (void *balancer_ptr) {
+
+	Balancer *balancer = (Balancer *) balancer_ptr;
+
+	Socket *socket = socket_create (ROUTES_SOCK_FD);
+	test_check_ptr (socket);
+
+	for (u32 i = 0; i < (ROUTES_REST_ROUNDS * BALANCER_ROUTE_GENERATION_MASK); i++) {
+		const u32 route_id = balancer_connection_start (balancer, socket);
+
+		Socket *routed = balancer_route_get (balancer, route_id);
+		test_check_ptr_eq (routed, socket);
+		socket_delete (routed);
+
+		balancer_connection_end (balancer, route_id);
+	}
+
+	socket->sock_fd = -1;
+	socket_delete (socket);
+
+	return NULL;
+
+}
+
+// the slots rest and are taken again while many connections start and end, each one always has its own route
+static void test_balancer_route_rest_threads (void) {
+
+	Balancer *balancer = test_balancer_create (BALANCER_TYPE_ROUND_ROBIN);
+	((BalancerRests *) balancer)->rest = 1;
+
+	pthread_t threads[ROUTES_REST_THREADS];
+	for (unsigned int i = 0; i < ROUTES_REST_THREADS; i++) {
+		test_check_int_eq (pthread_create (&threads[i], NULL, test_balancer_route_rest_thread, balancer), 0, NULL);
+	}
+
+	for (unsigned int i = 0; i < ROUTES_REST_THREADS; i++) test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+
+	balancer_delete (balancer);
+
+}
+
 // the slots grow up to BALANCER_ROUTES_MAX, one more connection is not routed
 static void test_balancer_route_limit (void) {
 
@@ -359,6 +498,20 @@ static void test_balancer_route_limit (void) {
 	const u32 reused = balancer_connection_start (balancer, socket);
 	test_check_unsigned_eq (balancer_route_id_slot (reused), balancer_route_id_slot (routes[0]), NULL);
 	routes[0] = reused;
+
+	// the only free slot rests after its last generation, so no connection is routed until its rest ends
+	for (u32 i = balancer_route_id_generation (reused); i <= BALANCER_ROUTE_GENERATION_MASK; i++) {
+		balancer_connection_end (balancer, routes[0]);
+		routes[0] = balancer_connection_start (balancer, socket);
+	}
+
+	test_check_unsigned_eq (routes[0], 0, "a connection was routed in a slot that rests");
+
+	((BalancerRests *) balancer)->ends[balancer_route_id_slot (reused)] = 0;
+	routes[0] = balancer_connection_start (balancer, socket);
+	test_check_unsigned_eq (
+		routes[0], balancer_route_id (balancer_route_id_slot (reused), BALANCER_ROUTE_FIRST_GENERATION), NULL
+	);
 
 	for (u32 i = 0; i < BALANCER_ROUTES_MAX; i++) balancer_connection_end (balancer, routes[i]);
 
@@ -395,6 +548,9 @@ int main (void) {
 	// routes
 	test_balancer_route_id ();
 	test_balancer_route_generation ();
+	test_balancer_route_rest ();
+	test_balancer_route_rest_end ();
+	test_balancer_route_rest_threads ();
 	test_balancer_route_limit ();
 
 	(void) printf ("\nDone with BALANCER tests!\n\n");
