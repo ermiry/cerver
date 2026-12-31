@@ -5,6 +5,10 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.4 (from 2.3)
 
+- **`Balancer` and `BalancerRoute` have new fields:** everything that reads them has to be built again.
+- **A slot of the routes of a load balancer rests for one hour after its last generation,** so the route id of a
+  connection that ended is not used again before. A response that a service sends more than one hour after its
+  connection ended is the only one that is not known to be late.
 - **`HttpReceive`, `HttpCerver`, `HttpRouteSettings` and `HttpRouteStats` have new fields:** everything that reads
   them has to be built again.
 - **A response whose client takes less than 8 KiB per second can end before its send timeout.** It only happens while
