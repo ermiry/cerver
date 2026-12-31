@@ -4206,6 +4206,64 @@ static void test_server_pressure_buffered_reader (void) {
 
 }
 
+// the buffer of a client that is full before its thread waits for it, what it reads each tenth of a second, the
+// requests that wait and the tenths of a second that they do
+#define SERVER_TEST_PRESSURE_FULL_BUFFER		(1 << 17)
+#define SERVER_TEST_PRESSURE_FULL_PIECE			10240
+#define SERVER_TEST_PRESSURE_FULL_WAITING		8
+#define SERVER_TEST_PRESSURE_FULL_PARTS			35
+
+// every thread of a pool waits for a client that reads all the time, well over the minimum, from a large buffer of
+// its own that was full before its thread waited for it, so its kernel confirms nothing for a while; with twice as
+// many requests waiting as the pool has threads, none of their responses ends
+static void test_server_pressure_full_reader (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
+	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false };
+		readers[idx].piece = SERVER_TEST_PRESSURE_FULL_PIECE;
+		readers[idx].fd = server_test_pressure_connect (
+			server->port, addresses[idx], big_request, SERVER_TEST_PRESSURE_FULL_BUFFER
+		);
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	int waiting[SERVER_TEST_PRESSURE_FULL_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) {
+		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_PARTS; idx++) {
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	test_check_unsigned_eq (
+		server_test_pressure_cuts (server), 0, "the response of a client that reads over the minimum ended"
+	);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) (void) close (waiting[idx]);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+
+		(void) close (readers[idx].fd);
+	}
+
+	server_test_pressure_stop (server);
+
+}
+
 // the bytes that a client takes fast before it stops, and the time that makes them old
 #define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 22)
 #define SERVER_TEST_PRESSURE_START_AGE			5
@@ -7379,6 +7437,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_large_buffer);
 		test_run (test_server_pressure_buffered);
 		test_run (test_server_pressure_buffered_reader);
+		test_run (test_server_pressure_full_reader);
 		test_run (test_server_pressure_idle);
 		test_run (test_server_pressure_kept);
 		test_run (test_server_pressure_late);
