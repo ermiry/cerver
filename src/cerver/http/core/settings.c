@@ -305,7 +305,10 @@ u8 cerver_http_add_responses_header (
 
 	u8 retval = 1;
 
-	if (http_cerver && actual_header) {
+	if (
+		http_cerver && actual_header
+		&& (type != HTTP_HEADER_CONTENT_LENGTH) && (type != HTTP_HEADER_TRANSFER_ENCODING)
+	) {
 		const char *name = cerver_http_header_to_string (type);
 
 		if (cerver_http_responses_headers_are_open (http_cerver, name)) {

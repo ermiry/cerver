@@ -5032,7 +5032,8 @@ u8 cerver_http_response_set_header (
 
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
-	return writer ? http_response_header_set (writer, header, value) : 1;
+	return (writer && (header != HTTP_HEADER_TRANSFER_ENCODING)) ?
+		http_response_header_set (writer, header, value) : 1;
 
 }
 
@@ -5043,7 +5044,8 @@ u8 cerver_http_response_add_header (
 
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
-	return writer ? http_response_header_add (writer, header, value) : 1;
+	return (writer && (header != HTTP_HEADER_TRANSFER_ENCODING)) ?
+		http_response_header_add (writer, header, value) : 1;
 
 }
 
@@ -5536,7 +5538,10 @@ u8 cerver_http_prepared_set_header (
 
 	u8 retval = 1;
 
-	if (prepared && !http_response_header_set (prepared, header, value)) {
+	if (
+		prepared && (header != HTTP_HEADER_TRANSFER_ENCODING)
+		&& !http_response_header_set (prepared, header, value)
+	) {
 		retval = http_response_compile (prepared);
 	}
 

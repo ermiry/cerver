@@ -201,7 +201,7 @@ CERVER_EXPORT void cerver_http_set_default_delete_custom_data (
  * @param[in] actual_header the value, copied
  * @retval 0 the header was added
  * @retval 1 a NULL argument, a value that is not valid or a header that does not fit; the cerver keeps the one that it
- * had
+ * had. Also Content-Length and Transfer-Encoding: only the cerver says where each response ends
  * @note Add them before the cerver starts, after that it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 cerver_http_add_responses_header (
