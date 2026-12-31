@@ -4365,8 +4365,9 @@ static int server_test_pressure_kept (const ServerTest *server) {
 #define SERVER_TEST_PRESSURE_PAUSE_SECONDS		8
 #define SERVER_TEST_PRESSURE_PAUSE_PIECE		5120
 
-// the tenths of a second before the client of the stream takes its first piece: its thread waits for it
-#define SERVER_TEST_PRESSURE_PAUSE_PARTS		3
+// the tenths of a second before the client of the stream takes its first piece: its thread waits for it for
+// longer than the kernel of a client takes the start of a response by itself
+#define SERVER_TEST_PRESSURE_PAUSE_PARTS		8
 
 // a client takes the first piece of a stream after a moment, and the handler of the stream takes some seconds before
 // the next one, while the other threads of the pool wait for clients that read slowly, more than the least. Requests
