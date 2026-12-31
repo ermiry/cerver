@@ -47,4 +47,6 @@ extern void http2_tests_tunnel (void);
 
 extern void http2_tests_disconnect (void);
 
+extern void http2_tests_values (void);
+
 #endif
