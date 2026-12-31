@@ -62,15 +62,26 @@ count_allocations () {
 	kill -TERM $pid
 	wait $pid
 
-	grep "total heap usage" "$log" | sed -E 's/.*usage: ([0-9,]+) allocs.*/\1/' | tr -d ','
+	local allocations
+	allocations=$(grep "total heap usage" "$log" | sed -E 's/.*usage: ([0-9,]+) allocs.*/\1/' | tr -d ',')
+
+	if [ -z "$allocations" ]; then
+		echo "the $mode server ended without its allocations" >&2
+		tail -n 32 "$log" >&2
+		return 1
+	fi
+
+	echo "$allocations"
 }
 
 # the allocations of each unit (a connection or a packet) that the second run adds
 allocations_per_unit () {
 	local mode="$1" count="$2" client_mode="$3"
 
-	local single=$(count_allocations "$mode" "$count" $client_mode) || return 1
-	local double=$(count_allocations "$mode" $(( count * 2 )) $client_mode) || return 1
+	# local always succeeds: with the assignment in it, the failure of a server or of its client is lost
+	local single double
+	single=$(count_allocations "$mode" "$count" $client_mode) || return 1
+	double=$(count_allocations "$mode" $(( count * 2 )) $client_mode) || return 1
 
 	echo $(( (double - single) / count ))
 }
@@ -80,10 +91,8 @@ FAILED=0
 check_mode () {
 	local mode="$1" unit="$2" count="$3" max_allocations="$4" client_mode="$5"
 
-	local per_unit=$(allocations_per_unit "$mode" "$count" $client_mode)
-	if [ -z "$per_unit" ]; then
-		return 1
-	fi
+	local per_unit
+	per_unit=$(allocations_per_unit "$mode" "$count" $client_mode) || { echo "$mode: not counted"; return 1; }
 
 	echo "$mode: $per_unit allocations per $unit"
 
