@@ -345,9 +345,10 @@ CERVER_HIDDEN u8 http_receive_deferred_complete (const HttpReceive *http_receive
  * @brief Leaves the time of a request to its loop before its middlewares and its handler run, when its endpoint answers
  * the ones whose time ended (http_endpoint_set_timeout_answer ()).
  *
- * @param[in] http_receive the receive, in the thread that handles it
  * The thread ends a request that is guarded (http_receive_is_guarded ()) with http_receive_guard_end (), in place of the
  * end of any other one.
+ *
+ * @param[in] http_receive the receive, in the thread that handles it
  * @since 2.4
  */
 CERVER_HIDDEN void http_receive_guard_start (const HttpReceive *http_receive);
