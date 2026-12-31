@@ -480,9 +480,12 @@ static bool http_pressure_part (
 
 	watch->looked = looks;
 
-	// the jobs that wait for a thread: the mutex of the pool is never taken with the one of the pressure
+	// the jobs that wait for a thread: the mutex of the pool is never taken with the one of the pressure. The idle
+	// connections that a thread gave back a moment ago are not requests that wait: a free thread goes around them
 	const unsigned int threads = watch->thpool->n_threads;
-	const unsigned int waiting_jobs = thpool_get_queued (watch->thpool);
+	const unsigned int waiting_jobs = thpool_get_queued_waiting (
+		watch->thpool, HTTP_PRESSURE_RETURNED, HTTP_PRESSURE_RETURNED_EACH, HTTP_PRESSURE_RETURNED_MOST
+	);
 
 	bool cut = false;
 

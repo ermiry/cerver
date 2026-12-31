@@ -31,6 +31,22 @@ extern "C" {
 /** @internal @brief The same, in a pool with twice as many jobs waiting as it has threads. */
 #define HTTP_PRESSURE_GRACE_HEAVY					250
 
+/**
+ * @internal
+ * @brief The milliseconds that an idle connection that its thread gave back to the queue of its pool waits, at
+ * least, to count as a request that waits for a thread: the time between two looks at a response.
+ *
+ * With a thread free, each of them waits for the few milliseconds that the thread gives to each one before it,
+ * and never that long: only the ones that no thread can take get that old, and then one of them can have a request.
+ */
+#define HTTP_PRESSURE_RETURNED						HTTP_PRESSURE_PART
+
+/** @internal @brief The milliseconds more for each of them in the queue: what a free thread waits for each one. */
+#define HTTP_PRESSURE_RETURNED_EACH					4
+
+/** @internal @brief The most that one of them waits to count, however many they are: more than that is a real wait. */
+#define HTTP_PRESSURE_RETURNED_MOST					HTTP_PRESSURE_GRACE
+
 /** @internal @brief The milliseconds after its first wait in which the kernel of a client takes a response by itself. */
 #define HTTP_PRESSURE_SETTLE						500
 
