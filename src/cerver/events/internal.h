@@ -538,6 +538,18 @@ typedef struct EventLoop {
 	 * @since 3.0b-48
 	 */
 	bool behind;
+	/**
+	 * @internal
+	 * @brief The milliseconds that the loop worked, out of the waits of its backend, in the steps that ended: its
+	 * handlers, its looks and its timers. Only its thread reads it, with event_loop_busy_time ().
+	 *
+	 * @since 3.0b-50
+	 */
+	u64 busy_time;
+	/** @internal @brief When the work of the current step started: its first completion, or the end of its wait. @since 3.0b-50 */
+	u64 work_from;
+	/** @internal @brief The current step already works, #work_from is its own. @since 3.0b-50 */
+	bool working;
 
 	/** @internal @brief Its lanes: the first one is the one of the default pool, the others are set with event_loop_lane_set (). */
 	EventLane lanes[EVENT_LOOP_LANES_SIZE];
@@ -767,6 +779,19 @@ CERVER_PRIVATE unsigned int event_loop_lane_set (
  * @param[in] loop the loop, it can be NULL
  */
 CERVER_PRIVATE void event_loop_delete (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Returns the milliseconds that a loop has worked until the time of its current step: what its steps took
+ * out of the waits of its backend, with the one that runs. A time that started at EventLoop::now and this value
+ * tell later how much of what passed was of the loop, and not of whom it waited for.
+ *
+ * @param[in] loop the loop
+ * @return the milliseconds
+ * @note Only in the thread of the loop: nothing of it is atomic.
+ * @since 3.0b-50
+ */
+CERVER_PRIVATE u64 event_loop_busy_time (const EventLoop *loop);
 
 /**
  * @internal

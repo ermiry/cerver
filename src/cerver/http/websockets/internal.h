@@ -430,6 +430,16 @@ struct CerverHttpWebSocket {
 	u64 close_until;
 	/** @internal @brief Until when the first frame of the queue can be sent, 0 with an empty queue. */
 	u64 output_until;
+	/** @internal @brief When the time of the first frame of the queue started. @since 3.0b-50 */
+	u64 output_from;
+	/** @internal @brief What its loop had worked by then, event_loop_busy_time (). @since 3.0b-50 */
+	u64 output_busy;
+	/** @internal @brief The bytes that its socket took, of every frame. @since 3.0b-50 */
+	u64 output_bytes;
+	/** @internal @brief #output_bytes when the time of the first frame started, or ended the last time. @since 3.0b-50 */
+	u64 output_seen;
+	/** @internal @brief The time of the first frame already ended once: it goes on only while its socket takes bytes. @since 3.0b-50 */
+	bool output_again;
 	/** @internal @brief When the job of the handlers is given again to a pool that had no place, 0 without one. */
 	u64 retry_at;
 	/** @internal @brief The time that the timer of the source is armed for, 0 when it is not. */
@@ -771,6 +781,21 @@ CERVER_HIDDEN void cerver_http_web_socket_loop_overflowed (CerverHttpWebSocket *
  * @threadsafety Only the thread of the event loop of the connection.
  */
 CERVER_HIDDEN void cerver_http_web_socket_loop_output_started (CerverHttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief The time of the first frame of the queue counts from a time of its loop: its send timeout ends after it,
+ * without what its loop works meanwhile.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] from the time, EventLoop::now when it was read
+ * @param[in] busy what its loop had worked at that time, event_loop_busy_time () read with it
+ * @threadsafety Only the thread of the event loop of the connection.
+ * @since 3.0b-50
+ */
+CERVER_HIDDEN void cerver_http_web_socket_loop_output_from (
+	CerverHttpWebSocket *web_socket, const u64 from, const u64 busy
+);
 
 /**
  * @internal

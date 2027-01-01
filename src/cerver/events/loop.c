@@ -1761,6 +1761,34 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 
 }
 
+// the work of a step starts with the time that the loop already read: its first completion, or the end of its wait
+static void event_loop_work_begin (EventLoop *loop) {
+
+	if (!loop->working) {
+		loop->working = true;
+
+		loop->work_from = loop->now;
+	}
+
+}
+
+// the work of the last step ends when the next one reads its time, before it waits
+static void event_loop_work_end (EventLoop *loop) {
+
+	if (loop->working) {
+		loop->busy_time += (loop->now - loop->work_from);
+
+		loop->working = false;
+	}
+
+}
+
+u64 event_loop_busy_time (const EventLoop *loop) {
+
+	return loop->busy_time + (loop->working ? (loop->now - loop->work_from) : 0);
+
+}
+
 // the completions of a step arrive after its wait, that can have slept any time (a loop without timers sleeps
 // until something happens): the deadlines that they arm count from the time when they arrived, not from the
 // one before the wait. A connection that arrived after an idle loop slept more than its timeouts would have
@@ -1777,6 +1805,8 @@ static void event_loop_completion_time (EventLoop *loop) {
 
 	if (!loop->now_read) {
 		loop->now = loop->clock ();
+
+		event_loop_work_begin (loop);
 
 		loop->now_read = true;
 
@@ -1961,6 +1991,8 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		loop->now = loop->clock ();
 		loop->now_read = false;
 
+		event_loop_work_end (loop);
+
 		const int completions = event_backend_wait (
 			loop->backend, event_loop_wait_time (loop, timeout), event_loop_completion, loop
 		);
@@ -1968,6 +2000,9 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		__atomic_store_n (&loop->sleeping, false, __ATOMIC_SEQ_CST);
 
 		loop->now = loop->clock ();
+
+		// a wait that gave nothing: what follows it is work too
+		event_loop_work_begin (loop);
 
 		handled = (completions > 0) ? completions : 0;
 

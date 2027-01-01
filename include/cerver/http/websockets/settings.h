@@ -471,7 +471,14 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_close_timeout_milliseconds 
  * @param[in] send_timeout the milliseconds, 0 uses the send timeout of the HTTP cerver
  * @retval 0 the value was set
  * @retval 1 NULL settings
- * @note The time is of the whole frame: a peer that reads slowly but never stops also ends it.
+ * @note The time is of the whole frame: a peer that reads slowly but never stops also ends it. With an event loop
+ * that is on time, the frame ends up to 256 milliseconds later than its time.
+ * @note What its event loop works meanwhile is not counted, a handler that takes long in it or the turns of its
+ * other connections, so a loop that is late makes it longer. With a loop that is always busy, a peer that takes
+ * nothing ends in a little more than two times this, and one that takes some bytes from time to time has no limit
+ * of time until its frame ends. After a handler that held the loop, a peer that takes nothing has this time again.
+ * @note Over HTTP/2 the time that a handler holds the loop is counted: no handler of a loop should take that long.
+ * The turns of the other connections of its loop do not end the frame.
  * @since 3.0b-21 (it was the time of each send, that waited for its peer)
  */
 CERVER_EXPORT u8 cerver_http_web_socket_settings_set_send_timeout_milliseconds (

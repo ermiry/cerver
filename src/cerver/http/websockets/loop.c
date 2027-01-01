@@ -201,11 +201,53 @@ static void cerver_http_web_socket_loop_output_until (CerverHttpWebSocket *web_s
 
 }
 
+void cerver_http_web_socket_loop_output_from (CerverHttpWebSocket *web_socket, const u64 from, const u64 busy) {
+
+	const unsigned int timeout = web_socket->settings.send_timeout;
+
+	web_socket->output_from = from;
+	web_socket->output_busy = busy;
+	web_socket->output_seen = web_socket->output_bytes;
+	web_socket->output_again = false;
+
+	web_socket->output_until = timeout ? (from + timeout) : CERVER_HTTP_WEB_SOCKET_NO_TIME;
+
+	cerver_http_web_socket_times_update (web_socket);
+
+}
+
 void cerver_http_web_socket_loop_output_started (CerverHttpWebSocket *web_socket) {
 
 	if (web_socket->transport->output_started) web_socket->transport->output_started (web_socket);
 
-	cerver_http_web_socket_loop_output_until (web_socket);
+	// both are of the same time of its loop
+	cerver_http_web_socket_loop_output_from (
+		web_socket, cerver_http_web_socket_loop_now (web_socket),
+		event_loop_busy_time (cerver_http_web_socket_loop_get (web_socket))
+	);
+
+}
+
+// what is left of the time of a frame that ended by the clock: the time is of the peer, so what its loop worked
+// since the frame started is not counted, a handler that took long or the turns of the other connections. The
+// first time the frame goes on for what is left, never more than its send timeout: a loop that was held had no
+// turn to write, also to a socket that had room. After it, only when its socket took something since the last
+// time: a peer that takes nothing ends in its second time at most, and one that takes a little in each turn of a
+// loop that is always busy goes on until its frame ends, with the queue of the connection as the limit of what
+// it keeps
+// returns the milliseconds, 0 for a frame that ends
+static u64 cerver_http_web_socket_loop_output_left (const CerverHttpWebSocket *web_socket) {
+
+	const u64 timeout = web_socket->settings.send_timeout;
+
+	const u64 passed = cerver_http_web_socket_loop_now (web_socket) - web_socket->output_from;
+	const u64 busy = event_loop_busy_time (cerver_http_web_socket_loop_get (web_socket)) - web_socket->output_busy;
+
+	const u64 idle = (passed > busy) ? (passed - busy) : 0;
+
+	const bool moved = !web_socket->output_again || (web_socket->output_bytes != web_socket->output_seen);
+
+	return ((idle < timeout) && moved) ? (timeout - idle) : 0;
 
 }
 
@@ -214,12 +256,26 @@ static void cerver_http_web_socket_loop_output_expired (CerverHttpWebSocket *web
 
 	const CerverHttpWebSocketTransport *transport = web_socket->transport;
 
-	if (transport->output_waits && transport->output_waits (web_socket)) {
-		cerver_http_web_socket_loop_output_until (web_socket);
+	// a stream of HTTP/2 waits for the turn of its connection, that says it by itself
+	if (transport->output_waits) {
+		if (transport->output_waits (web_socket)) cerver_http_web_socket_loop_output_until (web_socket);
+		else cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
 	}
 
 	else {
-		cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
+		const u64 left = cerver_http_web_socket_loop_output_left (web_socket);
+		if (left) {
+			web_socket->output_seen = web_socket->output_bytes;
+			web_socket->output_again = true;
+
+			web_socket->output_until = cerver_http_web_socket_loop_now (web_socket) + left;
+
+			cerver_http_web_socket_times_update (web_socket);
+		}
+
+		else {
+			cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
+		}
 	}
 
 }
