@@ -2605,6 +2605,13 @@ void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *session) {
 
 }
 
+// the SSL of a session, for the part of the provider that speaks QUIC (quic/openssl.c)
+void *cerver_crypto_provider_tls_session_handle (const CryptoTlsSession *session) {
+
+	return session->ssl;
+
+}
+
 CryptoTlsResult cerver_crypto_provider_tls_session_handshake (
 	CryptoTlsSession *session, TlsFailure *failure
 ) {

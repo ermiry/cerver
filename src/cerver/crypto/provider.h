@@ -394,6 +394,15 @@ CERVER_HIDDEN void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *
 
 /**
  * @internal
+ * @brief The session of the provider itself, for the part of it that speaks QUIC (quic/provider.h).
+ *
+ * @param[in] session the session
+ * @return what the provider has, the session keeps it
+ */
+CERVER_HIDDEN void *cerver_crypto_provider_tls_session_handle (const CryptoTlsSession *session);
+
+/**
+ * @internal
  * @brief Runs the handshake as far as the received records allow.
  *
  * @param[in,out] session the session
