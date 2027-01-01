@@ -1273,6 +1273,16 @@ static void event_loop_accept_place (
 
 }
 
+// the connections of a cerver that is not a web one are of who takes them: the loop does not count them, their
+// limit is of their owner. One that is not taken is closed
+static void event_loop_accept_give (
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+) {
+
+	if (loop->cerver->event_accepted (loop, fd, address, listener)) (void) close (fd);
+
+}
+
 // a loop that stops does not take the connections that were on their way: its cerver can not run their requests
 // anymore (they would wait for the drain to end and get a 503), so their clients try another one. Its listener
 // counts every connection that it accepted, also the ones that are closed here and the ones that wait for a place
@@ -1283,6 +1293,7 @@ static void event_loop_accepted (
 	cerver_listener_accepted_add (loop->cerver, listen->listener);
 
 	if (event_loop_is_stopping (loop)) (void) close (fd);
+	else if (loop->cerver->event_accepted) event_loop_accept_give (loop, fd, address, listen->listener);
 	else if (event_loop_accept_has_place (loop)) event_loop_accept_place (loop, fd, address, listen->listener);
 	else event_loop_accept_hold (loop, fd, listen->listener);
 
