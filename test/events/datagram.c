@@ -3,10 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -49,6 +51,23 @@
 
 // a step that only looks
 #define DATAGRAM_TEST_LOOK					0
+
+// the loops of a group, and the datagrams that each one gets in each test
+#define DATAGRAM_TEST_LOOPS					4
+#define DATAGRAM_TEST_ROUNDS				8
+
+// the rounds of the test of the loops in their threads
+#define DATAGRAM_TEST_THREADS_ROUNDS		200
+
+// the byte of a datagram that says its loop, and one that is not the position of a loop
+#define DATAGRAM_TEST_LOOP_POSITION			1
+#define DATAGRAM_TEST_LOOP_NONE				200
+
+// the loop whose socket is closed
+#define DATAGRAM_TEST_LOOP_CLOSED			1
+
+// the copies that the mailbox of a loop keeps in the test of the one that is full
+#define DATAGRAM_TEST_FORWARDED				8
 
 // ECT(0) and ECT(1)
 #define DATAGRAM_TEST_ECN_SENT				2
@@ -831,7 +850,583 @@ static void test_datagram_unread (const CerverEventsBackend backend) {
 
 }
 
+// the owner of the socket of a loop of a group
+typedef struct DatagramGroupOwner {
+
+	unsigned int idx;
+
+	// the datagrams that it got: the ones of its loop, and the ones that say no loop; atomic
+	unsigned int own;
+	unsigned int none;
+	// it got one of another loop; atomic
+	bool misrouted;
+	// one of them had not the address of the peer of the test, or a local address that is not the loopback
+	bool bad_address;
+
+} DatagramGroupOwner;
+
+typedef struct DatagramGroupTest {
+
+	EventLoop *loops[DATAGRAM_TEST_LOOPS];
+	DatagramGroup *group;
+
+	DatagramGroupOwner owners[DATAGRAM_TEST_LOOPS];
+
+	int family;
+
+	int peer;
+	struct sockaddr_storage peer_address;
+
+} DatagramGroupTest;
+
+static DatagramGroupTest datagram_group_test;
+
+// the loops of the group of the test run in their own threads, not in the one of the test
+static bool datagram_group_threads = false;
+
+// the second byte of a datagram is the position of its loop: the rule of the filter of the tests and what their
+// route says
+static const DatagramFilter datagram_group_filter = {
+	.mask = 0, .value = 0, .position_match = DATAGRAM_TEST_LOOP_POSITION, .position_other = DATAGRAM_TEST_LOOP_POSITION
+};
+
+static int datagram_group_route (const u8 *data, const size_t length, const unsigned int n_loops) {
+
+	return ((length > DATAGRAM_TEST_LOOP_POSITION) && (data[DATAGRAM_TEST_LOOP_POSITION] < n_loops)) ?
+		(int) data[DATAGRAM_TEST_LOOP_POSITION] : DATAGRAM_ROUTE_NONE;
+
+}
+
+static void datagram_group_received (void *owner_ptr, Datagram *datagrams, const size_t count, const u64 now) {
+
+	DatagramGroupOwner *owner = (DatagramGroupOwner *) owner_ptr;
+	const DatagramGroupTest *test = &datagram_group_test;
+
+	(void) now;
+
+	for (size_t idx = 0; idx < count; idx++) {
+		const Datagram *datagram = &datagrams[idx];
+		const int route = datagram_group_route (datagram->data, datagram->length, DATAGRAM_TEST_LOOPS);
+
+		if (route == DATAGRAM_ROUTE_NONE) (void) __atomic_add_fetch (&owner->none, 1, __ATOMIC_SEQ_CST);
+		else if ((unsigned int) route == owner->idx) (void) __atomic_add_fetch (&owner->own, 1, __ATOMIC_SEQ_CST);
+		else __atomic_store_n (&owner->misrouted, true, __ATOMIC_SEQ_CST);
+
+		if (
+			(datagram_test_port (&datagram->peer) != datagram_test_port (&test->peer_address))
+			|| !datagram_test_is_loopback (&datagram->local)
+		) {
+			owner->bad_address = true;
+		}
+	}
+
+}
+
+static DatagramSettings datagram_group_settings (void) {
+
+	DatagramSettings settings = datagram_test_settings ();
+	settings.received = datagram_group_received;
+
+	return settings;
+
+}
+
+// what the peer sends to the group: the second byte says its loop
+static void datagram_group_send (const u8 loop, const size_t length) {
+
+	const DatagramGroupTest *test = &datagram_group_test;
+
+	u8 bytes[DATAGRAM_TEST_BYTES] = { 0 };
+	bytes[DATAGRAM_TEST_LOOP_POSITION] = loop;
+
+	test_check_long_int_eq (
+		(long) sendto (
+			test->peer, bytes, length, 0,
+			(const struct sockaddr *) datagram_socket_address (datagram_group_socket (test->group, 0)),
+			datagram_test_address_size (test->family)
+		),
+		(long) length, NULL
+	);
+
+}
+
+static void datagram_group_step (void) {
+
+	for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+		test_check_int_gt (event_loop_step (datagram_group_test.loops[idx], DATAGRAM_TEST_LOOK), -1);
+	}
+
+}
+
+static unsigned int datagram_group_got (void) {
+
+	unsigned int got = 0;
+
+	for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+		got += datagram_group_test.owners[idx].own + datagram_group_test.owners[idx].none;
+	}
+
+	return got;
+
+}
+
+// steps the loops until their owners got that many, or for the time of the test
+static void datagram_group_wait (const unsigned int expected) {
+
+	const struct timespec interval = { 0, DATAGRAM_TEST_STEP * 100000L };
+
+	for (unsigned int left = DATAGRAM_TEST_STEPS * 10 * test_time_scale (); left && (datagram_group_got () < expected); left--) {
+		datagram_group_step ();
+
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (datagram_group_got (), expected, NULL);
+
+}
+
+static void datagram_group_stats (DatagramStats *total) {
+
+	DatagramStats stats;
+
+	(void) memset (total, 0, sizeof (DatagramStats));
+
+	for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+		datagram_socket_stats (datagram_group_socket (datagram_group_test.group, idx), &stats);
+
+		total->received += stats.received;
+		total->forwarded += stats.forwarded;
+		total->dropped += stats.dropped;
+		total->relayed += stats.relayed;
+	}
+
+}
+
+static bool datagram_group_start (
+	const CerverEventsBackend backend, const int family, const DatagramSettings *settings
+) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	struct sockaddr_storage address;
+	void *owners[DATAGRAM_TEST_LOOPS];
+
+	(void) memset (test, 0, sizeof (DatagramGroupTest));
+
+	test->family = family;
+	test->peer = datagram_test_peer (family, &test->peer_address);
+
+	if (test->peer < 0) {
+		(void) printf ("\nIPv6 is not available, a test of the groups of datagrams with it is skipped\n");
+	}
+
+	for (unsigned int idx = 0; (test->peer >= 0) && (idx < DATAGRAM_TEST_LOOPS); idx++) {
+		test->loops[idx] = event_loop_create_alone (backend);
+
+		test->owners[idx].idx = idx;
+		owners[idx] = &test->owners[idx];
+	}
+
+	if ((test->peer >= 0) && !test->loops[0]) {
+		test_check_true ((backend == CERVER_EVENTS_BACKEND_URING) && !test_backend_is (TEST_BACKEND_URING));
+
+		(void) printf ("\nio_uring is not available, a test of the groups of datagrams with it is skipped\n");
+
+		(void) close (test->peer);
+	}
+
+	if (test->loops[0]) {
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) test_check_ptr (test->loops[idx]);
+
+		datagram_test_loopback (family, &address);
+
+		test->group = datagram_group_create (
+			(EventLoop *const *) test->loops, DATAGRAM_TEST_LOOPS, &address, settings, owners
+		);
+
+		test_check_ptr (test->group);
+		test_check_false (datagram_group_is_removed (test->group));
+		test_check_unsigned_eq (datagram_group_delete (test->group), 1, NULL);
+
+		// their loops put them in their lists, with their mailboxes; a loop that runs in its own thread does it
+		// there: its backend is of the thread that waits on it first
+		if (!datagram_group_threads) {
+			datagram_group_step ();
+			datagram_group_step ();
+		}
+	}
+
+	return test->loops[0] != NULL;
+
+}
+
+// the loops end in this thread, all before any of them is released, and their sockets with them
+static void datagram_group_end (void) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+
+	for (unsigned int idx = 0; !datagram_group_threads && (idx < DATAGRAM_TEST_LOOPS); idx++) {
+		event_loop_finish (test->loops[idx]);
+	}
+
+	for (unsigned int idx = 0; !datagram_group_threads && (idx < DATAGRAM_TEST_LOOPS); idx++) {
+		event_loop_run (test->loops[idx]);
+	}
+
+	test_check_true (datagram_group_is_removed (test->group));
+
+	// the socket of a group is released only with it
+	test_check_unsigned_eq (datagram_socket_delete (datagram_group_socket (test->group, 0)), 1, NULL);
+	test_check_unsigned_eq (datagram_group_delete (test->group), 0, NULL);
+
+	for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+		test_check_unsigned_eq (event_loop_sources (test->loops[idx]), 0, NULL);
+
+		event_loop_delete (test->loops[idx]);
+
+		test_check_false (test->owners[idx].misrouted);
+		test_check_false (test->owners[idx].bad_address);
+	}
+
+	(void) close (test->peer);
+
+}
+
+// what cannot be a group is not created, and the methods take a NULL one
+static void test_datagram_group_null (void) {
+
+	const DatagramSettings settings = datagram_group_settings ();
+
+	struct sockaddr_storage address;
+	EventLoop *loops[1] = { NULL };
+
+	datagram_test_loopback (AF_INET, &address);
+
+	loops[0] = event_loop_create_alone (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (loops[0]);
+
+	test_check_null_ptr (datagram_group_create (NULL, 1, &address, &settings, NULL));
+	test_check_null_ptr (datagram_group_create ((EventLoop *const *) loops, 0, &address, &settings, NULL));
+	test_check_null_ptr (datagram_group_create ((EventLoop *const *) loops, 257, &address, &settings, NULL));
+	test_check_null_ptr (datagram_group_create ((EventLoop *const *) loops, 1, NULL, &settings, NULL));
+	test_check_null_ptr (datagram_group_create ((EventLoop *const *) loops, 1, &address, NULL, NULL));
+
+	test_check_unsigned_eq (event_loop_sources (loops[0]), 0, NULL);
+
+	// the socket of a loop that ends left it already: its group is deleted at once
+	event_loop_finish (loops[0]);
+
+	DatagramGroup *group = datagram_group_create ((EventLoop *const *) loops, 1, &address, &settings, NULL);
+	test_check_ptr (group);
+	test_check_true (datagram_group_is_removed (group));
+	test_check_false (datagram_group_is_filtered (group));
+	test_check_unsigned_eq (datagram_group_delete (group), 0, NULL);
+
+	event_loop_run (loops[0]);
+	event_loop_delete (loops[0]);
+
+	test_check_null_ptr (datagram_group_socket (NULL, 0));
+	test_check_false (datagram_group_is_filtered (NULL));
+	test_check_true (datagram_group_is_removed (NULL));
+	test_check_unsigned_eq (datagram_group_delete (NULL), 1, NULL);
+
+}
+
+// with the filter of the kernel each datagram arrives to the socket of its loop, none through a mailbox; one
+// that says no loop arrives to one of them, always the same one, and one that is too short to the first one
+static void test_datagram_group_filter (const CerverEventsBackend backend, const int family) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	DatagramSettings settings = datagram_group_settings ();
+	settings.route = datagram_group_route;
+	settings.filter = &datagram_group_filter;
+
+	DatagramStats stats;
+
+	if (datagram_group_start (backend, family, &settings)) {
+		test_check_true (datagram_group_is_filtered (test->group));
+
+		for (unsigned int round = 0; round < DATAGRAM_TEST_ROUNDS; round++) {
+			for (u8 loop = 0; loop < DATAGRAM_TEST_LOOPS; loop++) datagram_group_send (loop, DATAGRAM_TEST_BYTES);
+		}
+
+		datagram_group_wait (DATAGRAM_TEST_ROUNDS * DATAGRAM_TEST_LOOPS);
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_unsigned_eq (test->owners[idx].own, DATAGRAM_TEST_ROUNDS, NULL);
+		}
+
+		datagram_group_stats (&stats);
+		test_check_true (stats.received == (DATAGRAM_TEST_ROUNDS * DATAGRAM_TEST_LOOPS));
+		test_check_true (!stats.forwarded && !stats.dropped && !stats.relayed);
+
+		// a byte that is not the position of a loop
+		for (unsigned int round = 0; round < DATAGRAM_TEST_ROUNDS; round++) {
+			datagram_group_send (DATAGRAM_TEST_LOOP_NONE, DATAGRAM_TEST_BYTES);
+		}
+
+		datagram_group_wait (DATAGRAM_TEST_ROUNDS * (DATAGRAM_TEST_LOOPS + 1));
+
+		unsigned int chosen = 0;
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			if (test->owners[idx].none) chosen += 1;
+		}
+
+		test_check_unsigned_eq (chosen, 1, "the datagrams of one peer that say no loop went to more than one");
+
+		// shorter than the position of the byte
+		const unsigned int first = test->owners[0].none;
+
+		datagram_group_send (0, DATAGRAM_TEST_LOOP_POSITION);
+		datagram_group_wait ((DATAGRAM_TEST_ROUNDS * (DATAGRAM_TEST_LOOPS + 1)) + 1);
+
+		test_check_unsigned_eq (test->owners[0].none, first + 1, NULL);
+
+		datagram_group_stats (&stats);
+		test_check_true (!stats.forwarded && !stats.dropped && !stats.relayed);
+
+		datagram_group_end ();
+	}
+
+}
+
+// without the filter the kernel gives the datagrams of one peer to one socket: the ones of the other loops reach
+// them through their mailboxes, whole
+static void test_datagram_group_mailbox (const CerverEventsBackend backend, const int family) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	DatagramSettings settings = datagram_group_settings ();
+	settings.route = datagram_group_route;
+
+	DatagramStats stats;
+
+	if (datagram_group_start (backend, family, &settings)) {
+		test_check_false (datagram_group_is_filtered (test->group));
+
+		for (unsigned int round = 0; round < DATAGRAM_TEST_ROUNDS; round++) {
+			for (u8 loop = 0; loop < DATAGRAM_TEST_LOOPS; loop++) datagram_group_send (loop, DATAGRAM_TEST_BYTES);
+		}
+
+		datagram_group_wait (DATAGRAM_TEST_ROUNDS * DATAGRAM_TEST_LOOPS);
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_unsigned_eq (test->owners[idx].own, DATAGRAM_TEST_ROUNDS, NULL);
+		}
+
+		datagram_group_stats (&stats);
+		test_check_true (stats.forwarded == (DATAGRAM_TEST_ROUNDS * (DATAGRAM_TEST_LOOPS - 1)));
+		test_check_true (stats.relayed == stats.forwarded);
+		test_check_true (stats.received == (DATAGRAM_TEST_ROUNDS * DATAGRAM_TEST_LOOPS));
+		test_check_true (!stats.dropped);
+
+		datagram_group_end ();
+	}
+
+}
+
+// the socket that the kernel gives the datagrams of the peer of the test to
+static unsigned int datagram_group_receiver (void) {
+
+	const DatagramGroupTest *test = &datagram_group_test;
+
+	unsigned int receiver = 0;
+
+	datagram_group_send (DATAGRAM_TEST_LOOP_NONE, DATAGRAM_TEST_BYTES);
+	datagram_group_wait (datagram_group_got () + 1);
+
+	for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+		if (test->owners[idx].none) receiver = idx;
+	}
+
+	return receiver;
+
+}
+
+// a loop that does not take what the others receive for it: its mailbox keeps what fits in it, the rest is
+// dropped and counted, and nothing else grows
+static void test_datagram_group_full (const CerverEventsBackend backend) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	DatagramSettings settings = datagram_group_settings ();
+	settings.route = datagram_group_route;
+	settings.forwarded = DATAGRAM_TEST_FORWARDED;
+
+	DatagramStats stats;
+
+	if (datagram_group_start (backend, AF_INET, &settings)) {
+		const unsigned int receiver = datagram_group_receiver ();
+		const unsigned int target = (receiver + 1) % DATAGRAM_TEST_LOOPS;
+
+		for (unsigned int number = 0; number < DATAGRAM_TEST_MANY; number++) {
+			datagram_group_send ((u8) target, DATAGRAM_TEST_BYTES);
+		}
+
+		// only the loop that receives them runs
+		(void) memset (&stats, 0, sizeof (DatagramStats));
+
+		for (
+			unsigned int left = DATAGRAM_TEST_STEPS * test_time_scale ();
+			left && ((stats.forwarded + stats.dropped) < DATAGRAM_TEST_MANY);
+			left--
+		) {
+			test_check_int_gt (event_loop_step (test->loops[receiver], DATAGRAM_TEST_STEP), -1);
+
+			datagram_socket_stats (datagram_group_socket (test->group, receiver), &stats);
+		}
+
+		test_check_true (stats.forwarded == DATAGRAM_TEST_FORWARDED);
+		test_check_true (stats.dropped == (DATAGRAM_TEST_MANY - DATAGRAM_TEST_FORWARDED));
+		test_check_unsigned_eq (test->owners[target].own, 0, NULL);
+
+		datagram_group_wait (1 + DATAGRAM_TEST_FORWARDED);
+
+		test_check_unsigned_eq (test->owners[target].own, DATAGRAM_TEST_FORWARDED, NULL);
+
+		// with place again, it takes again
+		datagram_group_send ((u8) target, DATAGRAM_TEST_BYTES);
+		datagram_group_wait (2 + DATAGRAM_TEST_FORWARDED);
+
+		datagram_group_end ();
+	}
+
+}
+
+// a socket of the group is closed with the filter in use: the kernel moves the others, and what it gives to the
+// wrong one reaches its loop through its mailbox; what was for the loop that closed is dropped and counted
+static void test_datagram_group_closed (const CerverEventsBackend backend) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	DatagramSettings settings = datagram_group_settings ();
+	settings.route = datagram_group_route;
+	settings.filter = &datagram_group_filter;
+
+	DatagramStats stats;
+
+	if (datagram_group_start (backend, AF_INET, &settings)) {
+		datagram_socket_close (datagram_group_socket (test->group, DATAGRAM_TEST_LOOP_CLOSED));
+
+		for (unsigned int left = DATAGRAM_TEST_STEPS; left; left--) datagram_group_step ();
+
+		test_check_true (datagram_socket_is_removed (datagram_group_socket (test->group, DATAGRAM_TEST_LOOP_CLOSED)));
+		test_check_false (datagram_group_is_removed (test->group));
+
+		for (unsigned int round = 0; round < DATAGRAM_TEST_ROUNDS; round++) {
+			for (u8 loop = 0; loop < DATAGRAM_TEST_LOOPS; loop++) datagram_group_send (loop, DATAGRAM_TEST_BYTES);
+		}
+
+		datagram_group_wait (DATAGRAM_TEST_ROUNDS * (DATAGRAM_TEST_LOOPS - 1));
+
+		for (unsigned int left = DATAGRAM_TEST_STEPS; left; left--) datagram_group_step ();
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_unsigned_eq (
+				test->owners[idx].own, (idx == DATAGRAM_TEST_LOOP_CLOSED) ? 0 : DATAGRAM_TEST_ROUNDS, NULL
+			);
+		}
+
+		datagram_group_stats (&stats);
+		test_check_true (stats.dropped == DATAGRAM_TEST_ROUNDS);
+		test_check_true (stats.relayed == stats.forwarded);
+
+		(void) printf (
+			"\t\twith a socket closed, %lu of %d went through a mailbox\n",
+			(unsigned long) stats.forwarded, DATAGRAM_TEST_ROUNDS * (DATAGRAM_TEST_LOOPS - 1)
+		);
+
+		datagram_group_end ();
+	}
+
+}
+
+static void *datagram_group_thread (void *loop_ptr) {
+
+	event_loop_run ((EventLoop *) loop_ptr);
+
+	return NULL;
+
+}
+
+// each loop in its thread, without the filter: the threads of the loops send to the mailboxes of the others
+// while they receive, and they end together
+static void test_datagram_group_threads (const CerverEventsBackend backend) {
+
+	DatagramGroupTest *test = &datagram_group_test;
+	DatagramSettings settings = datagram_group_settings ();
+	settings.route = datagram_group_route;
+
+	const struct timespec interval = { 0, DATAGRAM_TEST_STEP * 100000L };
+
+	pthread_t threads[DATAGRAM_TEST_LOOPS];
+	DatagramStats stats;
+
+	datagram_group_threads = true;
+
+	if (datagram_group_start (backend, AF_INET, &settings)) {
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_int_eq (pthread_create (&threads[idx], NULL, datagram_group_thread, test->loops[idx]), 0, NULL);
+		}
+
+		// each loop has its socket and its mailbox
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			for (
+				unsigned int left = DATAGRAM_TEST_STEPS * 10 * test_time_scale ();
+				left && (event_loop_sources (test->loops[idx]) < 2);
+				left--
+			) {
+				(void) nanosleep (&interval, NULL);
+			}
+
+			test_check_unsigned_eq (event_loop_sources (test->loops[idx]), 2, NULL);
+		}
+
+		unsigned int sent = 0;
+		for (unsigned int round = 0; round < DATAGRAM_TEST_THREADS_ROUNDS; round++) {
+			for (u8 loop = 0; loop < DATAGRAM_TEST_LOOPS; loop++, sent++) datagram_group_send (loop, DATAGRAM_TEST_BYTES);
+
+			// the kernel keeps few datagrams for a socket: the loops take them before the next ones
+			unsigned int got = 0;
+			for (unsigned int left = DATAGRAM_TEST_STEPS * 10 * test_time_scale (); left && (got < sent); left--) {
+				(void) nanosleep (&interval, NULL);
+
+				got = 0;
+				for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+					got += __atomic_load_n (&test->owners[idx].own, __ATOMIC_SEQ_CST);
+				}
+			}
+
+			test_check_unsigned_eq (got, sent, NULL);
+		}
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) event_loop_finish (test->loops[idx]);
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		}
+
+		for (unsigned int idx = 0; idx < DATAGRAM_TEST_LOOPS; idx++) {
+			test_check_unsigned_eq (test->owners[idx].own, DATAGRAM_TEST_THREADS_ROUNDS, NULL);
+		}
+
+		datagram_group_stats (&stats);
+		test_check_true (stats.forwarded == (DATAGRAM_TEST_THREADS_ROUNDS * (DATAGRAM_TEST_LOOPS - 1)));
+		test_check_true (stats.relayed == stats.forwarded);
+		test_check_true (!stats.dropped);
+
+		datagram_group_end ();
+	}
+
+	datagram_group_threads = false;
+
+}
+
 static void datagram_tests_backend (const CerverEventsBackend backend) {
+
+	test_datagram_group_threads (backend);
+	test_datagram_group_filter (backend, AF_INET);
+	test_datagram_group_filter (backend, AF_INET6);
+	test_datagram_group_mailbox (backend, AF_INET);
+	test_datagram_group_mailbox (backend, AF_INET6);
+	test_datagram_group_full (backend);
+	test_datagram_group_closed (backend);
 
 	test_datagram_echo (backend, AF_INET);
 	test_datagram_echo (backend, AF_INET6);
@@ -849,6 +1444,7 @@ void events_tests_datagram (void) {
 	(void) printf ("\nTesting DATAGRAM...\n");
 
 	test_datagram_null ();
+	test_datagram_group_null ();
 
 	if (!test_backend_is (TEST_BACKEND_EPOLL)) datagram_tests_backend (CERVER_EVENTS_BACKEND_URING);
 
