@@ -695,18 +695,21 @@ size_t http_request_get_custom_headers_count (
 
 }
 
-// returns the custom header with the name, compared without case
+// returns the custom header with the name, compared without case: only the ones with its length can have it,
+// each custom header of a request is looked for among the ones before it
 HttpCustomHeader *http_request_custom_header_find (
 	const HttpRequest *http_request, const char *header
 ) {
 
 	HttpCustomHeader *found = NULL;
 
+	const size_t header_len = strlen (header);
+
 	for (
 		HttpCustomHeader *custom_header = http_request->custom_headers;
 		custom_header; custom_header = custom_header->next
 	) {
-		if (!strcasecmp (custom_header->header->str, header)) {
+		if ((custom_header->header->len == header_len) && !strcasecmp (custom_header->header->str, header)) {
 			found = custom_header;
 			break;
 		}
