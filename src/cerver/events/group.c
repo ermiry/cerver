@@ -326,8 +326,11 @@ void event_loop_group_delete (struct _Cerver *cerver) {
 
 		EventLoopGroup *group = cerver->event_loops;
 
-		// a cerver without a thpool is torn down without the drain that ends its loops: they end here, a loop
-		// is never released while its thread runs it
+		// the drain of the cerver tells its loops to end and waits for them with its timeout; a cerver whose
+		// drain timed out is not released, and its loops are never deleted. This is only the net under it: loops
+		// that reach here without having been told are told and joined, a loop is never released while its
+		// thread runs it. It has no timeout, there is nothing safe to do after one: a source that never leaves
+		// keeps this waiting
 		if (!event_loop_group_was_finished (group)) {
 			(void) event_loop_group_finish (group, EVENT_LOOP_GROUP_NO_DEADLINE);
 		}

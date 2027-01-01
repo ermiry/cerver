@@ -36,6 +36,20 @@
 #define GROUP_TEST_WAIT					8
 #define GROUP_TEST_JOIN_SECONDS			16
 
+// the cerver that is never released has its own port
+#define GROUP_TEST_STUCK_PORT			7496
+
+// and the one that has no event loops
+#define GROUP_TEST_THREADS_PORT			7498
+
+// the seconds that a cerver with nothing to wait for takes at most to end
+#define GROUP_TEST_PROMPT				2
+
+// the timeout of the drain of a cerver whose source never leaves, and the most that its teardown takes: its
+// timeout, its grace and some room
+#define GROUP_TEST_DRAIN_TIMEOUT		1
+#define GROUP_TEST_DRAIN_MOST			(GROUP_TEST_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT + 3)
+
 // the deadline of a clock that never expires in a test, and how long a source takes to leave a loop that ends
 #define GROUP_TEST_FAR					(3600ULL * 1000000000ULL)
 #define GROUP_TEST_LEAVE				(50ULL * 1000000ULL)
@@ -314,16 +328,30 @@ static void test_group_custom (void) {
 
 	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
 
-	// a cerver that asks for no thpool threads is torn down without the drain of a thpool: its loops still end,
-	// with their sources told, before they are released
+	// a cerver that asks for no thpool threads has no thpool to drain: its drain still ends its loops, with
+	// their sources told, before they are released; and without anything to wait for it ends at once
 	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
 	cerver_set_thpool_n_threads (cerver, 0);
 
 	group_test_start (&test, cerver);
 	group_test_sources (&test, &group_source_methods);
+
+	double start = test_wait_now ();
 	group_test_stop (&test);
 
 	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+	test_check_true ((test_wait_now () - start) < (double) (GROUP_TEST_PROMPT * test_time_scale ()));
+
+	// without sources, the same
+	cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	cerver_set_thpool_n_threads (cerver, 0);
+
+	group_test_start (&test, cerver);
+
+	start = test_wait_now ();
+	group_test_stop (&test);
+
+	test_check_true ((test_wait_now () - start) < (double) (GROUP_TEST_PROMPT * test_time_scale ()));
 
 	// and with sources that take their time to leave
 	cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
@@ -444,6 +472,115 @@ static void test_group_slow_sources (void) {
 
 }
 
+// its loop ends, and the source never leaves
+static void group_source_stuck_stopped (EventSource *source) {
+
+	(void) source;
+
+	test_counter_add (&group_test_stopped);
+
+}
+
+static const EventSourceMethods group_source_stuck_methods = {
+	.completed = NULL,
+	.expired = NULL,
+	.given = group_source_given,
+	.stopped = group_source_stuck_stopped
+};
+
+// the drain of a cerver that is not a web one waits for its loops with the timeout of the cerver, also without
+// a thpool: with a source that never leaves, its teardown returns after that time and its grace, and the cerver
+// and its loops are left as they are, never released under the thread that still runs them.
+// The cerver of this test is never released: it has its own port, and it is the last one of these tests
+static void test_group_drain_timeout (void) {
+
+	// its sources stay in the loops that are never released: they outlive this test
+	static GroupTest test;
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_CUSTOM, GROUP_TEST_NAME, GROUP_TEST_STUCK_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_io_threads (cerver, GROUP_TEST_LOOPS);
+	cerver_set_events_backend (cerver, test_events_backend ());
+	cerver_set_thpool_n_threads (cerver, 0);
+	cerver_set_drain_timeout (cerver, GROUP_TEST_DRAIN_TIMEOUT);
+
+	group_test_start (&test, cerver);
+	group_test_sources (&test, &group_source_stuck_methods);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
+
+	const double start = test_wait_now ();
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	const double elapsed = test_wait_now () - start;
+
+	// it waited its timeout, and it did not wait for the source
+	test_check_true (elapsed >= (double) GROUP_TEST_DRAIN_TIMEOUT);
+	test_check_true (elapsed < (double) (GROUP_TEST_DRAIN_MOST * test_time_scale ()));
+
+	// the sources were told, and the cerver still has its loops, that still have them and still run
+	test_check_unsigned_eq (__atomic_load_n (&group_test_stopped, __ATOMIC_SEQ_CST), GROUP_TEST_LOOPS, NULL);
+	test_check_false (cerver->drained);
+	test_check_unsigned_eq (event_loop_group_loops (cerver), GROUP_TEST_LOOPS, NULL);
+	test_check_unsigned_eq (event_loop_sources (event_loop_group_loop (cerver, 0)), 1, NULL);
+
+}
+
+// a web cerver without requests, and a cerver that is not a web one and has no event loops, end as they did:
+// the first one drains its thpool, the second one has nothing to drain
+static void test_group_others (void) {
+
+	GroupTest test;
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_WEB);
+
+	group_test_start (&test, cerver);
+
+	test_check_ptr (cerver->thpool);
+
+	double start = test_wait_now ();
+	group_test_stop (&test);
+
+	test_check_true ((test_wait_now () - start) < (double) (GROUP_TEST_PROMPT * test_time_scale ()));
+
+	cerver = cerver_create (
+		CERVER_TYPE_CUSTOM, GROUP_TEST_NAME, GROUP_TEST_THREADS_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_thpool_n_threads (cerver, 0);
+
+	(void) memset (&test, 0, sizeof (GroupTest));
+	test.cerver = cerver;
+
+	test_check_int_eq (pthread_create (&test.thread, NULL, group_test_thread, &test), 0, NULL);
+
+	const double deadline = test_wait_now () + (double) (GROUP_TEST_WAIT * test_time_scale ());
+	while (!cerver_is_running (cerver) && (test_wait_now () < deadline)) {
+		const struct timespec interval = { 0, 1000000 };
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_true (cerver_is_running (cerver));
+	test_check_unsigned_eq (event_loop_group_loops (cerver), 0, NULL);
+
+	start = test_wait_now ();
+	group_test_stop (&test);
+
+	test_check_true ((test_wait_now () - start) < (double) (GROUP_TEST_PROMPT * test_time_scale ()));
+
+}
+
 // a web cerver keeps its own connections, and it still needs its thpool
 static void test_group_web (void) {
 
@@ -468,6 +605,8 @@ void events_tests_group (void) {
 	test_run (test_group_accepted);
 	test_run (test_group_slow_sources);
 	test_run (test_group_web);
+	test_run (test_group_others);
+	test_run (test_group_drain_timeout);
 
 	(void) printf ("Done!\n");
 
