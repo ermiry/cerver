@@ -422,6 +422,21 @@ static void test_mailbox_threads (const CerverEventsBackend backend) {
 
 }
 
+// waits until the mailbox took a message of any of the threads that send: with its loop not running yet, the
+// others can fill it before the first one sends
+static bool mailbox_test_wait_sent (void) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) (MAILBOX_TEST_WAIT * test_time_scale ());
+
+	while (!event_mailbox_sent (mailbox_test.mailbox) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	return event_mailbox_sent (mailbox_test.mailbox) > 0;
+
+}
+
 // a mailbox that is closed with messages inside while other threads send: who sends is told that it is closed,
 // and each message that it had taken is discarded once, by its loop or when it is deleted
 static void test_mailbox_close_sending (const CerverEventsBackend backend) {
@@ -435,7 +450,7 @@ static void test_mailbox_close_sending (const CerverEventsBackend backend) {
 		// the mailbox has messages before its loop starts: it closes with them inside
 		mailbox_senders_start (senders);
 
-		test_check_true (test_wait_counter (&test->accepted[0], 1, MAILBOX_TEST_WAIT * test_time_scale ()) > 0);
+		test_check_true (mailbox_test_wait_sent ());
 
 		test_check_int_eq (pthread_create (&test->thread, NULL, mailbox_test_thread, test->loop), 0, NULL);
 
