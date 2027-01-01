@@ -36,6 +36,10 @@
 #define GROUP_TEST_WAIT					8
 #define GROUP_TEST_JOIN_SECONDS			16
 
+// the deadline of a clock that never expires in a test, and how long a source takes to leave a loop that ends
+#define GROUP_TEST_FAR					(3600ULL * 1000000000ULL)
+#define GROUP_TEST_LEAVE				(50ULL * 1000000ULL)
+
 static const char *group_test_loopback = { "127.0.0.1" };
 
 // a source of a loop of a cerver: it attaches itself when it is given and leaves when its loop ends
@@ -46,6 +50,11 @@ typedef struct GroupSource {
 	EventLoop *loop;
 
 	bool given_in_loop;
+
+	// a clock that is far, and the one that makes the source leave some time after its loop ends
+	EventPrecise far;
+	EventPrecise leave;
+	bool clear_far;
 
 } GroupSource;
 
@@ -62,6 +71,12 @@ typedef struct GroupTest {
 
 static unsigned int group_test_given = 0;
 static unsigned int group_test_stopped = 0;
+
+// of the sources that take their time to leave: the clocks that they armed, the far ones that expired and the
+// ones that left at their time or after it
+static unsigned int group_test_armed = 0;
+static unsigned int group_test_far_expired = 0;
+static unsigned int group_test_left_on_time = 0;
 
 static unsigned int group_test_accepted = 0;
 static unsigned int group_test_accepted_in_loop = 0;
@@ -91,6 +106,70 @@ static const EventSourceMethods group_source_methods = {
 	.expired = NULL,
 	.given = group_source_given,
 	.stopped = group_source_stopped
+};
+
+static void group_source_far_expired (EventPrecise *precise, const u64 now) {
+
+	(void) precise;
+	(void) now;
+
+	test_counter_add (&group_test_far_expired);
+
+}
+
+// the source leaves: one of them clears its other clock first, the other one leaves it armed
+static void group_source_leave_expired (EventPrecise *precise, const u64 now) {
+
+	GroupSource *group_source = (GroupSource *) precise->owner;
+
+	if (now >= precise->deadline) test_counter_add (&group_test_left_on_time);
+
+	if (group_source->clear_far) event_loop_precise_clear (group_source->loop, &group_source->far);
+
+	event_loop_source_remove (&group_source->source);
+
+	test_counter_add (&group_test_stopped);
+
+}
+
+static void group_source_slow_given (EventSource *source) {
+
+	GroupSource *group_source = (GroupSource *) source;
+
+	group_source->far.owner = group_source;
+	group_source->far.expired = group_source_far_expired;
+
+	group_source->leave.owner = group_source;
+	group_source->leave.expired = group_source_leave_expired;
+
+	if (!event_loop_precise_set (
+		group_source->loop, &group_source->far, event_clock_nanoseconds () + GROUP_TEST_FAR
+	)) {
+		test_counter_add (&group_test_armed);
+	}
+
+	group_source_given (source);
+
+}
+
+// its loop ends, and the source still needs it for a while: a loop that ends keeps its clocks while it has sources
+static void group_source_slow_stopped (EventSource *source) {
+
+	GroupSource *group_source = (GroupSource *) source;
+
+	if (!event_loop_precise_set (
+		group_source->loop, &group_source->leave, event_clock_nanoseconds () + GROUP_TEST_LEAVE
+	)) {
+		test_counter_add (&group_test_armed);
+	}
+
+}
+
+static const EventSourceMethods group_source_slow_methods = {
+	.completed = NULL,
+	.expired = NULL,
+	.given = group_source_slow_given,
+	.stopped = group_source_slow_stopped
 };
 
 static void *group_test_thread (void *test_ptr) {
@@ -128,6 +207,9 @@ static void group_test_start (GroupTest *test, Cerver *cerver) {
 
 	__atomic_store_n (&group_test_given, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&group_test_stopped, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_armed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_far_expired, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_left_on_time, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&group_test_accepted, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&group_test_accepted_in_loop, 0, __ATOMIC_SEQ_CST);
 
@@ -162,12 +244,14 @@ static void group_test_stop (GroupTest *test) {
 }
 
 // a source for each loop of the cerver, given by this thread
-static void group_test_sources (GroupTest *test) {
+static void group_test_sources (GroupTest *test, const EventSourceMethods *methods) {
 
 	for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
 		GroupSource *group_source = &test->sources[idx];
 
-		event_source_init (&group_source->source, &group_source_methods);
+		event_source_init (&group_source->source, methods);
+
+		group_source->clear_far = (idx % 2) != 0;
 
 		group_source->loop = event_loop_group_loop (test->cerver, idx);
 		test_check_ptr (group_source->loop);
@@ -221,7 +305,7 @@ static void test_group_custom (void) {
 
 	test_check_null_ptr (test.cerver->thpool);
 
-	group_test_sources (&test);
+	group_test_sources (&test, &group_source_methods);
 
 	test_check_int_eq (group_test_connect (), -1, "a cerver that takes no connections accepted one");
 
@@ -229,6 +313,28 @@ static void test_group_custom (void) {
 	group_test_stop (&test);
 
 	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+
+	// a cerver that asks for no thpool threads is torn down without the drain of a thpool: its loops still end,
+	// with their sources told, before they are released
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	cerver_set_thpool_n_threads (cerver, 0);
+
+	group_test_start (&test, cerver);
+	group_test_sources (&test, &group_source_methods);
+	group_test_stop (&test);
+
+	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+
+	// and with sources that take their time to leave
+	cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	cerver_set_thpool_n_threads (cerver, 0);
+
+	group_test_start (&test, cerver);
+	group_test_sources (&test, &group_source_slow_methods);
+	group_test_stop (&test);
+
+	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+	test_check_unsigned_eq (group_test_left_on_time, GROUP_TEST_LOOPS, NULL);
 
 }
 
@@ -300,7 +406,7 @@ static void test_group_accepted (void) {
 	event_loop_group_set_accepted (cerver, group_test_accepted_refuse);
 
 	group_test_start (&test, cerver);
-	group_test_sources (&test);
+	group_test_sources (&test, &group_source_methods);
 	group_test_clients ();
 	group_test_stop (&test);
 
@@ -313,6 +419,28 @@ static void test_group_accepted (void) {
 	group_test_start (&test, cerver);
 	group_test_clients ();
 	group_test_stop (&test);
+
+}
+
+// the loops of a cerver that ends wait for the sources that take their time: their precise clocks still work
+// until the last one of a loop left, and a clock that is left armed does not keep its loop
+static void test_group_slow_sources (void) {
+
+	GroupTest test;
+
+	group_test_start (&test, group_test_cerver (CERVER_TYPE_CUSTOM));
+
+	group_test_sources (&test, &group_source_slow_methods);
+
+	test_check_unsigned_eq (group_test_armed, GROUP_TEST_LOOPS, NULL);
+
+	group_test_stop (&test);
+
+	// each one armed its two clocks, and left by the second one, at its time
+	test_check_unsigned_eq (group_test_armed, 2 * GROUP_TEST_LOOPS, NULL);
+	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+	test_check_unsigned_eq (group_test_left_on_time, GROUP_TEST_LOOPS, NULL);
+	test_check_unsigned_eq (group_test_far_expired, 0, NULL);
 
 }
 
@@ -338,6 +466,7 @@ void events_tests_group (void) {
 
 	test_run (test_group_custom);
 	test_run (test_group_accepted);
+	test_run (test_group_slow_sources);
 	test_run (test_group_web);
 
 	(void) printf ("Done!\n");
