@@ -374,6 +374,10 @@ static const char secure_upgrade_request[] =
 #define SECURE_WS_FLOOD_MESSAGE				"flood"
 #define SECURE_WS_FLOOD_SIZE				((size_t) 1 << 19)
 
+// a message that asks for many small ones in one turn, and how many
+#define SECURE_WS_MANY_MESSAGE				"many"
+#define SECURE_WS_MANY_COUNT				4000
+
 // the message that sends that frame and then holds the loop of its connection for longer than the time of the frame,
 // the buffers of the sockets that it does not fit in, the times that it is tried, and the slow messages of another
 // connection that keep the loop busy for longer too
@@ -808,6 +812,12 @@ static void secure_web_socket_message (
 			(void) cerver_http_web_socket_send_binary (web_socket, secure_big_body, SECURE_WS_FLOOD_SIZE);
 
 			(void) usleep (SECURE_WS_HOLD_MICROSECONDS);
+		}
+
+		else if (secure_web_socket_message_is (data, size, SECURE_WS_MANY_MESSAGE)) {
+			for (u32 number = 0; number < SECURE_WS_MANY_COUNT; number++) {
+				(void) cerver_http_web_socket_send_binary (web_socket, &number, sizeof (u32));
+			}
 		}
 
 		else if (secure_web_socket_message_is (data, size, SECURE_WS_FIRST_MESSAGE)) {
@@ -3579,6 +3589,29 @@ static void test_secure_web_socket_small_frames (void) {
 	}
 
 	secure_client_delete (other);
+
+	secure_ws_close (client);
+	secure_client_delete (client);
+
+	secure_server_stop (server);
+
+}
+
+// many small messages that the cerver sends in one turn: each one gets there whole, and in its order
+static void test_secure_web_socket_many (void) {
+
+	SecureServer *server = secure_server_start (NULL);
+
+	SecureClient *client = secure_ws_open (server);
+
+	secure_ws_send (client, SECURE_WS_TEXT, SECURE_WS_MANY_MESSAGE, strlen (SECURE_WS_MANY_MESSAGE));
+
+	for (u32 number = 0; number < SECURE_WS_MANY_COUNT; number++) {
+		secure_ws_expect (client, SECURE_WS_BINARY, &number, sizeof (u32));
+	}
+
+	// the message that asked for them comes back after all of them
+	secure_ws_expect (client, SECURE_WS_TEXT, SECURE_WS_MANY_MESSAGE, strlen (SECURE_WS_MANY_MESSAGE));
 
 	secure_ws_close (client);
 	secure_client_delete (client);
@@ -7305,6 +7338,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_web_socket_renegotiation);
 	test_run (test_secure_web_socket_relay);
 	test_run (test_secure_web_socket_small_frames);
+	test_run (test_secure_web_socket_many);
 	test_run (test_secure_web_socket_unread);
 	test_run (test_secure_web_socket_frame_held);
 	test_run (test_secure_web_socket_frame_turns);

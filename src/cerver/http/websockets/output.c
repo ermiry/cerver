@@ -133,7 +133,7 @@ CerverHttpWebSocketOutputFrame *cerver_http_web_socket_frame_create (
 
 		frame->opcode = opcode;
 		frame->control = cerver_http_web_socket_opcode_is_control (opcode);
-		frame->last = fin && !frame->control;
+		frame->messages = (fin && !frame->control) ? 1 : 0;
 	}
 
 	return frame;
@@ -205,6 +205,36 @@ static void cerver_http_web_socket_output_append (
 	else output->first = frame;
 
 	output->last = frame;
+
+}
+
+// a small data frame goes in what is left of the buffer of the last one, when that has data that the backend did not
+// start: a buffer of its own is many times what a message of a few bytes needs
+// returns true when it was copied there
+static bool cerver_http_web_socket_output_join (
+	CerverHttpWebSocketOutput *output, const CerverHttpWebSocketOutputFrame *frame
+) {
+
+	CerverHttpWebSocketOutputFrame *last = output->last;
+
+	const bool joined = last && !last->control && !last->offset
+		&& !(output->sending && (last == output->first))
+		&& (last->capacity <= CERVER_HTTP_WEB_SOCKET_JOIN_MAX_CAPACITY)
+		&& (frame->length <= CERVER_HTTP_WEB_SOCKET_JOIN_MAX_SIZE)
+		&& (frame->length <= (last->capacity - sizeof (CerverHttpWebSocketOutputFrame) - last->length));
+
+	if (joined) {
+		(void) memcpy (
+			cerver_http_web_socket_frame_data (last) + last->length,
+			(const u8 *) (frame + 1), frame->length
+		);
+
+		last->length += frame->length;
+		last->messages += frame->messages;
+		last->message += frame->message;
+	}
+
+	return joined;
 
 }
 
@@ -391,6 +421,8 @@ CerverHttpWebSocketSendResult cerver_http_web_socket_output_commit (
 
 	CerverHttpWebSocketSendResult result = CERVER_HTTP_WEB_SOCKET_SEND_QUEUED;
 
+	bool joined = false;
+
 	const bool in_loop = cerver_http_web_socket_loop_is_current (web_socket);
 
 	(void) pthread_mutex_lock (&output->mutex);
@@ -400,9 +432,10 @@ CerverHttpWebSocketSendResult cerver_http_web_socket_output_commit (
 	}
 
 	else {
-		cerver_http_web_socket_output_append (output, frame);
-
 		output->size += frame->length;
+
+		joined = cerver_http_web_socket_output_join (output, frame);
+		if (!joined) cerver_http_web_socket_output_append (output, frame);
 
 		if (output->size > (web_socket->settings.queue_size / CERVER_HTTP_WEB_SOCKET_QUEUE_PRESSURE_DIVISOR)) {
 			output->pressured = true;
@@ -415,11 +448,11 @@ CerverHttpWebSocketSendResult cerver_http_web_socket_output_commit (
 
 	(void) pthread_mutex_unlock (&output->mutex);
 
-	if (result == CERVER_HTTP_WEB_SOCKET_SEND_CLOSED) {
-		cerver_http_web_socket_frame_release (frame);
-	}
+	const bool closed = (result == CERVER_HTTP_WEB_SOCKET_SEND_CLOSED);
 
-	else if (in_loop) {
+	if (closed || joined) cerver_http_web_socket_frame_release (frame);
+
+	if (!closed && in_loop) {
 		cerver_http_web_socket_output_send (web_socket);
 	}
 
@@ -658,7 +691,7 @@ static void cerver_http_web_socket_output_frame_sent (
 
 	const u8 opcode = frame->opcode;
 
-	if (frame->last) cerver_http_web_socket_count_sent (web_socket, frame->message);
+	if (frame->messages) cerver_http_web_socket_count_sent (web_socket, frame->messages, frame->message);
 
 	cerver_http_web_socket_frame_release (frame);
 

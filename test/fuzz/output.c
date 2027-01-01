@@ -40,6 +40,13 @@
 #define FUZZ_OUTPUT_OPERATION_BITS		0x7F
 #define FUZZ_OUTPUT_BYTE_SHIFT			8
 
+// the header of a frame
+#define FUZZ_OUTPUT_FIN_BIT				0x80
+#define FUZZ_OUTPUT_MASK_BIT			0x80
+#define FUZZ_OUTPUT_LENGTH_BITS			0x7F
+#define FUZZ_OUTPUT_LENGTH_16			126
+#define FUZZ_OUTPUT_LENGTH_64			127
+
 // the parity of the size of a message is its type
 #define FUZZ_OUTPUT_TEXT_BIT			0x01
 
@@ -124,6 +131,11 @@ typedef struct FuzzOutput {
 	bool pressured;
 	// data that was taken can be dropped
 	bool discarded;
+
+	// the messages that left whole in the buffer that the backend sent in part, and their bytes: they are counted
+	// with the rest of it, and never when the connection ends before
+	u64 part_messages;
+	u64 part_bytes;
 
 	FuzzOutputWire wire;
 
@@ -384,6 +396,70 @@ static void fuzz_output_check_open (const FuzzOutput *output, const CerverHttpWe
 
 }
 
+// the bytes of a frame, its header included, from what its header says
+static size_t fuzz_output_frame_size (const u8 *data) {
+
+	size_t size = data[1] & FUZZ_OUTPUT_LENGTH_BITS;
+	size_t header = CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE;
+
+	const size_t extended = (size == FUZZ_OUTPUT_LENGTH_16) ? sizeof (u16) : ((size == FUZZ_OUTPUT_LENGTH_64) ? sizeof (u64) : 0);
+	if (extended) {
+		size = 0;
+		for (size_t i = 0; i < extended; i++) size = (size << FUZZ_OUTPUT_BYTE_SHIFT) | data[header + i];
+
+		header += extended;
+	}
+
+	if (data[1] & FUZZ_OUTPUT_MASK_BIT) header += CERVER_HTTP_WEB_SOCKET_MASK_SIZE;
+
+	return header + size;
+
+}
+
+// the messages whose last frame is whole in the first bytes of a buffer: the small ones share it
+static u64 fuzz_output_whole_messages (const CerverHttpWebSocketOutputFrame *frame, const size_t size) {
+
+	u64 messages = 0;
+
+	const u8 *data = (const u8 *) (frame + 1);
+
+	size_t position = 0;
+	while (position < size) {
+		const u8 fin = data[position] & FUZZ_OUTPUT_FIN_BIT;
+
+		position += fuzz_output_frame_size (data + position);
+
+		if (fin && (position <= size)) messages += 1;
+	}
+
+	return messages;
+
+}
+
+// the peer read more bytes of the first buffer, and the queue was not told yet: when there are others left, what
+// left whole is not counted until all of it does
+static void fuzz_output_part_set (FuzzOutput *output, const size_t length) {
+
+	const CerverHttpWebSocket *web_socket = output->web_socket;
+	const CerverHttpWebSocketOutputFrame *frame = web_socket->output.first;
+
+	const size_t size = frame->offset + length;
+
+	output->part_messages = 0;
+	output->part_bytes = 0;
+
+	if (!frame->control && (size < frame->length)) {
+		output->part_messages = fuzz_output_whole_messages (frame, size);
+		if (output->part_messages) output->part_bytes = output->wire.bytes - web_socket->n_bytes_sent;
+
+		fuzz_output_require (output->part_messages <= frame->messages);
+		fuzz_output_require (output->part_bytes <= frame->message);
+
+		if (output->part_messages == frame->messages) fuzz_output_require (output->part_bytes == frame->message);
+	}
+
+}
+
 static void fuzz_output_check (const FuzzOutput *output) {
 
 	CerverHttpWebSocket *web_socket = output->web_socket;
@@ -397,8 +473,9 @@ static void fuzz_output_check (const FuzzOutput *output) {
 
 	fuzz_output_require (cerver_http_web_socket_output_size (web_socket) == queue->size);
 
-	fuzz_output_require (web_socket->n_messages_sent == output->wire.messages);
-	fuzz_output_require (web_socket->n_bytes_sent == output->wire.bytes);
+	// what the peer read is what was counted and what left whole in a buffer that did not: not one more
+	fuzz_output_require (output->wire.messages == (web_socket->n_messages_sent + output->part_messages));
+	fuzz_output_require (output->wire.bytes == (web_socket->n_bytes_sent + output->part_bytes));
 
 }
 
@@ -670,6 +747,8 @@ static void fuzz_output_close (FuzzOutput *output, const size_t parameter) {
 static void fuzz_output_sent (FuzzOutput *output, const size_t length) {
 
 	fuzz_output_wire_read (output, length);
+
+	fuzz_output_part_set (output, length);
 
 	// the queue asks for the next send inside this call
 	output->in_flight = false;

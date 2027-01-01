@@ -36,6 +36,7 @@
 #include <cerver/http/websockets/frame.h>
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/output.h"
+#include "cerver/http/websockets/transport.h"
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
 
@@ -76,6 +77,22 @@
 #define SERVER_TEST_QUEUE_MESSAGE			512
 #define SERVER_TEST_QUEUE_BIG				(SERVER_TEST_QUEUE_SIZE * 3)
 #define SERVER_TEST_QUEUE_CHARACTER			'q'
+
+// the threads that fill a queue with messages of a few bytes, the messages of each one, and the most times that the
+// memory of the queue is its size
+#define SERVER_TEST_SMALL_SENDERS			4
+#define SERVER_TEST_SMALL_MESSAGES			2000
+#define SERVER_TEST_SMALL_SIZE				5
+#define SERVER_TEST_SMALL_MEMORY			3
+
+// a queue for the messages that join others: a small one, and one whose buffer is larger than the ones that they join
+#define SERVER_TEST_JOIN_QUEUE_SIZE			(1 << 13)
+#define SERVER_TEST_JOIN_SMALL				1
+#define SERVER_TEST_JOIN_LARGE				(1 << 12)
+
+// the messages of a queue that closes, and how many of them share the buffer that is being sent
+#define SERVER_TEST_SHARED_SIZE				60
+#define SERVER_TEST_SHARED_MESSAGES			3
 
 // the connections that are opened to count the threads of the process
 #define SERVER_TEST_THREADLESS				8
@@ -882,6 +899,152 @@ static void server_test_queue_big (CerverHttpWebSocket *web_socket) {
 
 }
 
+// sends a message from the event loop, where nothing leaves the queue meanwhile
+static void server_test_queue_send (
+	CerverHttpWebSocket *web_socket, const size_t size, const CerverHttpWebSocketSendResult expected
+) {
+
+	char message[SERVER_TEST_JOIN_LARGE];
+	(void) memset (message, SERVER_TEST_QUEUE_CHARACTER, sizeof (message));
+
+	test_check_unsigned_eq (cerver_http_web_socket_send_binary (web_socket, message, size), expected, NULL);
+
+}
+
+// the frames that wait have these lengths, in this order, and the backend has the first one
+static void server_test_queue_expect (
+	CerverHttpWebSocket *web_socket, const size_t *lengths, const unsigned int count
+) {
+
+	CerverHttpWebSocketOutput *output = &web_socket->output;
+
+	(void) pthread_mutex_lock (&output->mutex);
+
+	test_check_true (output->sending);
+
+	const CerverHttpWebSocketOutputFrame *frame = output->first;
+	for (unsigned int index = 0; index < count; index++) {
+		test_check (frame != NULL, "a frame of the queue is missing");
+		test_check_unsigned_eq (frame->length, lengths[index], NULL);
+
+		if (index == (count - 1)) test_check_true (frame == output->last);
+
+		frame = frame->next;
+	}
+
+	test_check (!frame, "the queue has more frames");
+
+	(void) pthread_mutex_unlock (&output->mutex);
+
+}
+
+// a small message does not join the one that the backend has, that is the only one of the queue: it waits after it,
+// and the next one joins it
+static void server_test_queue_sending (CerverHttpWebSocket *web_socket) {
+
+	const size_t small = SERVER_TEST_JOIN_SMALL + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE;
+
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	const size_t second[] = { small, small };
+	server_test_queue_expect (web_socket, second, 2);
+
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	const size_t third[] = { small, 2 * small };
+	server_test_queue_expect (web_socket, third, 2);
+
+}
+
+// a small message does not join a control frame, nor one of a large buffer
+static void server_test_queue_join (CerverHttpWebSocket *web_socket) {
+
+	const size_t small = SERVER_TEST_JOIN_SMALL + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE;
+	const size_t large = SERVER_TEST_JOIN_LARGE + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE + sizeof (u16);
+
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	const size_t sent[] = { small };
+	server_test_queue_expect (web_socket, sent, 1);
+
+	// a ping is the last one of the queue
+	test_check_unsigned_eq (cerver_http_web_socket_ping (web_socket, "full", 4), 0, NULL);
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	const size_t control[] = { small, 4 + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE, small };
+	server_test_queue_expect (web_socket, control, 3);
+
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_QUEUED);
+	const size_t joined[] = { small, 4 + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE, 2 * small };
+	server_test_queue_expect (web_socket, joined, 3);
+
+	// over half of the queue: on_drain () is told once it has no data
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_LARGE, CERVER_HTTP_WEB_SOCKET_SEND_BACKPRESSURE);
+	server_test_queue_send (web_socket, SERVER_TEST_JOIN_SMALL, CERVER_HTTP_WEB_SOCKET_SEND_BACKPRESSURE);
+	const size_t all[] = { small, 4 + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE, 2 * small, large, small };
+	server_test_queue_expect (web_socket, all, 5);
+
+}
+
+// what the backend was asked to send, by the connection whose sends are held
+static const char *server_test_held_data = NULL;
+static size_t server_test_held_length = 0;
+
+static unsigned int server_test_held_send (CerverHttpWebSocket *web_socket, const char *data, const size_t length) {
+
+	(void) web_socket;
+
+	server_test_held_data = data;
+	server_test_held_length = length;
+
+	return 0;
+
+}
+
+static CerverHttpWebSocketSendResult server_test_shared_send (CerverHttpWebSocket *web_socket, const u32 number) {
+
+	u8 message[SERVER_TEST_SHARED_SIZE] = { 0 };
+	(void) memcpy (message, &number, sizeof (u32));
+
+	return cerver_http_web_socket_send_binary (web_socket, message, SERVER_TEST_SHARED_SIZE);
+
+}
+
+// a message that does not fit closes the connection while the backend has some that share a buffer: they stay in the
+// queue with the close after them, and the ones that waited are dropped. The sends are held, so nothing else leaves
+static void server_test_queue_shared (CerverHttpWebSocket *web_socket) {
+
+	const CerverHttpWebSocketTransport *transport = web_socket->transport;
+
+	CerverHttpWebSocketTransport held = *transport;
+	held.send = server_test_held_send;
+	web_socket->transport = &held;
+
+	// the first one goes alone and the next ones wait for it; it is told as sent, and its client never gets it
+	for (u32 number = 0; number <= SERVER_TEST_SHARED_MESSAGES; number++) {
+		test_check_true (cerver_http_web_socket_send_result_taken (server_test_shared_send (web_socket, number)));
+	}
+
+	// as its loop tells it
+	EventCompletion completion;
+	(void) memset (&completion, 0, sizeof (EventCompletion));
+	completion.operation = EVENT_OPERATION_SEND;
+	completion.result = (int) server_test_held_length;
+	web_socket->source.methods->completed (&web_socket->source, &completion);
+
+	const size_t length = SERVER_TEST_SHARED_SIZE + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE;
+	const size_t shared = SERVER_TEST_SHARED_MESSAGES * length;
+	const size_t sending[] = { shared };
+	server_test_queue_expect (web_socket, sending, 1);
+
+	while (cerver_http_web_socket_send_result_taken (server_test_shared_send (web_socket, 0)));
+
+	const size_t closing[] = { shared, sizeof (u16) + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MIN_SIZE };
+	server_test_queue_expect (web_socket, closing, 2);
+
+	// the backend gets what it was asked to send
+	web_socket->transport = transport;
+	test_check_unsigned_eq (transport->send (web_socket, server_test_held_data, server_test_held_length), 0, NULL);
+
+}
+
 static void server_test_queue_message (
 	CerverHttpWebSocket *web_socket,
 	CerverHttpWebSocketOpcode type, const void *data, size_t size
@@ -889,6 +1052,9 @@ static void server_test_queue_message (
 
 	if ((size == 4) && !memcmp (data, "fill", 4)) server_test_queue_fill (web_socket);
 	else if ((size == 3) && !memcmp (data, "big", 3)) server_test_queue_big (web_socket);
+	else if ((size == 7) && !memcmp (data, "sending", 7)) server_test_queue_sending (web_socket);
+	else if ((size == 4) && !memcmp (data, "join", 4)) server_test_queue_join (web_socket);
+	else if ((size == 6) && !memcmp (data, "shared", 6)) server_test_queue_shared (web_socket);
 	else (void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
@@ -1721,6 +1887,11 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_unsigned_eq (
 		cerver_http_web_socket_settings_set_overflow (queue_settings, (CerverHttpWebSocketOverflow) 64), 1, NULL
 	);
+
+	CerverHttpEndpoint *join = cerver_http_group_web_socket_add (ws, "join", &server_test_queue_handlers);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_queue_size (
+		cerver_http_endpoint_get_web_socket_settings (join), SERVER_TEST_JOIN_QUEUE_SIZE
+	), 0, NULL);
 
 	CerverHttpEndpoint *strict = cerver_http_group_web_socket_add (ws, "strict", &server_test_queue_handlers);
 	CerverHttpWebSocketSettings *strict_settings = cerver_http_endpoint_get_web_socket_settings (strict);
@@ -3487,6 +3658,216 @@ static void test_server_queue (void) {
 
 }
 
+static void server_test_expect_size (RawReader *reader, const u8 opcode, const size_t size) {
+
+	RawFrame frame;
+	test_check (raw_read_frame (reader, &frame, RAW_TIMEOUT), "a frame did not arrive");
+	test_check_int_eq (frame.opcode, opcode, NULL);
+	test_check_unsigned_eq (frame.size, size, NULL);
+	raw_frame_delete (&frame);
+
+}
+
+// the frames that a small message joins and the ones that it does not: all of them get there in their order, and
+// the queue ends without data
+static void test_server_queue_join (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/join", NULL);
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "sending", 7);
+
+	for (unsigned int index = 0; index < 3; index++) {
+		server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_SMALL);
+	}
+
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "join", 4);
+
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_SMALL);
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, 4);
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_SMALL);
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_SMALL);
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_LARGE);
+	server_test_expect_size (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, SERVER_TEST_JOIN_SMALL);
+
+	test_check_unsigned_eq (test_wait_counter (&counters.drains, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.drains_with_data, __ATOMIC_SEQ_CST), 0, NULL);
+
+	CerverHttpWebSocket *web_socket = NULL;
+	cerver_http_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+
+	(void) pthread_mutex_lock (&web_socket->output.mutex);
+	test_check_unsigned_eq (web_socket->output.size, 0, NULL);
+	test_check_unsigned_eq (web_socket->output.control_size, 0, NULL);
+	(void) pthread_mutex_unlock (&web_socket->output.mutex);
+
+	cerver_http_web_socket_release (web_socket);
+
+	raw_send_close (fd, 1000, NULL);
+	server_test_expect_close (&reader, 1000);
+	server_test_wait_closed (1);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// sends small messages, with the thread and the number of each one: what the queue rejects is sent again
+static void *server_test_small_sender (void *sender_ptr) {
+
+	const ServerTestSender *sender = (const ServerTestSender *) sender_ptr;
+
+	const struct timespec interval = { 0, 100000L };
+
+	for (u32 i = 0; i < SERVER_TEST_SMALL_MESSAGES; i++) {
+		u8 message[SERVER_TEST_SMALL_SIZE] = { (u8) sender->id };
+		(void) memcpy (message + 1, &i, sizeof (u32));
+
+		CerverHttpWebSocketSendResult result = CERVER_HTTP_WEB_SOCKET_SEND_REJECTED;
+		while (result == CERVER_HTTP_WEB_SOCKET_SEND_REJECTED) {
+			result = cerver_http_web_socket_send_binary (sender->web_socket, message, SERVER_TEST_SMALL_SIZE);
+			if (result == CERVER_HTTP_WEB_SOCKET_SEND_REJECTED) (void) nanosleep (&interval, NULL);
+		}
+
+		test_check_true (cerver_http_web_socket_send_result_taken (result));
+	}
+
+	return NULL;
+
+}
+
+// the memory of all of the frames that wait in the queue of a connection, with their bytes at that same moment
+static size_t server_test_queue_memory (CerverHttpWebSocket *web_socket, size_t *buffered) {
+
+	size_t memory = 0;
+
+	(void) pthread_mutex_lock (&web_socket->output.mutex);
+
+	*buffered = web_socket->output.size;
+
+	const CerverHttpWebSocketOutputFrame *frame = web_socket->output.first;
+	for (; frame; frame = frame->next) memory += frame->capacity;
+
+	(void) pthread_mutex_unlock (&web_socket->output.mutex);
+
+	return memory;
+
+}
+
+static CerverHttpWebSocketStats server_test_stats (const ServerTest *server) {
+
+	CerverHttpWebSocketStats stats;
+	test_check_unsigned_eq (cerver_http_web_sockets_get_stats (server->http_cerver, &stats), 0, NULL);
+
+	return stats;
+
+}
+
+// many small messages of some threads fill a queue: its memory is not many times its size, and each one gets there
+// whole, in the order of its thread, and is counted
+static void test_server_queue_small (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/queue", NULL);
+	test_check_unsigned_eq (test_wait_counter (&counters.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	CerverHttpWebSocket *web_socket = NULL;
+	cerver_http_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+	server_test_socket_buffer (web_socket, SO_SNDBUF, SERVER_TEST_QUEUE_SIZE);
+
+	pthread_t threads[SERVER_TEST_SMALL_SENDERS];
+	ServerTestSender senders[SERVER_TEST_SMALL_SENDERS];
+	for (unsigned int i = 0; i < SERVER_TEST_SMALL_SENDERS; i++) {
+		senders[i].web_socket = web_socket;
+		senders[i].id = i;
+		test_check_int_eq (pthread_create (&threads[i], NULL, server_test_small_sender, &senders[i]), 0, NULL);
+	}
+
+	// its client does not read until the queue is full: one that was full can be empty a moment after, while its
+	// socket still takes bytes
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+
+	size_t buffered = 0;
+	size_t memory = server_test_queue_memory (web_socket, &buffered);
+	while (
+		(!server_test_stats (server).n_overflows || (buffered <= (SERVER_TEST_QUEUE_SIZE / 2)))
+		&& (test_wait_now () < deadline)
+	) {
+		(void) usleep (1000);
+
+		memory = server_test_queue_memory (web_socket, &buffered);
+	}
+
+	(void) printf ("\t\t%zu bytes wait in %zu of memory\n", buffered, memory);
+	test_check (buffered > (SERVER_TEST_QUEUE_SIZE / 2), "the queue was not filled");
+	test_check (memory <= (SERVER_TEST_SMALL_MEMORY * SERVER_TEST_QUEUE_SIZE), "the memory is many times the queue");
+
+	// it goes between them, and breaks none
+	test_check_unsigned_eq (cerver_http_web_socket_ping (web_socket, "full", 4), 0, NULL);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	u32 next[SERVER_TEST_SMALL_SENDERS] = { 0 };
+	unsigned int data = 0, pings = 0;
+	while (data < (SERVER_TEST_SMALL_SENDERS * SERVER_TEST_SMALL_MESSAGES)) {
+		RawFrame frame;
+		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "a message did not arrive");
+
+		if (frame.opcode == CERVER_HTTP_WEB_SOCKET_OPCODE_PING) {
+			pings += 1;
+		}
+
+		else {
+			test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+			test_check_unsigned_eq (frame.size, SERVER_TEST_SMALL_SIZE, NULL);
+			test_check (frame.data[0] < SERVER_TEST_SMALL_SENDERS, "the message is broken");
+
+			u32 number = 0;
+			(void) memcpy (&number, frame.data + 1, sizeof (u32));
+			test_check_unsigned_eq (number, next[frame.data[0]], NULL);
+			next[frame.data[0]] += 1;
+
+			data += 1;
+		}
+
+		raw_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (pings, 1, NULL);
+
+	for (unsigned int i = 0; i < SERVER_TEST_SMALL_SENDERS; i++) {
+		test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+	}
+
+	// the last ones are counted when the backend tells that they were sent
+	const double counted = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while ((server_test_stats (server).n_messages_sent < data) && (test_wait_now () < counted)) (void) usleep (1000);
+
+	test_check_unsigned_eq (server_test_stats (server).n_messages_sent, data, NULL);
+	test_check_unsigned_eq (server_test_stats (server).n_bytes_sent, (u64) data * SERVER_TEST_SMALL_SIZE, NULL);
+
+	cerver_http_web_socket_release (web_socket);
+
+	raw_send_close (fd, 1000, NULL);
+	server_test_expect_close (&reader, 1000);
+	server_test_wait_closed (1);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
 // the queue of an endpoint that closes instead: the message that does not fit closes its connection with 1008,
 // and the data that waited does not hold that close
 static void test_server_queue_close (void) {
@@ -3531,6 +3912,38 @@ static void test_server_queue_close (void) {
 		__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION, NULL
 	);
 	test_check_unsigned_eq (__atomic_load_n (&counters.drains, __ATOMIC_SEQ_CST), 0, NULL);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// a queue that closes when a message does not fit: the messages that share the buffer that the backend has get there
+// whole, and then the close
+static void test_server_queue_close_shared (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/strict", NULL);
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "shared", 6);
+
+	for (u32 number = 1; number <= SERVER_TEST_SHARED_MESSAGES; number++) {
+		RawFrame frame;
+		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "a message did not arrive");
+		test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+		test_check_unsigned_eq (frame.size, SERVER_TEST_SHARED_SIZE, NULL);
+		test_check_int_eq (memcmp (frame.data, &number, sizeof (u32)), 0, NULL);
+		raw_frame_delete (&frame);
+	}
+
+	server_test_expect_close (&reader, CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION);
+	raw_send_close (fd, CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION, NULL);
+	server_test_wait_closed (1);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -5484,7 +5897,10 @@ void web_socket_tests_server (void) {
 	test_run (test_server_threadless);
 	test_run (test_server_upgrade_busy);
 	test_run (test_server_queue);
+	test_run (test_server_queue_join);
+	test_run (test_server_queue_small);
 	test_run (test_server_queue_close);
+	test_run (test_server_queue_close_shared);
 	test_run (test_server_overflow_other);
 	test_run (test_server_close_after_data);
 	test_run (test_server_flood);

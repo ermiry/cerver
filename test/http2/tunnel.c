@@ -65,6 +65,9 @@
 #define TUNNEL_TEST_LEAVE_MESSAGES			40
 #define TUNNEL_TEST_LEAVE_SIZE				(1 << 10)
 
+// the messages of a few bytes that the server sends in one turn
+#define TUNNEL_TEST_SMALL_MESSAGES			4000
+
 #define TUNNEL_TEST_MAX_FIELDS				16
 #define TUNNEL_TEST_STREAMS					8
 
@@ -133,17 +136,33 @@ static void tunnel_on_close (CerverHttpWebSocket *web_socket, u16 code, const ch
 
 }
 
-// the message "bye" makes the server close the connection
+// sends many messages of a few bytes in one turn, with the number of each one
+static void tunnel_send_small (CerverHttpWebSocket *web_socket) {
+
+	for (u32 number = 0; number < TUNNEL_TEST_SMALL_MESSAGES; number++) {
+		test_check_true (cerver_http_web_socket_send_result_taken (
+			cerver_http_web_socket_send_binary (web_socket, &number, sizeof (u32))
+		));
+	}
+
+}
+
+// the message "bye" makes the server close the connection, and "small" makes it send many small ones
 static void tunnel_on_message (
 	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	static const char bye[] = { "bye" };
+	static const char small[] = { "small" };
 
 	test_counter_add (&tunnel_messages);
 
 	if ((size == (sizeof (bye) - 1)) && !memcmp (data, bye, size)) {
 		(void) cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, bye);
+	}
+
+	else if ((size == (sizeof (small) - 1)) && !memcmp (data, small, size)) {
+		tunnel_send_small (web_socket);
 	}
 
 	else {
@@ -832,6 +851,12 @@ static void tunnel_test_messages (const char *path) {
 	tunnel_send_frame (&tunnel, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, large, TUNNEL_TEST_LARGE_SIZE);
 	tunnel_expect_frame (&tunnel, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, large, TUNNEL_TEST_LARGE_SIZE);
 	free (large);
+
+	// many small messages of one turn: each one gets there whole, and in its order
+	tunnel_send_frame (&tunnel, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "small", 5);
+	for (u32 number = 0; number < TUNNEL_TEST_SMALL_MESSAGES; number++) {
+		tunnel_expect_frame (&tunnel, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, &number, sizeof (u32));
+	}
 
 	// a request beside it
 	tunnel_check_get (&client, 3);

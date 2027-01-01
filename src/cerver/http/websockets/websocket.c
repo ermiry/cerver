@@ -341,12 +341,12 @@ bool cerver_http_web_socket_close_is_valid (const u16 code, const char *reason) 
 
 #pragma region stats
 
-void cerver_http_web_socket_count_sent (CerverHttpWebSocket *web_socket, const size_t size) {
+void cerver_http_web_socket_count_sent (CerverHttpWebSocket *web_socket, const u32 messages, const size_t size) {
 
-	(void) __atomic_add_fetch (&web_socket->n_messages_sent, 1, __ATOMIC_SEQ_CST);
+	(void) __atomic_add_fetch (&web_socket->n_messages_sent, messages, __ATOMIC_SEQ_CST);
 	(void) __atomic_add_fetch (&web_socket->n_bytes_sent, size, __ATOMIC_SEQ_CST);
 
-	cerver_http_web_socket_registry_count_sent (web_socket, size);
+	cerver_http_web_socket_registry_count_sent (web_socket, messages, size);
 
 }
 
@@ -543,7 +543,7 @@ static CerverHttpWebSocketSendResult cerver_http_web_socket_send_frame (
 	);
 
 	if (frame) {
-		frame->message = message;
+		if (frame->messages) frame->message = message;
 
 		result = cerver_http_web_socket_output_commit (web_socket, frame);
 	}

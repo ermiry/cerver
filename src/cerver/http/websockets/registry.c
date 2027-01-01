@@ -343,11 +343,13 @@ void cerver_http_web_socket_registry_count_rejection (
 
 }
 
-void cerver_http_web_socket_registry_count_sent (const CerverHttpWebSocket *web_socket, const size_t size) {
+void cerver_http_web_socket_registry_count_sent (
+	const CerverHttpWebSocket *web_socket, const u32 messages, const size_t size
+) {
 
 	CerverHttpWebSocketRegistry *registry = cerver_http_web_socket_registry_of (web_socket);
 	if (registry) {
-		CERVER_STATS_ADD (registry->n_messages_sent, 1);
+		CERVER_STATS_ADD (registry->n_messages_sent, messages);
 		CERVER_STATS_ADD (registry->n_bytes_sent, size);
 	}
 
