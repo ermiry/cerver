@@ -3,6 +3,22 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-50 (from 3.0b-49)
+
+The time of a frame of a WebSocket. The API does not change, and neither does any public struct.
+
+- **The send timeout of a WebSocket does not count what its event loop works:** a handler that takes long in the loop
+  of the connection, or the turns of its other connections, do not end the frame of a peer that reads. Before, the
+  time ran while the loop could not write.
+- **With a loop that is on time, a frame can end up to 256 milliseconds later than its send timeout,** one tick of its
+  loop more than before, also for a peer that reads slowly or that does not read.
+- **With a loop that is late, a frame can last longer.** When the loop is always busy, a peer that takes nothing ends in
+  a little more than two send timeouts, and one that takes some bytes from time to time has no limit of time until its
+  frame ends: the queue of its connection is the limit of what it keeps. After a handler that held the loop, a peer
+  that takes nothing has one more send timeout.
+- **It is for the WebSockets over HTTP/1.1.** Over HTTP/2 the time that a handler holds its loop is counted, as before,
+  so a frame can still end before its client had all that time.
+
 ## 3.0b-49 (from 3.0b-48)
 
 The route ids of a load balancer. `Balancer` and `BalancerRoute` change their size.
