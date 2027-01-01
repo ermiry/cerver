@@ -6590,6 +6590,14 @@ static void test_receive_loop_accept_ended_stopped (Cerver *cerver) {
 // the read of the clock of a step of the loop that comes after its wait: the first one is before it
 #define TEST_RECEIVE_ARRIVE_READ				2
 
+// more clients than the ones that a loop reads in a step with any backend, the milliseconds that it takes with each
+// one, and the ones that a client has to send its first bytes: fewer than the ones that all of them take
+#define TEST_RECEIVE_UNREAD_CLIENTS				(EVENT_BACKEND_EVENTS * 4)
+#define TEST_RECEIVE_UNREAD_COST				5
+#define TEST_RECEIVE_UNREAD_IDLE				1000
+#define TEST_RECEIVE_UNREAD_STEPS				32
+#define TEST_RECEIVE_UNREAD_FDS					(1 << 12)
+
 // the client that sends a byte at a time: the milliseconds that the headers of its request have, the ones between
 // two of its bytes (less than the time that its connection waits without receiving) and what it sends each time
 #define TEST_RECEIVE_DRIP_HEADERS				(1 << 11)
@@ -8463,6 +8471,394 @@ static void test_receive_loop_late_batch (Cerver *cerver) {
 
 }
 
+// a loop with many connections whose bytes came together reads some of them in each step, and what it does with each
+// one takes time: the ones that are left are read later, they do not end with their bytes in their sockets
+static u64 receive_unread_base = 0;
+
+static bool receive_unread_seen[TEST_RECEIVE_UNREAD_FDS];
+
+// each connection that was read is counted once, also after its end
+static unsigned int test_receive_unread_count (void) {
+
+	unsigned int count = 0;
+
+	for (const HttpConnection *connection = receive_loop->active; connection; connection = connection->active_next) {
+		const int fd = connection->peer->socket->sock_fd;
+
+		if ((connection->receive.received > 0) && (fd >= 0) && (fd < TEST_RECEIVE_UNREAD_FDS)) {
+			receive_unread_seen[fd] = true;
+		}
+	}
+
+	for (unsigned int fd = 0; fd < TEST_RECEIVE_UNREAD_FDS; fd++) {
+		if (receive_unread_seen[fd]) count += 1;
+	}
+
+	return count;
+
+}
+
+static u64 test_receive_unread_clock (void) {
+
+	const u64 now = test_receive_arrive_clock ();
+
+	return receive_arrive_late ?
+		(now + ((test_receive_unread_count () - receive_unread_base) * TEST_RECEIVE_UNREAD_COST)) : now;
+
+}
+
+static void test_receive_loop_late_unread (Cerver *cerver) {
+
+	if (!test_receive_accept_limit_is_valid ()) return;
+
+	current_case = "loop: more clients than the ones that a loop reads in a step";
+	current_mode = "whole";
+
+	// both ends of each connection are of this process
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	const rlim_t previous = limit.rlim_cur;
+	if (previous < TEST_RECEIVE_UNREAD_FDS) {
+		if (limit.rlim_max < TEST_RECEIVE_UNREAD_FDS) {
+			(void) printf ("%s: skipped, the process can not have its fds\n", current_case);
+			return;
+		}
+
+		limit.rlim_cur = TEST_RECEIVE_UNREAD_FDS;
+		test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+	}
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_UNREAD_IDLE);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	(void) memset (receive_unread_seen, 0, sizeof (receive_unread_seen));
+	receive_unread_base = 0;
+
+	event_loop_set_clock (receive_loop, test_receive_unread_clock);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+	static int client_fds[TEST_RECEIVE_UNREAD_CLIENTS];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_UNREAD_CLIENTS; idx++) {
+		client_fds[idx] = test_receive_accept_client (&address);
+		test_receive_loop_step_until (test_receive_loop_connections_count, idx + 1);
+	}
+
+	// the last one is silent: it has no bytes in its socket and its time ends as always
+	for (unsigned int idx = 0; idx < (TEST_RECEIVE_UNREAD_CLIENTS - 1); idx++) {
+		test_receive_kept_send (client_fds[idx], manual_request_start);
+	}
+
+	for (unsigned int steps = 0; steps < TEST_RECEIVE_UNREAD_STEPS; steps++) {
+		test_receive_arrive_arm (client_fds[0], NULL, 0);
+		(void) event_loop_step (receive_loop, 0);
+
+		// the time that passed stays
+		const u64 now = test_receive_unread_clock ();
+		receive_unread_base = test_receive_unread_count ();
+		test_receive_arrive_end ();
+		manual_clock = now + EVENT_WHEEL_TICK;
+	}
+
+	test_check_unsigned_eq (test_receive_unread_count (), TEST_RECEIVE_UNREAD_CLIENTS - 1, NULL);
+	test_check_int_eq (test_receive_accept_is_closed (client_fds[TEST_RECEIVE_UNREAD_CLIENTS - 1]), true, NULL);
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_UNREAD_CLIENTS; idx++) (void) close (client_fds[idx]);
+
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	test_receive_loop_listen_end ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+	test_receive_accept_limit_restore (previous);
+
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+
+}
+
+static int (*receive_unread_wait) (EventBackend *, const int, const EventCompletionHandler, void *) = NULL;
+
+// a wait that gave what other connections had, and nothing of the ones of the test
+static int test_receive_unread_wait_busy (
+	EventBackend *backend, const int timeout, const EventCompletionHandler handler, void *args
+) {
+
+	(void) backend;
+	(void) timeout;
+	(void) handler;
+	(void) args;
+
+	return 1;
+
+}
+
+static int test_receive_unread_wait_empty (
+	EventBackend *backend, const int timeout, const EventCompletionHandler handler, void *args
+) {
+
+	(void) backend;
+	(void) timeout;
+	(void) handler;
+	(void) args;
+
+	return 0;
+
+}
+
+// a step after some time, where the loop reads nothing of its connections
+static void test_receive_unread_step (
+	int (*wait) (EventBackend *, const int, const EventCompletionHandler, void *), const u64 time
+) {
+
+	receive_unread_wait = receive_loop->backend->wait;
+	receive_loop->backend->wait = wait;
+
+	manual_clock += time;
+	(void) event_loop_step (receive_loop, 0);
+
+	receive_loop->backend->wait = receive_unread_wait;
+
+}
+
+// the first bytes of a request wait in the socket until its time ends, with a loop that did not finish its reads or
+// with one that did: only the first one is waited for
+static void test_receive_loop_unread_first (Cerver *cerver, const bool behind, const bool headers) {
+
+	current_case = behind ?
+		"loop: the first bytes of a client that its loop did not read in time" :
+		"loop: the first bytes of a client that came after the reads of its loop";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_LATE_IDLE);
+	cerver_http_set_headers_timeout_milliseconds (http_cerver, headers ? TEST_RECEIVE_DRIP_HEADERS : 0);
+	cerver_http_set_request_timeout_milliseconds (http_cerver, headers ? 0 : TEST_RECEIVE_DRIP_HEADERS);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const int client_fd = test_receive_accept_client (&address);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+
+	// its read is asked to the kernel
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_send (client_fd, manual_request_start);
+
+	test_receive_unread_step (
+		behind ? test_receive_unread_wait_busy : test_receive_unread_wait_empty,
+		TEST_RECEIVE_DRIP_HEADERS + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK)
+	);
+
+	if (behind) {
+		test_receive_kept_expect_open (client_fd);
+		test_receive_loop_step_until (test_receive_loop_started_count, 1);
+
+		// its headers, or all of it, have their whole time from the first bytes that were read
+		manual_clock += EVENT_WHEEL_TICK;
+		(void) event_loop_step (receive_loop, 0);
+		test_receive_kept_expect_open (client_fd);
+
+		test_receive_kept_send (client_fd, manual_request_end);
+		test_receive_loop_step_until (test_receive_manual_taken, 1);
+
+		test_receive_manual_work (0);
+		test_receive_kept_response (client_fd, "200");
+
+		(void) close (client_fd);
+	}
+
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	if (!behind) (void) close (client_fd);
+
+	test_receive_loop_listen_end ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+	cerver_http_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+	cerver_http_set_request_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+
+}
+
+// the first bytes of a request are read in the same step in which its loop finds that its time ended: it has all of it
+static void test_receive_loop_unread_ended (Cerver *cerver) {
+
+	current_case = "loop: the first bytes of a client that its loop read after their time";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	cerver_http_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_DRIP_HEADERS);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const int client_fd = test_receive_accept_client (&address);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+
+	// its read is asked to the kernel
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_send (client_fd, manual_request_start);
+
+	manual_clock += TEST_RECEIVE_DRIP_HEADERS + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (test_receive_loop_started_count (), 1, NULL);
+	test_receive_kept_expect_open (client_fd);
+
+	test_receive_kept_send (client_fd, manual_request_end);
+	test_receive_loop_step_until (test_receive_manual_taken, 1);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	(void) close (client_fd);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	test_receive_loop_listen_end ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+	cerver_http_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+
+}
+
+// a client that sent nothing is closed in time by a loop that is behind: the clock does not move after its deadline
+static void test_receive_loop_unread_silent (Cerver *cerver) {
+
+	current_case = "loop: a silent client of a loop that is behind";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_LATE_IDLE);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const int client_fd = test_receive_accept_client (&address);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_unread_step (test_receive_unread_wait_busy, TEST_RECEIVE_LATE_IDLE - (EVENT_WHEEL_TICK >> 1));
+	test_receive_kept_expect_open (client_fd);
+
+	test_receive_unread_step (test_receive_unread_wait_busy, TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK);
+
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+	test_check_int_eq (test_receive_accept_is_closed (client_fd), true, NULL);
+
+	(void) close (client_fd);
+
+	test_receive_loop_listen_end ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+
+}
+
+// a client that was heard has its time as always, also with more bytes in its socket and a loop that is behind
+static void test_receive_loop_unread_heard (Cerver *cerver) {
+
+	current_case = "loop: the second bytes of a client that its loop did not read in time";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_LATE_IDLE);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const int client_fd = test_receive_accept_client (&address);
+	test_receive_kept_send (client_fd, manual_request_start);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+	test_receive_loop_step_until (test_receive_loop_started_count, 1);
+
+	test_receive_kept_send (client_fd, manual_request_end);
+
+	test_receive_unread_step (
+		test_receive_unread_wait_busy, TEST_RECEIVE_LATE_IDLE + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK)
+	);
+
+	test_receive_kept_response (client_fd, "408");
+	test_check_unsigned_eq (test_receive_manual_taken (), 0, NULL);
+
+	(void) close (client_fd);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	test_receive_loop_listen_end ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+	cerver_http_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_IDLE_DEFAULT);
+
+}
+
+// the next request of a kept connection, with its keep alive time ended before its loop read it
+static void test_receive_loop_unread_kept (Cerver *cerver) {
+
+	current_case = "loop: the next request of a kept connection that its loop did not read in time";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+
+	test_receive_kept_response (client_fd, "200");
+	test_receive_loop_step_until (test_receive_loop_idle_count, 1);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_send (client_fd, manual_request);
+
+	test_receive_unread_step (
+		test_receive_unread_wait_busy, TEST_RECEIVE_KEPT_TIMEOUT + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK)
+	);
+
+	test_receive_loop_step_until (test_receive_manual_taken, TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_manual_work (1);
+	test_receive_kept_response (client_fd, "200");
+
+	(void) close (client_fd);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	test_receive_kept_end (cerver);
+
+}
+
 static void test_receive_loop_kept (Cerver *cerver) {
 
 	test_receive_loop_accept_pause (cerver);
@@ -8485,6 +8881,14 @@ static void test_receive_loop_kept (Cerver *cerver) {
 	test_receive_loop_late_kept (cerver);
 	test_receive_loop_late_head (cerver);
 	test_receive_loop_late_drip (cerver);
+	test_receive_loop_late_unread (cerver);
+	test_receive_loop_unread_first (cerver, true, true);
+	test_receive_loop_unread_first (cerver, true, false);
+	test_receive_loop_unread_first (cerver, false, true);
+	test_receive_loop_unread_ended (cerver);
+	test_receive_loop_unread_silent (cerver);
+	test_receive_loop_unread_heard (cerver);
+	test_receive_loop_unread_kept (cerver);
 
 	test_receive_loop_kept_idle (cerver);
 	test_receive_loop_kept_timeout (cerver);

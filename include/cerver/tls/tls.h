@@ -422,6 +422,10 @@ CERVER_EXPORT u8 tls_settings_set_ocsp_responder (TlsSettings *settings, const c
  * this deadline, or the drain timeout of the cerver (cerver_set_drain_timeout ()) when it is shorter. The default is
  * about 8 seconds: who stops the process must give it more, `docker stop` gives 10 seconds by default.
  *
+ * A client whose next part of the handshake is already in its socket is not late while its event loop has too much to
+ * read to get to it: when it is read, the handshake has its whole time again. **It is not a limit of the whole
+ * handshake:** each part that the client answers can have all of this time.
+ *
  * @param[in,out] settings the settings
  * @param[in] milliseconds the deadline of each handshake, the default is #TLS_HANDSHAKE_TIMEOUT_MILLISECONDS_DEFAULT
  */

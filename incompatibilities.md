@@ -3,6 +3,22 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-48 (from 3.0b-47)
+
+When the event loops close the connections of HTTP whose time ended. The API does not change, and neither does any
+public struct.
+
+- **An event loop that is late does not close a connection whose first bytes it has not read yet:** it reads them when
+  the turn of the connection comes, and its timeouts start then. It is the same with the first bytes of the next request
+  of a connection that was kept, and with the next part of a handshake of TLS. Before, their time ended and they were
+  closed.
+- **A handshake of TLS can last more than its timeout in that case:** each part of the client that waited for its loop
+  gives it the whole time again.
+- **A connection that sends nothing is closed in time, as before.** The requests that had already started, and the
+  streams of a connection of HTTP/2, keep their timeouts as they were.
+- **A loop that never catches up keeps those connections** up to the limit of connections of the cerver: a handler that
+  takes long belongs in a pool.
+
 ## 3.0b-47 (from 3.0b-46)
 
 A client that does not read its response no longer keeps a thread of the pools. The API only has one new function, and

@@ -395,9 +395,8 @@ static u64 http_connection_deadline_after (const u64 now, const u64 timeout) {
 
 }
 
-// the deadlines of a request start with it: when its connection is accepted,
-// when the bytes of the next request of a connection that was kept arrive, or with a pipelined request
-static void http_connection_request_deadlines (HttpConnection *connection) {
+// what the request of a client can take is counted from now
+static void http_connection_request_clock (HttpConnection *connection) {
 
 	const u64 now = connection->loop->now;
 	const HttpCerver *http_cerver = connection->receive.http_cerver;
@@ -406,6 +405,14 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 
 	connection->headers_deadline = http_connection_deadline_after (now, http_cerver->headers_timeout);
 	connection->request_deadline = http_connection_deadline_after (now, http_cerver->request_timeout);
+
+}
+
+// the deadlines of a request start with it: when its connection is accepted,
+// when the bytes of the next request of a connection that was kept arrive, or with a pipelined request
+static void http_connection_request_deadlines (HttpConnection *connection) {
+
+	http_connection_request_clock (connection);
 
 	// its response has its whole send timeout, and none of its bytes left yet
 	connection->send_timeout = http_connection_send_timeout (connection);
@@ -4483,6 +4490,8 @@ static void http_connection_idle (HttpConnection *connection) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_IDLE);
 
+	connection->heard = false;
+
 	event_loop_idle_add (loop, connection);
 
 	http_connection_buffer_rest (&connection->pending);
@@ -4614,6 +4623,9 @@ static void http_connection_start (HttpConnection *connection, Connection *peer)
 	http_receive_prepare_resting (&connection->receive, &connection->cerver_receive, connection->head_buffer);
 
 	connection->receive.connection = connection;
+
+	connection->heard = false;
+	connection->late = false;
 
 	http_connection_request_deadlines (connection);
 
@@ -4893,14 +4905,52 @@ void http_connection_completed (HttpConnection *connection) {
 
 }
 
+// nothing of what it waits for now was read: a request can start with what came with the end of its handshake
+static bool http_connection_is_first (const HttpConnection *connection) {
+
+	const bool started = (connection->state == HTTP_CONNECTION_STATE_READ) && (connection->receive.received > 0);
+
+	return !connection->heard && !started;
+
+}
+
 #pragma endregion
 
 #pragma region events
+
+// the time that its first bytes waited for its loop is not of its client: what is left of its request, or of its
+// handshake, has its whole time from now
+static void http_connection_hear (HttpConnection *connection) {
+
+	// its time can also end in this step, before its timer
+	const bool ended = http_connection_is_first (connection)
+		&& connection->deadline && (connection->loop->now >= connection->deadline);
+
+	if (connection->late || ended) {
+		connection->late = false;
+
+		if (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) {
+			const struct _CerverTls *tls = cerver_connection_tls (connection->loop->cerver, connection->peer);
+
+			connection->secure.handshake_deadline = connection->loop->now
+				+ cerver_tls_settings (tls)->handshake_timeout_milliseconds;
+		}
+
+		else if (connection->state == HTTP_CONNECTION_STATE_READ) {
+			http_connection_request_clock (connection);
+		}
+	}
+
+	connection->heard = true;
+
+}
 
 void http_connection_completion (HttpConnection *connection, const EventCompletion *completion) {
 
 	switch (completion->operation) {
 		case EVENT_OPERATION_RECEIVE:
+			if (completion->result > 0) http_connection_hear (connection);
+
 			connection->transport->received (connection, completion->data, completion->result);
 			break;
 
@@ -4991,6 +5041,32 @@ static void http_connection_expired (HttpConnection *connection) {
 
 }
 
+// a client whose first bytes wait in its socket sent them, and its loop has not read them: a loop that is behind
+// reads some connections in each step, and the time of the others can end before their turn. Only the first
+// bytes count: a client that sends a few of them each time has the same deadline as always. A loop that read all that
+// was ready is not behind: the bytes came after its looks, late
+static bool http_connection_is_unread (const HttpConnection *connection) {
+
+	const bool waits = (connection->state == HTTP_CONNECTION_STATE_READ)
+		|| (connection->state == HTTP_CONNECTION_STATE_IDLE)
+		|| (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE);
+
+	bool unread = false;
+
+	// without a read that was asked nothing would take them. The one of a stream is of its carrier
+	if (
+		waits && connection->loop->behind && http_connection_is_first (connection) && !connection->secure.failed
+		&& !http_connection_is_stream (connection)
+		&& (connection->handle.operations & EVENT_OPERATION_RECEIVE)
+	) {
+		char first = 0;
+		unread = recv (http_connection_fd (connection), &first, sizeof (first), MSG_PEEK | MSG_DONTWAIT) > 0;
+	}
+
+	return unread;
+
+}
+
 void http_connection_timeout (HttpConnection *connection) {
 
 	const u64 deadline = connection->deadline;
@@ -4999,6 +5075,14 @@ void http_connection_timeout (HttpConnection *connection) {
 		// the deadline moved after the timer was armed
 		if (connection->loop->now < deadline) {
 			event_wheel_add (&connection->loop->wheel, &connection->timer, deadline);
+		}
+
+		// its loop looks at it again after its next reads
+		else if (http_connection_is_unread (connection)) {
+			connection->late = true;
+			connection->deadline = connection->loop->now + EVENT_WHEEL_TICK;
+
+			event_wheel_add (&connection->loop->wheel, &connection->timer, connection->deadline);
 		}
 
 		else {
@@ -6669,6 +6753,8 @@ static void http_connection_secure_established (HttpConnection *connection) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
 
+	connection->heard = false;
+
 	// the clock of its first request starts now, its handshake is not part of it
 	http_receive_request_arrived (&connection->receive);
 
@@ -6699,6 +6785,17 @@ static void http_connection_secure_established (HttpConnection *connection) {
 
 }
 
+// returns true when the last step of its handshake wrote a flight: what its client answers to it was not heard yet. A
+// handshake has a few of them, and the parts of what a client sends write none
+static bool http_connection_secure_has_flight (const HttpConnection *connection) {
+
+	size_t length = 0;
+
+	return !(connection->handle.operations & EVENT_OPERATION_SEND)
+		&& (tls_connection_output_peek (connection->tls, &length) != NULL);
+
+}
+
 static void http_connection_secure_handshake (HttpConnection *connection) {
 
 	switch (tls_connection_handshake (connection->tls)) {
@@ -6708,6 +6805,8 @@ static void http_connection_secure_handshake (HttpConnection *connection) {
 
 		// its flight leaves, and the next one of its client is asked for until the same deadline
 		case TLS_STEP_READ:
+			if (http_connection_secure_has_flight (connection)) connection->heard = false;
+
 			if (http_connection_secure_output_send (connection)) {
 				(void) http_connection_socket_read_ask (connection, connection->secure.handshake_deadline);
 			}
