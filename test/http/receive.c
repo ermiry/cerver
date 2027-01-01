@@ -1646,6 +1646,34 @@ static void test_receive_check_repeated_headers (void) {
 
 }
 
+// headers with the length of another one and with other letters, values with spaces after them and values without anything
+static const char *similar_headers_request = {
+	"POST /test/echo HTTP/1.1\r\n"
+	"Host: localhost:8080\r\n"
+	"X-Custon: before\r\n"
+	"X-Custom: one \t\r\n"
+	"Accept:\r\n"
+	"Y-Custom: other\r\n"
+	"X-CUSTOM: two  \r\n"
+	"X-Custom-Long: longer\r\n"
+	"X-Custo: shorter\r\n"
+	"Accept: text/html \r\n"
+	"Content-Type: text/plain\t\r\n"
+	"x-custom: three\r\n"
+	"Content-Length: 0\r\n"
+	"\r\n"
+};
+
+static void test_receive_check_similar_headers (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.accept, ", text/html"));
+	test_receive_expect (!strcmp (observed.content_type, "text/plain"));
+	test_receive_expect (!strcmp (observed.custom, "one, two, three"));
+
+}
+
 static const char *expect_continue_request = {
 	"POST /test/echo HTTP/1.1\r\n"
 	"Host: localhost:8080\r\n"
@@ -1789,6 +1817,11 @@ static void test_receive_splits (Cerver *cerver) {
 	test_receive_every_split (
 		cerver, "repeated headers",
 		repeated_headers_request, strlen (repeated_headers_request), test_receive_check_repeated_headers
+	);
+
+	test_receive_every_split (
+		cerver, "custom headers with the same length",
+		similar_headers_request, strlen (similar_headers_request), test_receive_check_similar_headers
 	);
 
 	test_receive_every_split (
