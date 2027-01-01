@@ -531,11 +531,19 @@ static void cerver_drain_report (Cerver *cerver) {
 // if they do not finish, a short grace is given before reporting them
 // a cerver configured with threads shuts its clients down and waits for them,
 // also with the poll handler type, that does not create the thpool
+// the event loops of a cerver that is not a web one have no thpool behind them: its drain is what tells them to
+// end and waits for them, with the timeout of the cerver. A web cerver always has its thpool
+static inline bool cerver_drain_has_loops (const Cerver *cerver) {
+
+	return (cerver->type != CERVER_TYPE_WEB) && (cerver->event_loops != NULL);
+
+}
+
 static inline bool cerver_drain_needed (const Cerver *cerver, const bool connection_threads) {
 
 	// the WebSockets of a web cerver have no thread: they are sources of its event loops
 	return cerver->thpool || (cerver->n_thpool_threads > 0) || connection_threads
-		|| cerver_http_web_sockets_alive (cerver);
+		|| cerver_http_web_sockets_alive (cerver) || cerver_drain_has_loops (cerver);
 
 }
 
