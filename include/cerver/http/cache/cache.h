@@ -203,7 +203,9 @@ CERVER_EXPORT bool http_cache_scope_credentials (
  * @param[in] name the name of the cache, the label of its metrics, of less than #HTTP_CACHE_NAME_SIZE bytes
  * @param[in] max_bytes the memory that its answers can take; when it is full the ones that were used last stay
  * @return the cache; NULL with a NULL cerver, a name that is empty or too long, no bytes, or without memory
- * @note An answer greater than a sixteenth of the memory is not kept.
+ * @note An answer that takes more than a sixteenth of the memory is not kept. What it takes is more than its body: the
+ * body is kept alone and inside the response that is ready to be sent, so it counts twice, and again for its gzip when
+ * the cerver compresses it. A body of more than about a thirty-second of the memory is never kept.
  * @since 2.4
  */
 CERVER_EXPORT HttpCache *http_cerver_create_cache (
@@ -213,10 +215,10 @@ CERVER_EXPORT HttpCache *http_cerver_create_cache (
 /**
  * @brief Keeps the answers of an endpoint in a cache, each one for some seconds, by the key that its scope gives.
  *
- * Only a GET with a 200 is kept, when its response is a whole one (not a file, a stream or an upgrade), smaller
- * than a sixteenth of the cache, without a Set-Cookie, a Vary, a Cache-Control with no-store, private or no-cache,
- * a Pragma with no-cache, or any header that belongs to its request. A HEAD gets the answer of its GET and never
- * keeps one. A request with a body always runs its handler.
+ * Only a GET with a 200 is kept, when its response is a whole one (not a file, a stream or an upgrade), that takes no
+ * more than a sixteenth of the cache (see http_cerver_create_cache ()), without a Set-Cookie, a Vary, a Cache-Control
+ * with no-store, private or no-cache, a Pragma with no-cache, or any header that belongs to its request. A HEAD gets
+ * the answer of its GET and never keeps one. A request with a body always runs its handler.
  *
  * An answer is never kept longer than what its own response says (RFC 9111 section 4.2.1): the max-age and the
  * s-maxage of its Cache-Control and the date of its Expires shorten the seconds of the endpoint, and a response
