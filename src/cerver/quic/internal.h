@@ -571,6 +571,256 @@ CERVER_PRIVATE bool quic_retry_is_valid (const QuicConnectionId *original, const
 
 #pragma endregion
 
+#pragma region frames
+
+/** @internal @brief The levels where a frame can be, as bits: the ones of table 3 of RFC 9000. */
+#define QUIC_FRAME_IN_INITIAL					(1 << QUIC_PACKET_TYPE_INITIAL)
+/** @internal @brief In a 0-RTT packet. */
+#define QUIC_FRAME_IN_EARLY						(1 << QUIC_PACKET_TYPE_EARLY)
+/** @internal @brief In a Handshake packet. */
+#define QUIC_FRAME_IN_HANDSHAKE					(1 << QUIC_PACKET_TYPE_HANDSHAKE)
+/** @internal @brief In a 1-RTT packet. */
+#define QUIC_FRAME_IN_SHORT						(1 << QUIC_PACKET_TYPE_SHORT)
+
+/** @internal @brief In every packet. */
+#define QUIC_FRAME_IN_ALL						\
+	(QUIC_FRAME_IN_INITIAL | QUIC_FRAME_IN_EARLY | QUIC_FRAME_IN_HANDSHAKE | QUIC_FRAME_IN_SHORT)
+/** @internal @brief In every packet but 0-RTT. */
+#define QUIC_FRAME_IN_ACKNOWLEDGED				(QUIC_FRAME_IN_INITIAL | QUIC_FRAME_IN_HANDSHAKE | QUIC_FRAME_IN_SHORT)
+/** @internal @brief In the packets of the application. */
+#define QUIC_FRAME_IN_APPLICATION				(QUIC_FRAME_IN_EARLY | QUIC_FRAME_IN_SHORT)
+
+/**
+ * @internal
+ * @brief The X-macro table of the frames: the type, the name and where it can be. A stream has the types 0x08 to 0x0f.
+ */
+#define QUIC_FRAME_TYPE_MAP(XX)													\
+	XX(0x00,	PADDING,					QUIC_FRAME_IN_ALL)					\
+	XX(0x01,	PING,						QUIC_FRAME_IN_ALL)					\
+	XX(0x02,	ACK,						QUIC_FRAME_IN_ACKNOWLEDGED)			\
+	XX(0x03,	ACK_ECN,					QUIC_FRAME_IN_ACKNOWLEDGED)			\
+	XX(0x04,	RESET_STREAM,				QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x05,	STOP_SENDING,				QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x06,	CRYPTO,						QUIC_FRAME_IN_ACKNOWLEDGED)			\
+	XX(0x07,	NEW_TOKEN,					QUIC_FRAME_IN_SHORT)				\
+	XX(0x08,	STREAM,						QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x10,	MAX_DATA,					QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x11,	MAX_STREAM_DATA,			QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x12,	MAX_STREAMS_BIDI,			QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x13,	MAX_STREAMS_UNI,			QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x14,	DATA_BLOCKED,				QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x15,	STREAM_DATA_BLOCKED,		QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x16,	STREAMS_BLOCKED_BIDI,		QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x17,	STREAMS_BLOCKED_UNI,		QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x18,	NEW_CONNECTION_ID,			QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x19,	RETIRE_CONNECTION_ID,		QUIC_FRAME_IN_SHORT)				\
+	XX(0x1a,	PATH_CHALLENGE,				QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x1b,	PATH_RESPONSE,				QUIC_FRAME_IN_SHORT)				\
+	XX(0x1c,	CONNECTION_CLOSE,			QUIC_FRAME_IN_ALL)					\
+	XX(0x1d,	APPLICATION_CLOSE,			QUIC_FRAME_IN_APPLICATION)			\
+	XX(0x1e,	HANDSHAKE_DONE,				QUIC_FRAME_IN_SHORT)
+
+/** @internal @brief The type of a frame, one `QUIC_FRAME_TYPE_<name>` for each row of #QUIC_FRAME_TYPE_MAP. */
+typedef enum QuicFrameType {
+
+	#define XX(num, name, packets) QUIC_FRAME_TYPE_##name = num,
+	QUIC_FRAME_TYPE_MAP (XX)
+	#undef XX
+
+} QuicFrameType;
+
+/** @internal @brief The largest number of streams of a kind: 2^60 (RFC 9000 section 4.6). */
+#define QUIC_STREAMS_MAX						(((u64) 1) << 60)
+
+/** @internal @brief An ACK: its ranges are read with quic_ack_next (). */
+typedef struct QuicAckFrame {
+
+	/** @internal @brief The largest number that is acknowledged. */
+	u64 largest;
+	/** @internal @brief The delay, as it was sent. */
+	u64 delay;
+	/** @internal @brief The numbers before the largest one that are acknowledged with it. */
+	u64 first;
+	/** @internal @brief The other ranges, they were already checked. */
+	const u8 *ranges;
+	/** @internal @brief The bytes of #ranges. */
+	size_t ranges_length;
+	/** @internal @brief How many. */
+	u64 count;
+	/** @internal @brief The counts of ECT(0), ECT(1) and CE, only in an ACK_ECN. */
+	u64 ecn[QUIC_ECN_COUNTS];
+
+} QuicAckFrame;
+
+/** @internal @brief Some bytes: a CRYPTO, a STREAM or a NEW_TOKEN. */
+typedef struct QuicDataFrame {
+
+	/** @internal @brief The stream, only in a STREAM. */
+	u64 stream;
+	/** @internal @brief Where the bytes go. */
+	u64 offset;
+	/** @internal @brief The bytes, in the packet. */
+	const u8 *data;
+	/** @internal @brief How many. */
+	size_t length;
+	/** @internal @brief They are the last ones of the stream. */
+	bool end;
+
+} QuicDataFrame;
+
+/** @internal @brief A frame of only integers: the ones of streams, of limits and RETIRE_CONNECTION_ID. */
+typedef struct QuicValueFrame {
+
+	/** @internal @brief The stream, when the frame has one. */
+	u64 stream;
+	/** @internal @brief The limit, the sequence or the error of the application. */
+	u64 value;
+	/** @internal @brief The final size of a RESET_STREAM. */
+	u64 size;
+
+} QuicValueFrame;
+
+/** @internal @brief A NEW_CONNECTION_ID. */
+typedef struct QuicIdFrame {
+
+	/** @internal @brief The sequence of the id. */
+	u64 sequence;
+	/** @internal @brief The ids before this sequence are retired. */
+	u64 retire;
+	/** @internal @brief The id. */
+	QuicConnectionId id;
+	/** @internal @brief Its stateless reset token. */
+	u8 token[QUIC_RESET_TOKEN_SIZE];
+
+} QuicIdFrame;
+
+/** @internal @brief A CONNECTION_CLOSE of the transport or of the application. */
+typedef struct QuicCloseFrame {
+
+	/** @internal @brief The error. */
+	u64 error;
+	/** @internal @brief The type of the frame that caused it, 0 when it is not known; only in the transport. */
+	u64 frame;
+	/** @internal @brief The reason, in the packet and without an end. */
+	const u8 *reason;
+	/** @internal @brief The bytes of #reason. */
+	size_t reason_length;
+
+} QuicCloseFrame;
+
+/**
+ * @internal
+ * @brief A frame; its views point to the packet.
+ */
+typedef struct QuicFrame {
+
+	/** @internal @brief The type. */
+	QuicFrameType type;
+
+	/** @internal @brief What the frame has, by its type. */
+	union {
+		/** @internal @brief PADDING: the bytes of padding that are together. */
+		size_t padding;
+		/** @internal @brief ACK and ACK_ECN. */
+		QuicAckFrame ack;
+		/** @internal @brief CRYPTO, STREAM and NEW_TOKEN. */
+		QuicDataFrame data;
+		/** @internal @brief The frames of only integers. */
+		QuicValueFrame value;
+		/** @internal @brief NEW_CONNECTION_ID. */
+		QuicIdFrame id;
+		/** @internal @brief PATH_CHALLENGE and PATH_RESPONSE. */
+		u8 path[QUIC_PATH_DATA_SIZE];
+		/** @internal @brief CONNECTION_CLOSE and APPLICATION_CLOSE. */
+		QuicCloseFrame close;
+	} as;
+
+} QuicFrame;
+
+/** @internal @brief Some numbers of packets that are together, both included. */
+typedef struct QuicRange {
+
+	/** @internal @brief The first one. */
+	u64 first;
+	/** @internal @brief The last one. */
+	u64 last;
+
+} QuicRange;
+
+/**
+ * @internal
+ * @brief Reads the next frame of a packet.
+ *
+ * @param[in] packet the type of the packet
+ * @return #QUIC_ERROR_NONE, or the error that ends the connection
+ */
+CERVER_PRIVATE QuicError quic_frame_read (QuicReader *reader, const QuicPacketType packet, QuicFrame *frame);
+
+/** @internal @brief Whether a frame asks for an acknowledgement (RFC 9000 section 13.2). */
+CERVER_PRIVATE bool quic_frame_is_eliciting (const QuicFrameType type);
+
+/**
+ * @internal
+ * @brief Writes a frame.
+ *
+ * A STREAM always has its length. The ranges of an ACK are written as they are.
+ *
+ * @return 0 on success, 1 without room or when a value is too large: nothing is written
+ */
+CERVER_PRIVATE u8 quic_frame_write (QuicWriter *writer, const QuicFrame *frame);
+
+/**
+ * @internal
+ * @brief The ranges of an ACK, from the largest one.
+ *
+ * @param[in,out] reader starts over the ranges of the frame, see quic_ack_first ()
+ * @param[in,out] range the last range that was read, it gets the next one
+ * @return 0 on success, 1 when there are no more, or when a range is not valid
+ */
+CERVER_PRIVATE u8 quic_ack_next (QuicReader *reader, QuicRange *range);
+
+/** @internal @brief The first range of an ACK, and the reader of the other ones. */
+CERVER_PRIVATE void quic_ack_first (const QuicAckFrame *ack, QuicReader *reader, QuicRange *range);
+
+#pragma endregion
+
+#pragma region ranges
+
+/**
+ * @internal
+ * @brief The numbers that were received, from the largest range to the smallest one.
+ */
+typedef struct QuicRanges {
+
+	/** @internal @brief The ranges, none touches another. */
+	QuicRange ranges[QUIC_RANGES_MAX];
+	/** @internal @brief How many. */
+	size_t count;
+	/** @internal @brief The numbers below this one were forgotten: they are taken as received. */
+	u64 floor;
+
+} QuicRanges;
+
+/** @internal @brief Whether a number was already received, or is too old to know. */
+CERVER_PRIVATE bool quic_ranges_has (const QuicRanges *ranges, const u64 number);
+
+/** @internal @brief Adds a number; without room the lowest range is forgotten. */
+CERVER_PRIVATE void quic_ranges_add (QuicRanges *ranges, const u64 number);
+
+/**
+ * @internal
+ * @brief Writes an ACK of the ranges, with the largest ones that fit.
+ *
+ * @param[in] delay how long the largest one waited, already with its exponent
+ * @return 0 on success, 1 without ranges or without room for the first one: nothing is written
+ */
+CERVER_PRIVATE u8 quic_ranges_write (const QuicRanges *ranges, const u64 delay, const u64 *ecn, QuicWriter *writer);
+
+/** @internal @brief Forgets the numbers before one: the peer knows that they came. */
+CERVER_PRIVATE void quic_ranges_forget (QuicRanges *ranges, const u64 number);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
