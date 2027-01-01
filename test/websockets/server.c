@@ -77,6 +77,13 @@
 #define SERVER_TEST_QUEUE_BIG				(SERVER_TEST_QUEUE_SIZE * 3)
 #define SERVER_TEST_QUEUE_CHARACTER			'q'
 
+// the threads that fill a queue with messages of a few bytes, the messages of each one, and the most times that the
+// memory of the queue is its size
+#define SERVER_TEST_SMALL_SENDERS			4
+#define SERVER_TEST_SMALL_MESSAGES			2000
+#define SERVER_TEST_SMALL_SIZE				5
+#define SERVER_TEST_SMALL_MEMORY			3
+
 // the connections that are opened to count the threads of the process
 #define SERVER_TEST_THREADLESS				8
 
@@ -3487,6 +3494,145 @@ static void test_server_queue (void) {
 
 }
 
+// sends small messages, with the thread and the number of each one: what the queue rejects is sent again
+static void *server_test_small_sender (void *sender_ptr) {
+
+	const ServerTestSender *sender = (const ServerTestSender *) sender_ptr;
+
+	const struct timespec interval = { 0, 100000L };
+
+	for (u32 i = 0; i < SERVER_TEST_SMALL_MESSAGES; i++) {
+		u8 message[SERVER_TEST_SMALL_SIZE] = { (u8) sender->id };
+		(void) memcpy (message + 1, &i, sizeof (u32));
+
+		CerverHttpWebSocketSendResult result = CERVER_HTTP_WEB_SOCKET_SEND_REJECTED;
+		while (result == CERVER_HTTP_WEB_SOCKET_SEND_REJECTED) {
+			result = cerver_http_web_socket_send_binary (sender->web_socket, message, SERVER_TEST_SMALL_SIZE);
+			if (result == CERVER_HTTP_WEB_SOCKET_SEND_REJECTED) (void) nanosleep (&interval, NULL);
+		}
+
+		test_check_true (cerver_http_web_socket_send_result_taken (result));
+	}
+
+	return NULL;
+
+}
+
+// the memory of all of the frames that wait in the queue of a connection
+static size_t server_test_queue_memory (CerverHttpWebSocket *web_socket) {
+
+	size_t memory = 0;
+
+	(void) pthread_mutex_lock (&web_socket->output.mutex);
+
+	const CerverHttpWebSocketOutputFrame *frame = web_socket->output.first;
+	for (; frame; frame = frame->next) memory += frame->capacity;
+
+	(void) pthread_mutex_unlock (&web_socket->output.mutex);
+
+	return memory;
+
+}
+
+static CerverHttpWebSocketStats server_test_stats (const ServerTest *server) {
+
+	CerverHttpWebSocketStats stats;
+	test_check_unsigned_eq (cerver_http_web_sockets_get_stats (server->http_cerver, &stats), 0, NULL);
+
+	return stats;
+
+}
+
+// many small messages of some threads fill a queue: its memory is not many times its size, and each one gets there
+// whole, in the order of its thread, and is counted
+static void test_server_queue_small (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/queue", NULL);
+	test_check_unsigned_eq (test_wait_counter (&counters.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	CerverHttpWebSocket *web_socket = NULL;
+	cerver_http_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+	server_test_socket_buffer (web_socket, SO_SNDBUF, SERVER_TEST_QUEUE_SIZE);
+
+	pthread_t threads[SERVER_TEST_SMALL_SENDERS];
+	ServerTestSender senders[SERVER_TEST_SMALL_SENDERS];
+	for (unsigned int i = 0; i < SERVER_TEST_SMALL_SENDERS; i++) {
+		senders[i].web_socket = web_socket;
+		senders[i].id = i;
+		test_check_int_eq (pthread_create (&threads[i], NULL, server_test_small_sender, &senders[i]), 0, NULL);
+	}
+
+	// its client does not read until the queue is full
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while (!server_test_stats (server).n_overflows && (test_wait_now () < deadline)) (void) usleep (1000);
+
+	const size_t buffered = cerver_http_web_socket_get_buffered_size (web_socket);
+	const size_t memory = server_test_queue_memory (web_socket);
+	(void) printf ("\t\t%zu bytes wait in %zu of memory\n", buffered, memory);
+	test_check (buffered > (SERVER_TEST_QUEUE_SIZE / 2), "the queue was not filled");
+	test_check (memory <= (SERVER_TEST_SMALL_MEMORY * SERVER_TEST_QUEUE_SIZE), "the memory is many times the queue");
+
+	// it goes between them, and breaks none
+	test_check_unsigned_eq (cerver_http_web_socket_ping (web_socket, "full", 4), 0, NULL);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	u32 next[SERVER_TEST_SMALL_SENDERS] = { 0 };
+	unsigned int data = 0, pings = 0;
+	while (data < (SERVER_TEST_SMALL_SENDERS * SERVER_TEST_SMALL_MESSAGES)) {
+		RawFrame frame;
+		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "a message did not arrive");
+
+		if (frame.opcode == CERVER_HTTP_WEB_SOCKET_OPCODE_PING) {
+			pings += 1;
+		}
+
+		else {
+			test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+			test_check_unsigned_eq (frame.size, SERVER_TEST_SMALL_SIZE, NULL);
+			test_check (frame.data[0] < SERVER_TEST_SMALL_SENDERS, "the message is broken");
+
+			u32 number = 0;
+			(void) memcpy (&number, frame.data + 1, sizeof (u32));
+			test_check_unsigned_eq (number, next[frame.data[0]], NULL);
+			next[frame.data[0]] += 1;
+
+			data += 1;
+		}
+
+		raw_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (pings, 1, NULL);
+
+	for (unsigned int i = 0; i < SERVER_TEST_SMALL_SENDERS; i++) {
+		test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+	}
+
+	// the last ones are counted when the backend tells that they were sent
+	const double counted = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while ((server_test_stats (server).n_messages_sent < data) && (test_wait_now () < counted)) (void) usleep (1000);
+
+	test_check_unsigned_eq (server_test_stats (server).n_messages_sent, data, NULL);
+	test_check_unsigned_eq (server_test_stats (server).n_bytes_sent, (u64) data * SERVER_TEST_SMALL_SIZE, NULL);
+
+	cerver_http_web_socket_release (web_socket);
+
+	raw_send_close (fd, 1000, NULL);
+	server_test_expect_close (&reader, 1000);
+	server_test_wait_closed (1);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
 // the queue of an endpoint that closes instead: the message that does not fit closes its connection with 1008,
 // and the data that waited does not hold that close
 static void test_server_queue_close (void) {
@@ -5484,6 +5630,7 @@ void web_socket_tests_server (void) {
 	test_run (test_server_threadless);
 	test_run (test_server_upgrade_busy);
 	test_run (test_server_queue);
+	test_run (test_server_queue_small);
 	test_run (test_server_queue_close);
 	test_run (test_server_overflow_other);
 	test_run (test_server_close_after_data);
