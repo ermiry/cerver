@@ -10,6 +10,8 @@ extern void events_tests_ring (void);
 
 extern void events_tests_backend (void);
 
+extern void events_tests_datagram (void);
+
 extern void events_tests_dispatch (void);
 
 extern void events_tests_group (void);
