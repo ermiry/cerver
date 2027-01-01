@@ -700,6 +700,36 @@ static void test_datagram_close_inside (const CerverEventsBackend backend) {
 
 }
 
+// a socket that is closed before its loop took it is on its way to its loop: it leaves when it arrives, not
+// before, and it never receives
+static void test_datagram_close_before (const CerverEventsBackend backend) {
+
+	DatagramTest *test = &datagram_test;
+	const DatagramSettings settings = datagram_test_settings ();
+
+	if (datagram_test_start (backend, AF_INET, &settings)) {
+		datagram_test_send_numbered (0);
+
+		datagram_socket_close (test->socket);
+
+		test_check_false (datagram_socket_is_removed (test->socket));
+		test_check_unsigned_eq (datagram_socket_delete (test->socket), 1, NULL);
+		test_check_unsigned_eq (event_loop_sources (test->loop), 1, NULL);
+
+		datagram_test_step (DATAGRAM_TEST_LOOK);
+
+		test_check_true (datagram_socket_is_removed (test->socket));
+		test_check_unsigned_eq (event_loop_sources (test->loop), 0, NULL);
+
+		datagram_test_step (DATAGRAM_TEST_STEP);
+
+		test_check_unsigned_eq (test->received, 0, NULL);
+
+		datagram_test_end ();
+	}
+
+}
+
 // a datagram that the kernel refuses is dropped and counted, and the ones after it leave
 static void test_datagram_refused (const CerverEventsBackend backend) {
 
@@ -1433,6 +1463,7 @@ static void datagram_tests_backend (const CerverEventsBackend backend) {
 	test_datagram_batches (backend);
 	test_datagram_truncated (backend);
 	test_datagram_close_inside (backend);
+	test_datagram_close_before (backend);
 	test_datagram_refused (backend);
 	test_datagram_burst (backend);
 	test_datagram_unread (backend);
