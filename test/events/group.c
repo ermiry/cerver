@@ -581,6 +581,157 @@ static void test_group_others (void) {
 
 }
 
+// what the threads that send to the mailboxes of the loops of a cerver use
+#define GROUP_TEST_SENDERS				4
+#define GROUP_TEST_SENDERS_CAPACITY		64
+// the milliseconds that they send before the cerver ends, and after it
+#define GROUP_TEST_SENDERS_BEFORE		50
+#define GROUP_TEST_SENDERS_AFTER		200
+// the least value that they send, no other test sends one like it
+#define GROUP_TEST_SENDERS_VALUE		0x141000
+
+typedef struct GroupSenders {
+
+	EventMailbox *mailboxes[GROUP_TEST_LOOPS];
+
+	// what the threads hold the loops with while they send
+	EventLoopHold *hold;
+
+	// the threads stop when it is set; atomic
+	bool stop;
+
+	// the times that the hold let no one in, what the mailboxes took, and what their loops received or
+	// discarded; atomic
+	u64 n_refused;
+	u64 n_taken;
+	u64 n_received;
+	u64 n_discarded;
+
+} GroupSenders;
+
+static void group_senders_received (void *owner, void *data, const u64 value) {
+
+	(void) data;
+	(void) value;
+
+	(void) __atomic_add_fetch (&((GroupSenders *) owner)->n_received, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static void group_senders_discarded (void *owner, void *data, const u64 value) {
+
+	(void) data;
+	(void) value;
+
+	(void) __atomic_add_fetch (&((GroupSenders *) owner)->n_discarded, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static void group_test_sleep (const unsigned int milliseconds) {
+
+	const struct timespec interval = { milliseconds / 1000, (long) (milliseconds % 1000) * 1000000L };
+
+	(void) nanosleep (&interval, NULL);
+
+}
+
+// sends to every mailbox without a pause, also while the cerver of their loops ends and after it
+static void *group_senders_thread (void *senders_ptr) {
+
+	GroupSenders *senders = (GroupSenders *) senders_ptr;
+
+	while (!__atomic_load_n (&senders->stop, __ATOMIC_SEQ_CST)) {
+		if (event_loop_hold_enter (senders->hold)) {
+			for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
+				if (
+					event_mailbox_send (senders->mailboxes[idx], NULL, GROUP_TEST_SENDERS_VALUE + idx)
+					== EVENT_MAILBOX_RESULT_NONE
+				) {
+					(void) __atomic_add_fetch (&senders->n_taken, 1, __ATOMIC_SEQ_CST);
+				}
+			}
+
+			event_loop_hold_leave (senders->hold);
+		}
+
+		else {
+			(void) __atomic_add_fetch (&senders->n_refused, 1, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	return NULL;
+
+}
+
+// threads that are not of the loops send to their mailboxes while the cerver ends: the loops are not released
+// under a thread that sends, and nothing that a mailbox took is lost
+static void test_group_senders (void) {
+
+	GroupTest test;
+	GroupSenders senders;
+	pthread_t threads[GROUP_TEST_SENDERS];
+
+	(void) memset (&senders, 0, sizeof (GroupSenders));
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+
+	group_test_start (&test, cerver);
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
+		senders.mailboxes[idx] = event_mailbox_create (
+			event_loop_group_loop (cerver, idx), GROUP_TEST_SENDERS_CAPACITY,
+			group_senders_received, group_senders_discarded, &senders
+		);
+
+		test_check_ptr (senders.mailboxes[idx]);
+	}
+
+	senders.hold = event_loop_group_hold (cerver);
+	test_check_ptr (senders.hold);
+
+	test_check_true (event_loop_hold_enter (senders.hold));
+	test_check_true (event_loop_hold_loop (senders.hold, 0) == event_loop_group_loop (cerver, 0));
+	test_check_true (event_loop_hold_loop (senders.hold, GROUP_TEST_LOOPS) == NULL);
+	test_check_unsigned_eq (event_loop_hold_inside (senders.hold), 1, NULL);
+	event_loop_hold_leave (senders.hold);
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_SENDERS; idx++) {
+		test_check_int_eq (pthread_create (&threads[idx], NULL, group_senders_thread, &senders), 0, NULL);
+	}
+
+	group_test_sleep (GROUP_TEST_SENDERS_BEFORE);
+
+	group_test_stop (&test);
+
+	group_test_sleep (GROUP_TEST_SENDERS_AFTER);
+
+	__atomic_store_n (&senders.stop, true, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_SENDERS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+	}
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
+		test_check_true (event_mailbox_is_removed (senders.mailboxes[idx]));
+		test_check_unsigned_eq (event_mailbox_delete (senders.mailboxes[idx]), 0, NULL);
+	}
+
+	test_check_true (senders.n_taken > 0);
+	test_check_true (senders.n_taken == (senders.n_received + senders.n_discarded));
+
+	// the loops were released: the hold lets no one in, and it is still valid for who has a reference of it
+	test_check_true (senders.n_refused > 0);
+	test_check_false (event_loop_hold_enter (senders.hold));
+	test_check_unsigned_eq (event_loop_hold_inside (senders.hold), 0, NULL);
+	test_check_true (event_loop_hold_loop (senders.hold, 0) == NULL);
+
+	event_loop_hold_delete (senders.hold);
+
+	test_check_true (event_loop_group_hold (NULL) == NULL);
+	test_check_false (event_loop_hold_enter (NULL));
+
+}
+
 // a web cerver keeps its own connections, and it still needs its thpool
 static void test_group_web (void) {
 
@@ -607,6 +758,7 @@ void events_tests_group (void) {
 	test_run (test_group_web);
 	test_run (test_group_others);
 	test_run (test_group_drain_timeout);
+	test_run (test_group_senders);
 
 	(void) printf ("Done!\n");
 
