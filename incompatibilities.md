@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-51 (from 3.0b-50)
+
+The memory of the queue of a WebSocket with small messages. The API does not change, and neither does any public
+struct. What a peer gets does not change either: the same frames, in the same order.
+
+- **The small messages that wait one after the other share a buffer,** and they are sent together. A queue takes up to
+  about two and a half times its size in memory, where one of very small messages could take many times that.
+- **When a queue that is full closes its connection, more messages can leave before the close frame:** the ones that
+  share the buffer of the one that was being sent go with it. Before, only that one did.
+- **A message is counted as sent when all of its buffer was sent:** the sent messages and bytes of the stats grow by
+  some at once, and a little later than before for the first ones of a buffer. The totals do not change.
+
 ## 3.0b-50 (from 3.0b-49)
 
 The time of a frame of a WebSocket. The API does not change, and neither does any public struct.
