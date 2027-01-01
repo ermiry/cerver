@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -245,7 +246,7 @@ static void group_test_stop (GroupTest *test) {
 
 	struct timespec deadline = { 0, 0 };
 	(void) clock_gettime (CLOCK_REALTIME, &deadline);
-	deadline.tv_sec += GROUP_TEST_JOIN_SECONDS;
+	deadline.tv_sec += (time_t) (GROUP_TEST_JOIN_SECONDS * test_time_scale ());
 
 	test_check_int_eq (
 		pthread_timedjoin_np (test->thread, NULL, &deadline), 0, "cerver_start () did not return"
@@ -657,6 +658,9 @@ static void *group_senders_thread (void *senders_ptr) {
 		else {
 			(void) __atomic_add_fetch (&senders->n_refused, 1, __ATOMIC_SEQ_CST);
 		}
+
+		// valgrind runs one thread at a time: without it the loops never have their turn
+		(void) sched_yield ();
 	}
 
 	return NULL;
@@ -703,7 +707,7 @@ static void test_group_senders (void) {
 
 	group_test_stop (&test);
 
-	group_test_sleep (GROUP_TEST_SENDERS_AFTER);
+	group_test_sleep (test_milliseconds (GROUP_TEST_SENDERS_AFTER));
 
 	__atomic_store_n (&senders.stop, true, __ATOMIC_SEQ_CST);
 
