@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <linux/filter.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -26,6 +27,30 @@
 
 #define DATAGRAM_OPTION_ON					1
 
+// the most sockets of a group: the position of a loop is one byte of a datagram
+#define DATAGRAM_GROUP_MOST					(1u << 8)
+
+// the instructions of the filter of the kernel
+#define DATAGRAM_FILTER_SIZE				7
+
+struct DatagramGroup {
+
+	DatagramSocket **sockets;
+	unsigned int n_sockets;
+
+	// the kernel took its filter
+	bool filtered;
+
+};
+
+// a datagram that goes to another loop, with its bytes after it
+typedef struct DatagramCopy {
+
+	Datagram datagram;
+	u8 bytes[];
+
+} DatagramCopy;
+
 struct DatagramSocket {
 
 	// first: the loop gives it back as its source
@@ -33,6 +58,12 @@ struct DatagramSocket {
 
 	DatagramSettings settings;
 	void *owner;
+
+	// of a group: its group and its position in it
+	DatagramGroup *group;
+	unsigned int id;
+	// of a group: what the other loops received for its loop, made by its loop; atomic
+	EventMailbox *mailbox;
 
 	// the address that it is bound to
 	struct sockaddr_storage address;
@@ -94,6 +125,11 @@ static void datagram_settings_set (DatagramSettings *settings, const DatagramSet
 	if (settings->size > DATAGRAM_SIZE_MOST) settings->size = DATAGRAM_SIZE_MOST;
 
 	if (!settings->reads) settings->reads = DATAGRAM_READS_DEFAULT;
+
+	if (!settings->forwarded) settings->forwarded = DATAGRAM_FORWARDED_DEFAULT;
+
+	// the one of a group is copied by its group
+	settings->filter = NULL;
 
 }
 
@@ -400,6 +436,81 @@ static void datagram_receive_prepare (DatagramSocket *socket) {
 
 }
 
+// the loop of a datagram, when it is another one of the group
+static DatagramSocket *datagram_forward_target (const DatagramSocket *socket, const Datagram *datagram) {
+
+	const DatagramGroup *group = socket->group;
+
+	const int route = (group && socket->settings.route) ?
+		socket->settings.route (datagram->data, datagram->length, group->n_sockets) : DATAGRAM_ROUTE_NONE;
+
+	return ((route >= 0) && ((unsigned int) route < group->n_sockets) && ((unsigned int) route != socket->id)) ?
+		group->sockets[route] : NULL;
+
+}
+
+// a copy of the whole datagram goes to the mailbox of its loop: what the mailbox does not take is still of who
+// sends, and is released here. The loops of a group are released together, so the thread of one sends to the
+// mailbox of another one as it is
+// returns true when the datagram is of another loop: its owner here does not get it
+static bool datagram_forward (DatagramSocket *socket, const Datagram *datagram) {
+
+	DatagramSocket *target = datagram_forward_target (socket, datagram);
+
+	if (target) {
+		EventMailbox *mailbox = __atomic_load_n (&target->mailbox, __ATOMIC_SEQ_CST);
+
+		DatagramCopy *copy = mailbox ? (DatagramCopy *) malloc (sizeof (DatagramCopy) + datagram->length) : NULL;
+		if (copy) {
+			copy->datagram = *datagram;
+			copy->datagram.data = copy->bytes;
+
+			if (datagram->length) (void) memcpy (copy->bytes, datagram->data, datagram->length);
+		}
+
+		if (copy && (event_mailbox_send (mailbox, copy, 0) == EVENT_MAILBOX_RESULT_NONE)) {
+			datagram_stats_add (&socket->stats.forwarded, 1);
+		}
+
+		else {
+			free (copy);
+
+			datagram_stats_add (&socket->stats.dropped, 1);
+		}
+	}
+
+	return target != NULL;
+
+}
+
+// what another loop received for this one: its owner gets it alone, or nobody when the socket was closed
+static void datagram_relay_received (void *owner, void *data, const u64 value) {
+
+	DatagramSocket *socket = (DatagramSocket *) owner;
+	DatagramCopy *copy = (DatagramCopy *) data;
+
+	(void) value;
+
+	if (!socket->closed) {
+		datagram_stats_add (&socket->stats.received, 1);
+		datagram_stats_add (&socket->stats.relayed, 1);
+
+		socket->settings.received (socket->owner, &copy->datagram, 1, event_clock_nanoseconds ());
+	}
+
+	free (copy);
+
+}
+
+static void datagram_relay_discarded (void *owner, void *data, const u64 value) {
+
+	(void) owner;
+	(void) value;
+
+	free (data);
+
+}
+
 // the datagrams of a batch that its owner gets go to the first places, in their order: one that did not fit in
 // its place is not whole, it is dropped
 // returns how many they are
@@ -424,7 +535,7 @@ static size_t datagram_receive_take (DatagramSocket *socket, const unsigned int 
 
 			datagram_control_read (socket, message, datagram);
 
-			count += 1;
+			if (!datagram_forward (socket, datagram)) count += 1;
 		}
 	}
 
@@ -560,6 +671,18 @@ static void datagram_socket_given (EventSource *source) {
 
 	event_loop_source_attach (source);
 
+	// the one of a group takes what the other loops receive for its loop; without its mailbox, a loop that is
+	// ending or without memory, that is dropped by who receives it
+	if (socket->group) {
+		__atomic_store_n (
+			&socket->mailbox,
+			event_mailbox_create (
+				source->loop, socket->settings.forwarded, datagram_relay_received, datagram_relay_discarded, socket
+			),
+			__ATOMIC_SEQ_CST
+		);
+	}
+
 	datagram_socket_listen (socket);
 
 }
@@ -581,11 +704,12 @@ static const EventSourceMethods datagram_socket_methods = {
 
 #pragma region socket
 
-DatagramSocket *datagram_socket_create (
-	EventLoop *loop, const struct sockaddr_storage *address, const DatagramSettings *settings, void *owner
+// a socket that is bound, and of no loop yet
+static DatagramSocket *datagram_socket_new (
+	const struct sockaddr_storage *address, const DatagramSettings *settings, void *owner
 ) {
 
-	DatagramSocket *socket = (loop && address && settings && settings->received) ?
+	DatagramSocket *socket = (address && settings && settings->received) ?
 		(DatagramSocket *) calloc (1, sizeof (DatagramSocket)) : NULL;
 
 	if (socket) {
@@ -598,8 +722,26 @@ DatagramSocket *datagram_socket_create (
 			socket->source.handle.fd = datagram_open (address, &socket->address);
 		}
 
+		if (socket->source.handle.fd < 0) {
+			datagram_socket_free (socket);
+
+			socket = NULL;
+		}
+	}
+
+	return socket;
+
+}
+
+DatagramSocket *datagram_socket_create (
+	EventLoop *loop, const struct sockaddr_storage *address, const DatagramSettings *settings, void *owner
+) {
+
+	DatagramSocket *socket = loop ? datagram_socket_new (address, settings, owner) : NULL;
+
+	if (socket) {
 		// a loop that ends takes no more sources
-		if ((socket->source.handle.fd >= 0) && !event_loop_source_add (loop, &socket->source)) {
+		if (!event_loop_source_add (loop, &socket->source)) {
 			event_loop_source_give (&socket->source);
 		}
 
@@ -702,14 +844,22 @@ void datagram_socket_close (DatagramSocket *socket) {
 	if (socket && !socket->closed) {
 		socket->closed = true;
 
+		// its mailbox takes nothing more: what it has is released
+		event_mailbox_close (socket->mailbox);
+
 		if (!socket->receiving) datagram_socket_leave (socket);
 	}
 
 }
 
+// the one of a group left when its mailbox left too
 bool datagram_socket_is_removed (const DatagramSocket *socket) {
 
-	return socket ? __atomic_load_n (&socket->removed, __ATOMIC_SEQ_CST) : true;
+	return socket ?
+		(
+			__atomic_load_n (&socket->removed, __ATOMIC_SEQ_CST)
+			&& event_mailbox_is_removed (__atomic_load_n (&socket->mailbox, __ATOMIC_SEQ_CST))
+		) : true;
 
 }
 
@@ -725,17 +875,189 @@ void datagram_socket_stats (const DatagramSocket *socket, DatagramStats *stats) 
 			stats->sent = __atomic_load_n (&socket->stats.sent, __ATOMIC_RELAXED);
 			stats->refused = __atomic_load_n (&socket->stats.refused, __ATOMIC_RELAXED);
 			stats->blocked = __atomic_load_n (&socket->stats.blocked, __ATOMIC_RELAXED);
+			stats->forwarded = __atomic_load_n (&socket->stats.forwarded, __ATOMIC_RELAXED);
+			stats->dropped = __atomic_load_n (&socket->stats.dropped, __ATOMIC_RELAXED);
+			stats->relayed = __atomic_load_n (&socket->stats.relayed, __ATOMIC_RELAXED);
 		}
 	}
 
 }
 
+// the one of a group is released with its group: the other loops can be sending to its mailbox
 unsigned int datagram_socket_delete (DatagramSocket *socket) {
 
 	unsigned int retval = 1;
 
-	if (socket && __atomic_load_n (&socket->removed, __ATOMIC_SEQ_CST)) {
+	if (socket && !socket->group && __atomic_load_n (&socket->removed, __ATOMIC_SEQ_CST)) {
 		datagram_socket_free (socket);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+#pragma endregion
+
+#pragma region group
+
+// the socket of the position that the byte of the loop says: when (first byte & mask) is the value that byte is
+// in one position, and in another one when it is not. A position past the datagram ends the filter with 0, the
+// first socket; a byte that is not the position of a socket leaves the choice to the kernel
+// returns true when the kernel took it
+static bool datagram_group_filter (const DatagramGroup *group, const DatagramFilter *filter) {
+
+	struct sock_filter instructions[DATAGRAM_FILTER_SIZE] = {
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, 0),
+		BPF_STMT (BPF_ALU | BPF_AND | BPF_K, filter->mask),
+		BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, filter->value, 0, 2),
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, filter->position_match),
+		BPF_JUMP (BPF_JMP | BPF_JA, 1, 0, 0),
+		BPF_STMT (BPF_LD | BPF_B | BPF_ABS, filter->position_other),
+		BPF_STMT (BPF_RET | BPF_A, 0)
+	};
+
+	const struct sock_fprog program = { .len = DATAGRAM_FILTER_SIZE, .filter = instructions };
+
+	return !setsockopt (
+		group->sockets[0]->source.handle.fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF,
+		&program, sizeof (struct sock_fprog)
+	);
+
+}
+
+static void datagram_group_free (DatagramGroup *group) {
+
+	if (group->sockets) {
+		for (unsigned int idx = 0; idx < group->n_sockets; idx++) {
+			DatagramSocket *socket = group->sockets[idx];
+
+			if (socket) {
+				// what was sent to its mailbox and nobody received is released with it
+				(void) event_mailbox_delete (socket->mailbox);
+
+				datagram_socket_free (socket);
+			}
+		}
+
+		free (group->sockets);
+	}
+
+	free (group);
+
+}
+
+// the sockets are bound in the order of their loops: the position of a socket for the kernel is the one of
+// its loop. The first one gets the port of all
+// returns 0 on success, 1 on error
+static unsigned int datagram_group_open (
+	DatagramGroup *group, const struct sockaddr_storage *address, const DatagramSettings *settings,
+	void *const *owners
+) {
+
+	unsigned int errors = 0;
+
+	for (unsigned int idx = 0; (idx < group->n_sockets) && !errors; idx++) {
+		DatagramSocket *socket = datagram_socket_new (
+			idx ? &group->sockets[0]->address : address, settings, owners ? owners[idx] : NULL
+		);
+
+		if (socket) {
+			socket->group = group;
+			socket->id = idx;
+
+			group->sockets[idx] = socket;
+		}
+
+		else {
+			errors = 1;
+		}
+	}
+
+	return errors;
+
+}
+
+// a loop that ends takes no more sources: its socket never counts for it
+static void datagram_group_give (DatagramSocket *socket, EventLoop *loop) {
+
+	if (!event_loop_source_add (loop, &socket->source)) {
+		event_loop_source_give (&socket->source);
+	}
+
+	else {
+		(void) close (socket->source.handle.fd);
+		socket->source.handle.fd = -1;
+
+		socket->closed = true;
+
+		__atomic_store_n (&socket->removed, true, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+DatagramGroup *datagram_group_create (
+	EventLoop *const *loops, const unsigned int n_loops,
+	const struct sockaddr_storage *address, const DatagramSettings *settings, void *const *owners
+) {
+
+	DatagramGroup *group = (loops && n_loops && (n_loops <= DATAGRAM_GROUP_MOST) && address && settings) ?
+		(DatagramGroup *) calloc (1, sizeof (DatagramGroup)) : NULL;
+
+	if (group) {
+		group->n_sockets = n_loops;
+		group->sockets = (DatagramSocket **) calloc (n_loops, sizeof (DatagramSocket *));
+
+		if (group->sockets && !datagram_group_open (group, address, settings, owners)) {
+			// before any socket receives: with all of them bound, and no loop that sends to another one
+			if (settings->filter) group->filtered = datagram_group_filter (group, settings->filter);
+
+			for (unsigned int idx = 0; idx < n_loops; idx++) datagram_group_give (group->sockets[idx], loops[idx]);
+		}
+
+		else {
+			datagram_group_free (group);
+
+			group = NULL;
+		}
+	}
+
+	return group;
+
+}
+
+DatagramSocket *datagram_group_socket (const DatagramGroup *group, const unsigned int idx) {
+
+	return (group && (idx < group->n_sockets)) ? group->sockets[idx] : NULL;
+
+}
+
+bool datagram_group_is_filtered (const DatagramGroup *group) {
+
+	return group ? group->filtered : false;
+
+}
+
+bool datagram_group_is_removed (const DatagramGroup *group) {
+
+	bool removed = true;
+
+	for (unsigned int idx = 0; group && (idx < group->n_sockets) && removed; idx++) {
+		removed = datagram_socket_is_removed (group->sockets[idx]);
+	}
+
+	return removed;
+
+}
+
+// once every socket left its loop none of them receives: no thread sends to the mailbox of another one
+unsigned int datagram_group_delete (DatagramGroup *group) {
+
+	unsigned int retval = 1;
+
+	if (group && datagram_group_is_removed (group)) {
+		datagram_group_free (group);
 
 		retval = 0;
 	}

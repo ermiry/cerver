@@ -93,6 +93,49 @@ typedef void (*DatagramReceived) (void *owner, Datagram *datagrams, const size_t
  */
 typedef void (*DatagramWritable) (void *owner);
 
+/** @internal @brief The copies of datagrams of other loops that wait for a loop at most, by default. @since 3.0b-52 */
+#define DATAGRAM_FORWARDED_DEFAULT			(1u << 10)
+
+/** @internal @brief A datagram does not say its loop: the one that received it keeps it. @since 3.0b-52 */
+#define DATAGRAM_ROUTE_NONE					(-1)
+
+/**
+ * @internal
+ * @brief Tells the loop of a datagram, by the thread of the loop that received it.
+ *
+ * It must say the same as the filter of the kernel (struct DatagramFilter), that only saves the way through the
+ * mailbox of the other loop: a datagram that is shorter than what it reads, or whose loop is not one of the
+ * loops, says none.
+ *
+ * @param[in] data the bytes of the datagram
+ * @param[in] length their length, it can be 0
+ * @param[in] n_loops the loops that share the datagrams
+ * @return the position of its loop, or #DATAGRAM_ROUTE_NONE
+ * @since 3.0b-52
+ */
+typedef int (*DatagramRoute) (const u8 *data, const size_t length, const unsigned int n_loops);
+
+/**
+ * @internal
+ * @brief The rule that the kernel gets to choose the socket of a datagram: the byte that is the position of its
+ * loop. A byte that is not the position of a loop, or a filter that the kernel does not take, leaves the choice
+ * to the kernel, that makes the same one for the same addresses; a datagram that is shorter than the position
+ * goes to the first loop.
+ * @since 3.0b-52
+ */
+typedef struct DatagramFilter {
+
+	/** @internal @brief The bits of the first byte of the datagram that are compared with #value. */
+	u8 mask;
+	/** @internal @brief What those bits are in the datagrams whose loop is in #position_match. */
+	u8 value;
+	/** @internal @brief The position of the byte of the loop in the datagrams that match. */
+	u8 position_match;
+	/** @internal @brief Its position in the others. */
+	u8 position_other;
+
+} DatagramFilter;
+
 /** @internal @brief How a socket of datagrams works, 0 for the default of each size. @since 3.0b-52 */
 typedef struct DatagramSettings {
 
@@ -106,6 +149,18 @@ typedef struct DatagramSettings {
 	size_t size;
 	/** @internal @brief The batches that are read at most before the loop goes on with its other sockets. */
 	unsigned int reads;
+
+	/** @internal @brief Of a group: tells the loop of each datagram, NULL when any loop takes any. @since 3.0b-52 */
+	DatagramRoute route;
+	/** @internal @brief Of a group: the rule of the kernel, NULL without one; it is copied. @since 3.0b-52 */
+	const DatagramFilter *filter;
+	/**
+	 * @internal
+	 * @brief Of a group: the copies of datagrams that other loops received that wait for each loop at most, that
+	 * become the next power of two; with more, they are dropped and counted.
+	 * @since 3.0b-52
+	 */
+	unsigned int forwarded;
 
 } DatagramSettings;
 
@@ -124,6 +179,12 @@ typedef struct DatagramStats {
 	u64 refused;
 	/** @internal @brief The sends that the kernel did not take whole: the socket waited to be written. */
 	u64 blocked;
+	/** @internal @brief The datagrams of another loop that the socket gave to it. @since 3.0b-52 */
+	u64 forwarded;
+	/** @internal @brief The ones of another loop that were dropped: it had no place for them, or it ended. @since 3.0b-52 */
+	u64 dropped;
+	/** @internal @brief The ones that other loops gave to its owner, they count in #received too. @since 3.0b-52 */
+	u64 relayed;
 
 } DatagramStats;
 
@@ -216,6 +277,74 @@ CERVER_PRIVATE void datagram_socket_stats (const DatagramSocket *socket, Datagra
  * @since 3.0b-52
  */
 CERVER_PRIVATE unsigned int datagram_socket_delete (DatagramSocket *socket);
+
+/** @internal @brief The sockets of datagrams of some loops, that share one address. @since 3.0b-52 */
+typedef struct DatagramGroup DatagramGroup;
+
+/**
+ * @internal
+ * @brief Creates a socket for each loop, all bound to one address, and gives each one to its loop.
+ *
+ * The kernel chooses the socket of each datagram with the filter of the settings; the loop that receives one of
+ * another loop (DatagramSettings::route) copies it whole, with its two addresses and its ECN bits, and gives the
+ * copy to the mailbox of its loop, that has a limit. The owner of that loop receives it as one more, alone.
+ *
+ * @param[in] loops the loops, that end together: the ones of a cerver (event_loop_group_loop ()), in their order
+ * @param[in] n_loops how many they are, 256 at most
+ * @param[in] address the address to bind, with the port 0 the kernel chooses one for all
+ * @param[in] settings how they work
+ * @param[in] owners the owner of the socket of each loop, NULL for none
+ * @return the group, NULL on error; a loop that is ending gets a socket that already left it
+ * @threadsafety Any thread, while the memory of the loops is valid.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE DatagramGroup *datagram_group_create (
+	EventLoop *const *loops, const unsigned int n_loops,
+	const struct sockaddr_storage *address, const DatagramSettings *settings, void *const *owners
+);
+
+/**
+ * @internal
+ * @brief Returns the socket of a loop of a group.
+ *
+ * @param[in] group the group
+ * @param[in] idx the position of the loop
+ * @return the socket, NULL past the last one; it is closed and deleted only with its group
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE DatagramSocket *datagram_group_socket (const DatagramGroup *group, const unsigned int idx);
+
+/**
+ * @internal
+ * @brief Whether the kernel took the filter of a group.
+ *
+ * @param[in] group the group
+ * @return true with a filter in use; false without one, also when the kernel refused it: the datagrams still reach
+ * their loops, through the mailboxes
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE bool datagram_group_is_filtered (const DatagramGroup *group);
+
+/**
+ * @internal
+ * @brief Whether every socket of a group left its loop: the group can be deleted.
+ *
+ * @param[in] group the group
+ * @return true once they all left, with their mailboxes
+ * @threadsafety Any thread.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE bool datagram_group_is_removed (const DatagramGroup *group);
+
+/**
+ * @internal
+ * @brief Releases a group whose sockets left their loops; the copies that still waited are released.
+ *
+ * @param[in] group the group
+ * @return 0 on success, 1 when a socket still counts for its loop: nothing is released
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int datagram_group_delete (DatagramGroup *group);
 
 /** @} */
 
