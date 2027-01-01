@@ -1,0 +1,345 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerver/types/types.h>
+
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/listener.h>
+#include <cerver/core/start.h>
+#include <cerver/events/events.h>
+
+#include "cerver/events/internal.h"
+
+#include "../handler.h"
+#include "../test.h"
+#include "events.h"
+
+#define GROUP_TEST_NAME					"group-cerver"
+#define GROUP_TEST_PORT					7495
+
+// the loops of the cervers of these tests, and the most that one of them can have
+#define GROUP_TEST_LOOPS				2
+#define GROUP_TEST_LOOPS_MAX			8
+
+#define GROUP_TEST_CLIENTS				4
+
+// the seconds that a test waits for what the loops do, and for cerver_start () to return
+#define GROUP_TEST_WAIT					8
+#define GROUP_TEST_JOIN_SECONDS			16
+
+static const char *group_test_loopback = { "127.0.0.1" };
+
+// a source of a loop of a cerver: it attaches itself when it is given and leaves when its loop ends
+typedef struct GroupSource {
+
+	EventSource source;
+
+	EventLoop *loop;
+
+	bool given_in_loop;
+
+} GroupSource;
+
+typedef struct GroupTest {
+
+	Cerver *cerver;
+
+	pthread_t thread;
+	unsigned int start_result;
+
+	GroupSource sources[GROUP_TEST_LOOPS_MAX];
+
+} GroupTest;
+
+static unsigned int group_test_given = 0;
+static unsigned int group_test_stopped = 0;
+
+static unsigned int group_test_accepted = 0;
+static unsigned int group_test_accepted_in_loop = 0;
+
+static void group_source_given (EventSource *source) {
+
+	GroupSource *group_source = (GroupSource *) source;
+
+	group_source->given_in_loop = event_loop_is_current (group_source->loop);
+
+	event_loop_source_attach (source);
+
+	test_counter_add (&group_test_given);
+
+}
+
+static void group_source_stopped (EventSource *source) {
+
+	event_loop_source_remove (source);
+
+	test_counter_add (&group_test_stopped);
+
+}
+
+static const EventSourceMethods group_source_methods = {
+	.completed = NULL,
+	.expired = NULL,
+	.given = group_source_given,
+	.stopped = group_source_stopped
+};
+
+static void *group_test_thread (void *test_ptr) {
+
+	GroupTest *test = (GroupTest *) test_ptr;
+
+	test->start_result = cerver_start (test->cerver);
+
+	return NULL;
+
+}
+
+static Cerver *group_test_cerver (const CerverType type) {
+
+	Cerver *cerver = cerver_create (
+		type, GROUP_TEST_NAME, GROUP_TEST_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_io_threads (cerver, GROUP_TEST_LOOPS);
+	cerver_set_events_backend (cerver, test_events_backend ());
+
+	return cerver;
+
+}
+
+// waits until the cerver has its loops
+static void group_test_start (GroupTest *test, Cerver *cerver) {
+
+	(void) memset (test, 0, sizeof (GroupTest));
+
+	test->cerver = cerver;
+
+	__atomic_store_n (&group_test_given, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_stopped, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_accepted, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_accepted_in_loop, 0, __ATOMIC_SEQ_CST);
+
+	test_check_int_eq (pthread_create (&test->thread, NULL, group_test_thread, test), 0, NULL);
+
+	const double deadline = test_wait_now () + (double) (GROUP_TEST_WAIT * test_time_scale ());
+	while (!event_loop_group_loops (cerver) && (test_wait_now () < deadline)) {
+		const struct timespec interval = { 0, 1000000 };
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (event_loop_group_loops (cerver), GROUP_TEST_LOOPS, "the cerver did not start its loops");
+
+}
+
+static void group_test_stop (GroupTest *test) {
+
+	test_check_unsigned_eq (cerver_shutdown (test->cerver), 0, NULL);
+
+	struct timespec deadline = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += GROUP_TEST_JOIN_SECONDS;
+
+	test_check_int_eq (
+		pthread_timedjoin_np (test->thread, NULL, &deadline), 0, "cerver_start () did not return"
+	);
+
+	test_check_unsigned_eq (test->start_result, 0, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (test->cerver), 0, NULL);
+
+}
+
+// a source for each loop of the cerver, given by this thread
+static void group_test_sources (GroupTest *test) {
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
+		GroupSource *group_source = &test->sources[idx];
+
+		event_source_init (&group_source->source, &group_source_methods);
+
+		group_source->loop = event_loop_group_loop (test->cerver, idx);
+		test_check_ptr (group_source->loop);
+
+		test_check_unsigned_eq (event_loop_source_add (group_source->loop, &group_source->source), 0, NULL);
+
+		event_loop_source_give (&group_source->source);
+	}
+
+	test_check_ptr_eq (event_loop_group_loop (test->cerver, GROUP_TEST_LOOPS), NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&group_test_given, GROUP_TEST_LOOPS, GROUP_TEST_WAIT * test_time_scale ()),
+		GROUP_TEST_LOOPS, NULL
+	);
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_LOOPS; idx++) {
+		test_check_true (test->sources[idx].given_in_loop);
+	}
+
+}
+
+// returns the socket of a client that connected to the cerver, -1 when it was refused
+static int group_test_connect (void) {
+
+	int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check_int_gt (fd, -1);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (GROUP_TEST_PORT);
+	(void) inet_pton (AF_INET, group_test_loopback, &address.sin_addr);
+
+	if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+		(void) close (fd);
+		fd = -1;
+	}
+
+	return fd;
+
+}
+
+// a cerver that is not a web one runs in the event loops without a thpool: each loop runs its sources, that are
+// told when the cerver ends; without who takes its connections it accepts none
+static void test_group_custom (void) {
+
+	GroupTest test;
+
+	group_test_start (&test, group_test_cerver (CERVER_TYPE_CUSTOM));
+
+	test_check_null_ptr (test.cerver->thpool);
+
+	group_test_sources (&test);
+
+	test_check_int_eq (group_test_connect (), -1, "a cerver that takes no connections accepted one");
+
+	// the loops do not end while their sources are there: the stop tells them, and they leave
+	group_test_stop (&test);
+
+	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+
+}
+
+// the connection is not taken: its loop closes it
+static unsigned int group_test_accepted_refuse (
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+) {
+
+	(void) address;
+
+	if (event_loop_is_current (loop) && (fd > -1) && (listener == CERVER_LISTENER_MAIN)) {
+		test_counter_add (&group_test_accepted_in_loop);
+	}
+
+	test_counter_add (&group_test_accepted);
+
+	return 1;
+
+}
+
+// the connection is taken: its socket is of who took it
+static unsigned int group_test_accepted_take (
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+) {
+
+	(void) loop;
+	(void) address;
+	(void) listener;
+
+	(void) close (fd);
+
+	test_counter_add (&group_test_accepted);
+
+	return 0;
+
+}
+
+static void group_test_clients (void) {
+
+	int fds[GROUP_TEST_CLIENTS];
+	char byte = 0;
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_CLIENTS; idx++) {
+		fds[idx] = group_test_connect ();
+		test_check_int_gt (fds[idx], -1);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&group_test_accepted, GROUP_TEST_CLIENTS, GROUP_TEST_WAIT * test_time_scale ()),
+		GROUP_TEST_CLIENTS, NULL
+	);
+
+	// every one of them was closed by the cerver
+	for (unsigned int idx = 0; idx < GROUP_TEST_CLIENTS; idx++) {
+		test_check_long_int_eq ((long) read (fds[idx], &byte, sizeof (byte)), 0, NULL);
+
+		(void) close (fds[idx]);
+	}
+
+}
+
+// the connections that the loops of a cerver that is not a web one accept go to who takes them, in the thread
+// of the loop that accepted each one; the ones that are not taken are closed
+static void test_group_accepted (void) {
+
+	GroupTest test;
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	event_loop_group_set_accepted (cerver, group_test_accepted_refuse);
+
+	group_test_start (&test, cerver);
+	group_test_sources (&test);
+	group_test_clients ();
+	group_test_stop (&test);
+
+	test_check_unsigned_eq (group_test_accepted_in_loop, GROUP_TEST_CLIENTS, NULL);
+	test_check_unsigned_eq (group_test_stopped, GROUP_TEST_LOOPS, NULL);
+
+	cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	event_loop_group_set_accepted (cerver, group_test_accepted_take);
+
+	group_test_start (&test, cerver);
+	group_test_clients ();
+	group_test_stop (&test);
+
+}
+
+// a web cerver keeps its own connections, and it still needs its thpool
+static void test_group_web (void) {
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_WEB);
+
+	event_loop_group_set_accepted (cerver, group_test_accepted_refuse);
+	test_check_true (cerver->event_accepted == NULL);
+
+	cerver_set_thpool_n_threads (cerver, 0);
+
+	test_check_unsigned_eq (cerver_start (cerver), 1, "a web cerver started without its thpool");
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+void events_tests_group (void) {
+
+	(void) printf ("\nTesting GROUP...\n");
+
+	test_run (test_group_custom);
+	test_run (test_group_accepted);
+	test_run (test_group_web);
+
+	(void) printf ("Done!\n");
+
+}
