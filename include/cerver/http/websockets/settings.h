@@ -347,7 +347,7 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_max_message (
  * @note A message bigger than the queue is taken by a queue without data, it would never be sent otherwise: the
  * limit of a message is the memory, not the queue. The pings, the pongs and the close do not count.
  * @note The size counts the bytes of the frames that wait, not the memory that they take: a queue can take up to
- * about three times this size in memory. The small messages that wait one after the other share a buffer.
+ * about two and a half times this size in memory. The small messages that wait one after the other share a buffer.
  * @since 3.0b-21
  */
 CERVER_EXPORT u8 cerver_http_web_socket_settings_set_queue_size (
@@ -362,7 +362,8 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_queue_size (
  * @retval 0 the value was set
  * @retval 1 NULL settings, or a policy out of #CERVER_HTTP_WEB_SOCKET_OVERFLOW_MAP
  * @note With CERVER_HTTP_WEB_SOCKET_OVERFLOW_CLOSE the data that waits and was not started is dropped, so the
- * close frame can leave: a peer that does not read would never get one that waits behind it.
+ * close frame can leave: a peer that does not read would never get one that waits behind it. The small messages
+ * that share the buffer of the one that is being sent leave with it.
  * @since 3.0b-21
  * @note With that policy and a message that did not fit, sent from a thread that is not the event loop of the
  * connection or from a handler of another connection of that loop, the close happens when its loop takes it:
