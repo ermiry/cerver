@@ -219,6 +219,134 @@ CERVER_PRIVATE u8 quic_varint_write_sized (QuicWriter *writer, const u64 value, 
 
 #pragma endregion
 
+#pragma region packets
+
+/**
+ * @internal
+ * @brief The id of a connection.
+ */
+typedef struct QuicConnectionId {
+
+	/** @internal @brief The bytes of the id, 0 for an empty one. */
+	u8 length;
+	/** @internal @brief The id. */
+	u8 bytes[QUIC_CONNECTION_ID_SIZE];
+
+} QuicConnectionId;
+
+/**
+ * @internal
+ * @brief Sets an id.
+ *
+ * @return 0 on success, 1 when it is longer than #QUIC_CONNECTION_ID_SIZE
+ */
+CERVER_PRIVATE u8 quic_connection_id_set (QuicConnectionId *id, const u8 *bytes, const size_t length);
+
+/** @internal @brief Whether two ids are the same. */
+CERVER_PRIVATE bool quic_connection_id_equal (const QuicConnectionId *first, const QuicConnectionId *second);
+
+/** @internal @brief The type of a packet. */
+typedef enum QuicPacketType {
+
+	/** @internal @brief The first flights, with keys that anyone who sees the first packet can make. */
+	QUIC_PACKET_TYPE_INITIAL		= 0,
+	/** @internal @brief 0-RTT: cerver knows it, and drops it. */
+	QUIC_PACKET_TYPE_EARLY			= 1,
+	/** @internal @brief The rest of the handshake. */
+	QUIC_PACKET_TYPE_HANDSHAKE		= 2,
+	/** @internal @brief A server asks for its token. */
+	QUIC_PACKET_TYPE_RETRY			= 3,
+	/** @internal @brief 1-RTT, the only one with a short header. */
+	QUIC_PACKET_TYPE_SHORT			= 4,
+	/** @internal @brief The versions of a server. */
+	QUIC_PACKET_TYPE_NEGOTIATION	= 5,
+	/** @internal @brief A long header of another version: only its ids are known. */
+	QUIC_PACKET_TYPE_UNKNOWN		= 6
+
+} QuicPacketType;
+
+/**
+ * @internal
+ * @brief A packet in its datagram, before its protection is removed: its views point to the datagram.
+ */
+typedef struct QuicPacket {
+
+	/** @internal @brief The type. */
+	QuicPacketType type;
+	/** @internal @brief The version, 0 in a short header. */
+	u32 version;
+	/** @internal @brief The id of the receiver. */
+	QuicConnectionId destination;
+	/** @internal @brief The id of the sender, empty in a short header. */
+	QuicConnectionId source;
+	/** @internal @brief The token of an Initial or of a Retry; the versions of a version negotiation. */
+	const u8 *token;
+	/** @internal @brief The bytes of #token. */
+	size_t token_length;
+	/** @internal @brief Where the packet starts in the datagram. */
+	size_t offset;
+	/** @internal @brief Where its protected number starts, from the start of the packet. */
+	size_t number_offset;
+	/** @internal @brief The bytes of the whole packet. */
+	size_t length;
+
+} QuicPacket;
+
+/**
+ * @internal
+ * @brief Reads the header of the packet that starts at an offset of a datagram.
+ *
+ * @param[out] packet the packet
+ * @param[in] datagram the datagram
+ * @param[in] length its bytes
+ * @param[in] offset where the packet starts
+ * @param[in] own_id_length the bytes of the ids of this side: a short header does not have them
+ * @return 0 on success, 1 when the bytes are not a packet: it is dropped with what follows it, and never answered
+ */
+CERVER_PRIVATE u8 quic_packet_parse (
+	QuicPacket *packet, const u8 *datagram, const size_t length,
+	const size_t offset, const size_t own_id_length
+);
+
+/** @internal @brief The bytes of the header of a packet, with its number. */
+CERVER_PRIVATE size_t quic_packet_header_size (const QuicPacket *packet, const size_t number_length);
+
+/**
+ * @internal
+ * @brief Writes the header of a packet, not protected.
+ *
+ * @param[in] packet its type, its ids and its token
+ * @param[in] key_phase the phase of a short header
+ * @param[in] number the number of the packet
+ * @param[in] number_length the bytes of the number, from 1 to 4
+ * @param[in] payload_length the bytes that follow the number, without the tag
+ * @return 0 on success, 1 without room or for a packet that has no number
+ */
+CERVER_PRIVATE u8 quic_packet_header_write (
+	QuicWriter *writer, const QuicPacket *packet, const bool key_phase,
+	const u64 number, const size_t number_length, const size_t payload_length
+);
+
+/**
+ * @internal
+ * @brief The bytes that a number needs so its receiver finds it (RFC 9000 appendix A.2).
+ *
+ * @param[in] unacknowledged the numbers after the largest one that was acknowledged, the one of the packet included
+ */
+CERVER_PRIVATE size_t quic_number_size (const u64 unacknowledged);
+
+/**
+ * @internal
+ * @brief The whole number of a packet (RFC 9000 appendix A.3).
+ *
+ * @param[in] expected the number after the largest one that was opened, 0 when none was
+ * @param[in] truncated the number of the packet
+ * @param[in] number_length its bytes
+ */
+CERVER_PRIVATE u64 quic_number_decode (const u64 expected, const u64 truncated, const size_t number_length);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
