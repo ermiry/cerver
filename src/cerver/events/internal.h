@@ -1465,10 +1465,61 @@ typedef struct EventLoopGroup {
  *
  * The group of the loops stays in the cerver (Cerver::event_loops) until event_loop_group_delete ().
  *
- * @param[in,out] cerver the cerver: of type CERVER_TYPE_WEB, with its thpool and a non blocking socket that is bound
+ * @param[in,out] cerver the cerver, with a non blocking socket that is bound: a web one with its thpool; any other
+ * one runs its sources in its loops, and accepts only with who takes its connections (event_loop_group_set_accepted ())
  * @return 0 when the cerver ran and was stopped, 1 on error
  */
 CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Takes a connection that a loop of a cerver that is not a web one accepted, in the thread of that loop.
+ *
+ * @param[in,out] loop the loop that accepted it
+ * @param[in] fd its socket, non blocking
+ * @param[in] address the address of its peer, NULL when the backend does not have it
+ * @param[in] listener the listener of the cerver that it arrived to
+ * @return 0 when the connection was taken, its socket is of who took it; 1 when it was not: the loop closes it
+ * @since 3.0b-52
+ */
+typedef unsigned int (*EventLoopAccepted) (
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+);
+
+/**
+ * @internal
+ * @brief Sets who takes the connections that the loops of a cerver accept. Without it, the loops of a cerver that
+ * is not a web one accept nothing and its sockets do not listen: they only run their sources.
+ *
+ * @param[in,out] cerver a cerver that is not of type CERVER_TYPE_WEB and has not started; a web cerver keeps
+ * its own connections and ignores it
+ * @param[in] accepted who takes them, NULL for no one
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_loop_group_set_accepted (struct _Cerver *cerver, const EventLoopAccepted accepted);
+
+/**
+ * @internal
+ * @brief Returns a loop of a cerver that runs, to count a source for it (event_loop_source_add ()).
+ *
+ * @param[in] cerver the cerver
+ * @param[in] idx the position of the loop, from 0
+ * @return the loop, NULL without loops or past the last one
+ * @threadsafety Safe from any thread; the loop is valid until the cerver ends its loops.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE EventLoop *event_loop_group_loop (const struct _Cerver *cerver, const unsigned int idx);
+
+/**
+ * @internal
+ * @brief Returns how many loops a cerver that runs has.
+ *
+ * @param[in] cerver the cerver
+ * @return the count, 0 without loops
+ * @threadsafety Safe from any thread.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_loop_group_loops (const struct _Cerver *cerver);
 
 /**
  * @internal
