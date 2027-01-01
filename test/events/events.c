@@ -18,6 +18,10 @@ int main (void) {
 
 	events_tests_group ();
 
+	events_tests_mailbox ();
+
+	events_tests_precise ();
+
 	events_tests_settings ();
 
 	events_tests_source ();
