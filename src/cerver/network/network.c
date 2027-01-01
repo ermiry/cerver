@@ -20,6 +20,15 @@
 #define NETWORK_IPV4_HUNDRED			100
 #define NETWORK_IPV4_TEN				10
 
+#define NETWORK_IPV6_GROUPS				8
+#define NETWORK_IPV6_GROUP_DIGITS		4
+#define NETWORK_IPV6_DIGIT_BITS			4
+#define NETWORK_IPV6_DIGIT_MASK			0xF
+#define NETWORK_IPV6_MIN_ZEROS			2
+#define NETWORK_IPV6_COMPATIBLE_ZEROS	6
+
+static const char network_hex_digits[] = { "0123456789abcdef" };
+
 #pragma region resolve
 
 static void network_address_set_port (
@@ -472,6 +481,96 @@ static void sock_ip_to_string_ipv4 (
 
 }
 
+// writes a group of an IPv6 without the zeros before its first digit
+// returns the end of what was written
+static char *sock_ip_to_string_ipv6_group (const unsigned int group, char *end) {
+
+	bool written = false;
+
+	for (unsigned int digit = NETWORK_IPV6_GROUP_DIGITS; digit > 0; digit--) {
+		const unsigned int value = (group >> ((digit - 1) * NETWORK_IPV6_DIGIT_BITS)) & NETWORK_IPV6_DIGIT_MASK;
+
+		// the last digit is always written
+		if (written || value || (digit == 1)) {
+			*end = network_hex_digits[value];
+			end += 1;
+			written = true;
+		}
+	}
+
+	return end;
+
+}
+
+// finds the longest run of groups with a zero, the first one of the ones with the same length
+// returns its length, 0 when no run is long enough to be written as "::"
+static unsigned int sock_ip_to_string_ipv6_zeros (const unsigned int *groups, unsigned int *start) {
+
+	unsigned int longest = 0;
+	unsigned int length = 0;
+
+	for (unsigned int idx = 0; idx < NETWORK_IPV6_GROUPS; idx++) {
+		length = groups[idx] ? 0 : (length + 1);
+
+		if (length > longest) {
+			longest = length;
+			*start = idx + 1 - length;
+		}
+	}
+
+	return (longest < NETWORK_IPV6_MIN_ZEROS) ? 0 : longest;
+
+}
+
+// writes the text of an IPv6 like inet_ntop (), that uses a printf for each one of its groups
+// the buffer has at least INET6_ADDRSTRLEN bytes
+static void sock_ip_to_string_ipv6_groups (
+	const struct in6_addr *address, char *ip_buffer
+) {
+
+	unsigned int groups[NETWORK_IPV6_GROUPS];
+	for (unsigned int idx = 0; idx < NETWORK_IPV6_GROUPS; idx++) {
+		groups[idx] = ((unsigned int) address->s6_addr[idx * 2] << 8) | address->s6_addr[(idx * 2) + 1];
+	}
+
+	unsigned int start = 0;
+	const unsigned int zeros = sock_ip_to_string_ipv6_zeros (groups, &start);
+
+	// an old address with an IPv4 after its zeros (::a.b.c.d) is still written by inet_ntop ()
+	if (!start && (zeros == NETWORK_IPV6_COMPATIBLE_ZEROS)) {
+		(void) inet_ntop (AF_INET6, address, ip_buffer, INET6_ADDRSTRLEN);
+		return;
+	}
+
+	char *end = ip_buffer;
+
+	unsigned int idx = 0;
+	while (idx < NETWORK_IPV6_GROUPS) {
+		if (zeros && (idx == start)) {
+			// the separator before the zeros was not written, and the group after them does not write its own
+			*end = ':';
+			end += 1;
+			*end = ':';
+			end += 1;
+
+			idx += zeros;
+		}
+
+		else {
+			if (idx && (!zeros || (idx != (start + zeros)))) {
+				*end = ':';
+				end += 1;
+			}
+
+			end = sock_ip_to_string_ipv6_group (groups[idx], end);
+			idx += 1;
+		}
+	}
+
+	*end = '\0';
+
+}
+
 // an IPv4 inside an IPv6 address is written as the IPv4,
 // so a dual stack cerver logs and compares its IPv4 clients as IPv4
 static void sock_ip_to_string_ipv6 (
@@ -483,7 +582,7 @@ static void sock_ip_to_string_ipv6 (
 	}
 
 	else {
-		(void) inet_ntop (AF_INET6, &address->sin6_addr, ip_buffer, INET6_ADDRSTRLEN);
+		sock_ip_to_string_ipv6_groups (&address->sin6_addr, ip_buffer);
 
 		if (address->sin6_scope_id) sock_ip_to_string_zone (address, ip_buffer);
 	}
