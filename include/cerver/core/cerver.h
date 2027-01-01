@@ -230,6 +230,7 @@ extern "C" {
 
 struct _Balancer;
 struct _Cerver;
+struct EventLoop;
 struct _CerverListener;
 struct _CerverTls;
 struct _AdminCerver;
@@ -627,6 +628,16 @@ struct _Cerver {
 	 * cerver_set_poll_send_timeout_milliseconds ().
 	 */
 	u32 poll_send_timeout;
+
+	/**
+	 * @brief Takes the connections that the event loops of a cerver that is not a web one accept, each one in the
+	 * thread of its loop; internal, NULL without one: its loops accept nothing then.
+	 *
+	 * @since 3.0b-52
+	 */
+	unsigned int (*event_accepted) (
+		struct EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+	);
 
 };
 
