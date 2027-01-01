@@ -614,6 +614,280 @@ static void test_backend_writable (void) {
 
 }
 
+// a socket that can be read is told once each time that it is asked, and its bytes stay in it for its owner
+static void test_backend_readable (void) {
+
+	BackendTest test;
+	EventHandle handle;
+	int fds[2];
+	char bytes[BACKEND_TEST_DATA_SIZE];
+
+	backend_test_start (&test, NULL);
+	backend_test_pair (fds);
+
+	event_handle_init (&handle, EVENT_HANDLE_TYPE_SOURCE, fds[0], &test);
+
+	// a socket without bytes waits for them
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+	test_check_true ((handle.operations & EVENT_OPERATION_READABLE) != 0);
+
+	// it is asked once at a time
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 1, NULL);
+
+	backend_test_write (fds[1]);
+
+	backend_test_collect (&test, 1);
+	test_check_ptr_eq (test.completions[0].handle, &handle);
+	test_check_unsigned_eq (test.completions[0].operation, EVENT_OPERATION_READABLE, NULL);
+	test_check_int_eq (test.completions[0].result, 0, NULL);
+	test_check_unsigned_eq (handle.operations, EVENT_OPERATION_NONE, NULL);
+
+	// once: the socket still has its bytes and it is not reported again
+	backend_test_idle (&test);
+
+	// asked again, it is told at once
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_collect (&test, 2);
+	test_check_unsigned_eq (test.completions[1].operation, EVENT_OPERATION_READABLE, NULL);
+	test_check_int_eq (test.completions[1].result, 0, NULL);
+
+	// the backend took nothing
+	test_check_long_int_eq (
+		(long) read (fds[0], bytes, sizeof (bytes)), (long) sizeof (backend_test_message), NULL
+	);
+	test_check_int_eq (memcmp (bytes, backend_test_message, sizeof (backend_test_message)), 0, NULL);
+
+	// a socket is read by its backend or by its owner
+	test_check_unsigned_eq (event_backend_receive (test.backend, &handle), 0, NULL);
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 1, NULL);
+	test_check_unsigned_eq (handle.operations & EVENT_OPERATION_READABLE, EVENT_OPERATION_NONE, NULL);
+	backend_test_stop (&test, &handle);
+
+	// one that waits is stopped: the bytes that arrive later are of nobody
+	event_handle_init (&handle, EVENT_HANDLE_TYPE_SOURCE, fds[0], &test);
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+	backend_test_stop (&test, &handle);
+
+	backend_test_write (fds[1]);
+	backend_test_quiet (&test);
+	test_check_unsigned_eq (test.count, 2, NULL);
+
+	test_check_long_int_eq (
+		(long) read (fds[0], bytes, sizeof (bytes)), (long) sizeof (backend_test_message), NULL
+	);
+
+	// a peer that ended can be read too: its owner reads the end
+	event_handle_init (&handle, EVENT_HANDLE_TYPE_SOURCE, fds[0], &test);
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+
+	(void) close (fds[1]);
+	fds[1] = -1;
+
+	backend_test_collect (&test, 3);
+	test_check_unsigned_eq (test.completions[2].operation, EVENT_OPERATION_READABLE, NULL);
+	test_check_int_eq (test.completions[2].result, 0, NULL);
+	test_check_long_int_eq ((long) read (fds[0], bytes, sizeof (bytes)), 0, NULL);
+
+	backend_test_stop (&test, &handle);
+	backend_test_pair_close (fds);
+	backend_test_end (&test);
+
+}
+
+// a socket that its backend read before, with bytes that arrived when no read was asked: the backend knew of
+// them, and its owner is told at once when it asks; without bytes it waits again
+static void test_backend_readable_after_receive (void) {
+
+	BackendTest test;
+	EventHandle handle;
+	int fds[2];
+	char bytes[BACKEND_TEST_DATA_SIZE];
+
+	backend_test_start (&test, NULL);
+	backend_test_pair (fds);
+
+	event_handle_init (&handle, EVENT_HANDLE_TYPE_CONNECTION, fds[0], &test);
+
+	// the read waits in its backend before its bytes arrive: the backend of epoll watches the socket from then on
+	test_check_unsigned_eq (event_backend_receive (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+	backend_test_write (fds[1]);
+	backend_test_collect (&test, 1);
+	test_check_unsigned_eq (test.completions[0].operation, EVENT_OPERATION_RECEIVE, NULL);
+
+	// nobody asked for these
+	backend_test_write (fds[1]);
+	backend_test_quiet (&test);
+
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_collect (&test, 2);
+	test_check_unsigned_eq (test.completions[1].operation, EVENT_OPERATION_READABLE, NULL);
+	test_check_int_eq (test.completions[1].result, 0, NULL);
+	test_check_unsigned_eq (handle.operations, EVENT_OPERATION_NONE, NULL);
+
+	test_check_long_int_eq (
+		(long) read (fds[0], bytes, sizeof (bytes)), (long) sizeof (backend_test_message), NULL
+	);
+
+	// what the backend knew is of the past: the socket has nothing now
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_idle (&test);
+	test_check_true ((handle.operations & EVENT_OPERATION_READABLE) != 0);
+
+	backend_test_write (fds[1]);
+	backend_test_collect (&test, 3);
+	test_check_unsigned_eq (test.completions[2].operation, EVENT_OPERATION_READABLE, NULL);
+
+	backend_test_stop (&test, &handle);
+	backend_test_pair_close (fds);
+	backend_test_end (&test);
+
+}
+
+// a ring that has no place for one more submission tells who asks: the handle is as it was, and the ones that
+// were asked are still told
+static void test_backend_readable_no_place (void) {
+
+	if (backend_test_ring) {
+		BackendTest test;
+		EventHandle handles[BACKEND_TEST_MANY];
+		int fds[2];
+
+		EventBackendSettings settings;
+		(void) memset (&settings, 0, sizeof (EventBackendSettings));
+		settings.submissions = BACKEND_TEST_SMALL_SUBMISSIONS;
+		settings.completions = BACKEND_TEST_MANY * 2;
+
+		// without its first wait: the kernel has taken nothing, only what fits in its submissions is asked
+		(void) memset (&test, 0, sizeof (BackendTest));
+		test.backend = backend_test_create (&settings);
+		test_check_ptr (test.backend);
+
+		backend_test_pair (fds);
+
+		unsigned int asked = 0;
+		bool refused = false;
+		for (unsigned int i = 0; (i < BACKEND_TEST_MANY) && !refused; i++) {
+			event_handle_init (&handles[i], EVENT_HANDLE_TYPE_SOURCE, fds[0], &test);
+
+			if (event_backend_readable (test.backend, &handles[i])) {
+				test_check_unsigned_eq (handles[i].operations, EVENT_OPERATION_NONE, NULL);
+
+				refused = true;
+			}
+
+			else {
+				asked += 1;
+			}
+		}
+
+		test_check_true (refused);
+		test_check_true (asked >= BACKEND_TEST_SMALL_SUBMISSIONS);
+
+		backend_test_write (fds[1]);
+		backend_test_collect (&test, asked);
+
+		for (unsigned int i = 0; i < asked; i++) {
+			test_check_unsigned_eq (test.completions[i].operation, EVENT_OPERATION_READABLE, NULL);
+			test_check_unsigned_eq (handles[i].operations, EVENT_OPERATION_NONE, NULL);
+		}
+
+		backend_test_pair_close (fds);
+		backend_test_end (&test);
+	}
+
+}
+
+static int backend_test_datagram_socket (struct sockaddr_in *address) {
+
+	const int fd = socket (AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	test_check_int_gt (fd, -1);
+
+	(void) memset (address, 0, sizeof (struct sockaddr_in));
+	address->sin_family = AF_INET;
+	(void) inet_pton (AF_INET, backend_test_loopback, &address->sin_addr);
+
+	socklen_t address_size = sizeof (struct sockaddr_in);
+	test_check_int_eq (bind (fd, (const struct sockaddr *) address, address_size), 0, NULL);
+	test_check_int_eq (getsockname (fd, (struct sockaddr *) address, &address_size), 0, NULL);
+
+	return fd;
+
+}
+
+static void backend_test_datagram_send (const int fd, const struct sockaddr_in *address) {
+
+	test_check_long_int_eq (
+		(long) sendto (
+			fd, backend_test_message, sizeof (backend_test_message), 0,
+			(const struct sockaddr *) address, sizeof (struct sockaddr_in)
+		),
+		(long) sizeof (backend_test_message), NULL
+	);
+
+}
+
+// the datagrams of a socket: one completion tells of all the ones that wait, and its owner reads each one with
+// the address of who sent it
+static void test_backend_readable_datagrams (void) {
+
+	BackendTest test;
+	EventHandle handle;
+	struct sockaddr_in address;
+	struct sockaddr_in peer_address;
+	struct sockaddr_in from;
+	char bytes[BACKEND_TEST_DATA_SIZE];
+
+	backend_test_start (&test, NULL);
+
+	const int fd = backend_test_datagram_socket (&address);
+	const int peer = backend_test_datagram_socket (&peer_address);
+
+	event_handle_init (&handle, EVENT_HANDLE_TYPE_SOURCE, fd, &test);
+
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+
+	backend_test_datagram_send (peer, &address);
+	backend_test_datagram_send (peer, &address);
+
+	backend_test_collect (&test, 1);
+	test_check_unsigned_eq (test.completions[0].operation, EVENT_OPERATION_READABLE, NULL);
+	backend_test_idle (&test);
+
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		socklen_t from_size = sizeof (struct sockaddr_in);
+		(void) memset (&from, 0, sizeof (struct sockaddr_in));
+
+		test_check_long_int_eq (
+			(long) recvfrom (fd, bytes, sizeof (bytes), 0, (struct sockaddr *) &from, &from_size),
+			(long) sizeof (backend_test_message), NULL
+		);
+		test_check_unsigned_eq (from.sin_port, peer_address.sin_port, NULL);
+	}
+
+	test_check_long_int_eq ((long) recvfrom (fd, bytes, sizeof (bytes), 0, NULL, NULL), -1, NULL);
+
+	// without datagrams it waits again
+	test_check_unsigned_eq (event_backend_readable (test.backend, &handle), 0, NULL);
+	backend_test_quiet (&test);
+
+	backend_test_datagram_send (peer, &address);
+	backend_test_collect (&test, 2);
+	test_check_unsigned_eq (test.completions[1].operation, EVENT_OPERATION_READABLE, NULL);
+
+	backend_test_stop (&test, &handle);
+
+	(void) close (peer);
+	(void) close (fd);
+
+	backend_test_end (&test);
+
+}
+
 // a send to a socket that is full waits until its peer reads, and then it is made
 static void test_backend_send_full (void) {
 
@@ -1450,6 +1724,10 @@ static void backend_tests_run (const char *name, const BackendTestCreate create,
 	test_run (test_backend_send_length);
 	test_run (test_backend_send_partial);
 	test_run (test_backend_writable);
+	test_run (test_backend_readable);
+	test_run (test_backend_readable_after_receive);
+	test_run (test_backend_readable_no_place);
+	test_run (test_backend_readable_datagrams);
 	test_run (test_backend_send_full);
 	test_run (test_backend_stop);
 	test_run (test_backend_stop_released);
