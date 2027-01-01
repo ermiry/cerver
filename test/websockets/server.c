@@ -3742,12 +3742,14 @@ static void *server_test_small_sender (void *sender_ptr) {
 
 }
 
-// the memory of all of the frames that wait in the queue of a connection
-static size_t server_test_queue_memory (CerverHttpWebSocket *web_socket) {
+// the memory of all of the frames that wait in the queue of a connection, with their bytes at that same moment
+static size_t server_test_queue_memory (CerverHttpWebSocket *web_socket, size_t *buffered) {
 
 	size_t memory = 0;
 
 	(void) pthread_mutex_lock (&web_socket->output.mutex);
+
+	*buffered = web_socket->output.size;
 
 	const CerverHttpWebSocketOutputFrame *frame = web_socket->output.first;
 	for (; frame; frame = frame->next) memory += frame->capacity;
@@ -3789,12 +3791,21 @@ static void test_server_queue_small (void) {
 		test_check_int_eq (pthread_create (&threads[i], NULL, server_test_small_sender, &senders[i]), 0, NULL);
 	}
 
-	// its client does not read until the queue is full
+	// its client does not read until the queue is full: one that was full can be empty a moment after, while its
+	// socket still takes bytes
 	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
-	while (!server_test_stats (server).n_overflows && (test_wait_now () < deadline)) (void) usleep (1000);
 
-	const size_t buffered = cerver_http_web_socket_get_buffered_size (web_socket);
-	const size_t memory = server_test_queue_memory (web_socket);
+	size_t buffered = 0;
+	size_t memory = server_test_queue_memory (web_socket, &buffered);
+	while (
+		(!server_test_stats (server).n_overflows || (buffered <= (SERVER_TEST_QUEUE_SIZE / 2)))
+		&& (test_wait_now () < deadline)
+	) {
+		(void) usleep (1000);
+
+		memory = server_test_queue_memory (web_socket, &buffered);
+	}
+
 	(void) printf ("\t\t%zu bytes wait in %zu of memory\n", buffered, memory);
 	test_check (buffered > (SERVER_TEST_QUEUE_SIZE / 2), "the queue was not filled");
 	test_check (memory <= (SERVER_TEST_SMALL_MEMORY * SERVER_TEST_QUEUE_SIZE), "the memory is many times the queue");
