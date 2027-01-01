@@ -168,11 +168,16 @@ typedef struct CerverHttpWebSocketStats {
 
 	/** @brief The data messages that were received. */
 	u64 n_messages_received;
-	/** @brief The data messages that were sent. */
+	/**
+	 * @brief The data messages that were sent.
+	 *
+	 * The small ones that share a buffer are counted together, when all of it was sent. When a connection ends while
+	 * a buffer is being sent, the messages of that buffer that already left whole are not counted.
+	 */
 	u64 n_messages_sent;
 	/** @brief The bytes of the received messages, without compression. */
 	u64 n_bytes_received;
-	/** @brief The bytes of the sent messages, without compression. */
+	/** @brief The bytes of the sent messages, without compression: they are counted when their messages are. */
 	u64 n_bytes_sent;
 
 	/** @brief The connections that failed because a frame was not sent in time, or its send failed. */
@@ -218,7 +223,8 @@ CERVER_EXPORT u8 cerver_http_web_sockets_get_stats (
  * @param[out] stats where the stats are copied
  * @retval 0 the stats were copied
  * @retval 1 a NULL argument
- * @note A message is counted as sent when its last frame left the queue of its connection.
+ * @note A message is counted as sent when its last frame left the queue of its connection. The small ones that share
+ * a buffer leave it together: see CerverHttpWebSocketStats::n_messages_sent.
  * @since 3.0b-21 (it was http_web_socket_get_stats ())
  */
 CERVER_EXPORT u8 cerver_http_web_socket_get_stats (

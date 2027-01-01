@@ -13,7 +13,9 @@ struct. What a peer gets does not change either: the same frames, in the same or
 - **When a queue that is full closes its connection, more messages can leave before the close frame:** the ones that
   share the buffer of the one that was being sent go with it. Before, only that one did.
 - **A message is counted as sent when all of its buffer was sent:** the sent messages and bytes of the stats grow by
-  some at once, and a little later than before for the first ones of a buffer. The totals do not change.
+  some at once, and a little later than before for the first ones of a buffer. The totals are the same, except
+  when a connection ends while a buffer is being sent: the messages of that buffer that already left whole are not
+  counted.
 
 ## 3.0b-50 (from 3.0b-49)
 
