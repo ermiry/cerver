@@ -347,6 +347,230 @@ CERVER_PRIVATE u64 quic_number_decode (const u64 expected, const u64 truncated, 
 
 #pragma endregion
 
+#pragma region protection
+
+/** @internal @brief The cipher of some keys. */
+typedef enum QuicCipher {
+
+	/** @internal @brief AEAD_AES_128_GCM with SHA-256. */
+	QUIC_CIPHER_AES_128_GCM			= 0,
+	/** @internal @brief AEAD_AES_256_GCM with SHA-384. */
+	QUIC_CIPHER_AES_256_GCM			= 1,
+	/** @internal @brief AEAD_CHACHA20_POLY1305 with SHA-256. */
+	QUIC_CIPHER_CHACHA20_POLY1305	= 2
+
+} QuicCipher;
+
+/** @internal @brief The packets that a key of AES-GCM protects: 2^23 (RFC 9001 section 6.6). */
+#define QUIC_SEAL_LIMIT_AES						(((u64) 1) << 23)
+/** @internal @brief The packets that a connection with AES-GCM can fail to open: 2^52. */
+#define QUIC_OPEN_LIMIT_AES						(((u64) 1) << 52)
+/** @internal @brief The packets that a connection with ChaCha20-Poly1305 can fail to open: 2^36. */
+#define QUIC_OPEN_LIMIT_CHACHA20				(((u64) 1) << 36)
+
+/**
+ * @internal
+ * @brief A key and its iv.
+ */
+typedef struct QuicKey {
+
+	/** @internal @brief The context of the provider, NULL without a key. */
+	void *aead;
+	/** @internal @brief The iv. */
+	u8 iv[QUIC_NONCE_SIZE];
+
+} QuicKey;
+
+/**
+ * @internal
+ * @brief The keys of one direction of a level.
+ */
+typedef struct QuicKeys {
+
+	/** @internal @brief The keys can be used. */
+	bool ready;
+	/** @internal @brief They protect packets; if not, they open them. */
+	bool seal;
+	/** @internal @brief The cipher. */
+	QuicCipher cipher;
+
+	/** @internal @brief The context of the protection of the headers: a key update does not change it. */
+	void *mask;
+
+	/** @internal @brief The key in use. */
+	QuicKey current;
+	/** @internal @brief The one of the next phase, made before it is needed; only in 1-RTT. */
+	QuicKey next;
+	/** @internal @brief The one of the last phase, for the packets that come late; only to open. */
+	QuicKey previous;
+
+	/** @internal @brief The secret of the next phase. */
+	u8 secret[QUIC_SECRET_SIZE_MAX];
+	/** @internal @brief The bytes of #secret. */
+	size_t secret_size;
+
+	/** @internal @brief The phase of the key in use. */
+	bool phase;
+	/** @internal @brief The lowest number of the phase in use. */
+	u64 phase_start;
+
+	/** @internal @brief The packets that the key in use protected. */
+	u64 sealed;
+	/** @internal @brief The packets of the connection that did not open, with any of its keys. */
+	u64 *failed;
+
+} QuicKeys;
+
+/** @internal @brief What is only known once the protection of a packet was removed. */
+typedef struct QuicPayload {
+
+	/** @internal @brief The number of the packet. */
+	u64 number;
+	/** @internal @brief The packet started a new phase: quic_keys_prepare () makes the next one. */
+	bool updated;
+	/** @internal @brief The frames, in the datagram. */
+	const u8 *data;
+	/** @internal @brief Their bytes. */
+	size_t length;
+
+} QuicPayload;
+
+/** @internal @brief What happened with a packet. */
+typedef enum QuicOpenResult {
+
+	/** @internal @brief It is open. */
+	QUIC_OPEN_RESULT_DONE		= 0,
+	/** @internal @brief It is not ours or it was changed: nothing is said. */
+	QUIC_OPEN_RESULT_DROPPED	= 1,
+	/** @internal @brief It is authentic and breaks the protocol: the connection ends. */
+	QUIC_OPEN_RESULT_VIOLATION	= 2,
+	/** @internal @brief Too many packets failed: the connection ends (RFC 9001 section 6.6). */
+	QUIC_OPEN_RESULT_LIMIT		= 3
+
+} QuicOpenResult;
+
+/**
+ * @internal
+ * @brief HKDF-Expand-Label of TLS 1.3 without a context (RFC 8446 section 7.1), for at most the bytes of a hash.
+ *
+ * @return 0 on success, 1 on error
+ */
+CERVER_PRIVATE u8 quic_secret_expand (
+	const QuicCipher cipher, const u8 *secret, const size_t secret_size,
+	const char *label, u8 *output, const size_t output_size
+);
+
+/**
+ * @internal
+ * @brief The secrets of the Initial packets, from the first id that the client chose for its server
+ * (RFC 9001 section 5.2).
+ *
+ * @return 0 on success, 1 on error
+ */
+CERVER_PRIVATE u8 quic_secret_initial (
+	const QuicConnectionId *id, u8 client[QUIC_SECRET_SIZE_MAX], u8 server[QUIC_SECRET_SIZE_MAX]
+);
+
+/** @internal @brief The bytes of the secrets of a cipher, the ones of its hash. */
+CERVER_PRIVATE size_t quic_cipher_secret_size (const QuicCipher cipher);
+
+/**
+ * @internal
+ * @brief Makes the keys of a secret.
+ *
+ * @param[out] keys the keys, all zeros before
+ * @param[in] secret the secret, of quic_cipher_secret_size () bytes
+ * @param[in] seal true to protect packets, false to open them
+ * @param[in] updates the keys can change of phase: the ones of the next one are made too
+ * @param[in] failed the packets of the connection that did not open, it can be NULL for the ones that protect
+ * @return 0 on success, 1 without memory: there are no keys
+ */
+CERVER_PRIVATE u8 quic_keys_create (
+	QuicKeys *keys, const QuicCipher cipher, const u8 *secret,
+	const bool seal, const bool updates, u64 *failed
+);
+
+/** @internal @brief Releases the keys and cleans them. */
+CERVER_PRIVATE void quic_keys_end (QuicKeys *keys);
+
+/**
+ * @internal
+ * @brief Makes the key of the next phase, when there is none.
+ *
+ * @return 0 on success, 1 without memory
+ */
+CERVER_PRIVATE u8 quic_keys_prepare (QuicKeys *keys);
+
+/**
+ * @internal
+ * @brief The next phase starts.
+ *
+ * @param[in] number the first number of the phase
+ * @return 0 on success, 1 without the key of the next phase
+ */
+CERVER_PRIVATE u8 quic_keys_update (QuicKeys *keys, const u64 number);
+
+/** @internal @brief Releases the key of the last phase: its late packets do not open anymore. */
+CERVER_PRIVATE void quic_keys_forget (QuicKeys *keys);
+
+/** @internal @brief The packets that the key in use can still protect. */
+CERVER_PRIVATE u64 quic_keys_left (const QuicKeys *keys);
+
+/**
+ * @internal
+ * @brief Protects a packet in its place: its header is already written, and the tag is written after its payload.
+ *
+ * @param[in,out] packet the packet, with room for #QUIC_TAG_SIZE more bytes
+ * @param[in] number_offset where its number starts
+ * @param[in] number_length the bytes of its number
+ * @param[in] payload_length the bytes after its number: with it, at least #QUIC_NUMBER_SIZE_MAX
+ * @param[in] number the whole number
+ * @return 0 on success, 1 on error or when the key can not protect more packets: it must not be sent
+ */
+CERVER_PRIVATE u8 quic_protection_seal (
+	QuicKeys *keys, u8 *packet, const size_t number_offset, const size_t number_length,
+	const size_t payload_length, const u64 number
+);
+
+/**
+ * @internal
+ * @brief Removes the protection of a packet in its place, all of it in one step (RFC 9001 section 9.5).
+ *
+ * @param[in,out] keys the keys of its level
+ * @param[in] packet the packet
+ * @param[in,out] datagram its datagram, it changes also when the packet does not open
+ * @param[in] expected the number after the largest one that was opened, 0 when none was
+ * @param[out] payload what the packet has, only when it is open
+ */
+CERVER_PRIVATE QuicOpenResult quic_protection_open (
+	QuicKeys *keys, const QuicPacket *packet, u8 *datagram,
+	const u64 expected, QuicPayload *payload
+);
+
+/**
+ * @internal
+ * @brief The tag of a Retry (RFC 9001 section 5.8).
+ *
+ * @param[in] original the first id that the client chose
+ * @param[in] retry the packet, without its tag
+ * @return 0 on success, 1 on error
+ */
+CERVER_PRIVATE u8 quic_retry_tag (
+	const QuicConnectionId *original, const u8 *retry, const size_t length, u8 tag[QUIC_TAG_SIZE]
+);
+
+/**
+ * @internal
+ * @brief Whether the tag of a Retry is right (RFC 9001 section 5.8).
+ *
+ * @param[in] original the id that the client chose for its server
+ * @param[in] retry the whole packet
+ * @param[in] length its bytes, with the tag
+ */
+CERVER_PRIVATE bool quic_retry_is_valid (const QuicConnectionId *original, const u8 *retry, const size_t length);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
