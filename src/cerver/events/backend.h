@@ -76,7 +76,9 @@ typedef enum EventHandleType {
 	/** @internal @brief A connection. */
 	EVENT_HANDLE_TYPE_CONNECTION			= 2,
 	/** @internal @brief The socket of a source of a loop (struct EventSource): its completions go to its methods. */
-	EVENT_HANDLE_TYPE_SOURCE				= 3
+	EVENT_HANDLE_TYPE_SOURCE				= 3,
+	/** @internal @brief The timer of the precise clocks of a loop (struct EventPreciseHeap). @since 3.0b-52 */
+	EVENT_HANDLE_TYPE_PRECISE				= 4
 
 } EventHandleType;
 
