@@ -346,9 +346,8 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_max_message (
  * @retval 1 NULL settings, or a size under #CERVER_HTTP_WEB_SOCKET_MIN_QUEUE_SIZE
  * @note A message bigger than the queue is taken by a queue without data, it would never be sent otherwise: the
  * limit of a message is the memory, not the queue. The pings, the pongs and the close do not count.
- * @note The size counts the bytes of the frames that wait, not the memory that they take: each frame has a
- * buffer of its own, that for a message of a few bytes is many times the message. A queue of very small
- * messages can take several times this size in memory.
+ * @note The size counts the bytes of the frames that wait, not the memory that they take: a queue can take up to
+ * about three times this size in memory. The small messages that wait one after the other share a buffer.
  * @since 3.0b-21
  */
 CERVER_EXPORT u8 cerver_http_web_socket_settings_set_queue_size (

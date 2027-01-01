@@ -587,12 +587,15 @@ CERVER_HIDDEN void cerver_http_web_socket_set_close (
 
 /**
  * @internal
- * @brief Counts a data message whose last frame was sent.
+ * @brief Counts some data messages whose last frames were sent together.
  *
  * @param[in,out] web_socket the connection
- * @param[in] size the bytes of the message, without compression
+ * @param[in] messages how many
+ * @param[in] size the bytes of all of them, without compression
  */
-CERVER_HIDDEN void cerver_http_web_socket_count_sent (CerverHttpWebSocket *web_socket, const size_t size);
+CERVER_HIDDEN void cerver_http_web_socket_count_sent (
+	CerverHttpWebSocket *web_socket, const u32 messages, const size_t size
+);
 
 /**
  * @internal
@@ -1093,12 +1096,15 @@ CERVER_HIDDEN void cerver_http_web_socket_registry_count_rejection (
 
 /**
  * @internal
- * @brief Counts a data message of a connection that was sent.
+ * @brief Counts some data messages of a connection that were sent.
  *
  * @param[in] web_socket the connection
- * @param[in] size the bytes of the message, without compression
+ * @param[in] messages how many
+ * @param[in] size the bytes of all of them, without compression
  */
-CERVER_HIDDEN void cerver_http_web_socket_registry_count_sent (const CerverHttpWebSocket *web_socket, const size_t size);
+CERVER_HIDDEN void cerver_http_web_socket_registry_count_sent (
+	const CerverHttpWebSocket *web_socket, const u32 messages, const size_t size
+);
 
 /**
  * @internal

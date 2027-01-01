@@ -32,12 +32,19 @@ struct CerverHttpWebSocket;
 /** @internal @brief The bytes of control frames that a queue keeps besides its data: some pings and a close. */
 #define CERVER_HTTP_WEB_SOCKET_CONTROL_RESERVE				1024
 
+/** @internal @brief The biggest frame that goes in the buffer of the one before it: it is copied with the mutex. */
+#define CERVER_HTTP_WEB_SOCKET_JOIN_MAX_SIZE				200
+
+/** @internal @brief The biggest buffer that takes other frames: what it has fits in one record of TLS. */
+#define CERVER_HTTP_WEB_SOCKET_JOIN_MAX_CAPACITY			4096
+
 /** @internal @brief The most bytes that one operation of the backend is asked to send. */
 #define CERVER_HTTP_WEB_SOCKET_SEND_MAX_SIZE				1073741824
 
 /**
  * @internal
- * @brief A frame that waits to be sent: its header and its payload follow the struct, in one buffer.
+ * @brief A frame that waits to be sent: its header and its payload follow the struct, in one buffer. The small data
+ * frames that come after a data one go in what is left of its buffer: they are sent together, as one.
  */
 typedef struct CerverHttpWebSocketOutputFrame {
 
@@ -46,18 +53,18 @@ typedef struct CerverHttpWebSocketOutputFrame {
 
 	/** @internal @brief The capacity of the buffer, the struct included. */
 	size_t capacity;
-	/** @internal @brief The bytes of the header and the payload. */
+	/** @internal @brief The bytes of the header and the payload, the ones of the frames that joined it included. */
 	size_t length;
 	/** @internal @brief The bytes that the backend already sent. */
 	size_t offset;
 
-	/** @internal @brief The opcode of the frame. */
+	/** @internal @brief The opcode of the frame, of the first one when others joined it. */
 	u8 opcode;
 	/** @internal @brief A ping, a pong or a close: it does not count in the size of the queue. */
 	bool control;
-	/** @internal @brief The last frame of a data message: the message is counted when it was sent. */
-	bool last;
-	/** @internal @brief The bytes of that message, without compression; who builds its last frame sets them. */
+	/** @internal @brief The data messages whose last frame is here: they are counted when it was sent. */
+	u32 messages;
+	/** @internal @brief The bytes of those messages, without compression; who builds the last frame of one sets them. */
 	size_t message;
 
 } CerverHttpWebSocketOutputFrame;
@@ -214,7 +221,7 @@ CERVER_HIDDEN void cerver_http_web_socket_output_sent (struct CerverHttpWebSocke
 /**
  * @internal
  * @brief Drops the data frames that the backend did not start: the ones of a connection that is closed by
- * the policy of its queue.
+ * the policy of its queue. The small ones that joined the frame that the backend has leave with it.
  *
  * @param[in,out] web_socket the connection
  * @threadsafety Only the thread of the event loop of the connection.
@@ -224,6 +231,7 @@ CERVER_HIDDEN void cerver_http_web_socket_output_discard (struct CerverHttpWebSo
 /**
  * @internal
  * @brief Returns whether no frame of the output was half sent: a connection that ends then did not cut a frame.
+ * The small frames that share a buffer count as one.
  *
  * @param[in,out] web_socket the connection
  * @return true when the backend has no frame, or none of the bytes of the one that it has left
