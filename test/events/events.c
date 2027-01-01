@@ -6,7 +6,11 @@
 
 int main (void) {
 
+	int result = 0;
+
 	test_output_init ();
+
+	if (events_tools_run (&result)) return result;
 
 	(void) printf ("Testing EVENTS...\n");
 
