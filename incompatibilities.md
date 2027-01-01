@@ -3,6 +3,17 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-49 (from 3.0b-48)
+
+The route ids of a load balancer. `Balancer` and `BalancerRoute` change their size.
+
+- **`Balancer` and `BalancerRoute` have new fields:** everything that reads them has to be built again.
+- **A slot of the routes of a load balancer rests for one hour after its last generation,** so the route id of a
+  connection that ended is not used again before. A response that a service sends more than one hour after its
+  connection ended is the only one that is not known to be late.
+- **A connection is not routed while every slot is taken or rests,** like before when every slot was taken: the
+  balancer says it in its log, and the slots that rest come back when their hour ends.
+
 ## 3.0b-48 (from 3.0b-47)
 
 When the event loops close the connections of HTTP whose time ended. The API does not change, and neither does any
