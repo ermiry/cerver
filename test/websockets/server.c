@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -1066,6 +1067,73 @@ static void server_test_socket_buffer (const CerverHttpWebSocket *web_socket, co
 
 }
 
+// a frame that does not fit in the socket of its connection, whose buffer is made small first: its time is the send
+// timeout of its endpoint. With "hold" its handler keeps the loop of the connection for some send timeouts right
+// after it, and with "long" the frame is a longer one
+#define SERVER_TEST_FRAME_SIZE				((size_t) 1 << 22)
+#define SERVER_TEST_FRAME_LONG_TIMEOUT		(4 * SERVER_TEST_SEND_TIMEOUT)
+#define SERVER_TEST_FRAME_LONG_SIZE			((size_t) 1 << 23)
+#define SERVER_TEST_FRAME_BUFFER			(1 << 16)
+#define SERVER_TEST_FRAME_HOLD_TIMES		3
+
+static u8 *server_test_frame_bytes = NULL;
+
+static void server_test_frame_message (
+	CerverHttpWebSocket *web_socket,
+	CerverHttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) type;
+
+	const bool is_long = (size == 4) && !memcmp (data, "long", 4);
+
+	server_test_socket_buffer (web_socket, SO_SNDBUF, SERVER_TEST_FRAME_BUFFER);
+
+	(void) cerver_http_web_socket_send (
+		web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, server_test_frame_bytes,
+		is_long ? SERVER_TEST_FRAME_LONG_SIZE : SERVER_TEST_FRAME_SIZE
+	);
+
+	if ((size == 4) && !memcmp (data, "hold", 4)) {
+		const unsigned int hold = SERVER_TEST_FRAME_HOLD_TIMES * SERVER_TEST_SEND_TIMEOUT;
+		const struct timespec wait = { hold / 1000, (long) (hold % 1000) * 1000000L };
+
+		(void) nanosleep (&wait, NULL);
+	}
+
+}
+
+static const CerverHttpWebSocketHandlers server_test_frame_handlers = {
+	NULL, server_test_on_open, server_test_frame_message, NULL,
+	NULL, NULL, server_test_on_close, server_test_on_error,
+	NULL
+};
+
+// the connections that keep their loop busy: each message takes some milliseconds and is answered
+static unsigned int server_test_busy_cost = 0;
+
+static void server_test_busy_message (
+	CerverHttpWebSocket *web_socket,
+	CerverHttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	const unsigned int cost = __atomic_load_n (&server_test_busy_cost, __ATOMIC_SEQ_CST);
+	if (cost) {
+		const struct timespec wait = { 0, (long) cost * 1000000L };
+
+		(void) nanosleep (&wait, NULL);
+	}
+
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
+
+}
+
+static const CerverHttpWebSocketHandlers server_test_busy_handlers = {
+	NULL, NULL, server_test_busy_message, NULL,
+	NULL, NULL, NULL, NULL,
+	NULL
+};
+
 // messages that are more than what the sockets take, each one filled with its number, and the close behind them
 static void server_test_burst_message (
 	CerverHttpWebSocket *web_socket,
@@ -1621,6 +1689,19 @@ static void server_test_routes (CerverHttp *http_cerver) {
 
 	CerverHttpEndpoint *packed = cerver_http_group_web_socket_add (ws, "packed", &server_test_turn_handlers);
 	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (packed), true);
+
+	// the frames whose time is a send timeout of one tick of the loops, and of some of them
+	CerverHttpEndpoint *frame = cerver_http_group_web_socket_add (ws, "frame", &server_test_frame_handlers);
+	cerver_http_web_socket_settings_set_send_timeout_milliseconds (
+		cerver_http_endpoint_get_web_socket_settings (frame), SERVER_TEST_SEND_TIMEOUT
+	);
+
+	CerverHttpEndpoint *frame_long = cerver_http_group_web_socket_add (ws, "frame-long", &server_test_frame_handlers);
+	cerver_http_web_socket_settings_set_send_timeout_milliseconds (
+		cerver_http_endpoint_get_web_socket_settings (frame_long), SERVER_TEST_FRAME_LONG_TIMEOUT
+	);
+
+	test_check_ptr (cerver_http_group_web_socket_add (ws, "busy", &server_test_busy_handlers));
 
 	CerverHttpEndpoint *staller = cerver_http_group_web_socket_add (ws, "staller", &server_test_late_handlers);
 	cerver_http_web_socket_settings_set_ping_milliseconds (cerver_http_endpoint_get_web_socket_settings (staller), 0, 0);
@@ -2732,6 +2813,305 @@ static void test_server_late (void) {
 	server_test_wait_closed (2);
 
 	server_test_stop (server);
+
+}
+
+// the connections that keep a loop busy, the milliseconds of each one of their messages, the times that a test of a
+// frame is repeated, what a slow client reads each time and its pause in microseconds, and the ticks of the loops
+// that the end of a frame can be late: the one of its timer and one more
+#define SERVER_TEST_FRAME_BUSY				32
+#define SERVER_TEST_FRAME_BUSY_COST			2
+#define SERVER_TEST_FRAME_ROUNDS			8
+#define SERVER_TEST_FRAME_SLOW_SIZE			(1 << 15)
+#define SERVER_TEST_FRAME_SLOW_PAUSE		(test_milliseconds (10) * 1000)
+#define SERVER_TEST_FRAME_LATE				(2 * SERVER_TEST_SEND_TIMEOUT)
+#define SERVER_TEST_FRAME_READ_SIZE			(1 << 16)
+#define SERVER_TEST_FRAME_WAIT				5000
+
+static int server_test_frame_busy_fds[SERVER_TEST_FRAME_BUSY];
+static bool server_test_frame_busy_on = false;
+static pthread_t server_test_frame_busy_id;
+
+// each connection sends a message again as soon as its answer comes: its loop always has something ready
+static void *server_test_frame_busy_thread (void *unused) {
+
+	(void) unused;
+
+	char bytes[SERVER_TEST_FRAME_SLOW_SIZE];
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FRAME_BUSY; idx++) {
+		raw_send_frame (server_test_frame_busy_fds[idx], true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "busy", 4);
+	}
+
+	while (__atomic_load_n (&server_test_frame_busy_on, __ATOMIC_SEQ_CST)) {
+		struct pollfd waits[SERVER_TEST_FRAME_BUSY];
+		for (unsigned int idx = 0; idx < SERVER_TEST_FRAME_BUSY; idx++) {
+			waits[idx].fd = server_test_frame_busy_fds[idx];
+			waits[idx].events = POLLIN;
+			waits[idx].revents = 0;
+		}
+
+		if (poll (waits, SERVER_TEST_FRAME_BUSY, SERVER_TEST_FRAME_BUSY_COST) > 0) {
+			for (unsigned int idx = 0; idx < SERVER_TEST_FRAME_BUSY; idx++) {
+				if (
+					(waits[idx].revents & POLLIN)
+					&& (recv (server_test_frame_busy_fds[idx], bytes, sizeof (bytes), MSG_DONTWAIT) > 0)
+				) {
+					raw_send_frame (server_test_frame_busy_fds[idx], true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "busy", 4);
+				}
+			}
+		}
+	}
+
+	return NULL;
+
+}
+
+static void server_test_frame_busy_start (const ServerTest *server) {
+
+	__atomic_store_n (&server_test_busy_cost, SERVER_TEST_FRAME_BUSY_COST, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FRAME_BUSY; idx++) {
+		server_test_frame_busy_fds[idx] = raw_open (server->port, "/ws/busy", NULL);
+	}
+
+	__atomic_store_n (&server_test_frame_busy_on, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_create (&server_test_frame_busy_id, NULL, server_test_frame_busy_thread, NULL), 0, NULL);
+
+	// the loop is already in its turns
+	(void) usleep (SERVER_TEST_SEND_TIMEOUT * 1000);
+
+}
+
+static void server_test_frame_busy_end (void) {
+
+	__atomic_store_n (&server_test_frame_busy_on, false, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (server_test_frame_busy_id, NULL), 0, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_FRAME_BUSY; idx++) (void) close (server_test_frame_busy_fds[idx]);
+
+	__atomic_store_n (&server_test_busy_cost, 0, __ATOMIC_SEQ_CST);
+
+}
+
+// a client with a small buffer asks for its frame
+static int server_test_frame_ask (const ServerTest *server, const char *path, const char *command) {
+
+	const int fd = raw_open (server->port, path, NULL);
+
+	const int room = SERVER_TEST_FRAME_BUFFER;
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof (int)), 0, NULL);
+
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, command, strlen (command));
+
+	return fd;
+
+}
+
+// reads what comes of a frame, everything at once or some bytes with a pause after them, until its end, the end of
+// its connection, or some seconds without anything
+// returns the bytes
+static size_t server_test_frame_read (const int fd, const size_t expected, const bool slow) {
+
+	char *bytes = (char *) malloc (SERVER_TEST_FRAME_READ_SIZE);
+	test_check_ptr (bytes);
+
+	size_t total = 0;
+	bool reading = true;
+	while (reading && (total < expected)) {
+		struct pollfd wait = { fd, POLLIN, 0 };
+		if (poll (&wait, 1, SERVER_TEST_FRAME_WAIT) <= 0) reading = false;
+
+		else {
+			const ssize_t received = recv (fd, bytes, slow ? SERVER_TEST_FRAME_SLOW_SIZE : SERVER_TEST_FRAME_READ_SIZE, 0);
+
+			if (received <= 0) reading = false;
+			else total += (size_t) received;
+
+			if (slow) (void) usleep (SERVER_TEST_FRAME_SLOW_PAUSE);
+		}
+	}
+
+	free (bytes);
+
+	return total;
+
+}
+
+// the milliseconds until the connection of a frame ends, that some seconds are waited for
+static unsigned int server_test_frame_ended (const double start, const unsigned int closed) {
+
+	test_check_unsigned_eq (test_wait_counter (&counters.closed, closed, TEST_WAIT_SECONDS), closed, "the connection did not end");
+
+	return (unsigned int) ((test_wait_now () - start) * 1000);
+
+}
+
+// a frame of 2 + 8 bytes of header
+#define SERVER_TEST_FRAME_HEADER			10
+
+static ServerTest *server_test_frame_start (void) {
+
+	// the thread of its loop reads them: they are there before it starts
+	server_test_frame_bytes = (u8 *) calloc (1, SERVER_TEST_FRAME_LONG_SIZE);
+	test_check_ptr (server_test_frame_bytes);
+
+	// one loop: the connection of the frame and the ones that keep it busy are of the same one
+	server_test_loops = 1;
+	ServerTest *server = server_test_start (0);
+	server_test_loops = 0;
+
+	return server;
+
+}
+
+static void server_test_frame_stop (ServerTest *server) {
+
+	server_test_stop (server);
+
+	free (server_test_frame_bytes);
+	server_test_frame_bytes = NULL;
+
+}
+
+// a handler that takes longer than the send timeout holds the loop of a frame that had just started: its peer read
+// everything that came, so the frame goes on when the loop comes back and it is sent whole. The time of a frame
+// is of its peer, what its loop works is not counted
+static void test_server_frame_held (void) {
+
+	ServerTest *server = server_test_frame_start ();
+
+	for (unsigned int round = 0; round < SERVER_TEST_FRAME_ROUNDS; round++) {
+		const int fd = server_test_frame_ask (server, "/ws/frame", "hold");
+
+		test_check_unsigned_eq (
+			server_test_frame_read (fd, SERVER_TEST_FRAME_SIZE + SERVER_TEST_FRAME_HEADER, false),
+			SERVER_TEST_FRAME_SIZE + SERVER_TEST_FRAME_HEADER, "the frame of a peer that reads ended with its loop held"
+		);
+
+		test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+		(void) close (fd);
+		server_test_wait_closed (round + 1);
+	}
+
+	server_test_frame_stop (server);
+
+}
+
+// the same with a loop that always has the messages of other connections: each turn of the loop takes its frame a
+// little further, and it is sent whole, long after its send timeout
+static void test_server_frame_turns (void) {
+
+	ServerTest *server = server_test_frame_start ();
+
+	server_test_frame_busy_start (server);
+
+	const int fd = server_test_frame_ask (server, "/ws/frame", "send");
+
+	test_check_unsigned_eq (
+		server_test_frame_read (fd, SERVER_TEST_FRAME_SIZE + SERVER_TEST_FRAME_HEADER, false),
+		SERVER_TEST_FRAME_SIZE + SERVER_TEST_FRAME_HEADER, "the frame of a peer that reads ended with its loop busy"
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_frame_busy_end ();
+
+	(void) close (fd);
+	server_test_wait_closed (1);
+
+	server_test_frame_stop (server);
+
+}
+
+// a peer that does not read ends with the error of the send, also with its loop held: when the loop comes back the
+// socket had taken what fits in it, so the frame gets its time once more, and then nothing left
+static void test_server_frame_held_unread (void) {
+
+	ServerTest *server = server_test_frame_start ();
+
+	const double start = test_wait_now ();
+	const int fd = server_test_frame_ask (server, "/ws/frame", "hold");
+
+	const unsigned int ended = server_test_frame_ended (start, 1);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_SEND, NULL);
+	test_check (ended >= (SERVER_TEST_FRAME_HOLD_TIMES * SERVER_TEST_SEND_TIMEOUT), "it ended before its loop came back");
+	test_check (
+		ended <= (((SERVER_TEST_FRAME_HOLD_TIMES + 1) * SERVER_TEST_SEND_TIMEOUT) + SERVER_TEST_FRAME_LATE),
+		"it took more than one send timeout after its loop came back"
+	);
+
+	(void) close (fd);
+
+	server_test_frame_stop (server);
+
+}
+
+// and with a loop that never stops working: what the loop works is not counted, so only what its socket takes
+// keeps the frame, and it took nothing after the first time. It ends in two send timeouts and the turns of its loop
+static void test_server_frame_turns_unread (void) {
+
+	ServerTest *server = server_test_frame_start ();
+
+	server_test_frame_busy_start (server);
+
+	const double start = test_wait_now ();
+	const int fd = server_test_frame_ask (server, "/ws/frame", "send");
+
+	const unsigned int ended = server_test_frame_ended (start, 1);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_SEND, NULL);
+	test_check (ended < SERVER_TEST_FRAME_WAIT, "a peer that does not read kept its frame while its loop worked");
+
+	server_test_frame_busy_end ();
+
+	(void) close (fd);
+
+	server_test_frame_stop (server);
+
+}
+
+// with a loop that is on time nothing changes: a peer that does not read ends after its send timeout, and one that
+// reads slowly and never stops too, at most one tick later than before
+static void test_server_frame_on_time (void) {
+
+	ServerTest *server = server_test_frame_start ();
+
+	double start = test_wait_now ();
+	int fd = server_test_frame_ask (server, "/ws/frame-long", "send");
+
+	unsigned int ended = server_test_frame_ended (start, 1);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_SEND, NULL);
+	test_check (ended >= SERVER_TEST_FRAME_LONG_TIMEOUT, "a peer that does not read ended before its send timeout");
+	test_check (
+		ended <= (SERVER_TEST_FRAME_LONG_TIMEOUT + SERVER_TEST_FRAME_LATE), "a peer that does not read ended late"
+	);
+
+	(void) close (fd);
+
+	// the slow one takes longer than the send timeout for its frame
+	start = test_wait_now ();
+	fd = server_test_frame_ask (server, "/ws/frame-long", "long");
+
+	test_check (
+		server_test_frame_read (fd, SERVER_TEST_FRAME_LONG_SIZE + SERVER_TEST_FRAME_HEADER, true)
+			< (SERVER_TEST_FRAME_LONG_SIZE + SERVER_TEST_FRAME_HEADER),
+		"a slow peer got its whole frame with its loop on time"
+	);
+
+	ended = server_test_frame_ended (start, 2);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 2, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_SEND, NULL);
+	test_check (ended >= SERVER_TEST_FRAME_LONG_TIMEOUT, "a slow peer ended before its send timeout");
+	test_check (ended <= (SERVER_TEST_FRAME_LONG_TIMEOUT + SERVER_TEST_FRAME_LATE), "a slow peer ended late");
+
+	(void) close (fd);
+
+	server_test_frame_stop (server);
 
 }
 
@@ -5117,6 +5497,11 @@ void web_socket_tests_server (void) {
 	test_run (test_server_control_reserve);
 	test_run (test_server_held_pong);
 	test_run (test_server_late);
+	test_run (test_server_frame_held);
+	test_run (test_server_frame_turns);
+	test_run (test_server_frame_held_unread);
+	test_run (test_server_frame_turns_unread);
+	test_run (test_server_frame_on_time);
 	test_run (test_server_limit);
 	test_run (test_server_shutdown);
 	test_run (test_server_shutdown_silent);

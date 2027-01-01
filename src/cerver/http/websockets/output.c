@@ -720,6 +720,9 @@ void cerver_http_web_socket_output_sent (CerverHttpWebSocket *web_socket, const 
 	// the bytes of the first frame that left
 	size_t sent = (result > 0) ? (size_t) result : 0;
 
+	// what its socket took, with TLS or without it: the time of the frame looks at it
+	web_socket->output_bytes += sent;
+
 	if (result < 0) {
 		cerver_http_web_socket_output_failed (web_socket);
 	}

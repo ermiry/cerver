@@ -374,6 +374,17 @@ static const char secure_upgrade_request[] =
 #define SECURE_WS_FLOOD_MESSAGE				"flood"
 #define SECURE_WS_FLOOD_SIZE				((size_t) 1 << 19)
 
+// the message that sends that frame and then holds the loop of its connection for longer than the time of the frame,
+// the buffers of the sockets that it does not fit in, the times that it is tried, and the slow messages of another
+// connection that keep the loop busy for longer too
+#define SECURE_WS_HOLD_MESSAGE				"hold"
+#define SECURE_WS_HOLD_BUFFER				(1 << 16)
+#define SECURE_WS_HOLD_MICROSECONDS			((SECURE_SEND_TIMEOUT + (SECURE_SEND_TIMEOUT / 2)) * 1000)
+#define SECURE_WS_HOLD_ROUNDS				6
+#define SECURE_WS_TURNS_MESSAGES			64
+#define SECURE_WS_TURNS_ROUNDS				3
+#define SECURE_WS_TURNS_PAUSE				(1 << 15)
+
 // the codes of a connection that ended without a close frame and of a cerver that goes away, the seconds that a
 // test waits for a connection to close, the bytes and the count of the messages that are relayed, and the small
 // frames of one record: more than the events of a turn of a connection
@@ -790,6 +801,13 @@ static void secure_web_socket_message (
 		// a frame of many blocks of its TLS, that its client does not read
 		else if (secure_web_socket_message_is (data, size, SECURE_WS_FLOOD_MESSAGE)) {
 			(void) cerver_http_web_socket_send_binary (web_socket, secure_big_body, SECURE_WS_FLOOD_SIZE);
+		}
+
+		// the same frame, and its loop is held right after it
+		else if (secure_web_socket_message_is (data, size, SECURE_WS_HOLD_MESSAGE)) {
+			(void) cerver_http_web_socket_send_binary (web_socket, secure_big_body, SECURE_WS_FLOOD_SIZE);
+
+			(void) usleep (SECURE_WS_HOLD_MICROSECONDS);
 		}
 
 		else if (secure_web_socket_message_is (data, size, SECURE_WS_FIRST_MESSAGE)) {
@@ -3617,6 +3635,120 @@ static void test_secure_web_socket_unread (void) {
 	client = secure_ws_open (server);
 	secure_ws_close (client);
 	secure_client_delete (client);
+
+	secure_server_stop (server);
+
+}
+
+// a client of the WebSocket whose frames have a short time, with small sockets: a frame of many blocks does not fit
+static SecureClient *secure_ws_open_slow (const SecureServer *server) {
+
+	SecureClient *client = secure_client_connect (server);
+
+	const int size = SECURE_WS_HOLD_BUFFER;
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (size)), 0, NULL);
+
+	secure_client_send (client, secure_slow_upgrade_request);
+	secure_ws_switched (client);
+
+	return client;
+
+}
+
+// the time of a frame over TLS does not count what its loop works: a handler that holds the loop for longer than
+// the send timeout, right after a frame that does not fit in its socket, does not end the frame of a client that
+// reads everything. The bytes that its socket took are the ones of the records of its session
+static void test_secure_web_socket_frame_held (void) {
+
+	const SecureOptions options = { NULL, 0, 0, 0, 0, 1, 0, false };
+	SecureServer *server = secure_server_start (&options);
+
+	// the loop of the cerver listens once a client was answered
+	SecureClient *client = secure_client_connect (server);
+	secure_client_thread (client, secure_thread_request, SECURE_EVENTS_THREAD);
+	secure_client_delete (client);
+
+	secure_server_send_buffer (server, SECURE_WS_HOLD_BUFFER);
+
+	const unsigned int closes = __atomic_load_n (&secure_web_socket_closes, __ATOMIC_SEQ_CST);
+
+	for (unsigned int round = 0; round < SECURE_WS_HOLD_ROUNDS; round++) {
+		client = secure_ws_open_slow (server);
+
+		secure_ws_send (client, SECURE_WS_TEXT, SECURE_WS_HOLD_MESSAGE, sizeof (SECURE_WS_HOLD_MESSAGE) - 1);
+
+		secure_ws_expect (client, SECURE_WS_BINARY, secure_big_body, SECURE_WS_FLOOD_SIZE);
+		secure_ws_expect (client, SECURE_WS_TEXT, SECURE_WS_HOLD_MESSAGE, sizeof (SECURE_WS_HOLD_MESSAGE) - 1);
+
+		test_check_unsigned_eq (
+			__atomic_load_n (&secure_web_socket_closes, __ATOMIC_SEQ_CST), closes + round,
+			"the frame of a client that reads ended with its loop held"
+		);
+
+		secure_ws_close (client);
+		secure_ws_closed_wait (closes + round + 1);
+
+		secure_client_delete (client);
+	}
+
+	secure_server_stop (server);
+
+}
+
+// the same with a loop that is busy with the messages of another connection, that came together and take longer
+// than the send timeout between all of them. It is only a guard: it can also pass when what the loop works is counted
+static void test_secure_web_socket_frame_turns (void) {
+
+	const SecureOptions options = { NULL, 0, 0, 0, 0, 1, 0, false };
+	SecureServer *server = secure_server_start (&options);
+
+	SecureClient *client = secure_client_connect (server);
+	secure_client_thread (client, secure_thread_request, SECURE_EVENTS_THREAD);
+	secure_client_delete (client);
+
+	secure_server_send_buffer (server, SECURE_WS_HOLD_BUFFER);
+
+	const unsigned int closes = __atomic_load_n (&secure_web_socket_closes, __ATOMIC_SEQ_CST);
+
+	u8 frame[SECURE_WS_HEADER_SIZE + SECURE_CHUNK_SIZE];
+
+	for (unsigned int round = 0; round < SECURE_WS_TURNS_ROUNDS; round++) {
+		SecureClient *busy = secure_ws_open (server);
+		client = secure_ws_open_slow (server);
+
+		// its frame starts, and the messages of the other connection arrive behind it
+		secure_ws_send (client, SECURE_WS_TEXT, SECURE_WS_FLOOD_MESSAGE, sizeof (SECURE_WS_FLOOD_MESSAGE) - 1);
+		(void) usleep (SECURE_WS_TURNS_PAUSE);
+
+		for (unsigned int idx = 0; idx < SECURE_WS_TURNS_MESSAGES; idx++) {
+			const size_t length = secure_ws_write (
+				frame, SECURE_WS_TEXT, SECURE_WS_SLOW_MESSAGE, sizeof (SECURE_WS_SLOW_MESSAGE) - 1
+			);
+
+			test_check_int_eq (raw_tls_write (busy->raw, frame, length), RAW_TLS_STEP_DONE, NULL);
+		}
+
+		secure_client_flush (busy);
+
+		secure_ws_expect (client, SECURE_WS_BINARY, secure_big_body, SECURE_WS_FLOOD_SIZE);
+		secure_ws_expect (client, SECURE_WS_TEXT, SECURE_WS_FLOOD_MESSAGE, sizeof (SECURE_WS_FLOOD_MESSAGE) - 1);
+
+		test_check_unsigned_eq (
+			__atomic_load_n (&secure_web_socket_closes, __ATOMIC_SEQ_CST), closes + (round * 2),
+			"the frame of a client that reads ended with its loop busy"
+		);
+
+		for (unsigned int idx = 0; idx < SECURE_WS_TURNS_MESSAGES; idx++) {
+			secure_ws_expect (busy, SECURE_WS_TEXT, SECURE_WS_SLOW_MESSAGE, sizeof (SECURE_WS_SLOW_MESSAGE) - 1);
+		}
+
+		secure_ws_close (client);
+		secure_ws_close (busy);
+		secure_ws_closed_wait (closes + ((round + 1) * 2));
+
+		secure_client_delete (client);
+		secure_client_delete (busy);
+	}
 
 	secure_server_stop (server);
 
@@ -7174,6 +7306,8 @@ void http_tests_secure (void) {
 	test_run (test_secure_web_socket_relay);
 	test_run (test_secure_web_socket_small_frames);
 	test_run (test_secure_web_socket_unread);
+	test_run (test_secure_web_socket_frame_held);
+	test_run (test_secure_web_socket_frame_turns);
 	test_run (test_secure_web_socket_pong_held);
 	test_run (test_secure_web_socket_retained);
 	test_run (test_secure_alpn_http2);
