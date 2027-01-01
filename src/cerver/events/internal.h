@@ -186,6 +186,84 @@ CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 de
 
 /**
  * @internal
+ * @defgroup events_precise Precise clocks
+ * @brief The deadlines of a loop that can not wait for a tick of its wheel: a heap of them and one timer of the
+ * kernel, that a loop only has from its first clock.
+ * @{
+ */
+
+/** @internal @brief The place of the clock of a heap whose deadline is first. */
+#define EVENT_PRECISE_FIRST				1u
+
+/**
+ * @internal
+ * @brief A precise clock, embedded in its owner; a zeroed clock is not armed. Only the thread of its loop uses it.
+ *
+ * @since 3.0b-52
+ */
+typedef struct EventPrecise {
+
+	/** @internal @brief When it expires, in the nanoseconds of event_clock_nanoseconds (). */
+	u64 deadline;
+	/** @internal @brief Its place in the heap of its loop from #EVENT_PRECISE_FIRST, 0 when it is not armed. */
+	u32 position;
+	/** @internal @brief The owner of the clock. */
+	void *owner;
+	/**
+	 * @internal
+	 * @brief Called by the thread of its loop at its deadline or after it, never before, with the time of the
+	 * clock; it is not armed anymore: it can be armed again, and it can arm or clear any other one.
+	 */
+	void (*expired) (struct EventPrecise *precise, const u64 now);
+
+} EventPrecise;
+
+/**
+ * @internal
+ * @brief The precise clocks of a loop.
+ *
+ * @since 3.0b-52
+ */
+typedef struct EventPreciseHeap {
+
+	/** @internal @brief The clocks that are armed, each one before the two of its place times two; the first place is not used. */
+	EventPrecise **items;
+	/** @internal @brief The clocks that are armed. */
+	u32 count;
+	/** @internal @brief The places of #items. */
+	u32 size;
+
+	/** @internal @brief The timer of the kernel (timerfd) that wakes the loop at the first deadline, -1 until the first clock. */
+	int fd;
+	/** @internal @brief The handle of #fd: the loop asks to be told when it can be read. */
+	EventHandle handle;
+	/** @internal @brief The deadline that the kernel has, 0 without one. */
+	u64 armed;
+	/** @internal @brief The first deadline can be another one since the kernel was told. */
+	bool changed;
+	/** @internal @brief The loop ends: its timer was stopped and no clock is armed anymore. */
+	bool ended;
+	/** @internal @brief The time of the pass that expires its clocks now, 0 outside of one. */
+	u64 now;
+
+	/** @internal @brief The times that the kernel was told of a deadline, for the tests. */
+	u64 n_arms;
+
+} EventPreciseHeap;
+
+/**
+ * @internal
+ * @brief The nanoseconds of the monotonic clock, the clock of the precise clocks of a loop.
+ *
+ * @return the nanoseconds
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE u64 event_clock_nanoseconds (void);
+
+/** @} */
+
+/**
+ * @internal
  * @defgroup events_queue Queue
  * @brief What the other threads give to a loop, without a lock: many threads add, only the loop takes.
  * @{
@@ -734,6 +812,11 @@ typedef struct EventLoop {
 	/** @internal @brief Passed to #observer. */
 	void *observer_args;
 
+	/** @internal @brief The precise clocks. */
+	EventPreciseHeap precise;
+	/** @internal @brief The clock of the precise clocks, in nanoseconds; a test can set its own. */
+	u64 (*precise_clock) (void);
+
 } EventLoop;
 
 /**
@@ -801,6 +884,129 @@ CERVER_PRIVATE u64 event_loop_busy_time (const EventLoop *loop);
  * @param[in] clock returns the current milliseconds
  */
 CERVER_PRIVATE void event_loop_set_clock (EventLoop *loop, u64 (*clock) (void));
+
+/**
+ * @internal
+ * @brief Arms a precise clock of a loop, or moves it when it was armed. Moving a clock that is not the first
+ * one makes no system call: the kernel is told of the first deadline once for each step of the loop, before
+ * its wait.
+ *
+ * @param[in,out] loop the loop
+ * @param[in,out] precise the clock, with its owner and its method
+ * @param[in] deadline when it expires, in the nanoseconds of event_clock_nanoseconds (); one that passed expires
+ * in the next step of the loop. Inside EventPrecise::expired, one that passed is taken as right after the time of
+ * that call: the clock goes after the ones that were already due, and it expires once for each step of its loop
+ * @return 0 on success; 1 without memory, without a timer of the kernel or in a loop that ended its clocks: the
+ * clock is as it was
+ * @threadsafety The thread of the loop.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_loop_precise_set (EventLoop *loop, EventPrecise *precise, const u64 deadline);
+
+/**
+ * @internal
+ * @brief Clears a precise clock; one that is not armed is left as it is, and no other clock is touched.
+ *
+ * @param[in,out] loop the loop
+ * @param[in,out] precise the clock
+ * @threadsafety The thread of the loop.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_loop_precise_clear (EventLoop *loop, EventPrecise *precise);
+
+/**
+ * @internal
+ * @brief Returns the precise clocks of a loop that are armed.
+ *
+ * @param[in] loop the loop
+ * @return the count, 0 for a NULL loop
+ * @threadsafety The thread of the loop.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_loop_precise_armed (const EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Returns the times that a loop told the kernel of a deadline of its precise clocks, for the tests.
+ *
+ * @param[in] loop the loop
+ * @return the count, 0 for a NULL loop
+ * @threadsafety The thread of the loop.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE u64 event_loop_precise_arms (const EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Sets the clock of the precise clocks of a loop, for the tests: its timer of the kernel still follows
+ * the monotonic clock.
+ *
+ * @param[in,out] loop the loop
+ * @param[in] clock returns the current nanoseconds
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_loop_set_precise_clock (EventLoop *loop, u64 (*clock) (void));
+
+/**
+ * @internal
+ * @brief Sets the precise clocks of a loop: none, without a timer of the kernel.
+ *
+ * @param[out] heap the clocks
+ * @param[in] owner the loop
+ */
+CERVER_HIDDEN void event_precise_heap_init (EventPreciseHeap *heap, void *owner);
+
+/**
+ * @internal
+ * @brief Releases the precise clocks of a loop and closes its timer.
+ *
+ * @param[in,out] heap the clocks
+ */
+CERVER_HIDDEN void event_precise_heap_end (EventPreciseHeap *heap);
+
+/**
+ * @internal
+ * @brief Before the wait of a step: tells the kernel of the first deadline when it changed, and asks to be told
+ * when its timer fires.
+ *
+ * @param[in,out] loop the loop
+ */
+CERVER_HIDDEN void event_loop_precise_arm (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief The timer of the precise clocks of a loop fired, or its operations were stopped.
+ *
+ * @param[in,out] loop the loop
+ * @param[in] completion the completion of its handle
+ */
+CERVER_HIDDEN void event_loop_precise_completed (EventLoop *loop, const EventCompletion *completion);
+
+/**
+ * @internal
+ * @brief Expires the precise clocks of a loop that are due, the first deadline first.
+ *
+ * @param[in,out] loop the loop
+ * @return the clocks that expired
+ */
+CERVER_HIDDEN unsigned int event_loop_precise_expire (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Stops the timer of the precise clocks of a loop that ends; no clock is armed after it.
+ *
+ * @param[in,out] loop the loop
+ */
+CERVER_HIDDEN void event_loop_precise_stop (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Whether the backend of a loop still has an operation of the timer of its precise clocks.
+ *
+ * @param[in] loop the loop
+ * @return true while it has one: the loop can not end
+ */
+CERVER_HIDDEN bool event_loop_precise_is_busy (const EventLoop *loop);
 
 /**
  * @internal
@@ -1399,6 +1605,127 @@ CERVER_PRIVATE void event_loop_source_timer_clear (EventSource *source);
  * @threadsafety Any thread.
  */
 CERVER_PRIVATE unsigned int event_loop_sources (const EventLoop *loop);
+
+/** @} */
+
+/**
+ * @internal
+ * @defgroup events_mailbox Mailbox
+ * @brief What any thread sends to a loop, with a limit: a ring without a lock and a source of the loop as its
+ * bell, that is given only when it is not on its way already.
+ * @{
+ */
+
+/** @internal @brief A mailbox of a loop. @since 3.0b-52 */
+typedef struct EventMailbox EventMailbox;
+
+/** @internal @brief What happened with what was sent to a mailbox. @since 3.0b-52 */
+typedef enum EventMailboxResult {
+
+	/** @internal @brief The mailbox took it: its loop receives it, or its owner gets it back as discarded. */
+	EVENT_MAILBOX_RESULT_NONE				= 0,
+	/** @internal @brief The mailbox is full: it is still of who sent it. */
+	EVENT_MAILBOX_RESULT_FULL				= 1,
+	/** @internal @brief The mailbox takes nothing more: it is still of who sent it. */
+	EVENT_MAILBOX_RESULT_CLOSED				= 2
+
+} EventMailboxResult;
+
+/** @internal @brief Called by the thread of the loop with each thing that its mailbox received, in the order of each sender. */
+typedef void (*EventMailboxReceived) (void *owner, void *data, const u64 value);
+
+/**
+ * @internal
+ * @brief Called once with each thing that a mailbox took and that will not be received, because it was closed:
+ * by the thread of its loop, or by the one that deletes the mailbox.
+ */
+typedef void (*EventMailboxDiscarded) (void *owner, void *data, const u64 value);
+
+/**
+ * @internal
+ * @brief Creates a mailbox of a loop.
+ *
+ * @param[in,out] loop the loop that receives, it counts the mailbox as one of its sources
+ * @param[in] capacity what it keeps at most, that becomes the next power of two (event_mailbox_capacity ())
+ * @param[in] received called with what it receives
+ * @param[in] discarded called with what it took and will not be received, it can be NULL
+ * @param[in] owner passed to its methods
+ * @return the mailbox, NULL without memory or for a loop that ends
+ * @threadsafety Any thread, while the memory of the loop is valid.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE EventMailbox *event_mailbox_create (
+	EventLoop *loop, const unsigned int capacity,
+	const EventMailboxReceived received, const EventMailboxDiscarded discarded, void *owner
+);
+
+/**
+ * @internal
+ * @brief Sends to a mailbox, without waiting.
+ *
+ * @param[in,out] mailbox the mailbox, valid until its owner deletes it
+ * @warning Its loop must be valid too: who sends wakes it up. A loop can end as soon as its mailboxes left it, so
+ * the owner of a mailbox makes the threads that send stop before its loop is released, not only before the mailbox
+ * is deleted.
+ * @param[in] data what is sent, of the mailbox only with #EVENT_MAILBOX_RESULT_NONE
+ * @param[in] value a value that travels with it
+ * @return what happened: a full or closed mailbox took nothing, it is never dropped in silence
+ * @threadsafety Any thread.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE EventMailboxResult event_mailbox_send (EventMailbox *mailbox, void *data, const u64 value);
+
+/**
+ * @internal
+ * @brief Closes a mailbox: it takes nothing more, what it has is discarded and it stops counting for its loop,
+ * now or when its bell arrives. The loop that ends closes its mailboxes.
+ *
+ * @param[in,out] mailbox the mailbox
+ * @threadsafety The thread of the loop. Its method that receives can call it: the mailbox leaves its loop after
+ * that method returns, never inside it, so it is not deleted there (event_mailbox_delete () returns 1).
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_mailbox_close (EventMailbox *mailbox);
+
+/**
+ * @internal
+ * @brief Whether a mailbox left its loop: it can be deleted.
+ *
+ * @param[in] mailbox the mailbox
+ * @return true once it was closed and it does not count for its loop
+ * @threadsafety Any thread.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE bool event_mailbox_is_removed (const EventMailbox *mailbox);
+
+/**
+ * @internal
+ * @brief Releases a mailbox that left its loop; what was sent to it while it was closed is discarded.
+ *
+ * @param[in] mailbox the mailbox, that no thread sends to anymore
+ * @return 0 on success, 1 when it still counts for its loop: it is not released
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_mailbox_delete (EventMailbox *mailbox);
+
+/**
+ * @internal
+ * @brief Returns what a mailbox keeps at most.
+ *
+ * @param[in] mailbox the mailbox
+ * @return its places, 0 for a NULL mailbox
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_mailbox_capacity (const EventMailbox *mailbox);
+
+/** @internal @brief Returns what a mailbox took. @since 3.0b-52 */
+CERVER_PRIVATE u64 event_mailbox_sent (const EventMailbox *mailbox);
+
+/** @internal @brief Returns what a mailbox refused because it was full. @since 3.0b-52 */
+CERVER_PRIVATE u64 event_mailbox_full (const EventMailbox *mailbox);
+
+/** @internal @brief Returns the times that the bell of a mailbox rang: its source was given to its loop. @since 3.0b-52 */
+CERVER_PRIVATE u64 event_mailbox_rings (const EventMailbox *mailbox);
 
 /** @} */
 

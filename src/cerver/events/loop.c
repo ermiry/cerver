@@ -119,6 +119,9 @@ void event_loop_delete (EventLoop *loop) {
 		// the backend had the handles of the sockets that accept
 		free (loop->listens);
 
+		// and the one of the timer of the precise clocks
+		event_precise_heap_end (&loop->precise);
+
 		free (loop->secure_buffer);
 		free (loop->secure_file_buffer);
 		tls_blocks_delete (loop->secure_blocks);
@@ -183,6 +186,10 @@ static EventLoop *event_loop_new (void) {
 		loop->now = loop->clock ();
 
 		event_wheel_init (&loop->wheel, loop->now);
+
+		loop->precise_clock = event_clock_nanoseconds;
+
+		event_precise_heap_init (&loop->precise, loop);
 
 		loop->recycle_limit = EVENT_LOOP_RECYCLE_LIMIT;
 
@@ -1750,6 +1757,9 @@ static void event_loop_stop_check (EventLoop *loop) {
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
 		event_loop_sources_stop (loop);
 
+		// the clocks are of the sources: without them nobody waits for one
+		if (!__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST)) event_loop_precise_stop (loop);
+
 		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
 
 		event_loop_cancel_bodies (loop);
@@ -1839,6 +1849,10 @@ static void event_loop_completion (const EventCompletion *completion, void *loop
 
 		case EVENT_HANDLE_TYPE_SOURCE:
 			event_loop_source_completed ((EventSource *) completion->handle->owner, completion);
+			break;
+
+		case EVENT_HANDLE_TYPE_PRECISE:
+			event_loop_precise_completed (loop, completion);
 			break;
 
 		default:
@@ -2004,6 +2018,9 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		event_loop_work_end (loop);
 
+		// the kernel wakes the loop at the first deadline of its precise clocks: what the last step armed
+		event_loop_precise_arm (loop);
+
 		const int completions = event_backend_wait (
 			loop->backend, event_loop_wait_time (loop, timeout), event_loop_completion, loop
 		);
@@ -2018,6 +2035,11 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		handled = (completions > 0) ? completions : 0;
 
 		handled += event_loop_queue_handle (loop);
+
+		// the precise clocks that are due, also when the loop came back late and not by their timer
+		handled += (int) event_loop_precise_expire (loop);
+
+		event_loop_settle (loop);
 
 		// the timers expire at the time that the loop read before it looked at what was ready: a timer that
 		// is armed by a look is never due in this step, and one that is due between the two times waits for
@@ -2052,6 +2074,7 @@ static bool event_loop_is_finished (const EventLoop *loop) {
 	return __atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)
 		&& !__atomic_load_n (&loop->n_connections, __ATOMIC_ACQUIRE)
 		&& !loop->n_ending && !loop->n_secure_nodes && !event_loop_listens_busy (loop)
+		&& !event_loop_precise_is_busy (loop)
 		&& !__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST);
 
 }
