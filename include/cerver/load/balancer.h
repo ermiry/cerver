@@ -90,21 +90,28 @@ const char *balancer_type_to_string (
  * A reference to the socket is kept while the connection is alive, so a response is never sent to a socket that
  * was deleted. The generation of the slot changes every time that a connection ends, so a response for a
  * connection that ended is discarded even when its slot was given to another one. A free slot is in the list of
- * the free slots, and the one that was released last is taken first.
+ * the free slots, and the one that was released last is taken first. A slot that used its last generation rests
+ * before it is taken again, so the route id of a connection that ended is not used for #BALANCER_ROUTE_REST: a
+ * response that takes longer than that is the only one that is not known to be late.
  */
 typedef struct BalancerRoute {
 
 	/** @brief A reference to the socket of the connection, NULL when the slot is free. */
 	Socket *socket;
-	/** @brief The next free slot, #BALANCER_ROUTE_NONE at the end of the list. */
+	/** @brief The next slot of its list, the free or the resting ones, #BALANCER_ROUTE_NONE at the end of the list. */
 	u32 next_free;
 	/** @brief The generation of the slot, never 0. */
 	u16 generation;
+	/** @brief When a resting slot can be taken again, in milliseconds of the monotonic clock. @since 3.0b-49 */
+	u64 rest_end;
 
 } BalancerRoute;
 
 /** @brief The end of the list of the free slots. */
 #define BALANCER_ROUTE_NONE					UINT32_MAX
+
+/** @brief The milliseconds that a slot rests after its last generation, one hour. @since 3.0b-49 */
+#define BALANCER_ROUTE_REST					3600000
 
 /** @brief The initial slots of the routes. */
 #define BALANCER_DEFAULT_ROUTES_SIZE		64
@@ -218,6 +225,12 @@ struct _Balancer {
 	u32 routes_used;
 	/** @brief The first free slot, #BALANCER_ROUTE_NONE when there is none. */
 	u32 free_route;
+	/** @brief The slot that rests since the longest, #BALANCER_ROUTE_NONE when there is none. @since 3.0b-49 */
+	u32 first_resting_route;
+	/** @brief The slot that rests since the shortest, #BALANCER_ROUTE_NONE when there is none. @since 3.0b-49 */
+	u32 last_resting_route;
+	/** @brief The milliseconds that a slot rests, #BALANCER_ROUTE_REST. @since 3.0b-49 */
+	u64 route_rest;
 
 	/** @brief The balancer is running, read and written with __atomic. */
 	bool running;

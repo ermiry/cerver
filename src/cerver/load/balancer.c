@@ -72,6 +72,9 @@ Balancer *balancer_new (void) {
 		balancer->routes_size = 0;
 		balancer->routes_used = 0;
 		balancer->free_route = BALANCER_ROUTE_NONE;
+		balancer->first_resting_route = BALANCER_ROUTE_NONE;
+		balancer->last_resting_route = BALANCER_ROUTE_NONE;
+		balancer->route_rest = BALANCER_ROUTE_REST;
 
 		balancer->running = false;
 		balancer->cond = NULL;
@@ -88,6 +91,7 @@ void balancer_routes_init (BalancerRoute *routes, const u32 count) {
 		routes[i].socket = NULL;
 		routes[i].next_free = BALANCER_ROUTE_NONE;
 		routes[i].generation = BALANCER_ROUTE_FIRST_GENERATION;
+		routes[i].rest_end = 0;
 	}
 
 }
@@ -105,6 +109,8 @@ static void balancer_routes_delete (Balancer *balancer) {
 		balancer->routes_size = 0;
 		balancer->routes_used = 0;
 		balancer->free_route = BALANCER_ROUTE_NONE;
+		balancer->first_resting_route = BALANCER_ROUTE_NONE;
+		balancer->last_resting_route = BALANCER_ROUTE_NONE;
 	}
 
 }
