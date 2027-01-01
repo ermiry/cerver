@@ -1664,9 +1664,10 @@ CERVER_PRIVATE EventMailbox *event_mailbox_create (
  * @brief Sends to a mailbox, without waiting.
  *
  * @param[in,out] mailbox the mailbox, valid until its owner deletes it
- * @warning Its loop must be valid too: who sends wakes it up. A loop can end as soon as its mailboxes left it, so
- * the owner of a mailbox makes the threads that send stop before its loop is released, not only before the mailbox
- * is deleted.
+ * @warning Its loop must be valid too: who sends wakes it up. A thread of the loops of the same cerver sends as
+ * it is, they are released together. Any other thread sends from inside of the hold of those loops
+ * (event_loop_hold_enter ()), that keeps them until it leaves; a loop that is alone has no hold, and its owner
+ * makes the threads that send stop before it is deleted.
  * @param[in] data what is sent, of the mailbox only with #EVENT_MAILBOX_RESULT_NONE
  * @param[in] value a value that travels with it
  * @return what happened: a full or closed mailbox took nothing, it is never dropped in silence
@@ -1766,6 +1767,9 @@ typedef struct EventLoopGroup {
 	/** @internal @brief The parked connections of all the loops in each lane, atomic. */
 	unsigned int lanes_parked[EVENT_LOOP_LANES_SIZE];
 
+	/** @internal @brief What the threads that are not of the loops hold them with. @since 3.0b-52 */
+	struct EventLoopHold *hold;
+
 } EventLoopGroup;
 
 /** @internal @brief The milliseconds between two checks of the loops by the thread that waits for them. */
@@ -1832,10 +1836,86 @@ CERVER_PRIVATE void event_loop_group_set_accepted (struct _Cerver *cerver, const
  * @param[in] cerver the cerver
  * @param[in] idx the position of the loop, from 0
  * @return the loop, NULL without loops or past the last one
- * @threadsafety Safe from any thread; the loop is valid until the cerver ends its loops.
+ * @threadsafety Safe from any thread; the loop is valid until the cerver releases its loops. A thread that is not
+ * of those loops, and that can run while the cerver ends, uses event_loop_hold_loop () instead.
  * @since 3.0b-52
  */
 CERVER_PRIVATE EventLoop *event_loop_group_loop (const struct _Cerver *cerver, const unsigned int idx);
+
+/**
+ * @internal
+ * @brief What a thread that is not of the loops of a cerver holds them with: while it is inside
+ * (event_loop_hold_enter ()) the loops are not released, and the cerver that ends waits for it.
+ *
+ * It has its own memory, that outlives the cerver and its loops: it is released with its last reference.
+ * @since 3.0b-52
+ */
+typedef struct EventLoopHold EventLoopHold;
+
+/**
+ * @internal
+ * @brief Returns the hold of the loops of a cerver that runs, with a reference for who asks.
+ *
+ * @param[in] cerver the cerver
+ * @return the hold, to be given back with event_loop_hold_delete (); NULL without loops
+ * @threadsafety A thread of the loops of the cerver, or any other one while the cerver has not been told to end.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE EventLoopHold *event_loop_group_hold (const struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The calling thread uses the loops until event_loop_hold_leave (): they can end, but their memory and the
+ * one of their backends stay.
+ *
+ * @param[in,out] hold the hold
+ * @return true when it is inside; false when the loops are being released or were: it is not inside, and it
+ * must not use them or leave
+ * @threadsafety Any thread, as many as there are at once.
+ * @warning Who is inside does not block: the cerver that ends waits for it without a limit.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE bool event_loop_hold_enter (EventLoopHold *hold);
+
+/**
+ * @internal
+ * @brief The calling thread, that was inside, does not use the loops anymore.
+ *
+ * @param[in,out] hold the hold
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_loop_hold_leave (EventLoopHold *hold);
+
+/**
+ * @internal
+ * @brief Returns a loop to a thread that is inside of the hold.
+ *
+ * @param[in] hold the hold
+ * @param[in] idx the position of the loop, from 0
+ * @return the loop, valid until event_loop_hold_leave (); NULL past the last one
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE EventLoop *event_loop_hold_loop (const EventLoopHold *hold, const unsigned int idx);
+
+/**
+ * @internal
+ * @brief Returns how many threads are inside of a hold.
+ *
+ * @param[in] hold the hold
+ * @return the count, 0 for a NULL hold
+ * @threadsafety Any thread.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE unsigned int event_loop_hold_inside (const EventLoopHold *hold);
+
+/**
+ * @internal
+ * @brief Gives back a reference of a hold; the last one releases it.
+ *
+ * @param[in] hold the hold, of a thread that is not inside
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE void event_loop_hold_delete (EventLoopHold *hold);
 
 /**
  * @internal

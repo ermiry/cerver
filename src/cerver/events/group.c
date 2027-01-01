@@ -40,6 +40,104 @@
 
 #define EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND	1000000L
 
+#pragma region hold
+
+struct EventLoopHold {
+
+	// the loops, NULL once they are released: only who is inside reads it
+	EventLoopGroup *group;
+
+	// the group and each one that asked for it; atomic
+	unsigned int references;
+	// the threads that are inside; atomic
+	unsigned int inside;
+	// no one else enters; atomic
+	bool closed;
+
+};
+
+static EventLoopHold *event_loop_hold_create (EventLoopGroup *group) {
+
+	EventLoopHold *hold = (EventLoopHold *) calloc (1, sizeof (EventLoopHold));
+	if (hold) {
+		hold->group = group;
+		hold->references = 1;
+	}
+
+	return hold;
+
+}
+
+// the flag goes first and the look at the threads after it: a thread that enters counts itself before it looks
+// at the flag, so either this sees it or it sees that the hold is closed
+static void event_loop_hold_close (EventLoopHold *hold) {
+
+	const struct timespec interval = { 0, EVENT_LOOP_GROUP_POLL * EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND };
+
+	__atomic_store_n (&hold->closed, true, __ATOMIC_SEQ_CST);
+
+	while (__atomic_load_n (&hold->inside, __ATOMIC_SEQ_CST)) (void) nanosleep (&interval, NULL);
+
+	hold->group = NULL;
+
+}
+
+EventLoopHold *event_loop_group_hold (const struct _Cerver *cerver) {
+
+	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+	EventLoopHold *hold = group ? group->hold : NULL;
+
+	if (hold) (void) __atomic_add_fetch (&hold->references, 1, __ATOMIC_SEQ_CST);
+
+	return hold;
+
+}
+
+bool event_loop_hold_enter (EventLoopHold *hold) {
+
+	bool entered = false;
+
+	if (hold) {
+		(void) __atomic_add_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+
+		entered = !__atomic_load_n (&hold->closed, __ATOMIC_SEQ_CST);
+
+		if (!entered) (void) __atomic_sub_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+	}
+
+	return entered;
+
+}
+
+void event_loop_hold_leave (EventLoopHold *hold) {
+
+	if (hold) (void) __atomic_sub_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+
+}
+
+EventLoop *event_loop_hold_loop (const EventLoopHold *hold, const unsigned int idx) {
+
+	const EventLoopGroup *group = hold ? hold->group : NULL;
+
+	return (group && (idx < group->n_loops)) ? group->loops[idx] : NULL;
+
+}
+
+unsigned int event_loop_hold_inside (const EventLoopHold *hold) {
+
+	return hold ? __atomic_load_n (&hold->inside, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+void event_loop_hold_delete (EventLoopHold *hold) {
+
+	if (hold && !__atomic_sub_fetch (&hold->references, 1, __ATOMIC_SEQ_CST)) free (hold);
+
+}
+
+#pragma endregion
+
 #pragma region loops
 
 // the HTTP cerver of a web cerver: the data of any other one is of its own type
@@ -186,6 +284,12 @@ static void event_loop_group_free (EventLoopGroup *group) {
 			free (group->loops);
 		}
 
+		// who still has a reference of it finds it closed
+		if (group->hold) {
+			event_loop_hold_close (group->hold);
+			event_loop_hold_delete (group->hold);
+		}
+
 		free (group);
 	}
 
@@ -259,8 +363,9 @@ static EventLoopGroup *event_loop_group_create (Cerver *cerver) {
 
 		group->n_loops = event_loop_group_count (cerver);
 		group->loops = (EventLoop **) calloc (group->n_loops, sizeof (EventLoop *));
+		group->hold = event_loop_hold_create (group);
 
-		if (!group->loops || event_loop_group_loops_create (group)) {
+		if (!group->loops || !group->hold || event_loop_group_loops_create (group)) {
 			cerver_log_error (
 				"Failed to create the event loops of cerver %s!", cerver->info->name
 			);
@@ -325,6 +430,10 @@ void event_loop_group_delete (struct _Cerver *cerver) {
 		http_clients_close (event_loop_group_http (cerver));
 
 		EventLoopGroup *group = cerver->event_loops;
+
+		// the threads that are not of the loops enter no more, and the ones that were inside left: the loops
+		// can be released
+		event_loop_hold_close (group->hold);
 
 		// the drain of the cerver tells its loops to end and waits for them with its timeout; a cerver whose
 		// drain timed out is not released, and its loops are never deleted. This is only the net under it: loops
