@@ -523,6 +523,34 @@ CERVER_PRIVATE HttpCustomHeader *http_custom_header_create (
 
 /**
  * @internal
+ * @brief Creates a custom header with its value in an arena.
+ *
+ * @param[in] arena the arena of the request
+ * @param[in] header the name of the header
+ * @param[in] header_len the length of the name
+ * @param[in] value the value, a string of the arena that the custom header keeps
+ * @return the new custom header, NULL on error
+ */
+CERVER_PRIVATE HttpCustomHeader *http_custom_header_create_with_value (
+	struct Arena *arena, const char *header, const size_t header_len, String *value
+);
+
+/**
+ * @internal
+ * @brief Adds a custom header with its value to a request, after the ones that it has.
+ *
+ * @param[in,out] request the request
+ * @param[in] header the name of the header
+ * @param[in] value the value, a string of the arena of the request that the custom header keeps
+ * @retval 0 the header was added
+ * @retval 1 the header could not be created
+ */
+CERVER_PRIVATE unsigned int http_request_custom_header_add (
+	struct _HttpRequest *request, const String *header, String *value
+);
+
+/**
+ * @internal
  * @brief Sets the value of a custom header, a new string in the arena.
  *
  * @param[in] arena the arena of the request

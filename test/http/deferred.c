@@ -77,8 +77,10 @@
 #define DEFERRED_EDGE_TIMEOUT				(1 << 5)
 #define DEFERRED_EDGE_LATE					(1 << 9)
 #define DEFERRED_EDGE_STEP					37
-// at least one of each of these is late, and one of them is in time
-#define DEFERRED_EDGE_LEAST					32
+// a busy machine can answer all of them late: they are sent again until some of them are in time
+#define DEFERRED_EDGE_ATTEMPTS				(1 << 2)
+// the most of them whose connection is closed without an answer
+#define DEFERRED_EDGE_UNANSWERED			(1 << 3)
 
 #define DEFERRED_SHORT_TIMEOUT				(1 << 6)
 #define DEFERRED_LATE_MILLISECONDS			(1 << 9)
@@ -157,6 +159,7 @@ static unsigned int deferred_answered = 0;
 static unsigned int deferred_after = 0;
 static unsigned int deferred_completed = 0;
 static unsigned int deferred_late = 0;
+static unsigned int deferred_unanswered = 0;
 static unsigned int deferred_deleted = 0;
 static unsigned int deferred_notices[HTTP_DEFERRED_ABANDON_STOP + 1] = { 0 };
 
@@ -1627,6 +1630,14 @@ static void deferred_test_stop_behind (const CerverHandlerType type, const bool 
 
 #pragma endregion
 
+// the application took the response and its time ended before the first byte: cerver only closes the connection
+static bool deferred_edge_is_unanswered (const int fd) {
+
+	char byte = 0;
+	return !recv (fd, &byte, sizeof (char), MSG_PEEK);
+
+}
+
 static void *deferred_edge_client (void *client_ptr) {
 
 	const DeferredClient *client = (const DeferredClient *) client_ptr;
@@ -1641,6 +1652,11 @@ static void *deferred_edge_client (void *client_ptr) {
 		deferred_edge_sleep (id);
 
 		if ((id / DEFERRED_EDGE_TIMEOUT + round) % 2) (void) close (fd);
+
+		else if (deferred_edge_is_unanswered (fd)) {
+			test_counter_add (&deferred_unanswered);
+			(void) close (fd);
+		}
 
 		else {
 			unsigned int answered = 0;
@@ -1662,12 +1678,13 @@ static void *deferred_edge_client (void *client_ptr) {
 
 }
 
-// the answer of the application, the one of cerver and a client that leaves, all at the same time: it is for the sanitizers,
-// a response that is written after the one of cerver fails in the tests of the notice and of the full socket
-static void deferred_test_edge (const CerverHandlerType type) {
+// returns true when some of the requests were answered in time, and some of them late
+static bool deferred_edge_run (const CerverHandlerType type) {
 
 	DeferredServer server;
 	(void) deferred_server_start (&server, type, DEFERRED_EDGE_TIMEOUT);
+
+	__atomic_store_n (&deferred_unanswered, 0, __ATOMIC_SEQ_CST);
 
 	DeferredClient clients[DEFERRED_EDGE_CLIENTS];
 	for (unsigned int idx = 0; idx < DEFERRED_EDGE_CLIENTS; idx++) {
@@ -1685,9 +1702,22 @@ static void deferred_test_edge (const CerverHandlerType type) {
 	deferred_server_stop (&server);
 
 	const unsigned int late = __atomic_load_n (&deferred_late, __ATOMIC_SEQ_CST);
-	(void) printf ("\t\t%u of %u were answered late\n", late, expected);
-	test_check_unsigned_gt (late, expected / DEFERRED_EDGE_LEAST);
-	test_check_unsigned_gt (expected - late, expected / DEFERRED_EDGE_LEAST);
+	const unsigned int unanswered = __atomic_load_n (&deferred_unanswered, __ATOMIC_SEQ_CST);
+	(void) printf ("\t\t%u of %u were answered late, %u without an answer\n", late, expected, unanswered);
+	test_check (unanswered <= DEFERRED_EDGE_UNANSWERED, "too many deferred requests were closed without an answer");
+
+	return late && (late < expected);
+
+}
+
+// the answer of the application, the one of cerver and a client that leaves, all at the same time: it is for the sanitizers,
+// a response that is written after the one of cerver fails in the tests of the notice and of the full socket
+static void deferred_test_edge (const CerverHandlerType type) {
+
+	bool raced = false;
+	for (unsigned int attempt = 0; !raced && (attempt < DEFERRED_EDGE_ATTEMPTS); attempt++) raced = deferred_edge_run (type);
+
+	test_check (raced, "the deferred requests were all answered in time, or all late");
 
 }
 

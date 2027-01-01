@@ -158,6 +158,19 @@ static void test_http_request_get_custom_headers_count (void) {
 		http_request_get_custom_headers_count (request), 2, NULL
 	);
 
+	// they keep the order in which they were added
+	const HttpCustomHeader *first = request->custom_headers;
+	test_check_ptr (first);
+	test_check_str_eq (first->header->str, "Custom-Header", NULL);
+	test_check_str_eq (first->value->str, "Hola", NULL);
+
+	const HttpCustomHeader *second = first->next;
+	test_check_ptr (second);
+	test_check_str_eq (second->header->str, "Another-Header", NULL);
+	test_check_str_eq (second->value->str, "Adios", NULL);
+	test_check_null_ptr (second->next);
+	test_check_ptr_eq (request->current_custom_header, second);
+
 	http_request_delete (request);
 
 }

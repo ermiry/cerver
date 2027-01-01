@@ -10,24 +10,34 @@
 
 static const char *http_custom_header_empty_value = { "" };
 
+HttpCustomHeader *http_custom_header_create_with_value (
+	Arena *arena, const char *header, const size_t header_len, String *value
+) {
+
+	HttpCustomHeader *custom_header = value ?
+		(HttpCustomHeader *) arena_alloc (arena, sizeof (HttpCustomHeader)) : NULL;
+
+	if (custom_header) {
+		custom_header->header = str_create_from_bytes_arena (arena, header, header_len);
+		custom_header->value = value;
+		custom_header->next = NULL;
+
+		if (!custom_header->header) custom_header = NULL;
+	}
+
+	return custom_header;
+
+}
+
 // creates a custom header with an empty value in the arena
 HttpCustomHeader *http_custom_header_create (
 	Arena *arena, const char *header, const size_t header_len
 ) {
 
-	HttpCustomHeader *custom_header = (HttpCustomHeader *) arena_alloc (
-		arena, sizeof (HttpCustomHeader)
+	return http_custom_header_create_with_value (
+		arena, header, header_len,
+		str_create_from_bytes_arena (arena, http_custom_header_empty_value, 0)
 	);
-
-	if (custom_header) {
-		custom_header->header = str_create_from_bytes_arena (arena, header, header_len);
-		custom_header->value = str_create_from_bytes_arena (arena, http_custom_header_empty_value, 0);
-		custom_header->next = NULL;
-
-		if (!custom_header->header || !custom_header->value) custom_header = NULL;
-	}
-
-	return custom_header;
 
 }
 

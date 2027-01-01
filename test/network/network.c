@@ -135,6 +135,69 @@ static void test_network_ipv4_text (void) {
 
 }
 
+#define NETWORK_TEST_IPV6_GROUPS			8
+#define NETWORK_TEST_IPV6_ZEROS				(1u << NETWORK_TEST_IPV6_GROUPS)
+
+static void network_test_ipv6_text (const u16 *groups) {
+
+	struct sockaddr_in6 address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in6));
+	address.sin6_family = AF_INET6;
+
+	for (unsigned int idx = 0; idx < NETWORK_TEST_IPV6_GROUPS; idx++) {
+		address.sin6_addr.s6_addr[idx * 2] = (u8) (groups[idx] >> 8);
+		address.sin6_addr.s6_addr[(idx * 2) + 1] = (u8) (groups[idx] & UINT8_MAX);
+	}
+
+	// an IPv4 inside an IPv6 is written as the IPv4, it has its own test
+	if (IN6_IS_ADDR_V4MAPPED (&address.sin6_addr)) return;
+
+	char expected[INET6_ADDRSTRLEN] = { 0 };
+	test_check_ptr (inet_ntop (AF_INET6, &address.sin6_addr, expected, sizeof (expected)));
+
+	// what follows the end of the text is not written
+	char ip[NETWORK_ADDRESS_STRING_SIZE];
+	(void) memset (ip, 'x', sizeof (ip));
+	test_check_unsigned_eq (sock_ip_to_string_actual ((const struct sockaddr *) &address, ip), 0, NULL);
+	test_check_str_eq (ip, expected, NULL);
+	test_check (ip[INET6_ADDRSTRLEN] == 'x', "the text of an IPv6 is longer than its size");
+
+}
+
+// the text of an IPv6 is the one of inet_ntop (), with its zeros in every place and with every value of a group
+static void test_network_ipv6_text (void) {
+
+	static const u16 values[] = { 0x1, 0x10, 0x1f, 0x100, 0xabc, 0x1000, 0xa0b0, 0xffff };
+	static const unsigned int n_values = sizeof (values) / sizeof (values[0]);
+
+	u16 groups[NETWORK_TEST_IPV6_GROUPS] = { 0 };
+
+	// each bit is a group with a zero
+	for (unsigned int zeros = 0; zeros < NETWORK_TEST_IPV6_ZEROS; zeros++) {
+		for (unsigned int value = 0; value < n_values; value++) {
+			for (unsigned int idx = 0; idx < NETWORK_TEST_IPV6_GROUPS; idx++) {
+				groups[idx] = (zeros & (1u << idx)) ? 0 : values[(value + idx) % n_values];
+			}
+
+			network_test_ipv6_text (groups);
+
+			for (unsigned int idx = 0; idx < NETWORK_TEST_IPV6_GROUPS; idx++) {
+				groups[idx] = (zeros & (1u << idx)) ? 0 : values[value];
+			}
+
+			network_test_ipv6_text (groups);
+		}
+	}
+
+	for (u32 value = 0; value <= UINT16_MAX; value++) {
+		for (unsigned int idx = 0; idx < NETWORK_TEST_IPV6_GROUPS; idx++) groups[idx] = 0x2001;
+
+		groups[value % NETWORK_TEST_IPV6_GROUPS] = (u16) value;
+		network_test_ipv6_text (groups);
+	}
+
+}
+
 static void test_network_resolve (void) {
 
 	struct sockaddr_storage address;
@@ -395,6 +458,8 @@ int main (int argc, char **argv) {
 	test_network_mapped ();
 
 	test_network_ipv4_text ();
+
+	test_network_ipv6_text ();
 
 	test_network_resolve ();
 

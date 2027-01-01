@@ -377,13 +377,9 @@ static int http_receive_add_custom_header (
 
 	Arena *arena = http_request_get_arena (request);
 	if (arena && http_custom_header_value_fits (value_len, max_value_size)) {
-		HttpCustomHeader *previous = request->current_custom_header;
-		http_request_set_current_custom_header (request, field->str);
-
-		HttpCustomHeader *custom_header = request->current_custom_header;
-		if (custom_header && (custom_header != previous)) {
-			retval = (int) http_custom_header_set_value (arena, custom_header, value, value_len);
-		}
+		retval = (int) http_request_custom_header_add (
+			request, field, str_create_from_bytes_arena (arena, value, value_len)
+		);
 	}
 
 	return retval;

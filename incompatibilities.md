@@ -3,6 +3,11 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.4.1 (from 2.4)
+
+- **Nothing:** no type, function nor default value changed, and an application of the 2.4 does not have to be built
+  again.
+
 ## 2.4 (from 2.3)
 
 - **`Balancer` and `BalancerRoute` have new fields:** everything that reads them has to be built again.
