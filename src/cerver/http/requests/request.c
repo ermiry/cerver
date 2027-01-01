@@ -650,6 +650,24 @@ const String *http_request_get_header (
 
 }
 
+// the custom headers of a request keep the order in which they were received
+static void http_request_custom_header_append (
+	HttpRequest *http_request, HttpCustomHeader *custom_header
+) {
+
+	if (http_request->current_custom_header) {
+		http_request->current_custom_header->next = custom_header;
+	}
+
+	else {
+		http_request->custom_headers = custom_header;
+	}
+
+	http_request->current_custom_header = custom_header;
+	http_request->n_custom_headers += 1;
+
+}
+
 void http_request_set_current_custom_header (
 	HttpRequest *http_request, const char *header
 ) {
@@ -658,18 +676,21 @@ void http_request_set_current_custom_header (
 	HttpCustomHeader *custom_header = arena ?
 		http_custom_header_create (arena, header, strlen (header)) : NULL;
 
-	if (custom_header) {
-		if (http_request->current_custom_header) {
-			http_request->current_custom_header->next = custom_header;
-		}
+	if (custom_header) http_request_custom_header_append (http_request, custom_header);
 
-		else {
-			http_request->custom_headers = custom_header;
-		}
+}
 
-		http_request->current_custom_header = custom_header;
-		http_request->n_custom_headers += 1;
-	}
+unsigned int http_request_custom_header_add (
+	HttpRequest *http_request, const String *header, String *value
+) {
+
+	Arena *arena = http_request_get_arena (http_request);
+	HttpCustomHeader *custom_header = arena ?
+		http_custom_header_create_with_value (arena, header->str, header->len, value) : NULL;
+
+	if (custom_header) http_request_custom_header_append (http_request, custom_header);
+
+	return custom_header ? 0 : 1;
 
 }
 
