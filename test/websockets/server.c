@@ -2952,13 +2952,14 @@ static unsigned int server_test_frame_ended (const double start, const unsigned 
 
 static ServerTest *server_test_frame_start (void) {
 
+	// the thread of its loop reads them: they are there before it starts
+	server_test_frame_bytes = (u8 *) calloc (1, SERVER_TEST_FRAME_LONG_SIZE);
+	test_check_ptr (server_test_frame_bytes);
+
 	// one loop: the connection of the frame and the ones that keep it busy are of the same one
 	server_test_loops = 1;
 	ServerTest *server = server_test_start (0);
 	server_test_loops = 0;
-
-	server_test_frame_bytes = (u8 *) calloc (1, SERVER_TEST_FRAME_LONG_SIZE);
-	test_check_ptr (server_test_frame_bytes);
 
 	return server;
 
