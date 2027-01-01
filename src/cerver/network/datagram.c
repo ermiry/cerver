@@ -86,6 +86,9 @@ struct DatagramSocket {
 	bool closed;
 	// it asked to be told that it can be written
 	bool waits_writable;
+	// its backend had no place to tell that it can be read, or written: its timer asks again
+	bool retry_readable;
+	bool retry_writable;
 	// its source does not count for its loop anymore: it can be deleted; atomic
 	bool removed;
 
@@ -581,6 +584,23 @@ static void datagram_socket_leave (DatagramSocket *socket);
 static void datagram_socket_listen (DatagramSocket *socket) {
 
 	if (event_backend_readable (socket->source.loop->backend, &socket->source.handle)) {
+		socket->retry_readable = true;
+
+		event_loop_source_timer_set (&socket->source, DATAGRAM_RETRY_MILLISECONDS);
+	}
+
+}
+
+// asks to be told when the socket can be written; a backend without a place for it is asked again later
+static void datagram_socket_wait (DatagramSocket *socket) {
+
+	if (!event_backend_writable (socket->source.loop->backend, &socket->source.handle)) {
+		socket->waits_writable = true;
+	}
+
+	else {
+		socket->retry_writable = true;
+
 		event_loop_source_timer_set (&socket->source, DATAGRAM_RETRY_MILLISECONDS);
 	}
 
@@ -660,7 +680,15 @@ static void datagram_socket_expired (EventSource *source) {
 
 	DatagramSocket *socket = (DatagramSocket *) source;
 
-	if (!socket->closed) datagram_socket_listen (socket);
+	const bool readable = socket->retry_readable;
+	const bool writable = socket->retry_writable;
+
+	socket->retry_readable = false;
+	socket->retry_writable = false;
+
+	if (!socket->closed && readable) datagram_socket_listen (socket);
+
+	if (!socket->closed && writable) datagram_socket_wait (socket);
 
 }
 
@@ -669,21 +697,29 @@ static void datagram_socket_given (EventSource *source) {
 
 	DatagramSocket *socket = (DatagramSocket *) source;
 
-	event_loop_source_attach (source);
-
-	// the one of a group takes what the other loops receive for its loop; without its mailbox, a loop that is
-	// ending or without memory, that is dropped by who receives it
-	if (socket->group) {
-		__atomic_store_n (
-			&socket->mailbox,
-			event_mailbox_create (
-				source->loop, socket->settings.forwarded, datagram_relay_received, datagram_relay_discarded, socket
-			),
-			__ATOMIC_SEQ_CST
-		);
+	// closed before its loop took it: it asked for nothing, and it leaves here, where its source is not in the
+	// queue of its loop anymore
+	if (socket->closed) {
+		datagram_socket_remove (socket);
 	}
 
-	datagram_socket_listen (socket);
+	else {
+		event_loop_source_attach (source);
+
+		// the one of a group takes what the other loops receive for its loop; without its mailbox, a loop that
+		// is ending or without memory, that is dropped by who receives it
+		if (socket->group) {
+			__atomic_store_n (
+				&socket->mailbox,
+				event_mailbox_create (
+					source->loop, socket->settings.forwarded, datagram_relay_received, datagram_relay_discarded, socket
+				),
+				__ATOMIC_SEQ_CST
+			);
+		}
+
+		datagram_socket_listen (socket);
+	}
 
 }
 
@@ -793,11 +829,19 @@ static void datagram_send_wait (DatagramSocket *socket) {
 
 	datagram_stats_add (&socket->stats.blocked, 1);
 
-	if (
-		!socket->waits_writable
-		&& !event_backend_writable (socket->source.loop->backend, &socket->source.handle)
-	) {
-		socket->waits_writable = true;
+	if (!socket->waits_writable && !socket->retry_writable) datagram_socket_wait (socket);
+
+}
+
+// the queue of the device is full, not the socket, that can still be written: it is asked later, not at once
+static void datagram_send_wait_device (DatagramSocket *socket) {
+
+	datagram_stats_add (&socket->stats.blocked, 1);
+
+	if (!socket->waits_writable && !socket->retry_writable) {
+		socket->retry_writable = true;
+
+		event_loop_source_timer_set (&socket->source, DATAGRAM_RETRY_MILLISECONDS);
 	}
 
 }
@@ -819,8 +863,14 @@ size_t datagram_socket_send (DatagramSocket *socket, const Datagram *datagrams, 
 			left += (size_t) sent;
 		}
 
-		else if (!sent || (errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == ENOBUFS)) {
+		else if (!sent || (errno == EAGAIN) || (errno == EWOULDBLOCK)) {
 			datagram_send_wait (socket);
+
+			full = true;
+		}
+
+		else if (errno == ENOBUFS) {
+			datagram_send_wait_device (socket);
 
 			full = true;
 		}
@@ -847,7 +897,9 @@ void datagram_socket_close (DatagramSocket *socket) {
 		// its mailbox takes nothing more: what it has is released
 		event_mailbox_close (socket->mailbox);
 
-		if (!socket->receiving) datagram_socket_leave (socket);
+		// one that its loop has not taken yet is on its way to it: it leaves when it arrives
+		// (datagram_socket_given ()), a source in the queue of its loop is never released
+		if (socket->source.attached && !socket->receiving) datagram_socket_leave (socket);
 	}
 
 }

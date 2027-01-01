@@ -289,6 +289,10 @@ typedef struct DatagramGroup DatagramGroup;
  * another loop (DatagramSettings::route) copies it whole, with its two addresses and its ECN bits, and gives the
  * copy to the mailbox of its loop, that has a limit. The owner of that loop receives it as one more, alone.
  *
+ * The filter knows the sockets by the order that they were bound in. When one of them is closed before the
+ * others the kernel moves them, and the filter gives some datagrams to the wrong loop: with a route they still
+ * reach their loop, through its mailbox; without one they stay where they arrived. A filter goes with its route.
+ *
  * @param[in] loops the loops, that end together: the ones of a cerver (event_loop_group_loop ()), in their order
  * @param[in] n_loops how many they are, 256 at most
  * @param[in] address the address to bind, with the port 0 the kernel chooses one for all
