@@ -12146,6 +12146,150 @@ static void test_server_pressure_window_long (void) {
 
 }
 
+// two responses of each connection whose own windows are closed, that take the same part of it: the second one starts
+// a second after the first one took its own. They share what the silence costs, so each one has twice the time that
+// it would have alone, and the first one has it from when the other one waits too. After that time one of them ends
+static void test_server_pressure_window_shares (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
+	server_test_run (server);
+	server_counters_reset ();
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 window[] = { SERVER_TEST_PRESSURE_OTHERS_PART };
+
+	Http2TestClient clients[SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING];
+	const unsigned int n_clients = sizeof (clients) / sizeof (clients[0]);
+
+	for (unsigned int index = 0; index < n_clients; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], ids, window, 1);
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+	}
+
+	for (u32 id = 1; id <= 3; id += 2) {
+		for (unsigned int index = 0; index < n_clients; index++) {
+			http2_client_request (&clients[index], id, "GET", "/huge", NULL, 0, true);
+			server_test_pressure_window_until (&clients[index], id, SERVER_TEST_PRESSURE_OTHERS_PART);
+		}
+
+		if (id == 1) (void) usleep (SERVER_TEST_PRESSURE_SPENT_USES);
+	}
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_send_raw (&client, HTTP2_CLIENT_PREFACE, HTTP2_CLIENT_PREFACE_SIZE);
+	http2_client_send_settings (&client, NULL, NULL, 0);
+	client.started = true;
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	(void) usleep (SERVER_TEST_PRESSURE_SPENT_PAID);
+
+	test_check_unsigned_eq (
+		http_cerver_get_send_pressure_cuts (server->http_cerver), 0, "two responses of a client paid as two clients"
+	);
+
+	bool answered = false;
+	Http2TestFrame frame;
+	while (!answered && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		answered = (frame.header.type == HTTP2_FRAME_TYPE_HEADERS) && (frame.header.stream_id == 1);
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (answered, "a response had more time than what it paid for");
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < n_clients; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
+// the secs in which a response ends after the one that shared its cost was cancelled, less than what both of them had
+#define SERVER_TEST_PRESSURE_LEAVES_SOON		10.0
+
+// two responses of each connection that share what the silence costs, and one of them is cancelled: what is left of the
+// time of the other one is the one that it has alone. Other clients, that paid for longer, take the threads
+static void test_server_pressure_window_leaves (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
+	server_test_run (server);
+	server_counters_reset ();
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 window[] = { SERVER_TEST_PRESSURE_OTHERS_PART };
+	static const u32 longer[] = { SERVER_TEST_PRESSURE_SPENT_WINDOW };
+
+	Http2TestClient clients[SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING];
+	const unsigned int n_clients = sizeof (clients) / sizeof (clients[0]);
+
+	for (unsigned int index = 0; index < n_clients; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], ids, window, 1);
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+	}
+
+	for (u32 id = 1; id <= 3; id += 2) {
+		for (unsigned int index = 0; index < n_clients; index++) {
+			http2_client_request (&clients[index], id, "GET", "/huge", NULL, 0, true);
+			server_test_pressure_window_until (&clients[index], id, SERVER_TEST_PRESSURE_OTHERS_PART);
+		}
+	}
+
+	const double start = test_wait_now ();
+
+	// both of them are looked at while they share it
+	(void) usleep (SERVER_TEST_PRESSURE_SPENT_USES);
+
+	for (unsigned int index = 0; index < n_clients; index++) {
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_RST_STREAM, 3, HTTP2_ERROR_CANCEL);
+	}
+
+	Http2TestClient others[SERVER_TEST_THREADS - (SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING)];
+	const unsigned int n_others = sizeof (others) / sizeof (others[0]);
+
+	for (unsigned int index = 0; index < n_others; index++) {
+		http2_client_open (&others[index], server->port);
+		http2_client_start (&others[index], ids, longer, 1);
+		http2_client_send_word (&others[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+
+		http2_client_request (&others[index], 1, "GET", "/huge", NULL, 0, true);
+		server_test_pressure_window_until (&others[index], 1, SERVER_TEST_PRESSURE_SPENT_WINDOW);
+	}
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_send_raw (&client, HTTP2_CLIENT_PREFACE, HTTP2_CLIENT_PREFACE_SIZE);
+	http2_client_send_settings (&client, NULL, NULL, 0);
+	client.started = true;
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	bool answered = false;
+	Http2TestFrame frame;
+	while (!answered && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		answered = (frame.header.type == HTTP2_FRAME_TYPE_HEADERS) && (frame.header.stream_id == 1);
+		http2_client_frame_delete (&frame);
+	}
+
+	const double took = test_wait_now () - start;
+	test_check (answered, "a request was not answered");
+	test_check (http_cerver_get_send_pressure_cuts (server->http_cerver) >= 1, "no response ended to free a thread");
+	test_check (
+		took < (SERVER_TEST_PRESSURE_LEAVES_SOON * test_time_scale ()), "a response kept the time of the one that left"
+	);
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < n_others; index++) http2_client_close (&others[index]);
+	for (unsigned int index = 0; index < n_clients; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
 // the streams of each connection, more than the ones that run at once; the requests that are answered, more than the
 // responses that waited first; the milliseconds for the first one, more than what was paid; and the secs for the
 // others after it, less than it
@@ -18237,6 +18381,8 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	test_run (test_server_pressure_window_others);
 	test_run (test_server_pressure_window_between);
 	test_run (test_server_pressure_window_long);
+	test_run (test_server_pressure_window_shares);
+	test_run (test_server_pressure_window_leaves);
 	test_run (test_server_pressure_window_twice);
 	test_run (test_server_pressure_window_turns);
 	test_run (test_server_pressure_far);
@@ -18376,6 +18522,8 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_pressure_window_others);
 	test_run (test_server_pressure_window_between);
 	test_run (test_server_pressure_window_long);
+	test_run (test_server_pressure_window_shares);
+	test_run (test_server_pressure_window_leaves);
 	test_run (test_server_pressure_window_twice);
 	test_run (test_server_pressure_window_turns);
 	test_run (test_server_pressure_far);
