@@ -4738,6 +4738,10 @@ static void test_server_order_threads (void) {
 	// close to two times: they waited for their turn, and their client was reading
 	test_check_true (waited > ((1.5 * (double) send_timeout) / SERVER_TEST_MILLISECONDS));
 
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a stream of a client that reads ended"
+	);
+
 	const Http2Stats stats = server_test_stats (server);
 	test_check_true (stats.n_timeout_streams >= 1);
 	test_check_true (stats.n_stream_errors == 0);
@@ -4746,6 +4750,108 @@ static void test_server_order_threads (void) {
 	http2_client_close (&other);
 	http2_client_close (&client);
 
+	server_test_stop (server);
+
+}
+
+// the secs that the client of a pressure test reads before it stops, and the ones that it stops for
+#define SERVER_PRESSURE_READS				1
+#define SERVER_PRESSURE_STOPS				2
+// the milliseconds that its responses have, far more than the test
+#define SERVER_PRESSURE_TIMEOUT				(1 << 20)
+
+// a client keeps all the threads of a pool with its streams, that it does not read yet, and a request waits for one
+static ServerTest *server_pressure_start (Http2TestClient *client, Http2TestClient *other) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+
+	ServerTest *server = server_test_start (NULL);
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = HTTP2_WINDOW_MAX_SIZE;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
+
+	http2_client_open (client, server->port);
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
+	http2_client_start (client, &setting, &window, 1);
+	http2_client_send_word (
+		client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_MAX_SIZE - HTTP2_WINDOW_DEFAULT_SIZE
+	);
+	client->auto_window = false;
+
+	// the first one is all that the responses of a connection keep in memory: the threads of the next ones wait
+	unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 1;
+	server_order_request (client, 1, "/order/endless", NULL);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	handled += SERVER_TEST_THREADS;
+	for (unsigned int index = 1; index <= SERVER_TEST_THREADS; index++) {
+		server_order_request (client, (2 * index) + 1, "/member/waits", "u=7");
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	http2_client_connect (other, server->port);
+	http2_client_request (other, 1, "GET", "/http2/pool", NULL, 0, true);
+
+	const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+	while (!thpool_get_queued (server->cerver->thpool)) {
+		test_check (test_wait_now () < end, "the request does not wait for a thread");
+		(void) usleep (SERVER_ORDER_WAITS_PAUSE * 1000);
+	}
+
+	return server;
+
+}
+
+// one of the streams of a client that does not read ends for the request that waits, and only one
+static void test_server_pressure_silent (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start (&client, &other);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&other, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (&other);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static void server_pressure_read (Http2TestClient *client) {
+
+	const double end = test_wait_now () + SERVER_PRESSURE_READS;
+	while (test_wait_now () < end) {
+		Http2TestFrame frame;
+		if (http2_client_next (client, &frame, SERVER_ORDER_WAITS_PAUSE)) http2_client_frame_delete (&frame);
+		(void) usleep (SERVER_ORDER_WAITS_PAUSE * 1000);
+	}
+
+}
+
+// a client that reads and stops for a moment keeps all its streams, however long the request waits
+static void test_server_pressure_healthy (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start (&client, &other);
+
+	server_pressure_read (&client);
+	(void) sleep (SERVER_PRESSURE_STOPS);
+	server_pressure_read (&client);
+
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a stream of a client that reads ended"
+	);
+
+	http2_client_close (&other);
+	http2_client_close (&client);
 	server_test_stop (server);
 
 }
@@ -9300,6 +9406,8 @@ void http2_tests_server (void) {
 	test_run (test_server_order_updates);
 	test_run (test_server_order_updates_many);
 	test_run (test_server_order_threads);
+	test_run (test_server_pressure_silent);
+	test_run (test_server_pressure_healthy);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
 	test_run (test_server_files_canceled);

@@ -1628,6 +1628,67 @@ static void test_served_pressure_priority (void) {
 
 }
 
+// the secs that the client of a pressure test reads before it stops, and the ones that it stops for
+#define SERVED_PRESSURE_READS		1
+#define SERVED_PRESSURE_STOPS		2
+
+static void served_pressure_read (H3Client *client) {
+
+	const time_t end = time (NULL) + SERVED_PRESSURE_READS + 1;
+	while (time (NULL) < end) {
+		h3_client_step (client);
+		(void) usleep (SERVED_ENDLESS_PAUSE / 10);
+	}
+
+}
+
+// a client keeps all the threads of a pool with its streams, and a request waits for one: no stream ends while it reads,
+// also when it stops for a moment, and only one does when it does not read
+static void served_pressure_check (const bool reads) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	H3Client *client = h3_client_create (test.port);
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) (void) served_get (client, "/pool/endless");
+	h3_client_send_only (client);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	H3Client *other = h3_client_create (test.port);
+	const H3Exchange *text = served_get (other, "/pool/text");
+	h3_client_send_only (other);
+	served_until (thpool_get_queued (test.cerver->thpool) == 1, "the request does not wait for a thread");
+
+	if (reads) {
+		served_pressure_read (client);
+		(void) sleep (SERVED_PRESSURE_STOPS);
+		served_pressure_read (client);
+
+		test_check_unsigned_eq (
+			cerver_http_get_send_pressure_cuts (test.http_cerver), 0, "a client that reads lost a response"
+		);
+	}
+
+	else {
+		h3_client_wait (other);
+		served_check_text (text, "hello from cerver");
+		test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (test.http_cerver), 1, NULL);
+	}
+
+	h3_client_delete (client);
+	h3_client_delete (other);
+	served_stop (&test);
+
+}
+
+static void test_served_pressure_silent (void) { served_pressure_check (false); }
+
+static void test_served_pressure_healthy (void) { served_pressure_check (true); }
+
 // the responses that their streams took complete are cut too when nobody takes them: the requests ended before
 static void test_served_late_whole (void) {
 
@@ -2242,6 +2303,8 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
 	test_run (test_served_pressure_priority);
+	test_run (test_served_pressure_silent);
+	test_run (test_served_pressure_healthy);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
 	test_run (test_served_gateway);

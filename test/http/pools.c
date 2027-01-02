@@ -137,6 +137,10 @@
 // the secs without requests that wait, longer than the time before a response can be judged
 #define POOLS_PRESSURE_QUIET				2
 
+// the least bytes per second of a client, and the secs that one that reads fast stops for
+#define POOLS_PRESSURE_MIN_RATE				8192
+#define POOLS_PRESSURE_STOP					2
+
 // the pause of a client that reads slowly: 2^26 ns
 #define POOLS_READER_PAUSE					67108864L
 
@@ -2586,8 +2590,9 @@ static void test_pools_pressure (void) {
 	test_check_unsigned_eq (pools_cuts (server), 0, "a response ended and nobody waited");
 	test_check_unsigned_eq (pools_slow_working (server), POOLS_SLOW_THREADS, NULL);
 
+	// one request waits for a thread, so one response ends, and the other client keeps its own
 	pools_expect (server, pools_slow_ok_request, pools_status_ok);
-	test_check_unsigned_gt (pools_cuts (server), 0);
+	test_check_unsigned_eq (pools_cuts (server), 1, NULL);
 
 	pools_pressure_stop (server, fds);
 
@@ -2610,10 +2615,31 @@ static void test_pools_pressure_off (void) {
 
 }
 
+static void test_pools_pressure_min_rate (void) {
+
+	PoolsOptions options = pools_options_default ();
+	PoolsServer *server = pools_server_start (&options);
+
+	test_check_true (cerver_http_get_send_pressure_min_rate (server->http_cerver) == POOLS_PRESSURE_MIN_RATE);
+	cerver_http_set_send_pressure_min_rate (server->http_cerver, POOLS_PRESSURE_MIN_RATE * 2);
+	test_check_true (cerver_http_get_send_pressure_min_rate (server->http_cerver) == (POOLS_PRESSURE_MIN_RATE * 2));
+	cerver_http_set_send_pressure_min_rate (server->http_cerver, 0);
+	test_check_true (cerver_http_get_send_pressure_min_rate (server->http_cerver) == POOLS_PRESSURE_MIN_RATE);
+
+	cerver_http_set_send_pressure_min_rate (NULL, 1);
+	test_check_true (!cerver_http_get_send_pressure_min_rate (NULL));
+
+	pools_server_stop (server);
+
+}
+
 typedef struct PoolsReader {
 
 	int fd;
 	size_t read;
+
+	// the bytes after which it stops once, for longer than the time before a response can be judged, 0 for never
+	size_t stops;
 
 } PoolsReader;
 
@@ -2631,6 +2657,13 @@ static void *pools_reader_thread (void *reader_ptr) {
 	while ((bytes = recv (reader->fd, piece, POOLS_LARGE_PIECE, 0)) > 0) {
 		reader->read += (size_t) bytes;
 
+		if (reader->stops && (reader->read >= reader->stops)) {
+			reader->stops = 0;
+
+			const struct timespec stop = { POOLS_PRESSURE_STOP, 0 };
+			(void) nanosleep (&stop, NULL);
+		}
+
 		(void) nanosleep (&pause, NULL);
 	}
 
@@ -2646,7 +2679,7 @@ static void test_pools_pressure_reader (void) {
 	int fds[POOLS_SLOW_THREADS];
 	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
 
-	PoolsReader reader = { fds[0], 0 };
+	PoolsReader reader = { fds[0], 0, 0 };
 	pthread_t thread_id;
 	test_check_int_eq (pthread_create (&thread_id, NULL, pools_reader_thread, &reader), 0, NULL);
 
@@ -2656,6 +2689,34 @@ static void test_pools_pressure_reader (void) {
 	// its stream has its chunks too
 	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
 	test_check_unsigned_gt (reader.read, POOLS_LARGE_SIZE);
+
+	pools_pressure_stop (server, fds);
+
+}
+
+// clients that read fast and stop for a moment keep all the threads of the pool: the request waits, and no response ends
+static void test_pools_pressure_healthy (void) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+
+	PoolsReader readers[POOLS_SLOW_THREADS];
+	pthread_t threads[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		readers[idx].fd = fds[idx];
+		readers[idx].read = 0;
+		readers[idx].stops = POOLS_LARGE_SIZE / 4;
+		test_check_int_eq (pthread_create (&threads[idx], NULL, pools_reader_thread, &readers[idx]), 0, NULL);
+	}
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		test_check_unsigned_gt (readers[idx].read, POOLS_LARGE_SIZE);
+	}
+
+	test_check_unsigned_eq (pools_cuts (server), 0, "a client that reads lost its response");
 
 	pools_pressure_stop (server, fds);
 
@@ -2734,7 +2795,9 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_readers_stop);
 	test_run (test_pools_pressure);
 	test_run (test_pools_pressure_off);
+	test_run (test_pools_pressure_min_rate);
 	test_run (test_pools_pressure_reader);
+	test_run (test_pools_pressure_healthy);
 
 	(void) alarm (0);
 
