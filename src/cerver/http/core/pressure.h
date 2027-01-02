@@ -121,7 +121,7 @@ CERVER_PRIVATE u64 http_pressure_now (void);
  * @brief Starts a wait of the thread that calls for the client of its response.
  *
  * The waits of the same response are one for its client: what it took since the first one counts, also while the
- * thread wrote, but not the time that the handler took between two of them when its client had nothing left to take.
+ * thread wrote, but not the time that the handler took between two of them when nothing of it was left to send.
  * What it takes is what its kernel confirmed of its whole connection, with all its streams; in HTTP/3, what all of
  * them gave to theirs, that has room again when the client confirms. A stream whose own window was closed by its
  * client is counted by itself.
@@ -133,8 +133,9 @@ CERVER_PRIVATE bool http_pressure_enter (const HttpPressureResponse *response);
 
 /**
  * @internal
- * @brief The thread that calls wrote more of its response when its client had taken all that there was: the time since
- * its last wait is of its handler, and not of its client.
+ * @brief The thread that calls wrote more of its response when nothing of it was left in the cerver: the time since its
+ * last wait is of its handler, and not of its client. What its kernel or its stream still had can be more than what its
+ * client read, never more than what they hold.
  */
 CERVER_PRIVATE void http_pressure_drained (void);
 

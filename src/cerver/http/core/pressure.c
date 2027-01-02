@@ -158,7 +158,7 @@ static __thread HttpPressureWatch http_pressure_of_thread;
 // when the last wait of the thread ended, 0 before the first one
 static __thread u64 http_pressure_waited_until = 0;
 
-// the client of the response of the thread took all of it after that wait, and the handler wrote more later
+// all of the response of the thread left the cerver after that wait, and the handler wrote more later
 static __thread bool http_pressure_is_drained = false;
 
 u64 http_pressure_now (void) {
@@ -601,9 +601,9 @@ static void http_pressure_starts (HttpPressureWatch *watch, const HttpPressureRe
 
 }
 
-// the time between two waits of a response, when it is more than a part, is not of its client if it took all that
-// there was in it: its handler took the rest. The response started that much later. A client that had more to take
-// meanwhile and did not is as slow as in a wait
+// the time between two waits of a response, when it is more than a part, is not of its client if nothing was left to
+// send in it: its handler took the rest. The response started that much later. A client that had more to take meanwhile
+// and did not is as slow as in a wait
 static void http_pressure_pause_ends (HttpPressureWatch *watch, const u64 now) {
 
 	const u64 until = http_pressure_waited_until;

@@ -288,7 +288,7 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread was
  * writing: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since
  * then and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither does a
- * fast start. The time that a handler takes to write more, once its client took all that there was, is not of its
+ * fast start. The time that a handler takes to write more, once all that it wrote left the cerver, is not of its
  * client. A response is looked at after a second of waiting, a quarter of a second with twice as many requests
  * waiting as the pool has threads; one that went on for a while before it first waited has that long more, four
  * seconds at most. A request has to wait through two looks in a row, a quarter of a second apart. A pool that is not
@@ -309,9 +309,10 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  * behind the other ones of a client that reads them keeps its thread. A stream whose own window was closed by its
  * client is counted by itself: the other streams of its connection do not speak for it.
  *
- * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for half a second at
- * least before its response can end. And a client that takes just over the minimum keeps its thread: the minimum can
- * be raised.
+ * The relief bounds what these clients cost, it does not remove it: one that never reads keeps a thread for around
+ * two and a half seconds, half of one to settle and two more watched. A request waits that long for each group of
+ * them, as many as the pool has threads, that is before it in the queue: with 4 threads and 64 of them, around 40
+ * seconds. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
