@@ -283,14 +283,20 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * threads, a send timeout that ends in the middle of a frame closes the connection, with its other streams, as it
  * always did.
  *
- * Each piece of a stream of HTTP/1.1 (http_response_stream_write ()) has a deadline of its own, as before, and is given
+ * Each piece of a stream (http_response_stream_write ()) has a deadline of its own, as before, and is given
  * its send timeout again in the same way, with what its client took since that piece first waited for it: the time
  * that a handler takes between two pieces is its own. A stream can last longer than
  * http_cerver_set_send_max_milliseconds (): once that time passed, a piece is not given its send timeout again only
  * when another request waits for a thread of the pool whose thread sends it, as ending the stream gives it one; the
  * one that a thread of the application sends, or one of another pool, goes on while its client takes it. A piece that
  * leaves before its deadline never asks: such a stream is not ended by this, and one that is can take a send timeout
- * more to end. The pieces of a stream of HTTP/2 are not renewed, each one has its send timeout.
+ * more to end.
+ *
+ * In HTTP/2 the pool of a stream is the one of its endpoint, when it has one, and the requests that wait for the turn
+ * of their own connection, with an event loop, are not ones that wait for a thread. What a handler left of a stream
+ * by pieces when it returned leaves while its client takes it over the least rate, whatever time the stream had. With
+ * threads, the end of a stream has its send timeout from when it has the socket that the others of its connection
+ * write, and not from before that wait.
  *
  * So a client that stops reading ends after 32 seconds, or after 64 if its system had room to keep much of the
  * response: what is measured is what the kernel of the peer confirmed, that is not what its client read, and it counts
@@ -333,7 +339,7 @@ CERVER_EXPORT bool http_cerver_get_send_progress (const HttpCerver *http_cerver)
  * http_cerver_set_send_progress ().
  *
  * With the ten minutes of the default, a response of 1 GiB needs a client that takes about 1.8 MB per second, and one
- * of 100 MiB about 175 KiB per second. A stream of HTTP/1.1 by pieces is not ended by this time alone, see
+ * of 100 MiB about 175 KiB per second. A stream by pieces is not ended by this time alone, see
  * http_cerver_set_send_progress ().
  *
  * @param[in,out] http_cerver the HttpCerver

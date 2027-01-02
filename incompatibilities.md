@@ -41,15 +41,21 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   a 503. With `CERVER_DRAIN_POLICY_REJECT`, also all the ones of the event loops, and with threads the ones whose
   connection waits in the queue of the pool; one that a loop was reading when it stopped can still have a 503.
 
-- **Each piece of a stream of HTTP/1.1 is given its send timeout again while its client takes it,** as the responses
+- **Each piece of a stream is given its send timeout again while its client takes it,** as the responses
   that are not streams: a piece that a client takes over the least rate, 8 KiB per second, is not cut when its send
   timeout passes. Before, a piece that took longer than its send timeout ended its stream, however fast its client was
   for its size. It needs the same things: a send timeout that nobody chose and the relief of the pools on;
   `http_cerver_set_send_progress ()` turns it off.
 - **A stream by pieces can last longer than `http_cerver_set_send_max_milliseconds ()`:** once that time passed, a
   piece is not given its send timeout again only when another request waits for a thread of the pool whose thread
-  sends it. The time that a handler takes between two pieces is not counted as time of its client. The pieces of a
-  stream of HTTP/2 are as before.
+  sends it. The time that a handler takes between two pieces is not counted as time of its client.
+  In HTTP/2, with a thread for each connection, a piece that ends in the middle of a frame ends its connection too,
+  with its other streams, as a send timeout that passed there already did: the ones that did not arrive whole fail.
+  With event loops, the trailers that a connection sends are in the same `http_cerver_set_send_max_milliseconds ()` as
+  the last data that it sent, they do not start another one.
+- **With threads, the end of a stream of HTTP/2 has its send timeout from when it has the socket of its connection:**
+  before, the time that another response of the connection wrote was part of it, and a stream that had left whole
+  could close its connection at its end.
 
 ## 2.4.1 (from 2.4)
 
