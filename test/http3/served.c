@@ -90,6 +90,10 @@
 #define SERVED_STREAM_PIECES		64
 #define SERVED_STREAM_PIECE_SIZE	5000
 #define SERVED_SLOW_MICROSECONDS	300000
+// one that reads half of a small window at a time: around 5 KiB in each send timeout, 16 are progress
+#define SERVED_SIP_TIMEOUT			300
+#define SERVED_SIP_WINDOW			2048
+#define SERVED_SIP_SECONDS			0.06
 #define SERVED_TEXT_SIZE			256
 #define SERVED_PORT					7600
 #define SERVED_UPLOAD_SIZE			700001
@@ -1610,6 +1614,54 @@ static void test_served_slow_gateway (void) {
 
 }
 
+// one that takes much less than what counts as progress in each send timeout loses its stream, although it always takes
+// something, and its connection goes on
+static void test_served_drip_gateway (void) {
+
+	ServedTest origin;
+	served_origin_start (&origin);
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_SIP_TIMEOUT;
+	options.routes = served_gateway_routes;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	// its window opens again each time that it reads half of it
+	H3Client *client = h3_client_create_window (test.port, SERVED_SIP_WINDOW);
+	client->paced = true;
+	client->budget = 0;
+
+	H3Exchange *exchange = served_get (client, "/behind/big");
+	double next = test_wait_now ();
+	const double deadline = next + TEST_WAIT_SECONDS;
+	while (!exchange->ended && !exchange->cancelled && (next < deadline)) {
+		if (test_wait_now () >= next) {
+			client->budget = SERVED_SIP_WINDOW / 2;
+			next += SERVED_SIP_SECONDS;
+		}
+
+		served_steps (client, 1);
+	}
+
+	test_check (exchange->cancelled, "a client that takes almost nothing keeps its stream");
+
+	// it was taking it, and it was not ended as one that stopped
+	test_check_true (exchange->length > SERVED_SIP_WINDOW);
+
+	client->paced = false;
+	const H3Exchange *text = served_get (client, "/h3/text");
+	h3_client_wait (client);
+	served_check_text (text, "hello from cerver");
+
+	h3_client_delete (client);
+	served_stop (&test);
+	served_stop (&origin);
+
+}
+
 // a deadline is given again to a response whose client took enough of it since its whole send timeout started, also in
 // the waits before. A thread that waits never gets it by that, only once by the turns of the others
 static void test_served_deadlines (void) {
@@ -2734,6 +2786,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_late);
 	test_run (test_served_slow);
 	test_run (test_served_slow_gateway);
+	test_run (test_served_drip_gateway);
 	test_run (test_served_deadlines);
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
