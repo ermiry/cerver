@@ -17,6 +17,10 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+
+#ifdef __linux__
+#include <linux/sock_diag.h>
+#endif
 #include <unistd.h>
 
 #include <openssl/ssl.h>
@@ -32,6 +36,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include <cerver/http/core/after.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include "cerver/http/core/internal.h"
@@ -14487,6 +14492,1168 @@ static void test_server_renew_downloads_quit (void) {
 
 }
 
+// the streams by pieces of the tests of their renewal: each piece takes its client longer than a send timeout
+#define SERVER_TEST_PARTED_SIZE					((size_t) 1 << 20)
+#define SERVER_TEST_PARTED_COUNT				3
+#define SERVER_TEST_PARTED_BUFFER				(1 << 16)
+#define SERVER_TEST_PARTED_MOST					3
+#define SERVER_TEST_PARTED_FILL					16384
+// most time of all the sends of a response: two send timeouts and a half
+#define SERVER_TEST_PARTED_MAX					5000
+
+// what the handler of a stream by pieces does
+typedef struct ServerTestParted {
+
+	size_t size;
+	unsigned int count;
+
+	// the send timeouts that its handler takes before its second piece, and before its end
+	double pause;
+	double pause_end;
+
+	bool trailers;
+
+	// a thread of the application sends them, and completes the request
+	bool foreign;
+
+	// the socket keeps the buffer to send that it had
+	bool wide;
+
+	// the bytes of its trailer, 0 for a small one
+	size_t trailer;
+
+	// after its pieces it sends small ones, until the kernel has the buffer to send of the connection full
+	bool fills;
+
+} ServerTestParted;
+
+// GET /parted and GET /parted-few
+static ServerTestParted server_test_parted_large;
+static ServerTestParted server_test_parted_few;
+
+static pthread_t server_test_parted_thread;
+
+// the buffer to send of their connection
+static int server_test_parted_buffer = SERVER_TEST_PARTED_BUFFER;
+
+static void server_test_parted_pause (const double timeouts) {
+
+	if (timeouts > 0) (void) usleep ((useconds_t) (timeouts * server_test_renew_timeout () * 1000000.0));
+
+}
+
+// the bytes of those small pieces
+static size_t server_test_parted_filled = 0;
+
+#ifdef SO_MEMINFO
+
+// small pieces that fit, each one, in what is left of the buffer to send, down to a byte: the end that comes after
+// them finds the socket full, and the kernel tells that it has a place again when a third of it is free
+static u8 server_test_parted_fill (const HttpReceive *http_receive) {
+
+	u8 result = 0;
+	size_t left = 0;
+	do {
+		u32 info[SK_MEMINFO_VARS] = { 0 };
+		socklen_t size = sizeof (info);
+		test_check_int_eq (
+			getsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_MEMINFO, info, &size), 0, NULL
+		);
+
+		left = (info[SK_MEMINFO_WMEM_QUEUED] < info[SK_MEMINFO_SNDBUF])
+			? info[SK_MEMINFO_SNDBUF] - info[SK_MEMINFO_WMEM_QUEUED] : 0;
+
+		const size_t piece = (left > SERVER_TEST_PARTED_FILL) ? 1 + ((left - SERVER_TEST_PARTED_FILL) / 4) : 1;
+		if (left) {
+			result = http_response_stream_write (http_receive, server_test_huge, piece);
+			if (!result) __atomic_add_fetch (&server_test_parted_filled, piece, __ATOMIC_SEQ_CST);
+		}
+	} while (left && !result);
+
+	return result;
+
+}
+
+#else
+
+static u8 server_test_parted_fill (const HttpReceive *http_receive) {
+
+	return http_receive ? 0 : 1;
+
+}
+
+#endif
+
+static void server_test_parted_send (const HttpReceive *http_receive, const ServerTestParted *pieces) {
+
+	// little of the stream is in the buffers of the machine: its thread waits for its client
+	const int size = server_test_parted_buffer;
+	if (!pieces->wide) {
+		(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+	}
+
+	test_counter_add (&server_large_started);
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	http_response_return (response);
+
+	for (unsigned int index = 0; !result && (index < pieces->count); index++) {
+		if (index == 1) server_test_parted_pause (pieces->pause);
+
+		result = http_response_stream_write (http_receive, server_test_huge, pieces->size);
+	}
+
+	if (!result && pieces->fills) result = server_test_parted_fill (http_receive);
+
+	if (!result) {
+		server_test_parted_pause (pieces->pause_end);
+
+		if (pieces->trailers) {
+			HttpResponse *trailers = http_response_get ();
+			if (pieces->trailer) {
+				char *value = (char *) malloc (pieces->trailer + 1);
+				test_check_ptr (value);
+				(void) memset (value, '~', pieces->trailer);
+				value[pieces->trailer] = '\0';
+				test_check_unsigned_eq (http_response_header_add_with_name (trailers, "x-pieces", value), 0, NULL);
+				free (value);
+			}
+
+			else (void) http_response_header_add_with_name (trailers, "x-pieces", "all");
+
+			result = http_response_stream_end_with_trailers (http_receive, trailers);
+			http_response_return (trailers);
+		}
+
+		else result = http_response_stream_end (http_receive);
+	}
+
+	if (result) test_counter_add (&server_large_failed);
+
+	test_counter_add (&server_large_ended);
+
+}
+
+static void *server_test_parted_foreign (void *http_receive_ptr) {
+
+	const HttpReceive *http_receive = (const HttpReceive *) http_receive_ptr;
+
+	server_test_parted_send (http_receive, &server_test_parted_large);
+	(void) http_receive_complete (http_receive);
+
+	return NULL;
+
+}
+
+static void server_test_parted_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	if (server_test_parted_large.foreign) {
+		test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+		test_check_int_eq (
+			pthread_create (&server_test_parted_thread, NULL, server_test_parted_foreign, (void *) http_receive), 0, NULL
+		);
+	}
+
+	else server_test_parted_send (http_receive, &server_test_parted_large);
+
+}
+
+static void server_test_parted_few_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	server_test_parted_send (http_receive, &server_test_parted_few);
+
+}
+
+// a cerver of these tests: three large pieces, and three small ones in the other path; a pool of its own has one
+// thread, and the default pool then has the usual ones
+static ServerTest *server_test_parted_create (const bool renewed, const unsigned int max, const unsigned int threads) {
+
+	const ServerTestParted pieces = { SERVER_TEST_PARTED_SIZE, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false };
+	const ServerTestParted few = { (size_t) 1 << 17, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false };
+	server_test_parted_large = pieces;
+	server_test_parted_few = few;
+	server_test_parted_buffer = SERVER_TEST_PARTED_BUFFER;
+	__atomic_store_n (&server_test_parted_filled, 0, __ATOMIC_SEQ_CST);
+
+	ServerTest *server = server_test_create (NULL, NULL);
+
+	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
+	server->http_cerver->send_timeout_set = false;
+	server->cerver->send_timeout_set = false;
+
+	if (!renewed) http_cerver_set_send_progress (server->http_cerver, false);
+	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
+	if (threads) cerver_set_thpool_n_threads (server->cerver, threads);
+
+	// the requests that wait for a thread that a stream has wait longer when the times are scaled
+	if (test_time_scale () > 1) {
+		cerver_set_overload_wait_timeout (server->cerver, CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT * test_time_scale ());
+	}
+
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "parted", server_test_parted_handler)
+	);
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "parted-few", server_test_parted_few_handler)
+	);
+
+	server_counters_reset ();
+
+	return server;
+
+}
+
+// what the client of a stream by pieces does, and what it saw, in send timeouts
+typedef struct ServerTestPartedTake {
+
+	// its streams, the ones after the first a moment later, and the data of each one
+	unsigned int count;
+	const char *paths[SERVER_TEST_PARTED_MOST];
+	size_t sizes[SERVER_TEST_PARTED_MOST];
+
+	// what it takes each 50 milliseconds, 0 for 320 KiB per second, and when it stops taking, 0 for never
+	size_t piece;
+	double quits;
+
+	// it takes the largest frames: a stream writes eight of them, of 64 KiB, before it leaves the socket
+	bool frames;
+
+	// another connection that asks for something a moment after the streams, NULL for none
+	Http2TestClient *other;
+	const char *other_path;
+
+	// when all its streams arrived whole, when a handler failed first, when its last bytes arrived and when the
+	// other connection was answered, 0 for never
+	double whole;
+	double failed;
+	double last;
+	double answered;
+
+	// the handlers that have to be running before the other connection asks, 0 for none
+	unsigned int running;
+
+} ServerTestPartedTake;
+
+// how many of the streams of the client ended, and whether all of them have all their data and their end
+static bool server_test_parted_are_whole (const ServerTestPartedTake *take, unsigned int *finished) {
+
+	unsigned int complete = 0;
+	*finished = 0;
+
+	for (unsigned int index = 0; index < take->count; index++) {
+		const ServerTestRenewDownload *download = &server_test_renew_scanned.downloads[index];
+
+		const size_t size = take->sizes[index] + (index ? 0 : __atomic_load_n (&server_test_parted_filled, __ATOMIC_SEQ_CST));
+		if ((download->data == size) && (download->ended > 0)) complete += 1;
+		if ((download->ended > 0) || (download->reset > 0)) *finished += 1;
+	}
+
+	return (complete == take->count);
+
+}
+
+// another connection that asks for a handler that is blocked, just before the other one, NULL for none
+static Http2TestClient *server_test_parted_take_blocked = NULL;
+
+static void server_test_parted_ask (Http2TestClient *client, const ServerTestPartedTake *take, const unsigned int index) {
+
+	const u32 stream_id = 1 + (index * 2);
+	http2_client_request (client, stream_id, "GET", take->paths[index], NULL, 0, true);
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, stream_id, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+
+}
+
+// a client opens all its windows and takes its streams at its pace, until they arrived or were given up, and the
+// other connection was answered when a response was given up for it
+static void server_test_parted_take (const u16 port, ServerTestPartedTake *take) {
+
+	Http2TestClient client;
+	http2_client_open (&client, port);
+
+	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	const u16 ids[] = { HTTP2_SETTING_MAX_FRAME_SIZE };
+	const u32 values[] = { SERVER_TEST_RENEW_FRAME };
+	http2_client_start (&client, take->frames ? ids : NULL, take->frames ? values : NULL, take->frames ? 1 : 0);
+
+	(void) memset (&server_test_renew_scanned, 0, sizeof (ServerTestRenewScan));
+	if (client.used) server_test_renew_scan (&server_test_renew_scanned, (const u8 *) client.buffer, client.used, 0);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+	server_test_parted_ask (&client, take, 0);
+
+	take->whole = 0;
+	take->failed = 0;
+	take->last = 0;
+	take->answered = 0;
+
+	static char bytes[SERVER_TEST_RENEW_MOST_PIECE];
+	const size_t piece = take->piece ? take->piece : SERVER_TEST_RENEW_DOWNLOAD_PIECE;
+
+	Http2TestResponse answer;
+	if (take->other) http2_client_response_init (&answer, 1);
+
+	const double timeout = server_test_renew_timeout ();
+	const double start = test_wait_now ();
+	const double asks = SERVER_TEST_RENEW_DOWNLOAD_ASKS * test_time_scale ();
+	const double patience = SERVER_TEST_RENEW_PATIENCE * test_time_scale ();
+
+	bool asked = false;
+	bool closed = false;
+	bool done = false;
+	while (!done && ((test_wait_now () - start) < patience)) {
+		const double now = test_wait_now () - start;
+
+		if (!asked && (now >= asks)) {
+			asked = true;
+
+			for (unsigned int index = 1; index < take->count; index++) server_test_parted_ask (&client, take, index);
+			if (server_test_parted_take_blocked) {
+				http2_client_request (server_test_parted_take_blocked, 1, "GET", "/block", NULL, 0, true);
+			}
+
+			// the loop of the other connection could give its request the thread that a stream still waits for
+			if (take->running) {
+				test_check_unsigned_eq (
+					test_wait_counter (&server_large_started, take->running, TEST_WAIT_SECONDS), take->running, NULL
+				);
+			}
+
+			if (take->other) http2_client_request (take->other, 1, "GET", take->other_path, NULL, 0, true);
+		}
+
+		const bool takes = !closed && ((take->quits <= 0) || ((now / timeout) < take->quits));
+		if (takes) {
+			const ssize_t got = recv (client.fd, bytes, piece, MSG_DONTWAIT);
+			if (got > 0) {
+				take->last = now / timeout;
+				server_test_renew_scan (&server_test_renew_scanned, (const u8 *) bytes, (size_t) got, now);
+			}
+
+			else if (!got || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) closed = true;
+		}
+
+		if (take->other && asked && (take->answered <= 0)) {
+			if (http2_client_collect_arrived (take->other, &answer, 1)) take->answered = now / timeout;
+		}
+
+		if ((take->failed <= 0) && __atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST)) take->failed = now / timeout;
+
+		unsigned int finished = 0;
+		const bool whole = server_test_parted_are_whole (take, &finished);
+		if (whole && (take->whole <= 0)) take->whole = now / timeout;
+
+		const bool over = whole || closed || (finished == take->count)
+			|| ((take->failed > 0) && (take->quits > 0));
+		done = over && (!take->other || (take->answered > 0) || whole || server_test_parted_take_blocked);
+
+		if (!done) (void) usleep ((useconds_t) (SERVER_TEST_RENEW_SLOW_TURN * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+	}
+
+	(void) printf (
+		"pieces, in send timeouts: whole %.2f, failed %.2f, last bytes %.2f, the other answered %.2f; closed %d; "
+		"handlers ended %u, failed %u\n",
+		take->whole, take->failed, take->last, take->answered, closed,
+		__atomic_load_n (&server_large_ended, __ATOMIC_SEQ_CST), __atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST)
+	);
+	for (unsigned int index = 0; index < take->count; index++) {
+		const ServerTestRenewDownload *download = &server_test_renew_scanned.downloads[index];
+		(void) printf (
+			"   stream %u: %zu bytes of data of %zu; ended %.2f, reset %.2f, error %u\n",
+			1 + (index * 2), download->data, take->sizes[index], download->ended / timeout, download->reset / timeout,
+			download->error
+		);
+	}
+
+	if (take->other) {
+		if (take->answered > 0) test_check_unsigned_eq (answer.status, 200, NULL);
+		http2_client_response_end (&answer);
+	}
+
+	http2_client_close (&client);
+
+}
+
+static ServerTestPartedTake server_test_parted_take_one (const char *path) {
+
+	ServerTestPartedTake take;
+	(void) memset (&take, 0, sizeof (ServerTestPartedTake));
+
+	take.count = 1;
+	take.paths[0] = path;
+	take.sizes[0] = SERVER_TEST_PARTED_COUNT * SERVER_TEST_PARTED_SIZE;
+
+	return take;
+
+}
+
+// each piece takes its client more than a send timeout, well over the least rate: all of them arrive, and the end of
+// their stream, also when they take more than the most time of a response, because nobody waits for their thread
+static void server_test_parted_check_whole (const unsigned int max) {
+
+	ServerTest *server = server_test_parted_create (true, max, 0);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 0, "a stream by pieces of a client that takes them did not arrive whole");
+	test_check (take.whole > 3.0, "the pieces did not take more than three send timeouts: they did not need a renewal");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_pieces (void) {
+
+	server_test_parted_check_whole (0);
+
+}
+
+static void test_server_renew_pieces_max (void) {
+
+	server_test_parted_check_whole (SERVER_TEST_PARTED_MAX);
+
+}
+
+// the only thread of a pool sends pieces to a client that takes them, and a request of another connection waits for
+// it: it is not given the thread before the most time of a response, and it is soon after
+static void server_test_parted_check_waiting (ServerTest *server, const char *path, const char *other_path) {
+
+	server_test_run (server);
+
+	Http2TestClient other;
+	http2_client_open (&other, server->port);
+	http2_client_start (&other, NULL, NULL, 0);
+
+	ServerTestPartedTake take = server_test_parted_take_one (path);
+	take.other = &other;
+	take.other_path = other_path;
+	server_test_parted_take (server->port, &take);
+
+	const double max = (double) SERVER_TEST_PARTED_MAX / SERVER_TEST_RENEW_TIMEOUT;
+
+	test_check (take.failed > 0, "a stream that passed its time kept the thread that another request waited for");
+	test_check (take.failed >= (max - 0.1), "a stream ended before the most time of a response");
+	test_check (take.failed < (max + 1.7), "a stream that passed its time was given the send timeout again");
+	test_check (take.answered > 0, "the request that waited for the thread was not answered");
+	test_check (take.answered < (max + 1.8), "the request that waited for the thread was answered late");
+	test_check (take.whole <= 0, "the stream that ended arrived whole");
+
+	http2_client_close (&other);
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_pieces_waiting (void) {
+
+	server_test_parted_check_waiting (server_test_parted_create (true, SERVER_TEST_PARTED_MAX, 1), "/parted", "/json");
+
+}
+
+// the same in a pool of its own, whose only thread is the one that the request waits for: the default pool is free
+static void test_server_renew_pieces_pool (void) {
+
+	// a pool of its own is of the event loops
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_MAX, 0);
+
+	test_check_ptr (http_cerver_pool_create (server->http_cerver, server_test_pool, 1));
+
+	HttpGroup *group = http_cerver_group_create (server->http_cerver, server_test_pool);
+	test_check_ptr (group);
+	http_group_set_pool (group, server_test_pool);
+	test_check_ptr (http_group_get (group, "parted", server_test_parted_handler));
+	test_check_ptr (http_group_get (group, "json", server_test_json_handler));
+
+	server_test_parted_check_waiting (server, "/slow/parted", "/slow/json");
+
+}
+
+// a client that takes less than the least rate has one send timeout for a piece, and what the kernels keep; and one
+// that stops reading, the one that runs and another one at the most
+static void test_server_renew_pieces_under (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.piece = SERVER_TEST_RENEW_UNDER_PIECE;
+	take.quits = 20.0;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.failed >= 0.9, "the pieces of a client under the least rate ended before their send timeout");
+	test_check (take.failed < 2.8, "the pieces of a client under the least rate were given the send timeout again");
+
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_pieces_quit (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.quits = 1.5;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.failed > take.last, "the pieces of a client that stopped reading did not end");
+	test_check ((take.failed - take.last) < 2.3, "the pieces of a client that stopped reading were given more time");
+
+	server_test_stop (server);
+
+}
+
+// some small pieces behind a response of the same connection that is given its send timeout again, with the buffers
+// that the machine gives to the socket: with a thread for each connection, what that response left there takes its
+// client longer than the send timeout of the first piece. The two arrive whole
+static void test_server_renew_pieces_behind (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_few.wide = true;
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/four");
+	take.count = 2;
+	take.sizes[0] = SERVER_TEST_FOUR_SIZE;
+	take.paths[1] = "/parted-few";
+	take.sizes[1] = server_test_parted_few.count * server_test_parted_few.size;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 3.0, "the pieces behind a slow response of their connection did not arrive whole");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+// what the slow stream sends at once, more than what a stream writes before it leaves the socket; and what its client
+// takes each time: 80 KiB per second
+#define SERVER_TEST_PARTED_SOCKET				((size_t) 3 << 18)
+#define SERVER_TEST_PARTED_SLOW					4096
+#define SERVER_TEST_PARTED_TRAILER				((size_t) 3 << 17)
+#define SERVER_TEST_PARTED_LITTLE				((size_t) 1 << 15)
+#define SERVER_TEST_PARTED_STOPS				3
+#define SERVER_TEST_PARTED_STOP_COUNT			8
+#define SERVER_TEST_PARTED_STOP_MOST			7.5
+#define SERVER_TEST_PARTED_CHOSEN				4
+#define SERVER_TEST_PARTED_GONE					200
+#define SERVER_TEST_PARTED_ASKS					4
+#define SERVER_TEST_PARTED_WIDE					(1 << 18)
+#define SERVER_TEST_PARTED_SLOWER				2048
+
+// a stream sends a piece, and while its handler works another one of its connection takes the socket, whose frames
+// its client takes for more than two send timeouts. What the first stream sends then waits for the socket longer than
+// its own send timeout, past the most time of a response: it is measured with what its client took meanwhile, and
+// the two arrive whole
+static void server_test_parted_check_socket (
+	const unsigned int count, const double pause, const double pause_end, const bool trailers, const size_t trailer
+) {
+
+	// with an event loop nothing waits for the socket, but the output of a connection has the same time to leave from the
+	// last data that it took: with one as short as a send timeout it would never be renewed, and trailers are not data,
+	// so large ones need the one of the default
+	unsigned int max = SERVER_TEST_RENEW_TIMEOUT;
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) max = trailer ? 0 : SERVER_TEST_PARTED_MAX;
+
+	ServerTest *server = server_test_parted_create (true, max, 0);
+	server_test_parted_large.size = SERVER_TEST_PARTED_SOCKET;
+	server_test_parted_large.count = 1;
+	server_test_parted_few.count = count;
+	server_test_parted_few.pause = pause;
+	server_test_parted_few.pause_end = pause_end;
+	server_test_parted_few.trailers = trailers;
+	server_test_parted_few.trailer = trailer;
+	if (trailer) http_cerver_set_max_response_headers_size (server->http_cerver, 2 * trailer);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted-few");
+	take.count = 2;
+	take.sizes[0] = count * server_test_parted_few.size;
+	take.paths[1] = "/parted";
+	take.sizes[1] = SERVER_TEST_PARTED_SOCKET;
+	take.piece = SERVER_TEST_PARTED_SLOW;
+	take.frames = true;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 3.0, "what a stream sent while another one of its connection wrote was lost");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_pieces_socket (void) {
+
+	server_test_parted_check_socket (2, 0.7, 0, false, 0);
+
+}
+
+// the end of a stream is a part of it as its pieces are
+static void test_server_renew_pieces_end (void) {
+
+	server_test_parted_check_socket (1, 0, 0.7, true, 0);
+
+}
+
+// trailers do not wait for a turn as data does, only for the socket, and these ones do not fit in its buffer: when they
+// have it their send timeout already passed, and they still wait for their client
+static void test_server_renew_pieces_trailers (void) {
+
+	server_test_parted_check_socket (1, 0, 0.7, true, SERVER_TEST_PARTED_TRAILER);
+
+}
+
+// without trailers the end is a frame of its own, that leaves when the handler returned
+static void test_server_renew_pieces_end_plain (void) {
+
+	server_test_parted_check_socket (1, 0, 0.7, false, 0);
+
+}
+
+// the handler of a stream takes four send timeouts after a small piece, and then sends trailers that do not fit in the
+// socket: they have a send timeout of their own, not what the piece left, and they arrive whole
+static void test_server_renew_pieces_trailers_late (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_large.size = SERVER_TEST_PARTED_LITTLE;
+	server_test_parted_large.count = 1;
+	server_test_parted_large.pause_end = 4.0;
+	server_test_parted_large.trailers = true;
+	server_test_parted_large.trailer = SERVER_TEST_PARTED_TRAILER;
+	http_cerver_set_max_response_headers_size (server->http_cerver, 2 * SERVER_TEST_PARTED_TRAILER);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.sizes[0] = SERVER_TEST_PARTED_LITTLE;
+
+	// all of the trailers in one frame: the first one of several already has the end of the stream
+	take.frames = true;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 4.4, "the trailers of a handler that took more than a send timeout before them were lost");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+// the same end when the other stream leaves the socket full: with the least buffer that the system gives a write fills
+// it, but not when the last segment has space, as it always has with some sizes, so it is asked with eight of them. The
+// end has the socket after more than its send timeout and still waits for its client, and the two streams arrive whole
+// with a send timeout that the application chose nothing is given more time: the other stream has pieces that arrive in
+// less than theirs, one after the other, and the end has its own from when it has the socket
+static void server_test_parted_check_end_full (const bool chosen) {
+
+	// a full socket sometimes has a place for the few bytes of an end: about half of the sizes find it without one
+	static const size_t sizes[] = { 301111, 311999, 322223, 333337, 345677, 398887, 412345, 423457 };
+
+	// the frames of an event loop wait in its queue, and not for the socket: one of them is enough
+	const unsigned int count = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS)
+		? 1 : (sizeof (sizes) / sizeof (size_t));
+
+	for (unsigned int index = 0; index < count; index++) {
+		ServerTest *server = server_test_parted_create (true, 0, 0);
+		if (chosen) {
+			http_cerver_set_send_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_RENEW_TIMEOUT));
+		}
+
+		server_test_parted_buffer = 1;
+		server_test_parted_few.size = SERVER_TEST_PARTED_LITTLE / 2;
+		server_test_parted_few.count = 1;
+		server_test_parted_few.pause_end = 0.7;
+		server_test_parted_large.count = chosen ? SERVER_TEST_PARTED_CHOSEN : 1;
+		server_test_parted_large.size = sizes[index] / server_test_parted_large.count;
+		server_test_run (server);
+
+		ServerTestPartedTake take = server_test_parted_take_one ("/parted-few");
+		take.count = 2;
+		take.sizes[0] = server_test_parted_few.size;
+		take.paths[1] = "/parted";
+		take.sizes[1] = server_test_parted_large.count * server_test_parted_large.size;
+		take.piece = SERVER_TEST_PARTED_SLOW;
+		take.frames = true;
+		server_test_parted_take (server->port, &take);
+
+		test_check (take.whole > 1.8, "the end of a stream that had the socket late and full was lost");
+		test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+		server_test_stop (server);
+	}
+
+}
+
+static void test_server_renew_pieces_end_full (void) {
+
+	server_test_parted_check_end_full (false);
+
+}
+
+static void test_server_renew_pieces_end_chosen (void) {
+
+	// with an event loop all the pieces wait in the queue: a timeout that was chosen is for all of them
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
+
+	server_test_parted_check_end_full (true);
+
+}
+
+// a buffer that is not small is full when the end of a stream comes, and its client, over the least rate, takes more
+// than a send timeout to read what it has: the stream arrives whole, with its end
+static void test_server_renew_pieces_end_wide (void) {
+
+	// the frames of an event loop wait in its queue, and not in the buffer to send
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_buffer = SERVER_TEST_PARTED_WIDE;
+	server_test_parted_large.size = (size_t) 1 << 19;
+	server_test_parted_large.count = 1;
+	server_test_parted_large.fills = true;
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.sizes[0] = server_test_parted_large.size;
+	take.piece = SERVER_TEST_PARTED_SLOWER;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 0, "the end of a stream that waited for more than a send timeout was lost");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+static unsigned int server_test_parted_after = 0;
+
+static void server_test_parted_after_work (void *args) {
+
+	(void) args;
+
+	test_counter_add (&server_test_parted_after);
+
+}
+
+// GET /parted-after, a small stream by pieces with a work for after it
+static void server_test_parted_after_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_after (http_receive, server_test_parted_after_work, NULL, NULL), 0, NULL);
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	if (!http_response_stream_begin (http_receive, response)) {
+		(void) http_response_stream_write (http_receive, server_test_huge, 1024);
+		(void) http_response_stream_end (http_receive);
+	}
+
+	http_response_return (response);
+
+}
+
+// the end of a stream leaves while its thread still has its request: a client that closes its connection, that resets
+// the stream or that asks again as soon as it has the end finds the server as it was, and the works for after each
+// response run once
+static void test_server_renew_pieces_end_gone (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "parted-after", server_test_parted_after_handler)
+	);
+	__atomic_store_n (&server_test_parted_after, 0, __ATOMIC_SEQ_CST);
+	server_test_run (server);
+
+	unsigned int asked = 0;
+	for (unsigned int index = 0; index < SERVER_TEST_PARTED_GONE; index++) {
+		Http2TestClient client;
+		http2_client_open (&client, server->port);
+		http2_client_start (&client, NULL, NULL, 0);
+
+		for (u32 stream_id = 1; stream_id < (2 * SERVER_TEST_PARTED_ASKS); stream_id += 2) {
+			Http2TestResponse response;
+			http2_client_response_init (&response, stream_id);
+
+			http2_client_request (&client, stream_id, "GET", "/parted-after", NULL, 0, true);
+			asked += 1;
+
+			test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+			test_check (response.ended && !response.reset, "a small stream did not end");
+			test_check_unsigned_eq ((unsigned int) response.body_size, 1024, NULL);
+
+			if (index % 2) http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, stream_id, HTTP2_ERROR_CANCEL);
+
+			http2_client_response_end (&response);
+		}
+
+		http2_client_close (&client);
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_parted_after, asked, TEST_WAIT_SECONDS), asked, NULL);
+	test_check_unsigned_eq (server_test_stats (server).n_stream_errors, 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+// a small stream ends while another one has the socket, and its client does not take anything anymore, or it cancels
+// that stream meanwhile: the errors of the streams that the server counted
+static u64 server_test_parted_end_errors (const bool cancels, u64 *n_failed) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_few.size = SERVER_TEST_PARTED_LITTLE / 2;
+	server_test_parted_few.count = 1;
+	server_test_parted_few.pause_end = 0.5;
+	server_test_parted_large.count = 1;
+	server_test_run (server);
+
+	const unsigned int patience = TEST_WAIT_SECONDS * test_time_scale ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	http2_client_start (&client, NULL, NULL, 0);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+
+	http2_client_request (&client, 1, "GET", "/parted-few", NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_large_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+	(void) usleep ((useconds_t) (0.1 * server_test_renew_timeout () * 1000000.0));
+
+	http2_client_request (&client, 3, "GET", "/parted", NULL, 0, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+	test_check_unsigned_eq (test_wait_counter (&server_large_started, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	if (cancels) http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+	// with a thread for each connection the two sends wait for their send timeout one after the other
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 2, patience), 2, NULL);
+	(void) usleep ((useconds_t) (0.5 * server_test_renew_timeout () * 1000000.0));
+
+	// with an event loop the streams end after their handlers: the last one is counted a while later
+	const unsigned int count = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) ? 2 : 1;
+	const double start = test_wait_now ();
+	while (
+		(CERVER_STATS_GET (server->http_cerver->n_failed_responses) < count)
+		&& ((test_wait_now () - start) < patience)
+	) {
+		(void) usleep (10000);
+	}
+	(void) usleep ((useconds_t) (0.5 * server_test_renew_timeout () * 1000000.0));
+
+	const u64 errors = server_test_stats (server).n_stream_errors;
+	*n_failed = __atomic_load_n (&server->http_cerver->n_failed_responses, __ATOMIC_SEQ_CST);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	return errors;
+
+}
+
+// the end that failed is the one of a response that failed, and it is counted as the other stream is; the one that its
+// client canceled is not an error of the server
+static void test_server_renew_pieces_end_failed (void) {
+
+	u64 failed_responses = 0, canceled_responses = 0;
+	const u64 failed = server_test_parted_end_errors (false, &failed_responses);
+	const u64 canceled = server_test_parted_end_errors (true, &canceled_responses);
+
+	(void) printf ("pieces, stream errors: %lu when the end failed, %lu when it was canceled; responses %lu, %lu\n",
+		(unsigned long) failed, (unsigned long) canceled, (unsigned long) failed_responses, (unsigned long) canceled_responses);
+
+	// with an event loop the time of a stream and the one of the output of its connection end it, and only the first
+	// is an error of a stream: both responses failed in the two cases, with the one that was canceled before its end
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		test_check_unsigned_eq (failed_responses, 2, NULL);
+		test_check_unsigned_eq (canceled_responses, 2, NULL);
+	}
+
+	else test_check_unsigned_eq (failed, canceled + 1, NULL);
+
+}
+
+// the time that its handler takes between two pieces, and before the end, is not the one of its client
+static void test_server_renew_pieces_pause (void) {
+
+	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_MAX, 0);
+	server_test_parted_large.count = 2;
+	server_test_parted_large.pause = 1.3;
+	server_test_parted_large.pause_end = 1.3;
+	server_test_parted_large.trailers = true;
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.sizes[0] = 2 * SERVER_TEST_PARTED_SIZE;
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole > 0, "a stream whose handler takes more than a send timeout between its pieces was lost");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+#define SERVER_TEST_PARTED_BLOCKED				2
+
+// a thread of the application sends the pieces, and all the ones of the pool are taken while a request waits: to end
+// the stream would give no thread back, so it goes on past the most time of a response
+static void test_server_renew_pieces_foreign (void) {
+
+	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_MAX, SERVER_TEST_PARTED_BLOCKED);
+	server_test_parted_large.foreign = true;
+	server_gate_reset ();
+	server_test_run (server);
+
+	Http2TestClient blocked[SERVER_TEST_PARTED_BLOCKED];
+	for (unsigned int index = 0; index < SERVER_TEST_PARTED_BLOCKED; index++) {
+		http2_client_open (&blocked[index], server->port);
+		http2_client_start (&blocked[index], NULL, NULL, 0);
+	}
+
+	// the first one takes a thread before the stream; the second one, that waits or takes the last one, comes after it
+	http2_client_request (&blocked[0], 1, "GET", "/block", NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_blocked, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	Http2TestClient other;
+	http2_client_open (&other, server->port);
+	http2_client_start (&other, NULL, NULL, 0);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.count = 1;
+	take.other = &other;
+	take.other_path = "/block";
+	server_test_parted_take_blocked = &blocked[1];
+	server_test_parted_take (server->port, &take);
+	server_test_parted_take_blocked = NULL;
+
+	test_check (take.whole > 3.0, "the stream that a thread of the application sends ended for a thread of the pool");
+	test_check (take.answered <= 0, "no request waited for a thread of the pool: the test did not see its condition");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_check_int_eq (pthread_join (server_test_parted_thread, NULL), 0, NULL);
+
+	server_gate_release ();
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_PARTED_BLOCKED; index++) http2_client_close (&blocked[index]);
+
+	server_test_stop (server);
+
+}
+
+// two streams of a connection, past the most time of a response, have two threads of a pool whose other ones are
+// taken, and a request waits: one of the streams is ended. With a thread for each connection its frame was cut, so
+// its connection ends too, and the other stream with it: that one fails, it does not wait forever, and its client
+// does not take a part of it as all of it. With an event loop the other stream goes on, and arrives whole
+static void test_server_renew_pieces_two (void) {
+
+	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_MAX, 2 + SERVER_TEST_PARTED_BLOCKED);
+	server_gate_reset ();
+	server_test_run (server);
+
+	Http2TestClient blocked[SERVER_TEST_PARTED_BLOCKED];
+	for (unsigned int index = 0; index < SERVER_TEST_PARTED_BLOCKED; index++) {
+		http2_client_open (&blocked[index], server->port);
+		http2_client_start (&blocked[index], NULL, NULL, 0);
+		http2_client_request (&blocked[index], 1, "GET", "/block", NULL, 0, true);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_blocked, SERVER_TEST_PARTED_BLOCKED, TEST_WAIT_SECONDS), SERVER_TEST_PARTED_BLOCKED, NULL
+	);
+
+	Http2TestClient other;
+	http2_client_open (&other, server->port);
+	http2_client_start (&other, NULL, NULL, 0);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	take.count = 2;
+	take.paths[1] = take.paths[0];
+	take.sizes[1] = take.sizes[0];
+	take.other = &other;
+	take.other_path = "/json";
+	take.running = 2;
+	server_test_parted_take (server->port, &take);
+
+	const double max = (double) SERVER_TEST_PARTED_MAX / SERVER_TEST_RENEW_TIMEOUT;
+
+	test_check (take.failed >= (max - 0.1), "a stream ended before the most time of a response");
+	test_check (take.answered > 0, "the request that waited for a thread was not answered");
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_ended, 2, TEST_WAIT_SECONDS), 2, "the handler of a stream did not end"
+	);
+
+	unsigned int whole = 0;
+	for (unsigned int index = 0; index < take.count; index++) {
+		const ServerTestRenewDownload *download = &server_test_renew_scanned.downloads[index];
+
+		if (download->ended > 0) {
+			test_check (download->data == take.sizes[index], "a part of a stream was ended as if it were all of it");
+			whole += 1;
+		}
+	}
+
+	const bool events = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
+	test_check_unsigned_eq (whole, events ? 1 : 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), events ? 1 : 2, NULL);
+
+	server_gate_release ();
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_PARTED_BLOCKED; index++) http2_client_close (&blocked[index]);
+
+	server_test_stop (server);
+
+}
+
+// the cerver of a client that takes pieces stops: no piece is given more time, and the stop takes what it takes
+// without the renewal. With an event loop the client takes them for longer, and there are more of them, to tell a stop
+// that waits for it from the ones that do not
+static double server_test_parted_stop_takes (const bool renewed) {
+
+	const bool events = server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS;
+
+	ServerTest *server = server_test_parted_create (renewed, 0, 0);
+	if (events) server_test_parted_large.count = SERVER_TEST_PARTED_STOP_COUNT;
+	server_test_run (server);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	server_test_renew_stops = server;
+	server_test_renew_stops_at = 0.5;
+	server_test_renew_stopped = 0;
+	server_test_renew_stop_alive = false;
+
+	ServerTestRenew renew = {
+		0, 0, SERVER_TEST_HUGE_SIZE, true, 0, 0, 0, 0, SERVER_TEST_RENEW_SLOW_PIECE, events ? 10.0 : 4.5
+	};
+	server_test_renew_take (&client, &response, "/parted", &renew);
+
+	server_test_renew_stops = NULL;
+
+	(void) printf (
+		"the stop of a cerver that sends pieces, %s, took %.2f send timeouts\n",
+		renewed ? "with the renewal" : "without the renewal", server_test_renew_stopped / server_test_renew_timeout ()
+	);
+
+	test_check (
+		(server_test_renew_stopped > 0) && server_test_renew_stop_alive, "the cerver did not stop during the pieces"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_check_fds (server);
+
+	return server_test_renew_stopped;
+
+}
+
+static void test_server_renew_pieces_stop (void) {
+
+	// with an event loop the same stop takes one of some times, with the renewal and without it: from 2.6 send timeouts
+	// to 5.8. One that renews the pieces takes more than 10, all that its client takes
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		test_check (
+			server_test_parted_stop_takes (true) < (SERVER_TEST_PARTED_STOP_MOST * server_test_renew_timeout ()),
+			"the stop of a cerver with event loops waited for the pieces of a client that takes them slowly"
+		);
+		return;
+	}
+
+	// the shortest of two without it gives the most that one with it can take, that is less than what a stop that
+	// renews the pieces takes, and a long one is measured again
+	const double first = server_test_parted_stop_takes (false);
+	const double second = server_test_parted_stop_takes (false);
+	const double most = ((first < second) ? first : second) + (1.1 * server_test_renew_timeout ());
+
+	double with = server_test_parted_stop_takes (true);
+	for (unsigned int index = 1; (with >= most) && (index < SERVER_TEST_PARTED_STOPS); index++) {
+		with = server_test_parted_stop_takes (true);
+	}
+
+	test_check (
+		with < most,
+		"the stop of a cerver waited for the pieces of a client that takes them slowly"
+	);
+
+}
+
+// less than a send timeout
+#define SERVER_TEST_PARTED_TAIL_MAX				1000
+
+// a response that fits in what its stream keeps, past the most time of a response, whose client opens its windows
+// over the least rate, or never. With an event loop its handler already ended: no thread waits for the end of the
+// pieces, that arrives whole; the one of a response that is not a stream ends with its time, as before
+static void server_test_parted_check_tail (const char *path, const u32 opens, const bool whole) {
+
+	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_TAIL_MAX, 0);
+	server_test_parted_large.size = SERVER_TEST_TAIL_SIZE / 2;
+	server_test_parted_large.count = 2;
+	// the client opens its windows less often when the times are scaled: it is still over the least rate
+	http_cerver_set_send_pressure_min_rate (
+		server->http_cerver, http_cerver_get_send_pressure_min_rate (server->http_cerver) / (u32) test_time_scale ()
+	);
+	server_test_run (server);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	server_events_open_closed (&client, server->port);
+
+	ServerTestRenewStreams streams = { 1, { opens, 0, 0 }, opens, NULL, 0, 0, 0 };
+	server_test_renew_take_streams (&client, &response, path, &streams);
+
+	const double ended = streams.ended / server_test_renew_timeout ();
+	(void) printf (
+		"tail %s, opens %u: %zu bytes, ended %d, reset %d, after %.2f send timeouts\n",
+		path, opens, response.body_size, response.ended, response.reset, ended
+	);
+
+	if (whole) {
+		test_check (response.ended && !response.reset, "the end of the pieces of a client that takes them was lost");
+		test_check_unsigned_eq ((unsigned int) response.body_size, SERVER_TEST_TAIL_SIZE, NULL);
+		test_check (ended > 1.5, "the pieces did not take more than a send timeout: they did not need a renewal");
+	}
+
+	else {
+		test_check (response.reset, "what was left of a response whose time ended was not given up");
+		test_check (ended >= 0.9, "what was left of a response ended before its send timeout");
+		test_check (ended < 1.6, "what was left of a response was given the send timeout again");
+	}
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_pieces_tail (void) {
+
+	server_test_parted_check_tail ("/parted", SERVER_TEST_RENEW_TAIL_OPEN, true);
+	server_test_parted_check_tail ("/parted", 0, false);
+	server_test_parted_check_tail ("/tail", SERVER_TEST_RENEW_TAIL_OPEN, false);
+
+}
+
 // RENEW_TEST runs one of them alone, by the end of its name, to see each one in a run where another fails
 #define SERVER_TEST_RENEW_PREFIX				"test_server_renew_"
 
@@ -14527,6 +15694,28 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_behind);
 	server_test_renew_run (test_server_renew_two);
 	server_test_renew_run (test_server_renew_relief);
+	server_test_renew_run (test_server_renew_pieces);
+	server_test_renew_run (test_server_renew_pieces_max);
+	server_test_renew_run (test_server_renew_pieces_waiting);
+	server_test_renew_run (test_server_renew_pieces_pool);
+	server_test_renew_run (test_server_renew_pieces_under);
+	server_test_renew_run (test_server_renew_pieces_quit);
+	server_test_renew_run (test_server_renew_pieces_behind);
+	server_test_renew_run (test_server_renew_pieces_socket);
+	server_test_renew_run (test_server_renew_pieces_end);
+	server_test_renew_run (test_server_renew_pieces_trailers);
+	server_test_renew_run (test_server_renew_pieces_trailers_late);
+	server_test_renew_run (test_server_renew_pieces_end_plain);
+	server_test_renew_run (test_server_renew_pieces_end_full);
+	server_test_renew_run (test_server_renew_pieces_end_chosen);
+	server_test_renew_run (test_server_renew_pieces_end_wide);
+	server_test_renew_run (test_server_renew_pieces_end_gone);
+	server_test_renew_run (test_server_renew_pieces_end_failed);
+	server_test_renew_run (test_server_renew_pieces_pause);
+	server_test_renew_run (test_server_renew_pieces_foreign);
+	server_test_renew_run (test_server_renew_pieces_two);
+	server_test_renew_run (test_server_renew_pieces_stop);
+	server_test_renew_run (test_server_renew_pieces_tail);
 
 	// the guard of their group starts again for the tests that follow them
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
