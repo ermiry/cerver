@@ -1063,10 +1063,8 @@ static unsigned int faults_http2_gate_waiting = 0;
 
 static void faults_http2_gate_wait (void) {
 
-	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
-
 	(void) __atomic_add_fetch (&faults_http2_gate_waiting, 1, __ATOMIC_ACQ_REL);
-	while (__atomic_load_n (&faults_http2_gate_closed, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+	test_wait_until (!__atomic_load_n (&faults_http2_gate_closed, __ATOMIC_ACQUIRE));
 	(void) __atomic_sub_fetch (&faults_http2_gate_waiting, 1, __ATOMIC_ACQ_REL);
 
 }
