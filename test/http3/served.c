@@ -1568,6 +1568,46 @@ static void test_served_control (void) {
 
 }
 
+// the streams of a type that is not known are closed, and a client has as many as frames of control
+static void test_served_unknown_streams (void) {
+
+	Http3Settings settings;
+	cerver_http_http3_settings_init (&settings);
+	settings.max_control_frames = SERVED_CONTROL_FRAMES;
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.settings = &settings;
+
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	static const u8 type[] = { 0x21 };
+	unsigned int opened = 0;
+	while (quic_connection_is_open (client->connection) && (opened < (SERVED_CONTROL_FRAMES * 4))) {
+		QuicStream *stream = quic_streams_open (&client->connection->streams, false);
+		if (stream) {
+			test_check_true (quic_stream_write (stream, type, sizeof (type), true) == sizeof (type));
+			quic_stream_release (stream);
+			opened += 1;
+		}
+		h3_client_step (client);
+
+		// some of them are not an abuse
+		if (opened == (SERVED_CONTROL_FRAMES / 2)) {
+			const H3Exchange *exchange = served_get (client, "/h3/text");
+			h3_client_wait (client);
+			served_check_text (exchange, "hello from cerver");
+		}
+	}
+	h3_client_wait_end (client);
+	test_check_unsigned_eq (client->connection->error, HTTP3_ERROR_EXCESSIVE_LOAD, NULL);
+	h3_client_delete (client);
+
+	served_stop (&test);
+
+}
+
 static void *served_stop_thread (void *test_ptr) {
 
 	served_stop ((ServedTest *) test_ptr);
@@ -2016,6 +2056,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_abuse);
 	test_run (test_served_abuse_window);
 	test_run (test_served_control);
+	test_run (test_served_unknown_streams);
 	test_run (test_served_late);
 	test_run (test_served_slow);
 	test_run (test_served_late_whole);
