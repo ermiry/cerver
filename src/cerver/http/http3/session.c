@@ -268,6 +268,7 @@ static Http3ResponseResult http3_request_part_send (Http3Request *request, HttpC
 	if (taken || (result == HTTP3_RESPONSE_RESULT_SENT)) {
 		request->sent += taken;
 		request->session->sent += taken;
+		http_connection_carrier_output_taken (request->session->carrier, taken);
 		http_connection_stream_output_taken (request->connection, taken);
 	}
 

@@ -65,6 +65,10 @@
 #define SERVED_THREADS				4
 #define SERVED_READERS				6
 #define SERVED_READERS_TIMEOUT		(1 << 20)
+// a stream that has far more than what is read in a test, and the time that a client reads it slowly
+#define SERVED_ENDLESS_PIECES		(1 << 16)
+#define SERVED_ENDLESS_SECONDS		6
+#define SERVED_ENDLESS_PAUSE		50000
 #define SERVED_LOOPS				4
 #define SERVED_BIG_SIZE				3000017
 #define SERVED_WHOLE_SIZE			200000
@@ -143,6 +147,17 @@ static void served_stream_handler (CerverHttpContext *context) {
 	u8 failed = cerver_http_response_stream_begin (context);
 	for (unsigned int i = 0; !failed && (i < SERVED_STREAM_PIECES); i++) {
 		failed = cerver_http_response_stream_write (context, served_big + (i * SERVED_STREAM_PIECE_SIZE), SERVED_STREAM_PIECE_SIZE);
+	}
+	if (!failed) (void) cerver_http_response_stream_end (context);
+
+}
+
+// more than what any client of the tests reads: it ends when its client leaves
+static void served_endless_handler (CerverHttpContext *context) {
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (unsigned int i = 0; !failed && (i < SERVED_ENDLESS_PIECES); i++) {
+		failed = cerver_http_response_stream_write (context, served_big, SERVED_STREAM_PIECE_SIZE);
 	}
 	if (!failed) (void) cerver_http_response_stream_end (context);
 
@@ -296,6 +311,10 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (pool, "stream", served_stream_handler);
 	served_route (pool, "slow", served_slow_handler);
 	served_route (pool, "gate", served_gate_handler);
+	served_route (pool, "endless", served_endless_handler);
+	CerverHttpEndpoint *urgent = cerver_http_group_get (pool, "urgent", served_endless_handler);
+	test_check_ptr (urgent);
+	cerver_http_endpoint_set_priority (urgent, 1, false);
 	test_check_ptr (cerver_http_group_post (pool, "upload", served_upload_handler));
 	cerver_http_group_set_pool (pool, HTTP_POOL_DEFAULT_NAME);
 
@@ -1559,6 +1578,56 @@ static void test_served_readers_connection (void) {
 
 }
 
+// a client that reads keeps all its streams in a pool without threads, also the one that has no turn: it is judged by
+// what it takes of all of them
+static void test_served_pressure_priority (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	__atomic_store_n (&served_open, false, __ATOMIC_SEQ_CST);
+
+	// a thread is in a gate, the other ones wait for the reader, and a request waits for one: the pool is under pressure
+	H3Client *gate = h3_client_create (test.port);
+	(void) served_get (gate, "/pool/gate");
+	h3_client_send_only (gate);
+	served_until (__atomic_load_n (&served_waiting, __ATOMIC_SEQ_CST) == 1, "the gate has no thread");
+
+	H3Client *reader = h3_client_create (test.port);
+	for (unsigned int i = 0; i < (SERVED_THREADS - 2); i++) (void) served_get (reader, "/pool/endless");
+	const H3Exchange *urgent = served_get (reader, "/pool/urgent");
+	h3_client_send_only (reader);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	const H3Exchange *text = served_get (gate, "/pool/text");
+	h3_client_send_only (gate);
+	served_until (thpool_get_queued (test.cerver->thpool) == 1, "the request does not wait for a thread");
+
+	// long enough for the last windows of the relief to have nothing of the streams without a turn
+	const size_t before = urgent->length;
+	const time_t end = time (NULL) + SERVED_ENDLESS_SECONDS;
+	while (time (NULL) < end) {
+		h3_client_step (reader);
+		(void) usleep (SERVED_ENDLESS_PAUSE);
+	}
+
+	test_check_unsigned_gt (urgent->length, before);
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (test.http_cerver), 0, "a client that reads lost a response");
+	for (size_t i = 0; i < reader->count; i++) test_check_false (reader->exchanges[i].cancelled || reader->exchanges[i].ended);
+
+	h3_client_delete (reader);
+	__atomic_store_n (&served_open, true, __ATOMIC_SEQ_CST);
+	h3_client_wait (gate);
+	served_check_text (text, "hello from cerver");
+
+	h3_client_delete (gate);
+	served_stop (&test);
+
+}
+
 // the responses that their streams took complete are cut too when nobody takes them: the requests ended before
 static void test_served_late_whole (void) {
 
@@ -2172,6 +2241,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_slow);
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
+	test_run (test_served_pressure_priority);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
 	test_run (test_served_gateway);

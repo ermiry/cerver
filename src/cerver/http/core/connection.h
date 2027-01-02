@@ -1889,6 +1889,19 @@ CERVER_HIDDEN void http_connection_stream_output_taken (HttpConnection *stream, 
 
 /**
  * @internal
+ * @brief Counts bytes that the client of a carrier without a socket took, of any of its streams.
+ *
+ * The one of a carrier with a socket is counted when its bytes leave. It is what tells a client that reads from one that
+ * does not, whatever the stream that it reads.
+ *
+ * @param[in,out] carrier the connection that carries the streams
+ * @param[in] bytes the bytes that it took
+ * @since 3.0b-52
+ */
+CERVER_HIDDEN void http_connection_carrier_output_taken (HttpConnection *carrier, const size_t bytes);
+
+/**
+ * @internal
  * @brief The output of a stream can not go on (its response broke the rules of its stream): what it has is
  * dropped and what its handler writes from now on fails.
  *

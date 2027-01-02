@@ -75,6 +75,7 @@ void http3_tunnel_output_run (Http3Request *request) {
 		tunnel->taken += sent;
 		request->sent += sent;
 		request->session->sent += sent;
+		http_connection_carrier_output_taken (request->session->carrier, sent);
 	}
 
 	// one that is not whole goes on when its client takes what its stream has

@@ -1346,7 +1346,7 @@ static bool http_connection_output_is_watched (const HttpConnection *connection)
 // waits for the turn of the other ones is not of a client that does not read
 static bool http_connection_output_wait_watched (HttpConnection *connection, const u64 timeout) {
 
-	const HttpConnection *carrier = connection->stream ? connection->carrier : NULL;
+	const HttpConnection *carrier = connection->carrier;
 
 	HttpPressureWait wait;
 	http_pressure_enter (
@@ -5980,6 +5980,12 @@ HttpConnectionOutput *http_connection_stream_output (const HttpConnection *strea
 const char *http_connection_stream_output_bytes (HttpConnectionOutput *output) {
 
 	return http_connection_output_data (output);
+
+}
+
+void http_connection_carrier_output_taken (HttpConnection *carrier, const size_t bytes) {
+
+	(void) __atomic_add_fetch (&carrier->output_sent, bytes, __ATOMIC_SEQ_CST);
 
 }
 
