@@ -20,6 +20,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/secure.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http3/session.h"
 #include "cerver/http/websockets/client.h"
 #include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/events.h"
@@ -1587,6 +1588,13 @@ bool cerver_http_web_socket_start (
 
 }
 
+static void cerver_http_web_socket_tunnel_set (HttpConnection *tunnel, CerverHttpWebSocket *web_socket) {
+
+	if (tunnel->http3_request) tunnel->http3_request->tunnel.web_socket = web_socket;
+	else tunnel->stream->tunnel.web_socket = web_socket;
+
+}
+
 bool cerver_http_web_socket_start_tunnel (HttpConnection *tunnel) {
 
 	CerverHttpWebSocket *web_socket = cerver_http_web_socket_start_create (
@@ -1596,14 +1604,14 @@ bool cerver_http_web_socket_start_tunnel (HttpConnection *tunnel) {
 	bool started = false;
 	if (web_socket) {
 		// its on_open () can already send
-		web_socket->transport = http2_tunnel_transport ();
+		web_socket->transport = tunnel->http3_request ? http3_tunnel_transport () : http2_tunnel_transport ();
 		web_socket->tunnel = tunnel;
-		tunnel->stream->tunnel.web_socket = web_socket;
+		cerver_http_web_socket_tunnel_set (tunnel, web_socket);
 
 		started = cerver_http_web_socket_start_add (tunnel->loop, web_socket, tunnel->receive.web_socket, -1);
 
 		if (!started) {
-			tunnel->stream->tunnel.web_socket = NULL;
+			cerver_http_web_socket_tunnel_set (tunnel, NULL);
 			web_socket->tunnel = NULL;
 
 			cerver_http_web_socket_release (web_socket);
