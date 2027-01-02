@@ -177,6 +177,8 @@ typedef struct DatagramStats {
 	u64 sent;
 	/** @internal @brief The ones that the kernel refused: too large, or without a route. */
 	u64 refused;
+	/** @internal @brief The ones of #sent that left together with others, in one message for the kernel. */
+	u64 grouped;
 	/** @internal @brief The sends that the kernel did not take whole: the socket waited to be written. */
 	u64 blocked;
 	/** @internal @brief The datagrams of another loop that the socket gave to it. @since 3.0b-52 */
@@ -222,6 +224,9 @@ CERVER_PRIVATE const struct sockaddr_storage *datagram_socket_address (const Dat
 /**
  * @internal
  * @brief Sends datagrams, without waiting and without keeping any of them.
+ *
+ * The ones that go together to the same address, with the same size, are one message for a kernel that splits it
+ * (UDP_SEGMENT, Linux 4.18): it goes through its network once for all of them, and they arrive as they are here.
  *
  * @param[in,out] socket the socket
  * @param[in] datagrams the datagrams: each one leaves from its local address when it has one, with its ECN bits

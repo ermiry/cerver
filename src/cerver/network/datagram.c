@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/udp.h>
 #include <linux/filter.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -18,9 +19,18 @@
 #include "cerver/network/datagram.h"
 
 // the bytes of what the kernel tells of a datagram, or is told: its local address, of the largest family, and
-// its traffic class, of each family for a socket of IPv6 that also takes IPv4
+// its traffic class, of each family for a socket of IPv6 that also takes IPv4, and the size of the ones of a group
 #define DATAGRAM_CONTROL_SIZE				\
-	(CMSG_SPACE (sizeof (struct in6_pktinfo)) + CMSG_SPACE (sizeof (struct in_pktinfo)) + (2 * CMSG_SPACE (sizeof (int))))
+	(CMSG_SPACE (sizeof (struct in6_pktinfo)) + CMSG_SPACE (sizeof (struct in_pktinfo)) + (3 * CMSG_SPACE (sizeof (int))))
+
+// the size of each datagram of a message that the kernel splits (Linux 4.18), for the headers that do not have it
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT							103
+#endif
+
+// the most datagrams that it splits in every version, and the most bytes that they have with the headers of IPv6
+#define DATAGRAM_SEGMENTS_MOST				64
+#define DATAGRAM_SEGMENTS_SIZE				(DATAGRAM_SIZE_MOST - 48)
 
 // the milliseconds until a socket asks again to be told that it can be read, when its backend had no place
 #define DATAGRAM_RETRY_MILLISECONDS			EVENT_WHEEL_TICK
@@ -79,6 +89,8 @@ struct DatagramSocket {
 	struct mmsghdr *send_messages;
 	struct iovec *send_vectors;
 	u8 *send_controls;
+	// the kernel splits a message in datagrams
+	bool segments;
 
 	// its loop is giving what it received: a close that its method asks for waits until it returns
 	bool receiving;
@@ -380,8 +392,9 @@ static void datagram_control_write_ipv6 (struct msghdr *message, const Datagram 
 
 }
 
-// the local address that a datagram leaves from and its ECN bits; without any of them, no control data
-static void datagram_control_write (struct msghdr *message, const Datagram *datagram, u8 *control) {
+// the local address that a datagram leaves from, its ECN bits, and the size of each one of a group, 0 for one alone;
+// without any of them, no control data
+static void datagram_control_write (struct msghdr *message, const Datagram *datagram, u8 *control, const u16 segment) {
 
 	message->msg_control = control;
 	message->msg_controllen = 0;
@@ -401,6 +414,8 @@ static void datagram_control_write (struct msghdr *message, const Datagram *data
 	else {
 		datagram_control_write_ipv6 (message, datagram);
 	}
+
+	if (segment) datagram_control_add (message, IPPROTO_UDP, UDP_SEGMENT, &segment, sizeof (u16));
 
 	if (!message->msg_controllen) message->msg_control = NULL;
 
@@ -756,6 +771,10 @@ static DatagramSocket *datagram_socket_new (
 
 		if (!datagram_socket_allocate (socket)) {
 			socket->source.handle.fd = datagram_open (address, &socket->address);
+
+			// a kernel that does not know it would send all of them as one: it is asked first
+			socket->segments = (socket->source.handle.fd >= 0)
+				&& !datagram_option_set (socket->source.handle.fd, IPPROTO_UDP, UDP_SEGMENT, 0);
 		}
 
 		if (socket->source.handle.fd < 0) {
@@ -798,29 +817,96 @@ const struct sockaddr_storage *datagram_socket_address (const DatagramSocket *so
 
 }
 
-// the messages of the next datagrams, as many as a batch has at most
-static unsigned int datagram_send_prepare (DatagramSocket *socket, const Datagram *datagrams, const size_t count) {
+static bool datagram_address_is_same (const struct sockaddr_storage *one, const struct sockaddr_storage *other) {
+
+	return (one->ss_family == other->ss_family)
+		&& ((one->ss_family == AF_UNSPEC) || !memcmp (one, other, datagram_address_size (one)));
+
+}
+
+// how many of the next datagrams go in one message: all have the size of the first one, and only the last one can be shorter
+static unsigned int datagram_send_together (const Datagram *datagrams, const unsigned int count) {
+
+	const size_t size = datagrams->length;
+	size_t bytes = size;
+
+	unsigned int together = 1;
+	bool more = (size > 0);
+	while (more && (together < count) && (together < DATAGRAM_SEGMENTS_MOST)) {
+		const Datagram *next = &datagrams[together];
+
+		more = next->length && (next->length <= size) && ((bytes + next->length) <= DATAGRAM_SEGMENTS_SIZE)
+			&& (next->ecn == datagrams->ecn)
+			&& datagram_address_is_same (&next->peer, &datagrams->peer)
+			&& datagram_address_is_same (&next->local, &datagrams->local);
+
+		if (more) {
+			bytes += next->length;
+			together += 1;
+			more = (next->length == size);
+		}
+	}
+
+	return together;
+
+}
+
+// the messages of the next datagrams, that are as many as a batch has at most; the first ones can have to go alone
+static unsigned int datagram_send_prepare (
+	DatagramSocket *socket, const Datagram *datagrams, const size_t count, const size_t alone
+) {
 
 	const unsigned int batch = (count < socket->settings.batch) ? (unsigned int) count : socket->settings.batch;
 
-	for (unsigned int idx = 0; idx < batch; idx++) {
+	unsigned int n_messages = 0;
+	unsigned int idx = 0;
+	while (idx < batch) {
 		const Datagram *datagram = &datagrams[idx];
-		struct msghdr *message = &socket->send_messages[idx].msg_hdr;
+		struct msghdr *message = &socket->send_messages[n_messages].msg_hdr;
 
-		socket->send_vectors[idx].iov_base = datagram->data;
-		socket->send_vectors[idx].iov_len = datagram->length;
+		const unsigned int together = (socket->segments && (idx >= alone)) ? datagram_send_together (datagram, batch - idx) : 1;
+
+		for (unsigned int i = 0; i < together; i++) {
+			socket->send_vectors[idx + i].iov_base = datagram[i].data;
+			socket->send_vectors[idx + i].iov_len = datagram[i].length;
+		}
 
 		// the kernel does not change the address of who it is sent to
 		message->msg_name = (void *) (uintptr_t) &datagram->peer;
 		message->msg_namelen = datagram_address_size (&datagram->peer);
 		message->msg_iov = &socket->send_vectors[idx];
-		message->msg_iovlen = 1;
+		message->msg_iovlen = together;
 		message->msg_flags = 0;
 
-		datagram_control_write (message, datagram, socket->send_controls + ((size_t) idx * DATAGRAM_CONTROL_SIZE));
+		datagram_control_write (
+			message, datagram, socket->send_controls + ((size_t) n_messages * DATAGRAM_CONTROL_SIZE),
+			(together > 1) ? (u16) datagram->length : 0
+		);
+
+		n_messages += 1;
+		idx += together;
 	}
 
-	return batch;
+	return n_messages;
+
+}
+
+// the datagrams of the messages that the kernel took
+static size_t datagram_send_count (DatagramSocket *socket, const unsigned int n_messages) {
+
+	size_t count = 0;
+	size_t grouped = 0;
+	for (unsigned int i = 0; i < n_messages; i++) {
+		const size_t together = socket->send_messages[i].msg_hdr.msg_iovlen;
+
+		count += together;
+		if (together > 1) grouped += together;
+	}
+
+	datagram_stats_add (&socket->stats.sent, (u64) count);
+	if (grouped) datagram_stats_add (&socket->stats.grouped, (u64) grouped);
+
+	return count;
 
 }
 
@@ -849,19 +935,19 @@ static void datagram_send_wait_device (DatagramSocket *socket) {
 size_t datagram_socket_send (DatagramSocket *socket, const Datagram *datagrams, const size_t count) {
 
 	size_t left = 0;
+	// the ones before this position go alone: the kernel refused them together
+	size_t alone = 0;
 
 	bool full = !socket || !datagrams || socket->closed;
 
 	while (!full && (left < count)) {
-		const unsigned int batch = datagram_send_prepare (socket, &datagrams[left], count - left);
+		const unsigned int n_messages = datagram_send_prepare (
+			socket, &datagrams[left], count - left, (alone > left) ? (alone - left) : 0
+		);
 
-		const int sent = sendmmsg (socket->source.handle.fd, socket->send_messages, batch, MSG_DONTWAIT);
+		const int sent = sendmmsg (socket->source.handle.fd, socket->send_messages, n_messages, MSG_DONTWAIT);
 
-		if (sent > 0) {
-			datagram_stats_add (&socket->stats.sent, (u64) sent);
-
-			left += (size_t) sent;
-		}
+		if (sent > 0) left += datagram_send_count (socket, (unsigned int) sent);
 
 		else if (!sent || (errno == EAGAIN) || (errno == EWOULDBLOCK)) {
 			datagram_send_wait (socket);
@@ -873,6 +959,13 @@ size_t datagram_socket_send (DatagramSocket *socket, const Datagram *datagrams, 
 			datagram_send_wait_device (socket);
 
 			full = true;
+		}
+
+		// a device that can not split them, or an address that takes smaller ones: each one of the group goes alone
+		else if ((errno != EINTR) && (socket->send_messages[0].msg_hdr.msg_iovlen > 1)) {
+			if (errno == EIO) socket->segments = false;
+
+			alone = left + socket->send_messages[0].msg_hdr.msg_iovlen;
 		}
 
 		// the kernel refused the first one of the batch: only that one is dropped
@@ -926,6 +1019,7 @@ void datagram_socket_stats (const DatagramSocket *socket, DatagramStats *stats) 
 			stats->errors = __atomic_load_n (&socket->stats.errors, __ATOMIC_RELAXED);
 			stats->sent = __atomic_load_n (&socket->stats.sent, __ATOMIC_RELAXED);
 			stats->refused = __atomic_load_n (&socket->stats.refused, __ATOMIC_RELAXED);
+			stats->grouped = __atomic_load_n (&socket->stats.grouped, __ATOMIC_RELAXED);
 			stats->blocked = __atomic_load_n (&socket->stats.blocked, __ATOMIC_RELAXED);
 			stats->forwarded = __atomic_load_n (&socket->stats.forwarded, __ATOMIC_RELAXED);
 			stats->dropped = __atomic_load_n (&socket->stats.dropped, __ATOMIC_RELAXED);
