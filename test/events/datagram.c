@@ -73,6 +73,15 @@
 #define DATAGRAM_TEST_ECN_SENT				2
 #define DATAGRAM_TEST_ECN_ANSWER			1
 
+// the datagrams that go together: how many at most, the bytes of the largest one, and the room of who receives them
+#define DATAGRAM_TEST_TOGETHER				100
+#define DATAGRAM_TEST_TOGETHER_SIZE			1201
+#define DATAGRAM_TEST_TOGETHER_ROOM			(1 << 20)
+// more than what any kernel splits of one message
+#define DATAGRAM_TEST_SPLIT					200
+// UDP_SEGMENT, that some headers do not have
+#define DATAGRAM_TEST_SEGMENT				103
+
 typedef struct DatagramKept {
 
 	struct sockaddr_storage peer;
@@ -795,6 +804,174 @@ static void test_datagram_refused (const CerverEventsBackend backend) {
 
 }
 
+// the ones that go together arrive as they were sent: each one with its bytes, its size & its ECN bits, in their order
+static void test_datagram_together (const CerverEventsBackend backend, const int family) {
+
+	// the size and the ECN bits of each one: a group ends with a shorter one, with an empty one and with other bits
+	static const struct { unsigned int count; size_t length; u8 ecn; } parts[] = {
+		{ 60, 1200, 1 }, { 9, 1200, 2 }, { 1, 700, 2 }, { 3, 1200, 2 }, { 1, 1201, 2 }, { 2, 1200, 0 }, { 1, 0, 0 }, { 4, 40, 0 }
+	};
+
+	DatagramTest *test = &datagram_test;
+	const DatagramSettings settings = datagram_test_settings ();
+
+	if (datagram_test_start (backend, family, &settings)) {
+		datagram_test_step (DATAGRAM_TEST_LOOK);
+
+		u8 *bytes = (u8 *) malloc (DATAGRAM_TEST_TOGETHER * DATAGRAM_TEST_TOGETHER_SIZE);
+		Datagram *datagrams = (Datagram *) calloc (DATAGRAM_TEST_TOGETHER, sizeof (Datagram));
+		test_check_ptr (bytes);
+		test_check_ptr (datagrams);
+
+		size_t count = 0;
+		for (size_t part = 0; part < (sizeof (parts) / sizeof (parts[0])); part++) {
+			for (unsigned int i = 0; i < parts[part].count; i++) {
+				test_check_true (count < DATAGRAM_TEST_TOGETHER);
+				datagrams[count].peer = test->peer_address;
+				datagrams[count].data = bytes + (count * DATAGRAM_TEST_TOGETHER_SIZE);
+				datagrams[count].length = parts[part].length;
+				datagrams[count].ecn = parts[part].ecn;
+				(void) memset (datagrams[count].data, (int) (count + 1), DATAGRAM_TEST_TOGETHER_SIZE);
+				count += 1;
+			}
+		}
+
+		// its peer keeps all of them
+		const int room = DATAGRAM_TEST_TOGETHER_ROOM;
+		(void) setsockopt (test->peer, SOL_SOCKET, SO_RCVBUF, &room, sizeof (int));
+
+		test_check_true (datagram_socket_send (test->socket, datagrams, count) == count);
+
+		for (size_t i = 0; i < count; i++) {
+			u8 received[DATAGRAM_TEST_TOGETHER_SIZE] = { 0 };
+			struct sockaddr_storage from;
+			int ecn = 0;
+			const ssize_t length = datagram_test_peer_receive (received, sizeof (received), &from, &ecn);
+
+			test_check_long_int_eq ((long) length, (long) datagrams[i].length, NULL);
+			test_check_int_eq (memcmp (received, datagrams[i].data, datagrams[i].length), 0, NULL);
+			test_check_int_eq (ecn, datagrams[i].ecn, NULL);
+		}
+
+		DatagramStats stats;
+		datagram_socket_stats (test->socket, &stats);
+		test_check_true (stats.sent == count);
+		test_check_true (!stats.refused);
+
+		// only the one of 1201 and the empty one are alone; with a kernel that does not split them, all are
+		const int off = 0;
+		const bool splits = !setsockopt (test->peer, IPPROTO_UDP, DATAGRAM_TEST_SEGMENT, &off, sizeof (int));
+		test_check_true (stats.grouped == (splits ? (count - 2) : 0));
+
+		free (datagrams);
+		free (bytes);
+
+		datagram_test_end ();
+	}
+
+}
+
+// a group that the kernel refuses goes one by one: only the ones that it also refuses alone are dropped
+static void test_datagram_together_refused (const CerverEventsBackend backend) {
+
+	DatagramTest *test = &datagram_test;
+	const DatagramSettings settings = datagram_test_settings ();
+
+	if (datagram_test_start (backend, AF_INET, &settings)) {
+		datagram_test_step (DATAGRAM_TEST_LOOK);
+
+		// nobody asked to send to all of a network
+		struct sockaddr_storage refused = test->peer_address;
+		((struct sockaddr_in *) &refused)->sin_addr.s_addr = htonl (INADDR_BROADCAST);
+
+		Datagram datagrams[9];
+		(void) memset (datagrams, 0, sizeof (datagrams));
+		for (unsigned int i = 0; i < 9; i++) {
+			datagrams[i].peer = ((i >= 3) && (i < 7)) ? refused : test->peer_address;
+			datagrams[i].data = (u8 *) (uintptr_t) datagram_test_message;
+			datagrams[i].length = sizeof (datagram_test_message);
+		}
+
+		test_check_true (datagram_socket_send (test->socket, datagrams, 9) == 9);
+
+		DatagramStats stats;
+		datagram_socket_stats (test->socket, &stats);
+		test_check_true (stats.sent == 5);
+		test_check_true (stats.refused == 4);
+
+		u8 bytes[DATAGRAM_TEST_BYTES];
+		struct sockaddr_storage from;
+		int ecn = 0;
+		for (unsigned int i = 0; i < 5; i++) test_check_long_int_eq (
+			(long) datagram_test_peer_receive (bytes, sizeof (bytes), &from, &ecn), (long) sizeof (datagram_test_message), NULL
+		);
+		test_check_long_int_eq ((long) datagram_test_peer_receive (bytes, sizeof (bytes), &from, &ecn), -1, NULL);
+
+		datagram_test_end ();
+	}
+
+}
+
+// more than what the kernel splits of one message go in more than one; when it does not take them together, each one goes
+// alone and all of them arrive
+static void test_datagram_together_many (const CerverEventsBackend backend, const bool splits) {
+
+	DatagramTest *test = &datagram_test;
+	DatagramSettings settings = datagram_test_settings ();
+	settings.batch = DATAGRAM_TEST_SPLIT;
+
+	if (datagram_test_start (backend, AF_INET, &settings)) {
+		datagram_test_step (DATAGRAM_TEST_LOOK);
+
+		// the kernel does not split what has no checksum
+		const int enabled = 1;
+		const EventSource *source = (const EventSource *) (const void *) test->socket;
+		if (!splits) test_check_int_eq (
+			setsockopt (source->handle.fd, SOL_SOCKET, SO_NO_CHECK, &enabled, sizeof (int)), 0, NULL
+		);
+
+		const int off = 0;
+		const bool known = !setsockopt (test->peer, IPPROTO_UDP, DATAGRAM_TEST_SEGMENT, &off, sizeof (int));
+
+		const int room = DATAGRAM_TEST_TOGETHER_ROOM;
+		(void) setsockopt (test->peer, SOL_SOCKET, SO_RCVBUF, &room, sizeof (int));
+
+		unsigned int numbers[DATAGRAM_TEST_SPLIT];
+		Datagram *datagrams = (Datagram *) calloc (DATAGRAM_TEST_SPLIT, sizeof (Datagram));
+		test_check_ptr (datagrams);
+		for (unsigned int i = 0; i < DATAGRAM_TEST_SPLIT; i++) {
+			numbers[i] = i;
+			datagrams[i].peer = test->peer_address;
+			datagrams[i].data = (u8 *) &numbers[i];
+			datagrams[i].length = sizeof (unsigned int);
+		}
+
+		test_check_true (datagram_socket_send (test->socket, datagrams, DATAGRAM_TEST_SPLIT) == DATAGRAM_TEST_SPLIT);
+
+		for (unsigned int i = 0; i < DATAGRAM_TEST_SPLIT; i++) {
+			unsigned int number = 0;
+			struct sockaddr_storage from;
+			int ecn = 0;
+			test_check_long_int_eq (
+				(long) datagram_test_peer_receive ((u8 *) &number, sizeof (unsigned int), &from, &ecn),
+				(long) sizeof (unsigned int), NULL
+			);
+			test_check_unsigned_eq (number, i, NULL);
+		}
+
+		DatagramStats stats;
+		datagram_socket_stats (test->socket, &stats);
+		test_check_true (stats.sent == DATAGRAM_TEST_SPLIT);
+		test_check_true (!stats.refused);
+		test_check_true (stats.grouped == ((splits && known) ? DATAGRAM_TEST_SPLIT : 0));
+
+		free (datagrams);
+
+		datagram_test_end ();
+	}
+
+}
+
 // a burst that is larger than what the kernel keeps for the socket: what arrives is received or dropped for its
 // size, each one once, and the socket keeps nothing of it
 static void test_datagram_burst (const CerverEventsBackend backend) {
@@ -1474,6 +1651,11 @@ static void datagram_tests_backend (const CerverEventsBackend backend) {
 	test_datagram_close_inside (backend);
 	test_datagram_close_before (backend);
 	test_datagram_refused (backend);
+	test_datagram_together (backend, AF_INET);
+	test_datagram_together (backend, AF_INET6);
+	test_datagram_together_refused (backend);
+	test_datagram_together_many (backend, true);
+	test_datagram_together_many (backend, false);
 	test_datagram_burst (backend);
 	test_datagram_unread (backend);
 
