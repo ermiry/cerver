@@ -454,6 +454,13 @@ CERVER_EXPORT unsigned int http_cerver_get_send_max_milliseconds (const HttpCerv
  * at some hundreds of KiB per second: until it tells it, it looks like one that does not read. In a machine without
  * CPU left it can be one that reads near the minimum too.
  *
+ * A limiter of the whole cerver with fewer places than the threads of its pool, http_limiter_set_max_concurrent (),
+ * keeps a thread free from the clients that do not read, with the relief or without it: the requests over its places
+ * are answered with a 503 right away, and do not wait for a thread. The ones that have a place and do not read keep
+ * it for their whole send timeout, at least, as the pool has a free thread and is not under pressure. With as many
+ * places as threads nothing is left to answer that 503, so the requests wait and only the relief ends the responses
+ * before their send timeout.
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] relief true to end them; false, the default, for responses that always wait until their send timeout
  * @note A proxy that keeps the responses for its clients (the default of nginx, up to 1 GiB of each one) never

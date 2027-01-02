@@ -154,8 +154,13 @@ CERVER_EXPORT void http_limiter_set_rate (
  * The place of a request is free when it ends, after its response was sent, so the next request of a client that just
  * received its response can still find the limiter full.
  *
+ * A thread of the pool answers the 503 of the requests over the limit. With as many places as threads, clients that
+ * do not read their responses can take all of them, and the other requests wait for a thread instead of being
+ * rejected: use fewer places than the threads of the pool.
+ *
  * @param[in,out] limiter the limiter, NULL is ignored
  * @param[in] max_concurrent the requests, 0 removes the limit (the default)
+ * @note These 503 are not in the total_rejected_connections of the cerver: they are in the n_saturated of the limiter.
  * @since 2.1b-40
  */
 CERVER_EXPORT void http_limiter_set_max_concurrent (
