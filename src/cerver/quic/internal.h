@@ -1549,6 +1549,12 @@ typedef struct QuicStream {
 
 	/** @internal @brief The application does not use it anymore. */
 	bool released;
+	/** @internal @brief Since when the peer does not confirm enough of it, what it had confirmed then, of all of them too. */
+	u64 late_since;
+	u64 late_base;
+	u64 late_confirmed;
+	/** @internal @brief The times in a row that it goes on because the others had the turns. */
+	unsigned int late_yielded;
 
 	/** @internal @brief Its place before the other ones, 0 the first. */
 	u8 urgency;
@@ -1627,6 +1633,8 @@ typedef struct QuicStreams {
 
 	/** @internal @brief The new bytes that were sent in all the streams. */
 	u64 sent;
+	/** @internal @brief The bytes that the peer confirmed in all the streams, without gaps. */
+	u64 confirmed;
 	/** @internal @brief The ones that the peer lets. */
 	u64 send_limit;
 	/** @internal @brief A DATA_BLOCKED must be sent. */
@@ -1709,6 +1717,30 @@ CERVER_PRIVATE size_t quic_stream_peek (const QuicStream *stream, const u8 **dat
 
 /** @internal @brief Some of the bytes of quic_stream_peek () were used: the peer can send others. */
 CERVER_PRIVATE void quic_stream_read (QuicStream *stream, const size_t length);
+
+/** @internal @brief How long a stream that nobody uses can wait for its peer to confirm what it has. */
+typedef struct QuicStreamsPatience {
+
+	/** @internal @brief In the units of the times that are given. */
+	u64 timeout;
+	/** @internal @brief The bytes of a stream that are enough in that time, and the most times that others count for it. */
+	u64 progress;
+	unsigned int yields;
+	/** @internal @brief The one of the RESET_STREAM. */
+	u64 error;
+
+} QuicStreamsPatience;
+
+/**
+ * @internal
+ * @brief Cuts the streams that were released and whose bytes the peer does not take: their memory goes back. The caller
+ * looks at them again from time to time.
+ * @return how many were cut
+ */
+CERVER_PRIVATE size_t quic_streams_late_cut (QuicStreams *streams, const QuicStreamsPatience *patience, const u64 now);
+
+/** @internal @brief Whether the peer opened a stream of both ways that did not end. */
+CERVER_HIDDEN bool quic_streams_has_requests (const QuicStreams *streams);
 
 /** @internal @brief Whether the peer confirmed all that was written in the streams: a close loses nothing. */
 CERVER_PRIVATE bool quic_streams_are_received (const QuicStreams *streams);

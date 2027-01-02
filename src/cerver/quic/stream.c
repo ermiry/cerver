@@ -763,7 +763,10 @@ u8 quic_streams_done (QuicStreams *streams, const QuicSentFrame *frame, const bo
 				}
 
 				else {
+					const u64 base = stream->output.base;
 					retval = quic_output_acknowledged (&stream->output, frame->offset, frame->length);
+					streams->confirmed += stream->output.base - base;
+
 					if (frame->end) {
 						stream->end_acknowledged = true;
 						stream->end_due = false;
@@ -933,6 +936,58 @@ bool quic_streams_are_received (const QuicStreams *streams) {
 	}
 
 	return received;
+
+}
+
+static void quic_stream_late_start (QuicStream *stream, const u64 now) {
+
+	stream->late_since = now;
+	stream->late_base = stream->output.base;
+	stream->late_confirmed = stream->streams->confirmed;
+
+}
+
+// whether its time ended without enough of its bytes, or of the ones of the others that go before it
+static bool quic_stream_is_late (QuicStream *stream, const QuicStreamsPatience *patience, const u64 now) {
+
+	bool late = false;
+
+	if (!stream->late_since) quic_stream_late_start (stream, now);
+
+	else if ((now - stream->late_since) >= patience->timeout) {
+		const bool moves = (stream->output.base - stream->late_base) >= patience->progress;
+		const bool yields = !moves && (stream->late_yielded < patience->yields)
+			&& ((stream->streams->confirmed - stream->late_confirmed) >= patience->progress);
+
+		stream->late_yielded = yields ? (stream->late_yielded + 1) : 0;
+		late = !moves && !yields;
+		if (!late) quic_stream_late_start (stream, now);
+	}
+
+	return late;
+
+}
+
+size_t quic_streams_late_cut (QuicStreams *streams, const QuicStreamsPatience *patience, const u64 now) {
+
+	size_t count = 0;
+	for (size_t i = 0; i < streams->size; i++) {
+		for (QuicStream *stream = streams->table[i]; stream; stream = stream->next) {
+			const bool waits = stream->released && !stream->reset && !quic_stream_send_is_done (stream);
+			if (waits && quic_stream_is_late (stream, patience, now)) {
+				quic_stream_reset (stream, patience->error);
+				count += 1;
+			}
+		}
+	}
+
+	return count;
+
+}
+
+bool quic_streams_has_requests (const QuicStreams *streams) {
+
+	return streams->peer[0].opened > streams->peer[0].ended;
 
 }
 
