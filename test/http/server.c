@@ -11088,11 +11088,11 @@ void http_tests_progress (void) {
 
 		(void) printf ("%s\n", cerver_handler_type_to_string (types[idx]));
 
-		(void) alarm (SERVER_TEST_PROGRESS_ALARM);
+		(void) alarm (SERVER_TEST_PROGRESS_ALARM * test_time_scale ());
 		test_run (test_server_progress_whole);
 		(void) alarm (0);
 
-		(void) alarm (SERVER_TEST_PROGRESS_ALARM);
+		(void) alarm (SERVER_TEST_PROGRESS_ALARM * test_time_scale ());
 		test_run (test_server_progress_no_reader);
 		test_run (test_server_progress_large_buffer);
 		(void) alarm (0);
