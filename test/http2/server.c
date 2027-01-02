@@ -15775,9 +15775,10 @@ static void test_server_renew_pieces_trailers_late (void) {
 // less than theirs, one after the other, and the end has its own from when it has the socket
 static void server_test_parted_check_end_full (const bool chosen) {
 
-	// a full socket sometimes has a place for the few bytes of an end, that depends on the size: with one piece it comes
-	// back each 96 KiB or so, and about half of them find it without one, so these ones are spread over that. The ones of
-	// several pieces are others
+	// a full socket sometimes has a place for the few bytes of an end, that depends on the size and on the kernel: with one
+	// piece it comes back each 96 KiB or so, so these ones are spread over that. About half of them find it without one in
+	// Linux 5.10 of x86-64, and a sixth of them in Linux 7.2 of arm64, where this test sees four of each five times an end
+	// whose deadline starts before it has the socket and is not renewed. The ones of several pieces are others
 	static const size_t whole_sizes[] = { 627117, 639407, 651697, 663985, 676273, 688561, 700849, 713137 };
 	static const size_t chosen_sizes[] = { 602221, 644447, 684179, 709151, 724717, 763149, 765647, 773829 };
 	const size_t *sizes = chosen ? chosen_sizes : whole_sizes;
