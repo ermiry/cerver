@@ -1521,10 +1521,10 @@ static void http_connection_output_copy (char *data, const struct iovec *parts, 
 }
 
 // the first part of a response that was deferred and that its loop writes has room for the ones that the loop gives
-// right after it, only where they are joined: a stream of HTTP/2 writes them as frames, and TLS in its records
+// right after it, only where they are joined: a stream writes them as frames, and TLS in its records
 static bool http_connection_output_joins_given (const HttpConnection *connection) {
 
-	return !connection->stream && !connection->tls && event_loop_is_current (connection->loop)
+	return !http_connection_is_stream (connection) && !connection->tls && event_loop_is_current (connection->loop)
 		&& !__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
 
 }
