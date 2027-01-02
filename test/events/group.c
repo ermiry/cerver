@@ -736,6 +736,154 @@ static void test_group_senders (void) {
 
 }
 
+// what the teardowns of a cerver from its own loop, and from two threads, do
+#define GROUP_TEST_TWICE				2
+// the milliseconds that a teardown that has to wait gets to end by mistake
+#define GROUP_TEST_TWICE_PAUSE			300
+
+static Cerver *group_test_torn = NULL;
+
+static unsigned int group_test_torn_result = 0;
+static unsigned int group_test_torn_ended = 0;
+static unsigned int group_test_torn_gate = 0;
+
+static void group_test_torn_reset (Cerver *cerver) {
+
+	group_test_torn = cerver;
+
+	group_test_torn_result = 1;
+	__atomic_store_n (&group_test_torn_ended, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_torn_gate, 0, __ATOMIC_SEQ_CST);
+
+}
+
+static void group_source_teardown_given (EventSource *source) {
+
+	group_source_given (source);
+
+	group_test_torn_result = cerver_teardown (group_test_torn);
+
+	test_counter_add (&group_test_torn_ended);
+
+}
+
+static const EventSourceMethods group_source_teardown_methods = {
+	.completed = NULL,
+	.expired = NULL,
+	.given = group_source_teardown_given,
+	.stopped = group_source_stopped
+};
+
+// a loop tears its own cerver down while cerver_start () returns: it can not wait for itself, so nothing is released
+// until the next teardown, that waits for the loop
+static void test_group_teardown_loop (void) {
+
+	GroupTest test;
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	cerver_set_drain_timeout (cerver, GROUP_TEST_DRAIN_TIMEOUT);
+
+	group_test_start (&test, cerver);
+	group_test_torn_reset (cerver);
+
+	EventLoopHold *hold = event_loop_group_hold (cerver);
+	test_check_ptr (hold);
+
+	GroupSource *group_source = &test.sources[0];
+	event_source_init (&group_source->source, &group_source_teardown_methods);
+	group_source->loop = event_loop_group_loop (cerver, 0);
+	test_check_unsigned_eq (event_loop_source_add (group_source->loop, &group_source->source), 0, NULL);
+	event_loop_source_give (&group_source->source);
+
+	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
+	test_check_unsigned_eq (test.start_result, 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&group_test_torn_ended, 1, GROUP_TEST_DRAIN_MOST * test_time_scale ()), 1,
+		"the cerver_teardown () of the loop did not return"
+	);
+	test_check_unsigned_eq (group_test_torn_result, 0, NULL);
+
+	test_check_false (cerver->drained);
+	test_check_true (event_loop_hold_enter (hold));
+	event_loop_hold_leave (hold);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&group_test_stopped, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_false (event_loop_hold_enter (hold));
+
+	event_loop_hold_delete (hold);
+
+}
+
+// holds the loop that ends, and the teardown that waits for it
+static void group_source_held_stopped (EventSource *source) {
+
+	test_counter_add (&group_test_stopped);
+
+	(void) test_wait_counter (&group_test_torn_gate, 1, GROUP_TEST_JOIN_SECONDS * test_time_scale ());
+
+	event_loop_source_remove (source);
+
+}
+
+static const EventSourceMethods group_source_held_methods = {
+	.completed = NULL,
+	.expired = NULL,
+	.given = group_source_given,
+	.stopped = group_source_held_stopped
+};
+
+static void *group_test_teardown_thread (void *cerver_ptr) {
+
+	test_check_unsigned_eq (cerver_teardown ((Cerver *) cerver_ptr), 0, NULL);
+
+	test_counter_add (&group_test_torn_ended);
+
+	return NULL;
+
+}
+
+// two threads tear a cerver down while its loops end: one of them does it, and the other one waits for it
+static void test_group_teardown_twice (void) {
+
+	GroupTest test;
+
+	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+
+	group_test_start (&test, cerver);
+	group_test_sources (&test, &group_source_held_methods);
+	group_test_torn_reset (cerver);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
+
+	pthread_t threads[GROUP_TEST_TWICE];
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_TWICE; idx++) {
+		test_check_int_eq (pthread_create (&threads[idx], NULL, group_test_teardown_thread, cerver), 0, NULL);
+
+		// the first one waits for the loops, so the cerver is there when the other one enters
+		test_check_unsigned_eq (
+			test_wait_counter (&group_test_stopped, GROUP_TEST_LOOPS, GROUP_TEST_WAIT * test_time_scale ()),
+			GROUP_TEST_LOOPS, NULL
+		);
+	}
+
+	group_test_sleep (test_milliseconds (GROUP_TEST_TWICE_PAUSE));
+	test_check_unsigned_eq (__atomic_load_n (&group_test_torn_ended, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_counter_add (&group_test_torn_gate);
+
+	for (unsigned int idx = 0; idx < GROUP_TEST_TWICE; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&group_test_torn_ended, __ATOMIC_SEQ_CST), GROUP_TEST_TWICE, NULL);
+
+}
+
 // a web cerver keeps its own connections, and it still needs its thpool
 static void test_group_web (void) {
 
@@ -763,6 +911,8 @@ void events_tests_group (void) {
 	test_run (test_group_others);
 	test_run (test_group_drain_timeout);
 	test_run (test_group_senders);
+	test_run (test_group_teardown_loop);
+	test_run (test_group_teardown_twice);
 
 	(void) printf ("Done!\n");
 

@@ -154,26 +154,45 @@ static void cerver_multiple_app_handlers_destroy (Cerver *cerver) {
 
 }
 
-static bool cerver_multiple_handlers_detach_current (Cerver *cerver) {
+static bool cerver_multiple_handlers_is_current (const Cerver *cerver) {
 
 	bool current = false;
 
 	for (unsigned int i = 0; cerver->handlers && !current && (i < cerver->n_handlers); i++) {
-		current = handler_detach_current (cerver->handlers[i]);
+		current = handler_is_current (cerver->handlers[i]);
 	}
 
 	return current;
 
 }
 
-bool cerver_handlers_detach_current (Cerver *cerver) {
+bool cerver_handlers_is_current (const Cerver *cerver) {
 
 	return handler_direct_is_current (cerver)
-		|| handler_detach_current (cerver->app_packet_handler)
-		|| handler_detach_current (cerver->app_error_packet_handler)
-		|| handler_detach_current (cerver->custom_packet_handler)
-		|| cerver_multiple_handlers_detach_current (cerver)
-		|| cerver_request_handlers_detach_current (cerver);
+		|| handler_is_current (cerver->app_packet_handler)
+		|| handler_is_current (cerver->app_error_packet_handler)
+		|| handler_is_current (cerver->custom_packet_handler)
+		|| cerver_multiple_handlers_is_current (cerver)
+		|| cerver_request_handlers_is_current (cerver);
+
+}
+
+bool cerver_handlers_wait (Cerver *cerver) {
+
+	// one limit for all of them
+	struct timespec limit = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &limit);
+	limit.tv_sec += (time_t) CERVER_DRAIN_GRACE_TIMEOUT;
+
+	bool ended = handler_stop_until (cerver->app_packet_handler, &limit);
+	ended = handler_stop_until (cerver->app_error_packet_handler, &limit) && ended;
+	ended = handler_stop_until (cerver->custom_packet_handler, &limit) && ended;
+
+	for (unsigned int i = 0; cerver->handlers && (i < cerver->n_handlers); i++) {
+		ended = handler_stop_until (cerver->handlers[i], &limit) && ended;
+	}
+
+	return cerver_request_handlers_wait (cerver, &limit) && ended;
 
 }
 

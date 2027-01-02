@@ -61,6 +61,8 @@ static void *admin_cerver_update (void *args) {
 	if (args) {
 		AdminCerver *admin_cerver = (AdminCerver *) args;
 
+		(void) cerver_thread_enter (admin_cerver->cerver);
+
 		#ifdef ADMIN_DEBUG
 		cerver_log_success (
 			"Cerver's %s admin_cerver_update () has started!",
@@ -116,6 +118,8 @@ static void *admin_cerver_update_interval (void *args) {
 
 	if (args) {
 		AdminCerver *admin_cerver = (AdminCerver *) args;
+
+		(void) cerver_thread_enter (admin_cerver->cerver);
 
 		#ifdef ADMIN_DEBUG
 		cerver_log_success (
@@ -553,16 +557,17 @@ static void admin_cerver_handler_detach (Handler *handler) {
 
 }
 
-// nothing joins the ones that did not end, so they release their own resources when they do
-static void admin_cerver_threads_detach (AdminCerver *admin_cerver) {
+void admin_cerver_threads_detach (AdminCerver *admin_cerver) {
 
-	admin_cerver_thread_detach (&admin_cerver->cerver->admin_thread_id);
-	admin_cerver_thread_detach (&admin_cerver->update_thread_id);
-	admin_cerver_thread_detach (&admin_cerver->update_interval_thread_id);
+	if (admin_cerver) {
+		admin_cerver_thread_detach (&admin_cerver->cerver->admin_thread_id);
+		admin_cerver_thread_detach (&admin_cerver->update_thread_id);
+		admin_cerver_thread_detach (&admin_cerver->update_interval_thread_id);
 
-	admin_cerver_handler_detach (admin_cerver->app_packet_handler);
-	admin_cerver_handler_detach (admin_cerver->app_error_packet_handler);
-	admin_cerver_handler_detach (admin_cerver->custom_packet_handler);
+		admin_cerver_handler_detach (admin_cerver->app_packet_handler);
+		admin_cerver_handler_detach (admin_cerver->app_error_packet_handler);
+		admin_cerver_handler_detach (admin_cerver->custom_packet_handler);
+	}
 
 }
 
@@ -583,8 +588,6 @@ bool admin_cerver_threads_wait (AdminCerver *admin_cerver) {
 				"The handlers of the admins of cerver %s did NOT end in its teardown",
 				admin_cerver->cerver->info->name
 			);
-
-			admin_cerver_threads_detach (admin_cerver);
 		}
 	}
 

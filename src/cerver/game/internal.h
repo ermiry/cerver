@@ -98,6 +98,14 @@ CERVER_HIDDEN bool game_thread_is_of_cerver (const struct _Cerver *cerver);
 
 /**
  * @internal
+ * @brief Works as game_thread_is_of_cerver () for any cerver, it does not use a cerver that can be released.
+ *
+ * @return true when the thread has the lock of a game cerver, or runs a lobby or the end of one
+ */
+CERVER_HIDDEN bool game_thread_is_working (void);
+
+/**
+ * @internal
  * @brief Tears down every lobby and waits for the threads of the events, that can use the game cerver,
  * until none of them is left.
  *

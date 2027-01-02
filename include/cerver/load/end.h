@@ -32,6 +32,7 @@ extern "C" {
  * its cerver does not end in its wait.
  *
  * The cerver of a balancer is not torn down with cerver_teardown (): its reconnect threads are only stopped here.
+ * Only one thread calls it at a time, unlike cerver_teardown ().
  *
  * @param[in] balancer the balancer, invalid after the call
  * @retval 0 the balancer was torn down

@@ -91,6 +91,8 @@ void *cerver_update (void *args) {
 	if (args) {
 		Cerver *cerver = (Cerver *) args;
 
+		(void) cerver_thread_enter (cerver);
+
 		#ifdef CERVER_DEBUG
 		cerver_log_success (
 			"Cerver's %s cerver_update () has started!",
@@ -146,6 +148,8 @@ void *cerver_update_interval (void *args) {
 
 	if (args) {
 		Cerver *cerver = (Cerver *) args;
+
+		(void) cerver_thread_enter (cerver);
 
 		#ifdef CERVER_DEBUG
 		cerver_log_success (

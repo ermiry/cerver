@@ -72,12 +72,41 @@ CERVER_HIDDEN bool cerver_is_stopping (const Cerver *cerver);
  * @brief Works as cerver_teardown (), and also tells if the cerver was drained and released.
  *
  * @param[in] cerver the cerver
- * @param[out] drained false when the threads of its connections still use it, so it was not released; it does not change
- * when the return is 1
+ * @param[out] drained true only for the call that released it, false when its threads still use it, or when the
+ * return is 1; it does not change for a NULL cerver
  * @retval 0 the cerver was torn down
  * @retval 1 the errors of cerver_teardown ()
  */
 CERVER_HIDDEN u8 cerver_teardown_drained (Cerver *cerver, bool *drained);
+
+/**
+ * @internal
+ * @brief Works as thpool_init () for a thpool that the teardown of a cerver waits for, see cerver_thread_enter ().
+ *
+ * @param[in,out] thpool the thpool
+ * @param[in] cerver the cerver, NULL for a thpool of the application
+ * @retval 0 the threads started
+ * @retval 1 the errors of thpool_init ()
+ */
+CERVER_HIDDEN unsigned int thpool_init_of (struct Thpool *thpool, const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The current thread is one that the teardown of a cerver waits for, so it can not wait for that teardown.
+ *
+ * @param[in] cerver the cerver, it is only compared; NULL for none
+ * @return the cerver that the thread had before, NULL when it had none
+ */
+CERVER_HIDDEN const Cerver *cerver_thread_enter (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Whether the current thread is one of a group.
+ *
+ * @param[in] group the group, it is only compared
+ * @return true while the work of the group did not return in this thread
+ */
+CERVER_HIDDEN bool thread_group_is_current (const struct ThreadGroup *group);
 
 /**
  * @internal
@@ -191,12 +220,22 @@ CERVER_HIDDEN u8 cerver_request_handlers_start (Cerver *cerver);
 
 /**
  * @internal
- * @brief Detaches the request handler of the current thread, see cerver_handlers_detach_current ().
+ * @brief Whether the current thread runs a request handler, see cerver_handlers_is_current ().
  *
- * @param[in,out] cerver the cerver
+ * @param[in] cerver the cerver
  * @return true when the thread runs one of them
  */
-CERVER_HIDDEN bool cerver_request_handlers_detach_current (Cerver *cerver);
+CERVER_HIDDEN bool cerver_request_handlers_is_current (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Waits for the threads of the request handlers, see cerver_handlers_wait ().
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] limit the absolute time of the wait, in CLOCK_REALTIME
+ * @return false when one of them did not end
+ */
+CERVER_HIDDEN bool cerver_request_handlers_wait (Cerver *cerver, const struct timespec *limit);
 
 /**
  * @internal
@@ -218,12 +257,21 @@ CERVER_HIDDEN void cerver_request_handlers_delete (Cerver *cerver);
  * @internal
  * @brief Whether the current thread runs an app, app error, custom, multiple or request handler, also a direct one.
  *
- * The thread of one with a queue is detached: it is not joined, and it releases its own resources when it ends.
+ * The thread of one with a queue is still joined by the next teardown, that can release the cerver.
  *
- * @param[in,out] cerver the cerver
+ * @param[in] cerver the cerver
  * @return true when the thread runs one of them
  */
-CERVER_HIDDEN bool cerver_handlers_detach_current (Cerver *cerver);
+CERVER_HIDDEN bool cerver_handlers_is_current (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Waits for the threads of the handlers of the packets, for #CERVER_DRAIN_GRACE_TIMEOUT seconds in total.
+ *
+ * @param[in,out] cerver the cerver, that stopped
+ * @return false when one of them did not end: nothing that it can use can be released
+ */
+CERVER_HIDDEN bool cerver_handlers_wait (Cerver *cerver);
 
 /**
  * @internal

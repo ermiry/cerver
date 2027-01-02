@@ -39,6 +39,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
 #include "cerver/network/udp.h"
@@ -213,16 +214,17 @@ u8 cerver_shutdown (Cerver *cerver) {
 
 void cerver_close_socket (Cerver *cerver) {
 
-	if (cerver->sock >= 0) {
-		if (close (cerver->sock)) {
+	// a request to stop in another thread does not take the number of a closed socket
+	const i32 sock = __atomic_exchange_n (&cerver->sock, -1, __ATOMIC_SEQ_CST);
+
+	if (sock >= 0) {
+		if (close (sock)) {
 			cerver_log (
 				LOG_TYPE_ERROR, LOG_TYPE_CERVER,
 				"Failed to close cerver %s socket!",
 				cerver->info->name
 			);
 		}
-
-		cerver->sock = -1;
 	}
 
 	cerver_listeners_close (cerver);
@@ -707,6 +709,9 @@ static bool cerver_clean (Cerver *cerver) {
 	bool admins_ended = true;
 
 	if (cerver) {
+		// another teardown did not release it: a handler that called that one can still be in its method
+		const bool again = !cerver->drained;
+
 		// stop accepting new connections
 		cerver_stop_request (cerver);
 
@@ -729,8 +734,12 @@ static bool cerver_clean (Cerver *cerver) {
 		admins_ended = admin_cerver_threads_wait (cerver->admin);
 
 		// a handler that tears its cerver down uses it when its method returns
-		const bool called_by_handler = cerver_handlers_detach_current (cerver);
-		if (!admins_ended || called_by_handler) {
+		const bool called_by_handler = cerver_handlers_is_current (cerver);
+
+		// it may never return, so it does not hold this call like the ones of the first teardown do
+		const bool handlers_ended = !again || called_by_handler || cerver_handlers_wait (cerver);
+
+		if (!admins_ended || called_by_handler || !handlers_ended) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services
@@ -840,13 +849,146 @@ static void cerver_clean_data (Cerver *cerver) {
 
 }
 
-// also tells if the cerver was drained: one that was not drained is not released
-u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
+#pragma region twice
+
+// the teardowns that did not end, each one is in the stack of its thread
+typedef struct CerverTeardown {
+
+	const Cerver *cerver;
+	pthread_t thread;
+
+	// the calls that wait for it to end
+	unsigned int waiting;
+
+	// from then on only its thread uses the cerver, that is deleted after it
+	bool released;
+	bool ended;
+
+	struct CerverTeardown *next;
+
+} CerverTeardown;
+
+typedef enum CerverTeardownEntry {
+
+	CERVER_TEARDOWN_ENTERED = 0,
+	// another call tears it down, or released it while this one waited
+	CERVER_TEARDOWN_ANOTHER,
+	// another call waits for what this thread has
+	CERVER_TEARDOWN_REFUSED
+
+} CerverTeardownEntry;
+
+static pthread_mutex_t cerver_teardowns_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cerver_teardowns_changed = PTHREAD_COND_INITIALIZER;
+static CerverTeardown *cerver_teardowns = NULL;
+
+static __thread const Cerver *cerver_thread_current = NULL;
+
+const Cerver *cerver_thread_enter (const Cerver *cerver) {
+
+	const Cerver *previous = cerver_thread_current;
+	cerver_thread_current = cerver;
+
+	return previous;
+
+}
+
+// a teardown waits for this thread. The cerver can be released meanwhile: it is only compared
+static bool cerver_thread_is_of (const Cerver *cerver) {
+
+	return (cerver_thread_current == cerver)
+		|| handler_direct_is_current (cerver)
+		|| thread_group_is_current (&cerver->connection_threads)
+		|| thread_group_is_current (&cerver->event_threads);
+
+}
+
+// a released cerver is not found: another one can have its address
+static CerverTeardown *cerver_teardown_find (const Cerver *cerver) {
+
+	CerverTeardown *teardown = cerver_teardowns;
+	while (teardown && ((teardown->cerver != cerver) || teardown->released || teardown->ended)) teardown = teardown->next;
+
+	return teardown;
+
+}
+
+// only one call tears down a cerver at a time: the other ones wait for it, and the next one goes on when the cerver was
+// not released. A thread that the first one waits for never waits, also the one that a signal interrupted in it
+static CerverTeardownEntry cerver_teardown_enter (CerverTeardown *teardown) {
+
+	CerverTeardownEntry entry = CERVER_TEARDOWN_ENTERED;
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+
+	CerverTeardown *other = cerver_teardown_find (teardown->cerver);
+	while (other && (entry == CERVER_TEARDOWN_ENTERED)) {
+		if (game_thread_is_working ()) entry = CERVER_TEARDOWN_REFUSED;
+
+		else if (pthread_equal (other->thread, pthread_self ()) || cerver_thread_is_of (teardown->cerver)) {
+			entry = CERVER_TEARDOWN_ANOTHER;
+		}
+
+		else {
+			other->waiting += 1;
+			while (!other->ended) (void) pthread_cond_wait (&cerver_teardowns_changed, &cerver_teardowns_lock);
+
+			if (other->released) entry = CERVER_TEARDOWN_ANOTHER;
+
+			// the thread of the other one goes on when nobody uses it
+			other->waiting -= 1;
+			(void) pthread_cond_broadcast (&cerver_teardowns_changed);
+
+			if (entry == CERVER_TEARDOWN_ENTERED) other = cerver_teardown_find (teardown->cerver);
+		}
+	}
+
+	if (entry == CERVER_TEARDOWN_ENTERED) {
+		teardown->next = cerver_teardowns;
+		cerver_teardowns = teardown;
+	}
+
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+	return entry;
+
+}
+
+// also in the ones that ended before: a call that waited for one of them can look at it after the cerver was deleted
+static void cerver_teardown_released (const Cerver *cerver) {
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+	for (CerverTeardown *teardown = cerver_teardowns; teardown; teardown = teardown->next) {
+		if (teardown->cerver == cerver) teardown->released = true;
+	}
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+}
+
+static void cerver_teardown_leave (CerverTeardown *teardown) {
+
+	(void) pthread_mutex_lock (&cerver_teardowns_lock);
+
+	teardown->ended = true;
+	(void) pthread_cond_broadcast (&cerver_teardowns_changed);
+	while (teardown->waiting) (void) pthread_cond_wait (&cerver_teardowns_changed, &cerver_teardowns_lock);
+
+	CerverTeardown **link = &cerver_teardowns;
+	while (*link != teardown) link = &(*link)->next;
+	*link = teardown->next;
+
+	(void) pthread_mutex_unlock (&cerver_teardowns_lock);
+
+}
+
+#pragma endregion
+
+static u8 cerver_teardown_run (Cerver *cerver, bool *drained) {
 
 	u8 retval = 1;
 
 	// the lobbies end before the cerver, and they would wait for this thread
-	if (game_thread_is_of_cerver (cerver)) {
+	if (cerver && game_thread_is_of_cerver (cerver)) {
 		cerver_log_error (
 			"Cerver %s can not be torn down by a thread of its lobbies or with the lock of its game cerver!",
 			cerver->info->name
@@ -882,6 +1024,8 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 				cerver->info->name
 			);
 
+			cerver_teardown_released (cerver);
+
 			cerver_delete (cerver);
 		}
 
@@ -900,6 +1044,32 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 		#ifdef CERVER_DEBUG
 		cerver_log (LOG_TYPE_ERROR, LOG_TYPE_CERVER, "Can't teardown a NULL cerver!");
 		#endif
+	}
+
+	return retval;
+
+}
+
+// also tells if this call released the cerver: one that was not drained is not released
+u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
+
+	CerverTeardown teardown = { cerver, pthread_self (), 0, false, false, NULL };
+
+	u8 retval = 1;
+
+	// also when it returns an error: the cerver was not released
+	if (cerver) *drained = false;
+
+	switch (cerver ? cerver_teardown_enter (&teardown) : CERVER_TEARDOWN_ENTERED) {
+		case CERVER_TEARDOWN_ENTERED:
+			retval = cerver_teardown_run (cerver, drained);
+			if (cerver) cerver_teardown_leave (&teardown);
+			break;
+
+		// nothing of the cerver is used
+		case CERVER_TEARDOWN_ANOTHER: retval = 0; break;
+
+		default: break;
 	}
 
 	return retval;
