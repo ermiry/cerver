@@ -1844,13 +1844,18 @@ static void test_served_pressure_late (void) {
 	}
 	served_until (thpool_get_queued (test.cerver->thpool) >= (2 * SERVED_THREADS), "the requests do not wait for a thread");
 
-	while (!__atomic_load_n (&served_late_resumed, __ATOMIC_SEQ_CST)) served_late_steps (clients, 1);
+	double end = test_wait_now () + (SERVED_DRIP_SECONDS * test_time_scale ());
+	while (!__atomic_load_n (&served_late_resumed, __ATOMIC_SEQ_CST)) {
+		test_check (test_wait_now () < end, "no handler went on");
+		served_late_steps (clients, 1);
+	}
+
 	served_late_steps (clients, SERVED_LATE_WATCHED);
 	test_check_unsigned_eq (
 		cerver_http_get_send_pressure_cuts (test.http_cerver), 0, "a response ended before its client was watched"
 	);
 
-	const double end = test_wait_now () + (SERVED_DRIP_SECONDS * test_time_scale ());
+	end = test_wait_now () + (SERVED_DRIP_SECONDS * test_time_scale ());
 	while (!cerver_http_get_send_pressure_cuts (test.http_cerver)) {
 		test_check (test_wait_now () < end, "no response ended for the requests that wait");
 		served_late_steps (clients, SERVED_DRIP_PACE);
