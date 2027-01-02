@@ -6967,6 +6967,33 @@ static void test_server_renew_off (void) {
 
 }
 
+// the same client, of a cerver with its defaults: the renewal is on but the relief of the pools is not, and no deadline
+// is renewed without it
+static void test_server_renew_default (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_relief = false;
+	ServerTest *server = server_test_renew_start (&options);
+
+	const HttpCerver *http_cerver = (const HttpCerver *) server->cerver->cerver_data;
+	test_check_true (http_cerver_get_send_progress (http_cerver));
+	test_check_false (http_cerver_get_send_pressure_relief (http_cerver));
+
+	size_t taken = 0;
+	const double seconds = server_test_renew_ends (server, SERVER_TEST_RENEW_FAST_PIECE, &taken);
+
+	test_check (
+		taken < SERVER_TEST_BIG_RESPONSE_SIZE,
+		"a response that takes four send timeouts was sent whole without the relief of the pools"
+	);
+	test_check (seconds >= (0.9 * server_test_renew_timeout ()), "the response ended before its send timeout");
+	test_check (seconds < (2.0 * server_test_renew_timeout ()), "the response did not end after its send timeout");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_pressure_stop (server);
+
+}
+
 // the response of a client that does not take the least rate ends after its send timeout: one that never reads, and
 // one that takes 1 KiB per second
 static void server_test_renew_cut (const size_t piece, const char *message) {
@@ -7028,6 +7055,13 @@ static void server_test_renew_pieces (const size_t size, void (*test) (void)) {
 static void test_server_renew_pieces_off (void) {
 
 	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test_server_renew_off);
+
+}
+
+// and with the defaults of a cerver, whose relief of the pools is off
+static void test_server_renew_pieces_default (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test_server_renew_default);
 
 }
 
@@ -7678,6 +7712,7 @@ static void server_tests_renew_pieces (void) {
 	if (!one || !strcmp (one, "large")) test_run (test_server_renew_pieces_large);
 	if (!one || !strcmp (one, "small")) test_run (test_server_renew_pieces_small);
 	if (!one || !strcmp (one, "off")) test_run (test_server_renew_pieces_off);
+	if (!one || !strcmp (one, "default")) test_run (test_server_renew_pieces_default);
 	if (!one || !strcmp (one, "no-reader")) test_run (test_server_renew_pieces_no_reader);
 	if (!one || !strcmp (one, "slow")) test_run (test_server_renew_pieces_slow);
 	if (!one || !strcmp (one, "alone")) test_run (test_server_renew_pieces_alone);
@@ -11045,6 +11080,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_renew_defaults);
 		test_run (test_server_renew_whole);
 		test_run (test_server_renew_off);
+		test_run (test_server_renew_default);
 		test_run (test_server_renew_no_reader);
 		test_run (test_server_renew_slow);
 

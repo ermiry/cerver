@@ -13897,6 +13897,22 @@ static unsigned int server_test_renew_wait = 0;
 // second when the times are scaled, so the least rate is scaled with them
 static bool server_test_renew_rate_scaled = false;
 
+// the next cerver of these tests has the relief of the pools on, or as it is by default, off: nothing is renewed then
+static bool server_test_renew_relieved = true;
+
+static void server_test_renew_relieve (ServerTest *server) {
+
+	if (server_test_renew_relieved) {
+		server_test_relieve (server);
+	}
+
+	else {
+		test_check_true (http_cerver_get_send_progress (server->http_cerver));
+		test_check_false (http_cerver_get_send_pressure_relief (server->http_cerver));
+	}
+
+}
+
 static ServerTest *server_test_renew_start (const bool renewed, const unsigned int max) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
@@ -13904,7 +13920,7 @@ static ServerTest *server_test_renew_start (const bool renewed, const unsigned i
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
-	server_test_relieve (server);
+	server_test_renew_relieve (server);
 
 	if (!renewed) http_cerver_set_send_progress (server->http_cerver, false);
 	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
@@ -14187,6 +14203,33 @@ static void test_server_renew_off (void) {
 
 	server_test_renew_fails (
 		&renew, 0.9, 1.8, "a response that takes four send timeouts did not end without the renewal"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+// the same client, of a cerver with its defaults: the renewal is on but the relief of the pools is not, and no deadline
+// is renewed without it
+static void test_server_renew_default (void) {
+
+	server_test_renew_relieved = false;
+	ServerTest *server = server_test_renew_start (true, 0);
+	server_test_renew_relieved = true;
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	ServerTestRenew renew = { SERVER_TEST_RENEW_OPEN, SERVER_TEST_RENEW_OPEN, 0, true, 0, 0, 0, 0, 0, 0 };
+	server_test_renew_take (&client, &response, "/whole", &renew);
+
+	server_test_renew_fails (
+		&renew, 0.9, 1.8, "a response that takes four send timeouts did not end without the relief of the pools"
 	);
 
 	http2_client_response_end (&response);
@@ -14804,6 +14847,43 @@ static void test_server_renew_tail (void) {
 		"the response did not take more than a send timeout: the test did not need a deadline to be renewed"
 	);
 	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+// the same response, of a cerver with its defaults: what its handler left is not given the send timeout again
+static void test_server_renew_default_tail (void) {
+
+	server_test_renew_rate_scaled = true;
+	server_test_renew_relieved = false;
+	ServerTest *server = server_test_renew_start (true, 0);
+	server_test_renew_relieved = true;
+	server_test_renew_rate_scaled = false;
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	server_events_open_closed (&client, server->port);
+
+	ServerTestRenewStreams streams = {
+		1, { SERVER_TEST_RENEW_TAIL_OPEN, 0, 0 }, SERVER_TEST_RENEW_TAIL_OPEN, NULL, 0, 0, 0
+	};
+	server_test_renew_take_streams (&client, &response, "/tail", &streams);
+
+	test_check (
+		response.reset && (response.body_size < SERVER_TEST_TAIL_SIZE),
+		"what was left of a response did not end without the relief of the pools"
+	);
+	test_check (
+		streams.ended >= (0.9 * server_test_renew_timeout ()), "what was left of a response ended before its send timeout"
+	);
+	test_check (
+		streams.ended < (1.6 * server_test_renew_timeout ()),
+		"what was left of a response was given the send timeout again without the relief of the pools"
+	);
 
 	http2_client_response_end (&response);
 	http2_client_close (&client);
@@ -16640,7 +16720,7 @@ static ServerTest *server_test_parted_create (const bool renewed, const unsigned
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
-	server_test_relieve (server);
+	server_test_renew_relieve (server);
 
 	if (!renewed) http_cerver_set_send_progress (server->http_cerver, false);
 	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
@@ -16878,6 +16958,26 @@ static void server_test_parted_check_whole (const unsigned int max) {
 static void test_server_renew_pieces (void) {
 
 	server_test_parted_check_whole (0);
+
+}
+
+// the same client, of a cerver with its defaults: a piece that takes its client more than a send timeout ends with it,
+// the first one or, when the kernels kept much of it, the second one
+static void test_server_renew_pieces_default (void) {
+
+	server_test_renew_relieved = false;
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_renew_relieved = true;
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
+	server_test_parted_take (server->port, &take);
+
+	test_check (take.whole <= 0, "a stream by pieces arrived whole without the relief of the pools");
+	test_check (take.failed >= 0.9, "a piece ended before its send timeout");
+	test_check (take.failed < 2.8, "a piece was given the send timeout again without the relief of the pools");
+
+	server_test_stop (server);
 
 }
 
@@ -18298,6 +18398,7 @@ static void server_tests_renew (void) {
 
 	server_test_renew_run (test_server_renew_whole);
 	server_test_renew_run (test_server_renew_off);
+	server_test_renew_run (test_server_renew_default);
 	server_test_renew_run (test_server_renew_closed);
 	server_test_renew_run (test_server_renew_closed_small);
 	server_test_renew_run (test_server_renew_connection_closed);
@@ -18311,6 +18412,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_stop);
 	server_test_renew_run (test_server_renew_stop_endless);
 	server_test_renew_run (test_server_renew_tail);
+	server_test_renew_run (test_server_renew_default_tail);
 	server_test_renew_run (test_server_renew_tail_max);
 	server_test_renew_run (test_server_renew_asked);
 	server_test_renew_run (test_server_renew_short_waits);
@@ -18328,6 +18430,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_two);
 	server_test_renew_run (test_server_renew_relief);
 	server_test_renew_run (test_server_renew_pieces);
+	server_test_renew_run (test_server_renew_pieces_default);
 	server_test_renew_run (test_server_renew_pieces_max);
 	server_test_renew_run (test_server_renew_pieces_waiting);
 	server_test_renew_run (test_server_renew_pieces_pool);
