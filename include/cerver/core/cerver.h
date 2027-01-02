@@ -626,6 +626,17 @@ struct _Cerver {
 	bool start_failed;
 
 	/**
+	 * @brief A thread is in cerver_start (), so the cerver is not released; read and written with __atomic.
+	 * @since 3.0b-52
+	 */
+	bool start_running;
+	/**
+	 * @brief The thread of #start_running.
+	 * @since 3.0b-52
+	 */
+	pthread_t start_thread_id;
+
+	/**
 	 * @brief The milliseconds that a send of the main poll waits for a client, 0 for only #send_timeout; see
 	 * cerver_set_poll_send_timeout_milliseconds ().
 	 */

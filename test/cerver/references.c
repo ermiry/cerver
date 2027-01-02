@@ -1234,6 +1234,8 @@ static void test_references_self_request (void) { queue_self (QUEUE_SELF_REQUEST
 
 static void test_references_self_direct (void) { queue_self (QUEUE_SELF_DIRECT); }
 
+static void queue_cerver_data_delete (void *counter_ptr) { test_counter_add ((unsigned int *) counter_ptr); }
+
 // tears its cerver down, and it still uses it when that returned
 static void queue_twice_use (const Packet *packet) {
 
@@ -1521,6 +1523,73 @@ static void test_references_twice_three (void) {
 
 }
 
+// a direct handler of the main poll runs in the thread of cerver_start (): a teardown in another one waits for it
+static void test_references_start_direct (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false);
+	Handler *handler = handler_create (queue_twice_wait_handler);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, true);
+	cerver_set_app_handlers (queue.cerver, handler, NULL);
+	cerver_set_cerver_data (queue.cerver, &queue_late, queue_cerver_data_delete);
+	queue_cerver_run (&queue);
+
+	const int client = queue_login (&queue, 1);
+	queue_send (client, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	pthread_t other;
+	test_check_int_eq (pthread_create (&other, NULL, queue_twice_thread, queue.cerver), 0, NULL);
+	(void) usleep (QUEUE_TWICE_PAUSE);
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the cerver was released inside its cerver_start ()");
+
+	test_counter_add (&queue_gate);
+	queue_thread_join (queue.thread, "cerver_start () did not return");
+	queue_thread_join (other, "the cerver_teardown () did not return");
+	test_check_unsigned_eq (queue_read (&queue_late), 1, "the cerver was not released");
+
+	(void) close (client);
+
+}
+
+// the thread of cerver_start () tears its cerver down, as a handler of a signal does
+static void *queue_start_teardown (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+	Cerver *cerver = (Cerver *) event_data->cerver;
+	cerver_event_data_delete (event_data);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+	test_check_str_eq (cerver->info->name, QUEUE_NAME, NULL);
+	test_counter_add (&queue_handled);
+
+	return NULL;
+
+}
+
+static void queue_start_self (const CerverHandlerType type) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, type, false);
+	cerver_set_cerver_data (queue.cerver, &queue_late, queue_cerver_data_delete);
+	queue_event_register (queue.cerver, CERVER_EVENT_STARTED, queue_start_teardown);
+
+	test_check_int_eq (pthread_create (&queue.thread, NULL, queue_cerver_thread, queue.cerver), 0, NULL);
+	queue_expect (&queue_handled, 1, "the cerver_teardown () of the start did not return");
+	queue_thread_join (queue.thread, "cerver_start () did not return");
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the cerver was released inside its cerver_start ()");
+
+	// the next one closes its port and releases it
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_late), 1, "the cerver was not released");
+
+}
+
+static void test_references_start_self_poll (void) { queue_start_self (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_references_start_self_threads (void) { queue_start_self (CERVER_HANDLER_TYPE_THREADS); }
+
 static void test_references_twice_handlers (void) { queue_twice_every (false); }
 
 static void test_references_twice_event (void) { queue_twice_every (true); }
@@ -1577,8 +1646,6 @@ static void test_references_admin_unread (void) {
 	(void) close (fd);
 
 }
-
-static void queue_cerver_data_delete (void *counter_ptr) { test_counter_add ((unsigned int *) counter_ptr); }
 
 // a client and an admin that do not end: the stop has a limit for each one of them
 static void test_references_admin_wait_client (void) {
@@ -2149,6 +2216,9 @@ int main (void) {
 	test_run (test_references_twice_event);
 	test_run (test_references_twice_stuck);
 	test_run (test_references_twice_three);
+	test_run (test_references_start_direct);
+	test_run (test_references_start_self_poll);
+	test_run (test_references_start_self_threads);
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);

@@ -105,6 +105,11 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * cerver waits for (one of its handlers, connections, events or updates) does not wait: it returns 0 at once, and the
  * cerver is still being torn down.
  *
+ * It waits for cerver_start () to return in its thread, up to the drain timeout and #CERVER_DRAIN_GRACE_TIMEOUT more
+ * seconds, and the memory is not released when it did not. The thread of cerver_start () can call it, from a signal
+ * handler or an event: the cerver stops, and another call releases its memory and its port once cerver_start ()
+ * returned.
+ *
  * An event with its own thread can not call it in any cerver, because it waits for that thread.
  *
  * @param[in] cerver the cerver, nobody uses it after the call when it returns 0, except the handler that called it, until

@@ -399,6 +399,9 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 
 #define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
+// the nanoseconds between two looks at a cerver_start () that did not return
+#define CERVER_START_WAIT_INTERVAL					1000000L
+
 // the last seconds of the grace, for the connections that are cut
 #define CERVER_DRAIN_CUT_TIMEOUT					1U
 
@@ -701,6 +704,33 @@ static void cerver_clean_thpool (Cerver *cerver) {
 
 static void cerver_clean_data (Cerver *cerver);
 
+static bool cerver_start_runs (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->start_running, __ATOMIC_SEQ_CST);
+
+}
+
+// the direct handlers of the main poll and the events of the start run in the thread of cerver_start (), that also uses
+// the cerver after them
+// returns false when that thread did not end in the time of the drain and its grace, or when it is the one that waits
+static bool cerver_start_wait (const Cerver *cerver) {
+
+	const struct timespec interval = { 0, CERVER_START_WAIT_INTERVAL };
+
+	const u64 deadline = event_clock_milliseconds () + (
+		((u64) cerver->drain_timeout + CERVER_DRAIN_GRACE_TIMEOUT) * CERVER_DRAIN_MILLISECONDS_PER_SECOND
+	);
+
+	if (cerver_start_runs (cerver) && !pthread_equal (cerver->start_thread_id, pthread_self ())) {
+		while (cerver_start_runs (cerver) && (event_clock_milliseconds () < deadline)) {
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+	return !cerver_start_runs (cerver);
+
+}
+
 // clean cerver data structures
 // the connections are drained before anything they use is released
 // returns false when a thread of the admins did not end, then the cerver is like one that was not drained
@@ -714,6 +744,9 @@ static bool cerver_clean (Cerver *cerver) {
 
 		// stop accepting new connections
 		cerver_stop_request (cerver);
+
+		// it can still be starting the threads that the next steps end
+		const bool start_ended = cerver_start_wait (cerver);
 
 		cerver_notify_teardown (cerver);
 
@@ -739,7 +772,7 @@ static bool cerver_clean (Cerver *cerver) {
 		// it may never return, so it does not hold this call like the ones of the first teardown do
 		const bool handlers_ended = !again || called_by_handler || cerver_handlers_wait (cerver);
 
-		if (!admins_ended || called_by_handler || !handlers_ended) {
+		if (!admins_ended || called_by_handler || !handlers_ended || !start_ended) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services
@@ -766,7 +799,8 @@ static bool cerver_clean (Cerver *cerver) {
 			cerver_clean_data (cerver);
 		}
 
-		cerver_close_socket (cerver);
+		// cerver_start () still uses the fds, that another socket would have after a close
+		if (start_ended) cerver_close_socket (cerver);
 	}
 
 	return admins_ended;

@@ -228,6 +228,8 @@ Cerver *cerver_new (void) {
 		cerver->listener_tls.disabled = false;
 
 		cerver->start_failed = false;
+		cerver->start_running = false;
+		cerver->start_thread_id = 0;
 
 		cerver->poll_send_timeout = CERVER_DEFAULT_POLL_SEND_TIMEOUT;
 	}

@@ -17,6 +17,7 @@
 #include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 #include <cerver/events/events.h>
+#include <cerver/handler/events.h>
 
 #include "cerver/events/internal.h"
 
@@ -746,6 +747,19 @@ static Cerver *group_test_torn = NULL;
 static unsigned int group_test_torn_result = 0;
 static unsigned int group_test_torn_ended = 0;
 static unsigned int group_test_torn_gate = 0;
+static unsigned int group_test_start_held = 0;
+
+// holds the thread of cerver_start ()
+static void *group_test_started_held (void *event_data_ptr) {
+
+	cerver_event_data_delete ((CerverEventData *) event_data_ptr);
+
+	test_counter_add (&group_test_start_held);
+	(void) test_wait_counter (&group_test_torn_gate, 1, GROUP_TEST_JOIN_SECONDS * test_time_scale ());
+
+	return NULL;
+
+}
 
 static void group_test_torn_reset (Cerver *cerver) {
 
@@ -754,6 +768,7 @@ static void group_test_torn_reset (Cerver *cerver) {
 	group_test_torn_result = 1;
 	__atomic_store_n (&group_test_torn_ended, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&group_test_torn_gate, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&group_test_start_held, 0, __ATOMIC_SEQ_CST);
 
 }
 
@@ -884,6 +899,77 @@ static void test_group_teardown_twice (void) {
 
 }
 
+// another thread tears the cerver down before cerver_start () returned: it is released after that
+static void test_group_teardown_start (void) {
+
+	GroupTest test;
+	(void) memset (&test, 0, sizeof (GroupTest));
+
+	test.cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	group_test_torn_reset (test.cerver);
+
+	test_check_unsigned_eq (
+		cerver_event_register (
+			test.cerver, CERVER_EVENT_STARTED, group_test_started_held, NULL, NULL, false, false
+		), 0, NULL
+	);
+
+	test_check_int_eq (pthread_create (&test.thread, NULL, group_test_thread, &test), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&group_test_start_held, 1, GROUP_TEST_WAIT * test_time_scale ()), 1, NULL
+	);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, group_test_teardown_thread, test.cerver), 0, NULL);
+
+	group_test_sleep (test_milliseconds (GROUP_TEST_TWICE_PAUSE));
+	test_check_unsigned_eq (
+		__atomic_load_n (&group_test_torn_ended, __ATOMIC_SEQ_CST), 0, "the teardown did not wait for cerver_start ()"
+	);
+
+	test_counter_add (&group_test_torn_gate);
+
+	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
+	test_check_unsigned_eq (test.start_result, 0, NULL);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+}
+
+// the thread of cerver_start () tears its cerver down before its loops run
+static void *group_test_started_teardown (void *event_data_ptr) {
+
+	cerver_event_data_delete ((CerverEventData *) event_data_ptr);
+
+	group_test_torn_result = cerver_teardown (group_test_torn);
+
+	return NULL;
+
+}
+
+static void test_group_teardown_start_self (void) {
+
+	GroupTest test;
+	(void) memset (&test, 0, sizeof (GroupTest));
+
+	test.cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	group_test_torn_reset (test.cerver);
+
+	test_check_unsigned_eq (
+		cerver_event_register (
+			test.cerver, CERVER_EVENT_STARTED, group_test_started_teardown, NULL, NULL, false, false
+		), 0, NULL
+	);
+
+	test_check_int_eq (pthread_create (&test.thread, NULL, group_test_thread, &test), 0, NULL);
+	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
+	test_check_unsigned_eq (group_test_torn_result, 0, NULL);
+
+	// it was kept for its cerver_start (), and the next one releases it
+	test_check_false (test.cerver->drained);
+	test_check_unsigned_eq (cerver_teardown (test.cerver), 0, NULL);
+
+}
+
 // a web cerver keeps its own connections, and it still needs its thpool
 static void test_group_web (void) {
 
@@ -913,6 +999,8 @@ void events_tests_group (void) {
 	test_run (test_group_senders);
 	test_run (test_group_teardown_loop);
 	test_run (test_group_teardown_twice);
+	test_run (test_group_teardown_start);
+	test_run (test_group_teardown_start_self);
 
 	(void) printf ("Done!\n");
 
