@@ -14,6 +14,7 @@
 #include <cerver/http/http3/http3.h>
 
 #include "../test.h"
+#include "client.h"
 
 #define SERVED_WAIT_MILLISECONDS	10
 #define SERVED_WAIT_ROUNDS			1000
@@ -28,6 +29,11 @@ typedef struct ServedOptions {
 	unsigned int max_connections;
 	unsigned int send_timeout;
 	unsigned int headers_timeout;
+	// it listens in the next port too
+	bool second;
+	// the seconds that its requests have to end when it stops
+	unsigned int drain;
+	unsigned int loops;
 	const Http3Settings *settings;
 	// more routes
 	void (*routes) (CerverHttp *http_cerver);
@@ -67,5 +73,7 @@ extern void served_join (ServedTest *test);
 extern void served_stats (const ServedTest *test, Http3Stats *stats);
 
 extern u64 served_active (const ServedTest *test);
+
+extern u64 served_setting (const H3Client *client, const u64 id);
 
 #endif

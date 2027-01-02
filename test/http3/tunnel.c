@@ -37,6 +37,9 @@
 #define TUNNEL_SEND_TIMEOUT			300
 #define TUNNEL_CLOSE_SIZE			2
 #define TUNNEL_MANY					20
+// almost the window of a stream: nothing else comes after it
+#define TUNNEL_WINDOW_SIZE			250000
+#define TUNNEL_WINDOW_ROUNDS		20
 
 static unsigned int tunnel_opened = 0;
 static unsigned int tunnel_closed = 0;
@@ -290,6 +293,25 @@ static void test_tunnel_messages (void) {
 
 }
 
+// messages that arrive complete before they are read: the rest of each one is taken without anything else that comes
+static void test_tunnel_window (void) {
+
+	ServedTest test;
+	tunnel_start (&test, NULL);
+	H3Client *client = h3_client_create (test.port);
+	char *data = (char *) calloc (1, TUNNEL_WINDOW_SIZE);
+	test_check_ptr (data);
+
+	H3Exchange *exchange = tunnel_open (client, "/ws/loop");
+	test_check_true (served_setting (client, HTTP3_SETTING_ID_ENABLE_CONNECT_PROTOCOL) == 1);
+	for (unsigned int i = 0; i < TUNNEL_WINDOW_ROUNDS; i++) tunnel_echo (client, exchange, data, TUNNEL_WINDOW_SIZE);
+
+	free (data);
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
 static void test_tunnel_many (void) {
 
 	ServedTest test;
@@ -458,6 +480,7 @@ void http3_tests_tunnel (void) {
 	(void) printf ("Testing the WebSockets of HTTP/3...\n");
 
 	test_run (test_tunnel_messages);
+	test_run (test_tunnel_window);
 	test_run (test_tunnel_many);
 	test_run (test_tunnel_rejected);
 	test_run (test_tunnel_leaves);

@@ -14,6 +14,7 @@
 
 #define H3_CLIENT_EXCHANGES				128
 #define H3_CLIENT_FIELD_SIZE			128
+#define H3_CLIENT_SETTINGS_SIZE			64
 
 // a request of a client and what it got
 typedef struct H3Exchange {
@@ -56,9 +57,16 @@ typedef struct H3Client {
 	Http3Header header;
 	bool typed;
 	u64 skip;
+	// the settings of its server, as they came
+	bool in_settings;
+	u8 settings[H3_CLIENT_SETTINGS_SIZE];
+	size_t settings_length;
 	// it reads nothing of the responses
 	bool stopped;
 	bool goaway;
+	// the fields more that its requests have, and the bytes of the value of each one
+	size_t extra;
+	size_t extra_size;
 	// its turns, the ones that did not wait, and the datagrams that it received
 	unsigned long n_steps;
 	unsigned long n_expired;
@@ -82,7 +90,7 @@ extern H3Client *h3_client_begin (const u16 port);
 // tells its server that it leaves
 extern void h3_client_delete (H3Client *client);
 
-// length: the content-length that it says, -1 for none
+// said: the content-length that it says, -1 for none, -2 for none and a stream that does not end
 extern H3Exchange *h3_client_ask (
 	H3Client *client, const char *method, const char *path, const void *body, const size_t length, const long said
 );

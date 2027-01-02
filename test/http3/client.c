@@ -243,6 +243,15 @@ H3Exchange *h3_client_ask (
 		(void) snprintf (value, sizeof (value), "%ld", said);
 		h3_client_field (&writer, "content-length", value);
 	}
+	for (size_t i = 0; i < client->extra; i++) {
+		char name[H3_CLIENT_FIELD_SIZE];
+		char value[H3_CLIENT_FIELD_SIZE * 8];
+		(void) snprintf (name, sizeof (name), "x-extra-%lu", (unsigned long) i);
+		test_check_true (client->extra_size < sizeof (value));
+		(void) memset (value, 'v', client->extra_size);
+		value[client->extra_size] = '\0';
+		h3_client_field (&writer, name, value);
+	}
 
 	u8 bytes[H3_CLIENT_BYTES * 2];
 	QuicWriter frames;
@@ -254,7 +263,7 @@ H3Exchange *h3_client_ask (
 
 	exchange->body = (const u8 *) body;
 	exchange->body_left = length;
-	test_check_true (quic_stream_write (exchange->stream, bytes, frames.length, !length) == frames.length);
+	test_check_true (quic_stream_write (exchange->stream, bytes, frames.length, !length && (said >= -1)) == frames.length);
 
 	return exchange;
 
@@ -457,11 +466,18 @@ static void h3_client_control (H3Client *client) {
 		else if (client->skip) {
 			taken = (client->skip < ready) ? (size_t) client->skip : ready;
 			client->skip -= taken;
+
+			if (client->in_settings) {
+				test_check_true ((client->settings_length + taken) <= sizeof (client->settings));
+				(void) memcpy (client->settings + client->settings_length, data, taken);
+				client->settings_length += taken;
+			}
 		}
 
 		else if (http3_header_read (&client->header, data, ready, 2, values, &taken)) {
 			client->goaway = client->goaway || (values[0] == HTTP3_FRAME_TYPE_GOAWAY);
 			client->skip = values[1];
+			client->in_settings = (values[0] == HTTP3_FRAME_TYPE_SETTINGS);
 		}
 
 		quic_stream_read (client->server_control, taken);
