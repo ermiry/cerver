@@ -4548,6 +4548,11 @@ static void test_server_pressure_held (void) {
 		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
 	}
 
+	// each one of them had its request to answer: one that did not would end without a word
+	const unsigned int answered = __atomic_load_n (&held_sent, __ATOMIC_SEQ_CST);
+	const unsigned int left = __atomic_load_n (&held_failed, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (answered + left, SERVER_TEST_HELD_REQUESTS, "a thread had no request to answer");
+
 	(void) close (waiting);
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (busy[idx]);
 
