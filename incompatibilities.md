@@ -35,9 +35,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **With the relief on, a slow client can still be ended by its send timeout,** also one that is well above the 8 KiB
   per second: its kernel confirms in steps, and one that receives a lot at once, and then confirms nothing, or too
   little, for longer than a send timeout, looks like one that does not read. It is not rare for a client with a large
-  buffer, nor for one that limits its own speed. Before, those clients were ended after their first send timeout. A
-  cerver with large responses for them can choose a longer send timeout, that has to be enough for the whole response:
-  it is not given again.
+  buffer or window, mostly for one that limits its own speed by receiving a lot and then waiting. Before, those clients
+  were ended after their first send timeout. A cerver with large responses for them can choose a longer send timeout,
+  that has to be enough for the whole response: it is not given again.
 - **With the relief on, what a client took of its response pays for the time that it is silent after it,** so the relief
   ends less of the clients that read than in the 2.4: one that takes a large part at once and then reads it slowly, or
   that only tells what it read every few megabytes in HTTP/2, keeps its thread for that time, two minutes at most. A
@@ -74,7 +74,7 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   and opens it again after more than a send timeout, can lose its response although it was receiving what had left
   before. By pieces it is what usually happens to that client with a thread for each connection, and it also happens
   with event loops, because each piece starts its own count. Before, those clients were ended too. A longer send
-  timeout, enough for each piece, avoids it.
+  timeout, enough for the whole response, or for each piece when it is sent by pieces, avoids it.
 - **With the relief on, a stream by pieces can last longer than `http_cerver_set_send_max_milliseconds ()`:** once that
   time passed, a piece is not given its send timeout again only when another request waits for a thread of the pool
   whose thread sends it. The time that a handler takes between two pieces is not counted as time of its client. In

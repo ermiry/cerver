@@ -314,13 +314,14 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  *
  * The kernel of a client confirms what it takes in steps, and not as its program reads. Once the buffer that a slow
  * client receives in is full, its kernel can wait to confirm more until the client read a good part of it, and with a
- * large buffer that can be longer than a send timeout. A client that limits its own speed can do the same: it receives
- * a lot at once, and nothing for a long while. So a client that is well above the least rate can have a send timeout
- * in which too little or nothing was confirmed, and its response ends there. The rate that a client needs to be always
- * safe is higher than the least, and depends on its buffer and on how it reads. A cerver with large responses for those
- * clients can have a longer send timeout of its own, that has to be enough for the whole response because it is not
- * given again, or a lower http_cerver_set_send_pressure_min_rate (), that still needs something confirmed in each send
- * timeout and also leaves the slow clients of a pool with their threads for longer.
+ * large buffer that can be longer than a send timeout. It is not rare for a client with a large buffer or window,
+ * mostly for one that limits its own speed by receiving a lot and then waiting. So a client that is well above the
+ * least rate can have a send timeout in which too little or nothing was confirmed, and its response ends there. The
+ * rate that a client needs to be always safe is higher than the least, and depends on its buffer and on how it reads.
+ * A cerver with large responses for those clients can have a longer send timeout of its own, that has to be enough for
+ * the whole response because it is not given again, or a lower http_cerver_set_send_pressure_min_rate (), that still
+ * needs something confirmed in each send timeout and also leaves the slow clients of a pool with their threads for
+ * longer.
  *
  * The time that a handler takes between two sends of a response that is not a stream counts as the one of its client,
  * as it always did.
