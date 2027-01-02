@@ -45,6 +45,8 @@
 // the cut of the ones that do not read starts in the last second of a drain of one and its grace, and one that starts
 // to read this long after it did not stop
 #define H3_BODY_LATE_SECONDS			((double) CERVER_DRAIN_GRACE_TIMEOUT + 0.128)
+// what it leaves for then: more than its window, that has to be used, and few bytes for a build with a sanitizer
+#define H3_BODY_LATE_SIZE				600000
 #define H3_BODY_STREAMS					4
 // the milliseconds that a paused body is looked at
 #define H3_BODY_REST					300
@@ -601,7 +603,7 @@ static void test_h3_body_stop_late (void) {
 	H3Client *client = h3_client_create (test.port);
 
 	const H3Exchange *exchange = h3_client_ask (client, "GET", "/pool/big", NULL, 0, -1);
-	while (!exchange->length) h3_client_step (client);
+	while (exchange->length < (H3_BODY_SERVED_SIZE - H3_BODY_LATE_SIZE)) h3_client_step (client);
 	client->stopped = true;
 	test_check_true (!exchange->ended);
 
