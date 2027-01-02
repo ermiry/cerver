@@ -608,7 +608,6 @@ static unsigned int server_test_port = SERVER_TEST_PORT_BASE;
 
 // keeps the /block requests working until it is opened
 static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gate_cond = PTHREAD_COND_INITIALIZER;
 static bool gate_open = false;
 static unsigned int gate_waiting = 0;
 
@@ -625,7 +624,6 @@ static void server_test_gate_open (void) {
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_open = true;
-	(void) pthread_cond_broadcast (&gate_cond);
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 }
@@ -689,7 +687,7 @@ static void server_test_block_wait (void) {
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_waiting += 1;
-	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	test_wait_until_with (gate_open, test_wait_pause_unlocked (&gate_mutex));
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 }
@@ -777,7 +775,7 @@ static void server_test_block_sent_handler (
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_waiting += 1;
-	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	test_wait_until_with (gate_open, test_wait_pause_unlocked (&gate_mutex));
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 }
@@ -983,7 +981,7 @@ static void server_test_gone_handler (
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_waiting += 1;
-	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	test_wait_until_with (gate_open, test_wait_pause_unlocked (&gate_mutex));
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
@@ -1345,7 +1343,10 @@ static void server_test_deadline_endless_handler (
 	test_check_ptr (response);
 
 	u8 result = http_response_stream_begin (http_receive, response);
+	const double limit = test_wait_limit ();
 	while (!result) {
+		test_wait_check (limit, "the end of the stream that nobody reads");
+
 		result = http_response_stream_write (http_receive, "event", sizeof ("event") - 1);
 		if (!result) server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
 	}
@@ -1698,9 +1699,7 @@ static void server_test_late_handler (
 
 	(void) request;
 
-	while (!__atomic_load_n (&http_receive->cr->cerver->drain_expired, __ATOMIC_SEQ_CST)) {
-		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-	}
+	test_wait_until (__atomic_load_n (&http_receive->cr->cerver->drain_expired, __ATOMIC_SEQ_CST));
 
 	server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
 
@@ -1718,9 +1717,7 @@ static void server_test_before_handler (
 
 	(void) request;
 
-	while (!__atomic_load_n (&http_receive->http_cerver->drain_expired, __ATOMIC_SEQ_CST)) {
-		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-	}
+	test_wait_until (__atomic_load_n (&http_receive->http_cerver->drain_expired, __ATOMIC_SEQ_CST));
 
 	(void) sleep (SERVER_TEST_BEFORE_SECONDS);
 	server_test_sleep (SERVER_TEST_BEFORE_INTERVAL);
@@ -3253,7 +3250,7 @@ static int server_test_rejected_client (const ServerTest *server) {
 	const int fd = server_test_connect (server->port);
 	server_test_send (fd, rejected_request);
 
-	while (!server_test_has_response (fd)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (server_test_has_response (fd));
 
 	return fd;
 
@@ -3524,7 +3521,7 @@ static void test_server_rejected_no_fds (void) {
 
 	const int fd = server_test_connect (server->port);
 	server_test_send (fd, "GET ");
-	while (!thpool_get_num_threads_working (server->cerver->thpool)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 
 	// the lowest free one, so the fds that are open still work
 	const int next = dup (fd);
@@ -7040,12 +7037,7 @@ static void server_test_check_unavailable (const char *response) {
 // otherwise it can take the only queue slot
 static void server_test_wait_idle (Cerver *cerver) {
 
-	while (
-		thpool_get_queued (cerver->thpool)
-		|| thpool_get_num_threads_working (cerver->thpool)
-	) {
-		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-	}
+	test_wait_until (!thpool_get_queued (cerver->thpool) && !thpool_get_num_threads_working (cerver->thpool));
 
 }
 
@@ -7075,7 +7067,7 @@ static void test_server_overload_reject (void) {
 	server_test_fill (server->cerver, server->port, &working, &queued);
 
 	// waits until the second connection is queued
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int rejected = server_test_connect (server->port);
 	server_test_send (rejected, ok_request);
@@ -7169,7 +7161,7 @@ static void test_server_drain_run (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	ServerTestTeardown teardown = { server, false };
 	pthread_t thread_id;
@@ -7203,7 +7195,7 @@ static void test_server_drain_reject (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	ServerTestTeardown teardown = { server, false };
 	pthread_t thread_id;
@@ -7254,7 +7246,7 @@ static void server_test_drain_unread (const char *request, const bool late) {
 	const int fd = server_test_connect_small (server->port);
 	server_test_send (fd, request);
 	if (late) server_test_gate_wait_for (1);
-	else while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	else test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 
 	ServerTestTeardown teardown = { server, false };
 	pthread_t thread_id;
@@ -7330,7 +7322,7 @@ static void test_server_drain_read (void) {
 
 	const int fd = server_test_connect_small (server->port);
 	server_test_send (fd, deadline_big_request);
-	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 
 	ServerTestTeardown teardown = { server, false };
 	pthread_t thread_id;
@@ -7369,9 +7361,7 @@ static void test_server_drain_read_file (void) {
 	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
 
 	// the cerver exists at least until its handler ends
-	while (!__atomic_load_n (&server->cerver->drain_expired, __ATOMIC_SEQ_CST)) {
-		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-	}
+	test_wait_until (__atomic_load_n (&server->cerver->drain_expired, __ATOMIC_SEQ_CST));
 
 	server_test_gate_open ();
 	(void) server_test_drain (fd);
@@ -7424,7 +7414,7 @@ static void server_test_drain_endless (const char *request, const int error, con
 
 	ServerTestReader reader = { server_test_connect_small (server->port), 0, { 0 } };
 	server_test_send (reader.fd, request);
-	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 
 	pthread_t reader_id;
 	test_check_int_eq (pthread_create (&reader_id, NULL, server_test_reader_thread, &reader), 0, NULL);
@@ -7510,9 +7500,7 @@ static void test_server_drain_upload (void) {
 	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
 
 	else {
-		while (thpool_get_num_threads_working (server->cerver->thpool) < 1) {
-			server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-		}
+		test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 	}
 
 	pthread_t uploader_id;
@@ -7559,7 +7547,7 @@ static void server_test_drain_late (const char *route) {
 
 	int fd = server_test_connect (server->port);
 	server_test_send (fd, request);
-	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_num_threads_working (server->cerver->thpool));
 
 	server_test_stop (server);
 
@@ -7638,7 +7626,7 @@ static void test_server_health_full (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	const double start = server_test_now ();
 	server_test_request (port, health_request, status_ok);
@@ -8495,7 +8483,7 @@ static void test_server_events_rejected_stop (void) {
 
 	const int fd = server_test_connect (server->port);
 	server_test_send (fd, oversized_request);
-	while (!server_test_has_response (fd)) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (server_test_has_response (fd));
 
 	const double start = server_test_now ();
 	server_test_stop (server);
@@ -8645,7 +8633,7 @@ static void test_server_events_parked (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int first = server_test_connect (server->port);
 	server_test_send (first, ok_request);
@@ -8691,7 +8679,7 @@ static void test_server_events_wait_timeout (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	const double start = server_test_now ();
 
@@ -8732,7 +8720,7 @@ static void test_server_events_wait_disabled (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int rejected = server_test_connect (server->port);
 	server_test_send (rejected, ok_request);
@@ -8766,7 +8754,7 @@ static void test_server_events_reject_before_body (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int rejected = server_test_connect (server->port);
 	server_test_send (rejected, slow_body_headers);
@@ -8810,7 +8798,7 @@ static void test_server_events_rejected_uploads (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	// the whole request is read and its file is written while it waits for its place
 	int waiting = server_test_connect (server->port);
@@ -8927,7 +8915,7 @@ static void test_server_events_drain_parked (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int parked = server_test_connect (server->port);
 	server_test_send (parked, ok_request);
@@ -8963,7 +8951,7 @@ static void test_server_events_drain_parked_reject (void) {
 
 	int working = -1, queued = -1;
 	server_test_fill (server->cerver, server->port, &working, &queued);
-	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	test_wait_until (thpool_get_queued (server->cerver->thpool));
 
 	int parked = server_test_connect (server->port);
 	server_test_send (parked, ok_request);
