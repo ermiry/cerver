@@ -289,13 +289,16 @@ struct Http2Stream {
 	double send_deadline;
 	u64 send_framed;
 
-	// when that time was set, what had left the stream then, and the first time that it was set for the response;
-	// and what its client had confirmed of the connection then, if it is known
+	// when that time was set, what had left the stream then, and the first time that it was set for the response
 	double send_since;
 	u64 send_left;
 	double send_first;
+	// what its client had confirmed of the connection, if it is known, and when: its loop asks for it after it wrote,
+	// only when the response is still there, and until then the response is one of the uncounted ones of the connection
 	u64 send_acked;
+	double send_acked_since;
 	bool send_known;
+	bool send_uncounted;
 	// its handler gave it by pieces, so the most time of all its sends does not end what is left of it
 	bool send_pieces;
 
@@ -538,6 +541,9 @@ struct Http2Connection {
 	Http2Stream *sending_last;
 	u64 framed;
 	unsigned int n_senders;
+
+	// the responses whose handler ended and whose loop did not ask yet what their client confirmed
+	unsigned int n_uncounted;
 
 	// a write of a WebSocket waits for a place in the queue
 	bool tunnels_blocked;

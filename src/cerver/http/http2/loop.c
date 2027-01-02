@@ -392,7 +392,19 @@ static void http2_loop_tunnel_notify (Http2Stream *stream) {
 
 }
 
+// called with the mutex of the connection
+static void http2_loop_send_counted (Http2Connection *connection, Http2Stream *stream) {
+
+	if (stream->send_uncounted) {
+		stream->send_uncounted = false;
+		connection->n_uncounted -= 1;
+	}
+
+}
+
 void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
+
+	http2_loop_send_counted (connection, stream);
 
 	http2_loop_sending_remove (connection, stream);
 
@@ -949,11 +961,13 @@ static void http2_loop_send_deadline_set (Http2Stream *stream, const double now)
 	stream->send_left = stream->response_framed;
 	if (stream->send_first <= 0) stream->send_first = now;
 
-	// only asked for when it can be used: it is a call to the kernel for each response that left something
-	bool closed = false;
-	stream->send_acked = 0;
-	stream->send_known = http2_loop_output_renews (connection)
-		&& http_pressure_acked (connection->socket->sock_fd, &stream->send_acked, &closed);
+	// what its client confirmed is not asked for here: it is a call to the kernel, and almost all the responses leave
+	// whole in the next write (http2_loop_count_sends ())
+	stream->send_known = false;
+	if (stream->in_table && !stream->tunnel && !stream->send_uncounted && http2_loop_output_renews (connection)) {
+		stream->send_uncounted = true;
+		connection->n_uncounted += 1;
+	}
 
 	http2_loop_deadline_add (connection, stream->send_deadline);
 
@@ -1696,6 +1710,32 @@ static bool http2_loop_output_renewed (Http2Connection *connection, const double
 
 }
 
+// the responses whose handler ended and that are still there after a write have their count from now: what their client
+// confirmed of the connection so far, that is asked for once for all of them. One whose count could not start is only
+// given more time by what leaves its stream, or by its turn
+// called with the mutex of the connection
+static void http2_loop_count_sends (Http2Connection *connection) {
+
+	u64 acked = 0;
+	bool closed = false;
+	const bool known = http_pressure_acked (connection->socket->sock_fd, &acked, &closed);
+	const double now = http2_time ();
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		Http2Stream *stream = connection->streams[index];
+
+		if (stream && stream->send_uncounted) {
+			stream->send_known = known;
+			stream->send_acked = acked;
+			stream->send_acked_since = now;
+
+			http2_loop_send_counted (connection, stream);
+		}
+	}
+
+}
+
 // writes what the socket takes, one output at most: the other connections of the loop have their turns
 static void http2_loop_write (Http2Connection *connection) {
 
@@ -1735,6 +1775,9 @@ static void http2_loop_write (Http2Connection *connection) {
 		http2_bytes_count (&connection->queue.control)
 		|| http2_connection_has_sender (connection)
 	);
+
+	// with more to write that the socket can take, the next write comes at once and can be the last one of them
+	if (connection->n_uncounted && !connection->writes_more) http2_loop_count_sends (connection);
 
 	// a connection that has nothing to send does not keep memory for it
 	if (taken && !connection->writes_more) http2_queue_clear (&connection->queue);
@@ -3117,7 +3160,9 @@ static bool http2_loop_response_taken (const Http2Connection *connection, const 
 		// with a window closed, only what left the stream: its client can not take more of it. With the two open,
 		// what its client confirmed of the connection: the socket can take nothing for a while from a client that
 		// reads, and a stream that waits for its turn is not one that nobody takes
+		// each one is counted from its own moment
 		u64 took = 0;
+		double since = stream->send_since;
 		if ((stream->send_window <= 0) || (connection->send_window <= 0)) {
 			took = stream->response_framed - stream->send_left;
 		}
@@ -3128,11 +3173,14 @@ static bool http2_loop_response_taken (const Http2Connection *connection, const 
 			if (
 				stream->send_known && http_pressure_acked (connection->socket->sock_fd, &acked, &closed)
 				&& (acked > stream->send_acked)
-			) took = acked - stream->send_acked;
+			) {
+				took = acked - stream->send_acked;
+				since = stream->send_acked_since;
+			}
 		}
 
 		const double least = (double) http_cerver_get_send_pressure_min_rate (connection->http_cerver)
-			* (now - stream->send_since);
+			* (now - since);
 		const double most = http2_loop_seconds (connection->http_cerver->send_max);
 
 		taken = took && ((double) took >= least)
