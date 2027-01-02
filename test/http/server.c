@@ -6313,9 +6313,11 @@ static void test_server_pressure_single (void) {
 
 }
 
-// the round trips of the tests, in microseconds, and the secs before what a client that reads took is known: two of
-// the first one, and longer when its connection tells no round trip until then. No test waits for the last time
+// the round trips of the tests, in microseconds, the second one of a client that is near, and the secs before what a
+// client that reads took is known: two of the first one, and longer when its connection tells no round trip until
+// then. No test waits for the last time
 #define SERVER_TEST_FAR_ROUND_TRIP				600000
+#define SERVER_TEST_FAR_NEAR					200
 #define SERVER_TEST_FAR_LONGEST					10000000
 #define SERVER_TEST_FAR_CONFIRMS				1.2
 #define SERVER_TEST_FAR_UNKNOWN					2.0
@@ -6324,14 +6326,18 @@ static void test_server_pressure_single (void) {
 // the requests that wait, more than twice the threads of a pool with one: its clients are judged as soon as they can be
 #define SERVER_TEST_FAR_WAITING					3
 
-// the secs in which the response of a client that is far away and takes nothing ends: with its distance, with the
-// most that a distance counts, and when its response went on for some seconds before
-#define SERVER_TEST_FAR_LEAST					1.2
-#define SERVER_TEST_FAR_MOST					3.0
-#define SERVER_TEST_FAR_LONGEST_LEAST			2.2
-#define SERVER_TEST_FAR_LONGEST_MOST			3.6
+// the secs in which the response of a client that has room and takes nothing ends, however far away it is, and when
+// its response went on for some seconds before
+#define SERVER_TEST_FAR_LEAST					2.2
+#define SERVER_TEST_FAR_MOST					3.6
 #define SERVER_TEST_FAR_PATIENT_LEAST			3.5
 #define SERVER_TEST_FAR_PATIENT_MOST			5.6
+
+// the same for one that has no room: it is watched for two seconds after its distance, or after the most of them
+#define SERVER_TEST_FAR_CLOSED_LEAST			3.2
+#define SERVER_TEST_FAR_CLOSED_MOST				4.3
+#define SERVER_TEST_FAR_CLOSED_LONGEST_LEAST	4.2
+#define SERVER_TEST_FAR_CLOSED_LONGEST_MOST		5.4
 
 // the tenths of a second that the client of the pieces stops for
 #define SERVER_TEST_FAR_PATIENT_STOP			65
@@ -6386,7 +6392,9 @@ static unsigned int server_test_far_late (ServerTestPressureReader *readers, con
 // every thread of a pool sends to a client that reads and is far away, with many requests waiting: what they took is
 // known only after two round trips, and none of their responses ends
 // returns false when one ended and its client did not read on time, so it says nothing
-static bool server_test_pressure_far_once (const bool known) {
+static bool server_test_pressure_far_once (
+	const unsigned int round_trip, const bool known, const double confirms
+) {
 
 	// all of it is sent before the send timeout also in a machine without time for it
 	ServerTest *server = server_test_pressure_start (
@@ -6395,7 +6403,7 @@ static bool server_test_pressure_far_once (const bool known) {
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
-	test_far_start (SERVER_TEST_FAR_ROUND_TRIP, known, known ? SERVER_TEST_FAR_CONFIRMS : SERVER_TEST_FAR_UNKNOWN);
+	test_far_start (round_trip, known, confirms);
 
 	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
 	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
@@ -6449,11 +6457,11 @@ static bool server_test_pressure_far_once (const bool known) {
 
 }
 
-static void server_test_pressure_far (const bool known) {
+static void server_test_pressure_far (const unsigned int round_trip, const bool known, const double confirms) {
 
 	bool judged = false;
 	for (unsigned int idx = 0; (idx < SERVER_TEST_FAR_TRIES) && !judged; idx++) {
-		judged = server_test_pressure_far_once (known);
+		judged = server_test_pressure_far_once (round_trip, known, confirms);
 		if (!judged) (void) fprintf (stderr, "FAR a response ended, but the machine did not let its client read on time\n");
 	}
 
@@ -6467,14 +6475,22 @@ static void server_test_pressure_far (const bool known) {
 
 static void test_server_pressure_far (void) {
 
-	server_test_pressure_far (true);
+	server_test_pressure_far (SERVER_TEST_FAR_ROUND_TRIP, true, SERVER_TEST_FAR_CONFIRMS);
+
+}
+
+// the first round trip was the one of a client that is near, and then its network is slow: what it takes is known
+// long after two of them. Its kernel has room all that time
+static void test_server_pressure_far_slow (void) {
+
+	server_test_pressure_far (SERVER_TEST_FAR_NEAR, true, SERVER_TEST_FAR_CONFIRMS);
 
 }
 
 // the connection tells no round trip until its client confirms something: it is not taken for one that is near
 static void test_server_pressure_far_unknown (void) {
 
-	server_test_pressure_far (false);
+	server_test_pressure_far (SERVER_TEST_FAR_ROUND_TRIP, false, SERVER_TEST_FAR_UNKNOWN);
 
 }
 
@@ -6516,18 +6532,47 @@ static void test_server_pressure_far_stopped (void) {
 // one that tells a distance that no client has gains no more than the most of them
 static void test_server_pressure_far_longest (void) {
 
-	server_test_pressure_far_stopped (
-		SERVER_TEST_FAR_LONGEST, SERVER_TEST_FAR_LONGEST_LEAST, SERVER_TEST_FAR_LONGEST_MOST
-	);
+	server_test_pressure_far_stopped (SERVER_TEST_FAR_LONGEST, SERVER_TEST_FAR_LEAST, SERVER_TEST_FAR_MOST);
 
 }
 
 // a connection that never tells its round trip, of a client that takes nothing, is one of the longest
 static void test_server_pressure_far_untold (void) {
 
-	server_test_pressure_far_stopped (0, SERVER_TEST_FAR_LONGEST_LEAST, SERVER_TEST_FAR_LONGEST_MOST);
+	server_test_pressure_far_stopped (0, SERVER_TEST_FAR_LEAST, SERVER_TEST_FAR_MOST);
 
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+
+// one that has no room is counted from when its distance passed, and it is watched after it. A kernel before 5.4 does
+// not tell whether it has
+static void test_server_pressure_far_closed (void) {
+
+	test_far_window = 0;
+
+	server_test_pressure_far_stopped (
+		SERVER_TEST_FAR_ROUND_TRIP, SERVER_TEST_FAR_CLOSED_LEAST, SERVER_TEST_FAR_CLOSED_MOST
+	);
+
+	test_far_window = TEST_FAR_WINDOW;
+
+}
+
+// the same with a distance that no client has: only the most of them counts
+static void test_server_pressure_far_closed_longest (void) {
+
+	test_far_window = 0;
+
+	server_test_pressure_far_stopped (
+		SERVER_TEST_FAR_LONGEST, SERVER_TEST_FAR_CLOSED_LONGEST_LEAST, SERVER_TEST_FAR_CLOSED_LONGEST_MOST
+	);
+
+	test_far_window = TEST_FAR_WINDOW;
+
+}
+
+#endif
 
 // a client that is far away took the pieces of a stream for some seconds, and stops in its first wait: the time of its
 // distance is not added to the one that it has for what it took before
@@ -6540,6 +6585,9 @@ static void test_server_pressure_far_patient (void) {
 	__atomic_store_n (&parts_go, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&parts_ended, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&parts_failed, 0, __ATOMIC_SEQ_CST);
+
+	// what it took pays for less than a second: only its distance is what this test asks about
+	http_cerver_set_send_pressure_min_rate ((HttpCerver *) server->cerver->cerver_data, SERVER_TEST_PRESSURE_DEAR_RATE);
 
 	test_far_start (SERVER_TEST_FAR_LONGEST, true, SERVER_TEST_FAR_NEVER);
 
@@ -10963,10 +11011,15 @@ void http_tests_pressure (void) {
 		test_run (test_server_pressure_kept_stream);
 		test_run (test_server_pressure_kept_stream_stopped);
 		test_run (test_server_pressure_far);
+		test_run (test_server_pressure_far_slow);
 		test_run (test_server_pressure_far_unknown);
 		test_run (test_server_pressure_far_stopped);
 		test_run (test_server_pressure_far_longest);
 		test_run (test_server_pressure_far_untold);
+		#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+		test_run (test_server_pressure_far_closed);
+		test_run (test_server_pressure_far_closed_longest);
+		#endif
 		test_run (test_server_pressure_far_patient);
 
 		(void) alarm (0);

@@ -37,6 +37,9 @@ static unsigned int test_far_round_trip = 0;
 static bool test_far_known = false;
 static double test_far_until = 0;
 
+// the window that its client told last, until something is confirmed: a test sets it to 0 for one without room
+static unsigned int test_far_window = TEST_FAR_WINDOW;
+
 // libcerver.so finds this one before the one of the system
 TEST_FAR_LINKAGE int getsockopt (
 	int fd, int level, int name, void *__restrict value, socklen_t *__restrict length
@@ -55,12 +58,12 @@ TEST_FAR_LINKAGE int getsockopt (
 		const bool confirms = (test_wait_now () >= test_far_until);
 		info->tcpi_rtt = (confirms || test_far_known) ? test_far_round_trip : 0;
 
-		// the window that its client told last is open, what it took is on its way
+		// what it took is on its way
 		if (!confirms) {
 			info->tcpi_bytes_acked = 1;
 
 			#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
-			info->tcpi_snd_wnd = TEST_FAR_WINDOW;
+			info->tcpi_snd_wnd = test_far_window;
 			#endif
 		}
 	}

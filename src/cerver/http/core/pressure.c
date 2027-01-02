@@ -116,6 +116,10 @@ typedef struct HttpPressureWatch {
 	u64 previous_time;
 	bool has_previous;
 
+	// its client had room until the response settled, so what it did not confirm can be on its way: a network that is
+	// slow, or that sends it again, is not a client that does not read. It is never asked again after that
+	bool room;
+
 	// what the kernel of its client took by itself when the response started is not what its client reads: a
 	// client that has no room a moment after the first wait is counted from there, once. What it had taken then,
 	// and when its speed is counted from
@@ -449,8 +453,10 @@ static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 n
 		|| ((now >= watch->rated) && ((now - watch->rated) >= HTTP_PRESSURE_OBSERVED));
 
 	// the time of its distance is not one more: a response that went on for a while has its patience already
+	// one that had room has the most of them, the time that one without room is watched for: its first round trip was
+	// measured before its network had anything to take
 	const u64 patient = grace + watch->patience;
-	const u64 far = __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
+	const u64 far = watch->room ? HTTP_PRESSURE_FAR_MOST : __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
 	const u64 least = (far > patient) ? far : patient;
 
 	return watch->judged && (now >= watch->started) && ((now - watch->started) >= least) && observed
@@ -818,6 +824,7 @@ static void http_pressure_count (
 	// all the same. Only a stream that was given nothing is counted as it was, its window started closed
 	const u64 far = __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
 	const u64 settles = (far > HTTP_PRESSURE_SETTLE) ? far : HTTP_PRESSURE_SETTLE;
+	if (!watch->settled) watch->room = !closed;
 	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= settles)) {
 		watch->settled = true;
 
@@ -948,6 +955,7 @@ static void http_pressure_starts (HttpPressureWatch *watch, const bool measured,
 	watch->looked = watch->started;
 	watch->busy = false;
 
+	watch->room = false;
 	watch->settled = false;
 	watch->discount = 0;
 	watch->rated = watch->started;
@@ -1310,6 +1318,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->previous_time = 0;
 	watch->has_previous = false;
 
+	watch->room = false;
 	watch->settled = false;
 	watch->discount = 0;
 	watch->rated = 0;
