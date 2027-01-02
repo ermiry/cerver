@@ -53,6 +53,10 @@ typedef struct EndpointTest {
 	unsigned int opened;
 	unsigned int closed;
 	u64 error;
+	// the handshakes that did not end, the ones whose time ended, and the state of the last one
+	unsigned int failed;
+	unsigned int late;
+	QuicConnectionState failed_state;
 	bool refuses;
 	// the bytes that each stream answers
 	size_t answer;
@@ -134,6 +138,15 @@ static void *endpoint_opened (void *owner, QuicConnection *connection) {
 
 }
 
+static void endpoint_failed (void *owner, const QuicConnection *connection, const bool late) {
+
+	EndpointTest *test = (EndpointTest *) owner;
+	test->failed += 1;
+	if (late) test->late += 1;
+	test->failed_state = connection->state;
+
+}
+
 static void endpoint_write (EndpointWork *work) {
 
 	u8 bytes[4096];
@@ -207,6 +220,7 @@ static void endpoint_create (EndpointTest *test, const size_t connections_max) {
 	settings.parameters = &parameters;
 	settings.secrets = &test->secrets;
 	settings.owner.opened = endpoint_opened;
+	settings.owner.failed = endpoint_failed;
 	settings.owner.readable = endpoint_readable;
 	settings.owner.writable = endpoint_writable;
 	settings.owner.closed = endpoint_closed;
@@ -653,6 +667,8 @@ static void test_endpoint_failed (void) {
 	for (unsigned int i = 0; i < QUIC_ENDPOINT_FAILED_RETRY; i++) (void) endpoint_give (&test, &client.address, bytes, length);
 	test_check_false (endpoint_take (&test));
 	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
+	test_check_unsigned_eq (test.failed, QUIC_ENDPOINT_FAILED_RETRY, NULL);
+	test_check_unsigned_eq (test.late, 0, NULL);
 
 	(void) endpoint_give (&test, &client.address, bytes, length);
 	test_check_true (endpoint_take (&test));
@@ -665,6 +681,7 @@ static void test_endpoint_failed (void) {
 	test.now += ENDPOINT_TEST_SECOND;
 	endpoint_run (&test, &other, 1, test.answer);
 	test_check_false (other.connection->retried);
+	test_check_unsigned_eq (test.failed, QUIC_ENDPOINT_FAILED_RETRY, "a handshake that ended is not a failure");
 
 	endpoint_client_delete (&client);
 	endpoint_client_delete (&other);
@@ -729,6 +746,22 @@ static void test_endpoint_refused (void) {
 	test_check_true (clients[2].connection->error == QUIC_ERROR_CONNECTION_REFUSED);
 
 	for (size_t i = 0; i < 3; i++) endpoint_client_delete (&clients[i]);
+	endpoint_delete (&test);
+
+	// the end in the middle of a handshake
+	endpoint_create (&test, 0);
+	endpoint_client (&clients[0], ENDPOINT_TEST_HOST, 4000);
+	u8 first[QUIC_DATAGRAM_SIZE_MIN];
+	const size_t length = endpoint_first (&test, &clients[0], first);
+	(void) endpoint_give (&test, &clients[0].address, first, length);
+	test_check_unsigned_eq (test.endpoint->half.count, 1, NULL);
+	test_check_unsigned_eq (test.failed, 0, NULL);
+	quic_endpoint_close (test.endpoint);
+	while (endpoint_take (&test));
+	test_check_unsigned_eq (test.failed, 1, NULL);
+	test_check_unsigned_eq (test.late, 0, NULL);
+	test_check_int_eq (test.failed_state, QUIC_CONNECTION_STATE_CLOSING, NULL);
+	endpoint_client_delete (&clients[0]);
 	endpoint_delete (&test);
 
 	// an owner that does not want it
@@ -887,6 +920,7 @@ static void test_endpoint_retry (void) {
 		while (endpoint_take (&test));
 	}
 	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
+	test_check_true (test.late && (test.late == test.failed));
 
 	for (size_t i = 0; i < QUIC_ENDPOINT_HALF_RETRY; i++) endpoint_client_delete (&waiting[i]);
 	free (waiting);
