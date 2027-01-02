@@ -95,6 +95,8 @@ typedef struct ServerClient {
 	struct sockaddr_storage address;
 	u64 asked;
 	u64 received;
+	// the bytes with which it goes to another port; 0 for never
+	u64 moves;
 	bool ended;
 
 } ServerClient;
@@ -564,6 +566,23 @@ static void server_client_step (ServerClient *client) {
 
 }
 
+// a client that moves on purpose, with another id of its server; it waits until the server has one more of its own
+static void server_client_move (ServerClient *client, const u32 host) {
+
+	QuicConnection *connection = client->connection;
+	(void) close (client->fd);
+	server_client_open (client, host);
+	connection->path->local = client->address;
+
+	const u64 last = connection->path->id_sequence;
+	test_check_true (quic_ids_take (&connection->ids, &connection->path->id, &connection->path->id_sequence));
+	connection->peer_id = connection->path->id;
+	connection->peer_sequence = connection->path->id_sequence;
+	test_check_unsigned_eq (quic_ids_leave (&connection->ids, last), 0, NULL);
+	test_check_unsigned_eq (quic_connection_ping (connection), 0, NULL);
+
+}
+
 // until each client has some bytes, or its end when it is 0
 static void server_run (ServerClient *clients, const size_t count, const u64 wanted) {
 
@@ -588,6 +607,12 @@ static void server_run (ServerClient *clients, const size_t count, const u64 wan
 		done = true;
 		for (size_t i = 0; i < count; i++) {
 			server_client_step (&clients[i]);
+
+			if (clients[i].moves && (clients[i].received >= clients[i].moves)) {
+				clients[i].moves = 0;
+				server_client_move (&clients[i], SERVER_TEST_HOME);
+			}
+
 			done = done && (wanted ? (clients[i].received >= wanted) : !quic_connection_is_open (clients[i].connection));
 		}
 
@@ -613,23 +638,6 @@ static void server_finish (ServerTest *test, ServerClient *clients, const size_t
 	}
 
 	for (unsigned int i = 0; i < test->n_loops; i++) test_check_int_eq (pthread_join (test->threads[i], NULL), 0, NULL);
-
-}
-
-// a client that moves on purpose, with another id of its server; it waits until the server has one more of its own
-static void server_client_move (ServerClient *client, const u32 host) {
-
-	QuicConnection *connection = client->connection;
-	(void) close (client->fd);
-	server_client_open (client, host);
-	connection->path->local = client->address;
-
-	const u64 last = connection->path->id_sequence;
-	test_check_true (quic_ids_take (&connection->ids, &connection->path->id, &connection->path->id_sequence));
-	connection->peer_id = connection->path->id;
-	connection->peer_sequence = connection->path->id_sequence;
-	test_check_unsigned_eq (quic_ids_leave (&connection->ids, last), 0, NULL);
-	test_check_unsigned_eq (quic_connection_ping (connection), 0, NULL);
 
 }
 
@@ -666,10 +674,7 @@ static void server_check_download (
 		for (size_t i = 0; i < count; i++) server_client_start (&clients[i], &test, SERVER_TEST_BYTES);
 
 		// the kernel gives a client to the same loop until its port changes: then its datagrams go through the mailboxes
-		if (settings->unfiltered) {
-			server_run (clients, count, SERVER_TEST_BYTES / 4);
-			for (size_t i = 0; i < count; i++) server_client_move (&clients[i], SERVER_TEST_HOME);
-		}
+		if (settings->unfiltered) for (size_t i = 0; i < count; i++) clients[i].moves = SERVER_TEST_BYTES / 4;
 
 		server_run (clients, count, SERVER_TEST_BYTES);
 		test_check_unsigned_eq (__atomic_load_n (&test.opened, __ATOMIC_SEQ_CST), count, NULL);
@@ -732,10 +737,15 @@ static void test_server_mailbox (const CerverEventsBackend backend) {
 	QuicServerSettings settings;
 	(void) memset (&settings, 0, sizeof (QuicServerSettings));
 	settings.unfiltered = true;
+
+	// with a small window the server can not send all of it before it knows & proves the new port of a client: its close
+	// would go to the last one, or would not fit in what an address that is not proved can get
+	server_test_window = SERVER_TEST_WINDOW_SMALL;
 	server_check_download (backend, 4, 16, &settings);
 
 	settings.forwarded = 1;
 	server_check_download (backend, 4, 16, &settings);
+	server_test_window = SERVER_TEST_WINDOW;
 
 }
 
