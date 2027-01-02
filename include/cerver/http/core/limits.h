@@ -252,22 +252,24 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
 );
 
 /**
- * @brief Sets whether the send deadline of a response is renewed while its client takes it. It is by default.
+ * @brief Sets whether the send deadline of a response is renewed while its client takes it, in a cerver with the relief
+ * of the pools on. It is then by default, but the relief is off until http_cerver_set_send_pressure_relief () turns it
+ * on: without it no deadline is renewed, and the send timeout is all the time of the sends of a response.
  *
  * The deadline of the sends of a response is their send timeout, 32 seconds by default, and it used to be all the time
  * that they had together: a healthy client that needed longer for a large response got a part of it and a clean close.
- * Now, each time that the deadline passes, what the kernel of the client confirmed since the sends started to wait, or
- * since the last time, is compared with the least that a client has to take, the 8 KiB per second of
- * http_cerver_set_send_pressure_min_rate (): one that took it has the send timeout again, and one that did not ends as
- * before. So a client that does not read, or that takes less than that, still ends after the send timeout, and a
+ * When it is renewed, each time that the deadline passes, what the kernel of the client confirmed since the sends
+ * started to wait, or since the last time, is compared with the least that a client has to take, the 8 KiB per second
+ * of http_cerver_set_send_pressure_min_rate (): one that took it has the send timeout again, and one that did not ends
+ * as before. So a client that does not read, or that takes less than that, still ends after the send timeout, and a
  * response never takes more than http_cerver_set_send_max_milliseconds () in total.
  *
  * It only applies to an HTTP cerver whose user did not choose a send timeout, with
  * http_cerver_set_send_timeout_milliseconds () or cerver_set_send_timeout (), also when it is the same as the default:
  * that one is still all the time that the sends of a response have together. A 0 is the default again: the deadline is
- * renewed when the two of them have a 0 or were never called. It does not apply either when
- * http_cerver_set_send_pressure_relief () is off, that is the one that protects the threads of a pool from the clients
- * that take long.
+ * renewed when the two of them have a 0 or were never called. And it only applies with
+ * http_cerver_set_send_pressure_relief () on, that is off by default: it is the one that protects the threads of a
+ * pool from the clients that take long.
  *
  * In HTTP/2 a stream that waits with its window closed only has what left it, because its client can not take more
  * of it whatever it takes of its other streams. What had left it before that count started, and was still on its way
@@ -351,7 +353,8 @@ CERVER_EXPORT void http_cerver_set_send_progress (HttpCerver *http_cerver, const
  * @brief Returns whether the send deadline of a response is renewed while its client takes it.
  *
  * @param[in] http_cerver the HttpCerver
- * @return what http_cerver_set_send_progress () set, true by default; false for a NULL HttpCerver
+ * @return what http_cerver_set_send_progress () set, true by default, also when the relief that it needs is off; false
+ * for a NULL HttpCerver
  * @since 2.5
  */
 CERVER_EXPORT bool http_cerver_get_send_progress (const HttpCerver *http_cerver);
@@ -392,7 +395,8 @@ CERVER_EXPORT unsigned int http_cerver_get_send_max_milliseconds (const HttpCerv
  * whose client takes the least ends as if its send timeout had passed, when that is less than 8 KiB per second (see
  * http_cerver_set_send_pressure_min_rate ()). One response ends at a time, and never more of them than requests wait.
  * In HTTP/1.x its connection is reset, so the system keeps nothing of what its client did not read, the responses
- * before it included; in HTTP/2 only its stream ends.
+ * before it included; in HTTP/2 only its stream ends. Turning it on also renews the send deadline of a response while
+ * its client takes it, see http_cerver_set_send_progress ().
  *
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
  * at any moment and since the response first waited for it, so one that takes its response in bursts needs around

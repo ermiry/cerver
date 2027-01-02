@@ -5,39 +5,51 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.5 (from 2.4.1)
 
-- **The send deadline of a response is renewed while its client takes it,** in an HTTP cerver whose user did not choose
-  a send timeout, with `http_cerver_set_send_timeout_milliseconds ()` or `cerver_set_send_timeout ()`. Before, the send
-  timeout (32 seconds by default) was all the time that the sends of a response had together, and a healthy client
-  that needed longer for a large one got a part of it. Now a client whose kernel confirmed 8 KiB per second or more
-  since the deadline started has it again, until `http_cerver_set_send_max_milliseconds ()` (10 minutes by default),
-  in HTTP/1.x and in HTTP/2. `http_cerver_set_send_progress (http_cerver, false)`, or a send timeout that somebody
-  chose, is the behaviour of before. See `http_cerver_set_send_progress ()` for what is measured in each case.
-- **A response can keep its thread of the pool for up to those 10 minutes,** and not for 32 seconds. A cerver with
-  large responses and slow clients has less threads free, and more of its requests can wait more than
+- **By default the send timeout of a response is the one of the 2.4:** the relief of the pools is still off, and what
+  the next entries call "with the relief on" is only for a cerver that turns it on, with
+  `http_cerver_set_send_pressure_relief (http_cerver, true)`. One that already did in the 2.4 has all of it.
+- **With the relief on, the send deadline of a response is renewed while its client takes it,** when nobody chose a send
+  timeout, with `http_cerver_set_send_timeout_milliseconds ()` or `cerver_set_send_timeout ()`. Before, the send timeout
+  (32 seconds by default) was all the time that the sends of a response had together, and a healthy client that needed
+  longer for a large one got a part of it. Now a client whose kernel confirmed 8 KiB per second or more since the
+  deadline started has it again, until `http_cerver_set_send_max_milliseconds ()` (10 minutes by default), in HTTP/1.x
+  and in HTTP/2. `http_cerver_set_send_progress (http_cerver, false)`, or a send timeout that somebody chose, is the
+  behaviour of before. See `http_cerver_set_send_progress ()` for what is measured in each case.
+- **With the relief on, a response can keep its thread of the pool for up to those 10 minutes,** and not for 32 seconds.
+  A cerver with large responses and slow clients has less threads free, and more of its requests can wait more than
   `cerver_set_overload_wait_timeout ()` (32 seconds by default) and be answered with a 503. With event loops, the
   streams of one connection of HTTP/2 use half of the threads of the pool at the most: more downloads than that in one
   connection wait for their turn, and the ones that wait more than that time have a 503, that is sent after what the
   connection already had to send. Several connections can have all the threads.
-- **A client that keeps taking a deferred response (`http_receive_defer ()`) can also keep the thread of the
-  application that sends it for longer than 32 seconds,** and the relief of the pools does not end that response,
-  because that thread is not of a pool. It lasts until `http_cerver_set_send_max_milliseconds ()`, or until
+- **With the relief on, a client that keeps taking a deferred response (`http_receive_defer ()`) can also keep the
+  thread of the application that sends it for longer than 32 seconds,** and the relief of the pools does not end that
+  response, because that thread is not of a pool. It lasts until `http_cerver_set_send_max_milliseconds ()`, or until
   `http_cerver_set_deferred_timeout ()` passed since it was deferred, what comes first: 60 seconds with the defaults,
-  and 10 minutes in a cerver without a deferred timeout. A stream by pieces is only bounded by the deferred timeout.
-  To bound that thread, choose a send timeout, that is not renewed, or a shorter deferred timeout; a shorter
+  and 10 minutes in a cerver without a deferred timeout. A stream by pieces is only bounded by the deferred timeout. To
+  bound that thread, choose a send timeout, that is not renewed, or a shorter deferred timeout; a shorter
   `http_cerver_set_send_max_milliseconds ()` also does it for the responses that are not streams by pieces.
-- **A client that does not read can take two send timeouts to be ended,** 64 seconds by default, and not one: what is
-  measured is what the kernel of the peer confirmed, and a system with room for 256 KiB or more of the response
-  confirms them in the first one. In HTTP/2, what fits in the window that a client starts with counts the same way.
-- **A slow client can still be ended by its send timeout,** also one that is well above the 8 KiB per second: its
-  kernel confirms in steps, and one that receives a lot at once, and then confirms nothing, or too little, for longer
-  than a send timeout, looks like one that does not read. It is not rare for a client with a large buffer, nor for one
-  that limits its own speed. Before, those clients were ended after their first send timeout. A cerver with large
-  responses for them can choose a longer send timeout, that has to be enough for the whole response: it is not given
-  again.
-- **With event loops, what a response of HTTP/2 left in the queue of its stream can end up to one send timeout after
-  `http_cerver_set_send_max_milliseconds ()`,** because it is looked at each time that its send timeout passes. With
-  the defaults it is 32 seconds after the 10 minutes; a cerver with a short most time notices it more. It is not ended
-  then if it only waits for its turn behind the other responses of its connection, as before.
+- **With the relief on, a client that does not read can take two send timeouts to be ended,** 64 seconds by default, and
+  not one: what is measured is what the kernel of the peer confirmed, and a system with room for 256 KiB or more of the
+  response confirms them in the first one. In HTTP/2, what fits in the window that a client starts with counts the same
+  way.
+- **With the relief on, a slow client can still be ended by its send timeout,** also one that is well above the 8 KiB
+  per second: its kernel confirms in steps, and one that receives a lot at once, and then confirms nothing, or too
+  little, for longer than a send timeout, looks like one that does not read. It is not rare for a client with a large
+  buffer, nor for one that limits its own speed. Before, those clients were ended after their first send timeout. A
+  cerver with large responses for them can choose a longer send timeout, that has to be enough for the whole response:
+  it is not given again.
+- **With the relief on, what a client took of its response pays for the time that it is silent after it,** so the relief
+  ends less of the clients that read than in the 2.4: one that takes a large part at once and then reads it slowly, or
+  that only tells what it read every few megabytes in HTTP/2, keeps its thread for that time, two minutes at most. A
+  client that takes a large part and never reads again can keep its thread for that time too, or until its send timeout.
+- **The relief can still end a client that reads,** while requests wait for a thread and its threads wait for their
+  clients: one that stops for around three seconds or more when it took nothing of its response yet, or for some
+  seconds more when it took little, is ended as one that does not read, however fast it reads the rest. It is why it is
+  off by default. See `http_cerver_set_send_pressure_relief ()` for the speeds and the times.
+- **With the relief on and event loops, what a response of HTTP/2 left in the queue of its stream can end up to one send
+  timeout after `http_cerver_set_send_max_milliseconds ()`,** because it is looked at each time that its send timeout
+  passes. With the defaults it is 32 seconds after the 10 minutes; a cerver with a short most time notices it more. It
+  is not ended then if it only waits for its turn behind the other responses of its connection, as before.
 - **With threads, a send timeout of HTTP/2 that ends in the middle of a frame closes the connection, with its other
   streams,** as before: now it can happen later, after the deadline was renewed, to a client that stopped taking a
   response at that moment.
@@ -53,25 +65,23 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   request of their connection ended. With event loops, also the ones that have no place in their pool: they do not get
   a 503. With `CERVER_DRAIN_POLICY_REJECT`, also all the ones of the event loops, and with threads the ones whose
   connection waits in the queue of the pool; one that a loop was reading when it stopped can still have a 503.
-
-- **Each piece of a stream is given its send timeout again while its client takes it,** as the responses
-  that are not streams: a piece that a client takes over the least rate, 8 KiB per second, is not cut when its send
-  timeout passes. Before, a piece that took longer than its send timeout ended its stream, however fast its client was
-  for its size. It needs the same things: a send timeout that nobody chose and the relief of the pools on;
-  `http_cerver_set_send_progress ()` turns it off.
-- **In HTTP/2, what was already on its way to the client may not count when a stream waits with its window closed:**
-  only what leaves the stream after that wait started does. So a client that fills its window at once, and opens it
-  again after more than a send timeout, can lose its response although it was receiving what had left before. By
-  pieces it is what usually happens to that client with a thread for each connection, and it also happens with event
-  loops, because each piece starts its own count. Before, those clients were ended too. A longer send timeout, enough
-  for each piece, avoids it.
-- **A stream by pieces can last longer than `http_cerver_set_send_max_milliseconds ()`:** once that time passed, a
-  piece is not given its send timeout again only when another request waits for a thread of the pool whose thread
-  sends it. The time that a handler takes between two pieces is not counted as time of its client.
-  In HTTP/2, with a thread for each connection, a piece that ends in the middle of a frame ends its connection too,
-  with its other streams, as a send timeout that passed there already did: the ones that did not arrive whole fail.
-  With event loops, the trailers that a connection sends are in the same `http_cerver_set_send_max_milliseconds ()` as
-  the last data that it sent, they do not start another one.
+- **With the relief on, each piece of a stream is given its send timeout again while its client takes it,** as the
+  responses that are not streams: a piece that a client takes over the least rate, 8 KiB per second, is not cut when its
+  send timeout passes. Before, a piece that took longer than its send timeout ended its stream, however fast its client
+  was for its size. It also needs a send timeout that nobody chose, and `http_cerver_set_send_progress ()` turns it off.
+- **With the relief on, in HTTP/2, what was already on its way to the client may not count when a stream waits with its
+  window closed:** only what leaves the stream after that wait started does. So a client that fills its window at once,
+  and opens it again after more than a send timeout, can lose its response although it was receiving what had left
+  before. By pieces it is what usually happens to that client with a thread for each connection, and it also happens
+  with event loops, because each piece starts its own count. Before, those clients were ended too. A longer send
+  timeout, enough for each piece, avoids it.
+- **With the relief on, a stream by pieces can last longer than `http_cerver_set_send_max_milliseconds ()`:** once that
+  time passed, a piece is not given its send timeout again only when another request waits for a thread of the pool
+  whose thread sends it. The time that a handler takes between two pieces is not counted as time of its client. In
+  HTTP/2, with a thread for each connection, a piece that ends in the middle of a frame ends its connection too, with
+  its other streams, as a send timeout that passed there already did: the ones that did not arrive whole fail. With
+  event loops, the trailers that a connection sends are in the same `http_cerver_set_send_max_milliseconds ()` as the
+  last data that it sent, they do not start another one.
 - **With threads, the end of a stream of HTTP/2 has its send timeout from when it has the socket of its connection:**
   before, the time that another response of the connection wrote was part of it, and a stream that had left whole
   could close its connection at its end.
