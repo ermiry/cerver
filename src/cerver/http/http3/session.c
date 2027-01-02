@@ -277,6 +277,7 @@ static Http3ResponseResult http3_request_part_send (
 		request->sent += taken;
 		request->session->sent += taken;
 		http_connection_carrier_output_taken (request->session->carrier, taken);
+		if (output->kind != HTTP_CONNECTION_OUTPUT_KIND_HEAD) http_connection_stream_body_left (request->connection, taken);
 		http_connection_stream_output_taken (request->connection, taken);
 	}
 
@@ -602,12 +603,24 @@ static void http3_session_clean (Http3Session *session) {
 
 static void http3_session_run (Http3Session *session) {
 
-	// a thread that waits for the client of a response reads it
+	// a thread that waits for the client of a response reads them. What was confirmed has the heads and the frames too, that
+	// its client also took
+	if (session->quic) {
+		HttpPressureCarrier *pressure = &session->carrier->output_pressure;
+		__atomic_store_n (&pressure->arrived, session->quic->streams.confirmed, __ATOMIC_RELAXED);
+		__atomic_store_n (&pressure->here, session->quic->streams.held, __ATOMIC_RELAXED);
+	}
+
 	if (session->quic && session->quic->recovery.rtt.sampled) {
 		__atomic_store_n (&session->carrier->output_round_trip, session->quic->recovery.rtt.smoothed, __ATOMIC_RELAXED);
 	}
 
 	for (Http3Request *request = session->requests; request; request = request->next) {
+		if (request->stream && !request->left) {
+			const QuicOutput *quic = &request->stream->quic->output;
+			http_connection_stream_body_waits (request->connection, quic->end - quic->base);
+		}
+
 		if (request->end_waits && !request->left) http3_request_end_give (request);
 	}
 

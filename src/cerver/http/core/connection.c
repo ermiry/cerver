@@ -231,6 +231,8 @@ void http_connection_delete (HttpConnection *connection) {
 		free (connection->pending.data);
 		free (connection->incoming.data);
 
+		free (connection->output_places);
+
 		free (connection);
 	}
 
@@ -424,6 +426,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->output_waits = false;
 	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
+	connection->output_before = __atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_began, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_window, HTTP_PRESSURE_WINDOW_OPEN, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_relieved, false, __ATOMIC_SEQ_CST);
@@ -787,6 +790,10 @@ static void http_connection_recycle (HttpConnection *connection) {
 	connection->stop_waits = false;
 
 	__atomic_store_n (&connection->output_round_trip, 0, __ATOMIC_RELAXED);
+	(void) memset (&connection->output_pressure, 0, sizeof (HttpPressureCarrier));
+	if (connection->output_places) (void) memset (connection->output_places, 0, sizeof (HttpPressurePlaces));
+	connection->output_body = 0;
+	__atomic_store_n (&connection->output_arrived, 0, __ATOMIC_RELAXED);
 
 	// a stream was never one of the connections of its loop: only its memory goes back
 	const bool counted = !http_connection_is_stream (connection);
@@ -1368,6 +1375,12 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 	response.sock_fd = carrier->http3 ? -1 : http_connection_fd (carrier);
 	response.taken = &carrier->output_sent;
 	response.round_trip = &carrier->output_round_trip;
+	response.sent = &connection->output_sent;
+	response.before = connection->output_before;
+	response.carrier = connection->carrier ? &connection->carrier->output_pressure : NULL;
+	response.carrier_queued = connection->carrier ? &connection->carrier->output_queued : NULL;
+	response.places = carrier->http3 ? NULL : &connection->output_places;
+	response.arrived = carrier->http3 ? &connection->output_arrived : NULL;
 	response.stream_taken = connection->carrier ? &connection->output_sent : NULL;
 	response.stream_window = connection->carrier ? &connection->output_window : NULL;
 
@@ -6019,6 +6032,37 @@ const char *http_connection_stream_output_bytes (HttpConnectionOutput *output) {
 void http_connection_carrier_output_taken (HttpConnection *carrier, const size_t bytes) {
 
 	(void) __atomic_add_fetch (&carrier->output_sent, bytes, __ATOMIC_SEQ_CST);
+
+}
+
+void http_connection_stream_body_left (HttpConnection *stream, const size_t bytes) {
+
+	HttpConnection *carrier = stream->carrier;
+
+	// the thread that waits can read it from now on; it stays with the connection, that is recycled. Without memory what
+	// its client took of it does not pay. Only the relief looks at it: when it is turned on later, its places start there
+	if (
+		!carrier->http3 && !stream->output_places
+		&& cerver_http_get_send_pressure_relief (stream->receive.http_cerver)
+	) {
+		HttpPressurePlaces *places = (HttpPressurePlaces *) calloc (1, sizeof (HttpPressurePlaces));
+		__atomic_store_n (&stream->output_places, places, __ATOMIC_RELEASE);
+	}
+
+	stream->output_body += bytes;
+
+	http_pressure_sent (
+		stream->receive.http_cerver, &carrier->output_pressure, carrier->http3 ? NULL : stream->output_places,
+		stream->output_body, bytes
+	);
+
+}
+
+void http_connection_stream_body_waits (HttpConnection *stream, const u64 waits) {
+
+	__atomic_store_n (
+		&stream->output_arrived, (stream->output_body > waits) ? (stream->output_body - waits) : 0, __ATOMIC_RELAXED
+	);
 
 }
 

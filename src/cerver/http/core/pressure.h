@@ -22,7 +22,7 @@ extern "C" {
 
 struct _HttpCerver;
 
-/** @internal @brief A cerver relieves its pools unless it is told not to. */
+/** @internal @brief A cerver only relieves its pools when it is told to. */
 #define HTTP_PRESSURE_DEFAULT_RELIEF				true
 
 /** @internal @brief The bytes per second that a client takes, at least, to keep its thread in a pool under pressure. */
@@ -68,6 +68,29 @@ struct _HttpCerver;
  */
 #define HTTP_PRESSURE_FAR_MOST						(HTTP_PRESSURE_SETTLE + HTTP_PRESSURE_OBSERVED)
 
+/**
+ * @internal
+ * @brief The bytes that a client takes to pay for one second of silence after them, at least.
+ *
+ * A client that takes its response faster than this, on the average, is not ended for being silent, however large the
+ * steps are in which it says what it took. It is never less than #HTTP_PRESSURE_PAID_TIMES the least speed of its
+ * cerver: to be silent is never the cheapest way to keep a thread.
+ */
+#define HTTP_PRESSURE_PAID_RATE						65536
+
+/** @internal @brief The times that a second of silence costs what the least speed asks for in one. */
+#define HTTP_PRESSURE_PAID_TIMES					8
+
+/** @internal @brief The most milliseconds of silence that a client can have paid for. */
+#define HTTP_PRESSURE_PAID_MOST						120000
+
+/** @internal @brief The bytes of the responses of a connection with streams whose time is taken at once, as they leave. */
+#define HTTP_PRESSURE_SENT_LEAST					16384
+
+/** @internal @brief The places that are kept of a stream, and the bytes of it between two of them, at least. */
+#define HTTP_PRESSURE_PLACES						32
+#define HTTP_PRESSURE_PLACES_EACH					131072
+
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
 #define HTTP_PRESSURE_LOG_INTERVAL					5000
 
@@ -100,6 +123,48 @@ typedef enum HttpPressureWindow {
 
 } HttpPressureWindow;
 
+/**
+ * @internal
+ * @brief What is known of all the responses of a connection that carries streams: what its client took of them, and until
+ * when it paid for its silence.
+ */
+typedef struct HttpPressureCarrier {
+
+	/** @internal @brief The bytes of the bodies that left all its streams; atomic, its loop adds to it. */
+	u64 left;
+	/** @internal @brief The ones of them whose time was taken, and until when they paid, as they left; the second one is atomic. */
+	u64 timed;
+	u64 left_paid;
+
+	/** @internal @brief In HTTP/3: the bytes that its client confirmed of all its streams, and the ones that it did not yet; both atomic. */
+	u64 arrived;
+	u64 here;
+
+	/** @internal @brief What already paid of what its client took, until when, and the last look at it; with the mutex. */
+	u64 taken;
+	u64 paid;
+	u64 looked;
+
+} HttpPressureCarrier;
+
+/**
+ * @internal
+ * @brief The places of the last bytes of a stream between the ones of its connection: how much had left all the streams,
+ * and how much of it was of this one, after some of its sends.
+ *
+ * The bytes leave a connection in the order in which they were sent, so what arrived of a stream is known from what
+ * arrived of its connection, whatever the others sent between its bytes or after them. Its loop writes them while the
+ * thread that waits reads them: of each one, how much had left all of them is written first and read last, so a place that
+ * changes in the middle tells less than what arrived, never more.
+ */
+typedef struct HttpPressurePlaces {
+
+	u64 all[HTTP_PRESSURE_PLACES];
+	u64 own[HTTP_PRESSURE_PLACES];
+	unsigned int last;
+
+} HttpPressurePlaces;
+
 /** @internal @brief Whose response a thread of a pool waits for: it does not change while the response is sent. */
 typedef struct HttpPressureResponse {
 
@@ -119,11 +184,37 @@ typedef struct HttpPressureResponse {
 	/** @internal @brief The round trip to that client in microseconds, 0 until it is measured; atomic, its loop writes it. */
 	const u64 *round_trip;
 
+	/** @internal @brief The bytes of the response that left the cerver, or its stream; atomic. */
+	const size_t *sent;
+	/** @internal @brief The ones of them that are of the responses before it in its connection. */
+	size_t before;
+	/** @internal @brief Of a stream, what is known of the connection that carries it; NULL without one. */
+	HttpPressureCarrier *carrier;
+	/** @internal @brief In HTTP/2, what waits in the output of that connection, atomic, and the places of the stream, atomic and NULL before its first bytes. */
+	const size_t *carrier_queued;
+	HttpPressurePlaces *const *places;
+	/** @internal @brief In HTTP/3, the bytes of the stream that its client confirmed; atomic. */
+	const u64 *arrived;
+
 	/** @internal @brief Of a stream: the bytes of it that left, and its #HttpPressureWindow; both atomic. NULL without one. */
 	const size_t *stream_taken;
 	const unsigned int *stream_window;
 
 } HttpPressureResponse;
+
+/**
+ * @internal
+ * @brief Some bytes of the body of a response left its stream: they pay for the silence of its client from now on.
+ *
+ * Only the loop of the connection calls it.
+ *
+ * @param[in] places the ones of the stream, NULL when its client tells what arrived of each stream
+ * @param[in] own the bytes of the body that left the stream so far, with these ones
+ */
+CERVER_HIDDEN void http_pressure_sent (
+	const struct _HttpCerver *http_cerver, HttpPressureCarrier *carrier, HttpPressurePlaces *places,
+	const u64 own, const u64 bytes
+);
 
 /** @internal @brief The milliseconds of the clock of the pressure. */
 CERVER_PRIVATE u64 http_pressure_now (void);

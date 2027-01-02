@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -163,6 +164,14 @@
 // socket in that one and in the next one
 #define POOLS_KEPT_SIZE						(5 << 18)
 #define POOLS_KEPT_SMALL_BUFFER				(1 << 13)
+// the first response of two that are asked for at once, that pays for more than ten seconds
+#define POOLS_BEFORE_SIZE					800000
+// the same when its kernel takes it whole, the least of it that has to be there, that pays for twelve seconds, the secs
+// in which a response ends after its client took it, and the milliseconds in which each one is looked at before
+#define POOLS_AHEAD_SIZE					(7 << 20)
+#define POOLS_AHEAD_LEAST					(3 << 18)
+#define POOLS_AHEAD_SOON					8.0
+#define POOLS_AHEAD_LOOKED					300000000L
 #define POOLS_KEPT_BUFFER					(1 << 18)
 // the least bytes per second of a client, and the ones that it takes while the thread of its first response waits and
 // after that; and the secs in which the next response does not end when it takes nothing
@@ -324,6 +333,12 @@ static const char *pools_large_stream_request = {
 // two responses of a connection that is kept, a small one and a large one, and the end of both
 static const char *pools_kept_request = { "GET /pools/slow/kept HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *pools_kept_next_request = { "GET /pools/slow/next HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *pools_before_request = {
+	"GET /pools/slow/before HTTP/1.1\r\nHost: localhost\r\n\r\nGET /pools/slow/after HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+static const char *pools_ahead_request = {
+	"GET /pools/slow/ahead HTTP/1.1\r\nHost: localhost\r\n\r\nGET /pools/slow/after HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
 static const char *pools_kept_end = { "0\r\n\r\n" };
 
 // a large response, and the ones of the requests that follow it in its connection
@@ -625,6 +640,46 @@ static void pools_kept_send (CerverHttpContext *context, const size_t size, cons
 
 }
 
+// its loop sends it, and what the kernel does not take stays in the connection when the next request is read
+static void pools_ahead_handler (CerverHttpContext *context) {
+
+	char *large = pools_large_create ();
+	(void) cerver_http_response_send_text (context, large, POOLS_AHEAD_SIZE);
+	free (large);
+
+}
+
+// less than what a connection keeps, in a socket that takes little of it: most of it is still there when the next request
+// of the same connection is read
+static void pools_before_handler (CerverHttpContext *context) {
+
+	const int buffer = POOLS_KEPT_SMALL_BUFFER;
+	(void) setsockopt (cerver_http_context_socket (context), SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (int));
+
+	char *large = pools_large_create ();
+	(void) cerver_http_response_send_text (context, large, POOLS_BEFORE_SIZE);
+	free (large);
+
+}
+
+// what the kernel has of the response before, when the handler of the next one starts
+static int pools_after_queued = 0;
+
+static void pools_after_handler (CerverHttpContext *context) {
+
+	int queued = 0;
+	(void) ioctl (cerver_http_context_socket (context), TIOCOUTQ, &queued);
+	__atomic_store_n (&pools_after_queued, queued, __ATOMIC_SEQ_CST);
+
+	(void) pthread_mutex_lock (&pools_gate_mutex);
+	pools_gate_waiting += 1;
+	while (!pools_gate_is_open) (void) pthread_cond_wait (&pools_gate_cond, &pools_gate_mutex);
+	(void) pthread_mutex_unlock (&pools_gate_mutex);
+
+	pools_stream_send (context, POOLS_LARGE_SIZE);
+
+}
+
 // little of it fits in its socket, so its thread waits for its client from the start
 static void pools_kept_handler (CerverHttpContext *context) {
 
@@ -701,6 +756,17 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "late", pools_late_handler));
 	test_check_ptr (cerver_http_group_get (slow, "kept", pools_kept_handler));
 	test_check_ptr (cerver_http_group_get (slow, "next", pools_kept_next_handler));
+
+	// its loop handles it, and goes on with the next request of its connection before the response left
+	CerverHttpEndpoint *before_endpoint = cerver_http_group_get (slow, "before", pools_before_handler);
+	test_check_ptr (before_endpoint);
+	cerver_http_endpoint_set_pool (before_endpoint, HTTP_POOL_LOOP_NAME);
+
+	CerverHttpEndpoint *ahead_endpoint = cerver_http_group_get (slow, "ahead", pools_ahead_handler);
+	test_check_ptr (ahead_endpoint);
+	cerver_http_endpoint_set_pool (ahead_endpoint, HTTP_POOL_LOOP_NAME);
+
+	test_check_ptr (cerver_http_group_get (slow, "after", pools_after_handler));
 	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
 	CerverHttpEndpoint *fast_endpoint = cerver_http_group_get (slow, "fast", pools_ok_handler);
@@ -3236,6 +3302,152 @@ static void test_pools_pressure_kept (void) { pools_pressure_kept (true); }
 
 static void test_pools_pressure_kept_stopped (void) { pools_pressure_kept (false); }
 
+// what each client takes of its response before it stops, that pays for a minute, and the secs that are watched then
+#define POOLS_PAID_SIZE						(1 << 22)
+#define POOLS_PAID_WATCHED					7
+// a least rate with which the same bytes pay for less than half a second, and the secs in which a response ends then
+#define POOLS_PAID_DEAR_RATE				(1 << 21)
+#define POOLS_PAID_SOON						6.0
+
+static void pools_paid_take (const int fd, const size_t size) {
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	size_t taken = 0;
+	while (taken < size) {
+		const size_t left = size - taken;
+		const ssize_t bytes = recv (fd, piece, (left < POOLS_LARGE_PIECE) ? left : POOLS_LARGE_PIECE, 0);
+		test_check (bytes > 0, "the start of a response did not arrive");
+		taken += (size_t) bytes;
+	}
+
+	free (piece);
+
+}
+
+// the clients take a large part of their responses and stop, as the ones that use what they took: it pays for their
+// silence, and no response ends, unless the cerver asks for more
+static void pools_pressure_paid (const bool dear) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+	if (dear) cerver_http_set_send_pressure_min_rate (server->http_cerver, POOLS_PAID_DEAR_RATE);
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_paid_take (fds[idx], POOLS_PAID_SIZE);
+
+	const double start = test_wait_now ();
+	const int waiting = pools_send (server, pools_slow_ok_request);
+
+	if (dear) {
+		pools_expect_answer (waiting, pools_status_ok);
+		test_check (
+			(test_wait_now () - start) < (POOLS_PAID_SOON * test_time_scale ()),
+			"a request waited for a client that did not pay what its cerver asks for"
+		);
+		test_check_unsigned_eq (pools_cuts (server), 1, NULL);
+	}
+
+	else {
+		const struct timespec watched = { POOLS_PAID_WATCHED, 0 };
+		(void) nanosleep (&watched, NULL);
+		test_check_unsigned_eq (pools_cuts (server), 0, "a client lost its response in the time that it paid for");
+
+		(void) close (waiting);
+	}
+
+	pools_pressure_stop (server, fds);
+
+}
+
+static void test_pools_pressure_paid (void) { pools_pressure_paid (false); }
+
+static void test_pools_pressure_paid_dear (void) { pools_pressure_paid (true); }
+
+// each client takes the first of its two responses, that leaves after the second request arrived: what it took of the one
+// before gives no time to the one that it does not read
+static void test_pools_pressure_paid_before (void) {
+
+	pools_gate_reset ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	int fds[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) fds[idx] = pools_large_ask (server, pools_before_request);
+
+	// the handler of the second one starts when the first one left
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_paid_take (fds[idx], POOLS_BEFORE_SIZE);
+
+	pools_gate_wait_for (POOLS_SLOW_THREADS);
+	pools_gate_open ();
+
+	const double start = test_wait_now ();
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+	test_check (
+		(test_wait_now () - start) < (POOLS_PAID_SOON * test_time_scale ()), "the response before paid for the next one"
+	);
+	test_check_unsigned_eq (pools_cuts (server), 1, NULL);
+
+	pools_pressure_stop (server, fds);
+
+}
+
+// the end of the first response is in the kernel when the second one is looked at for the first time, and its client takes
+// it after that: it does not pay for the second one either
+static void test_pools_pressure_paid_behind (void) {
+
+	pools_gate_reset ();
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	int fds[POOLS_SLOW_THREADS];
+	size_t taken[POOLS_SLOW_THREADS] = { 0 };
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		fds[idx] = pools_large_ask (server, pools_ahead_request);
+
+		// a little at a time, until all of it left the cerver
+		const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+		while ((pools_gate_count () == idx) && (test_wait_now () < end)) {
+			if (taken[idx] < (POOLS_AHEAD_SIZE - POOLS_AHEAD_LEAST)) {
+				pools_paid_take (fds[idx], POOLS_LARGE_PIECE);
+				taken[idx] += POOLS_LARGE_PIECE;
+			}
+
+			pools_pause ();
+		}
+		pools_gate_wait_for (idx + 1);
+		test_check (
+			__atomic_load_n (&pools_after_queued, __ATOMIC_SEQ_CST) >= POOLS_AHEAD_LEAST,
+			"the kernel has too little of the response before: the test does not show anything"
+		);
+	}
+
+	pools_gate_open ();
+	const int waiting = pools_send (server, pools_slow_ok_request);
+
+	const struct timespec looked = { 0, POOLS_AHEAD_LOOKED };
+	(void) nanosleep (&looked, NULL);
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_paid_take (fds[idx], POOLS_AHEAD_SIZE - taken[idx]);
+
+	const double start = test_wait_now ();
+	pools_expect_answer (waiting, pools_status_ok);
+	test_check (
+		(test_wait_now () - start) < (POOLS_AHEAD_SOON * test_time_scale ()),
+		"the end of the response before paid for the next one"
+	);
+	test_check_unsigned_eq (pools_cuts (server), 1, NULL);
+
+	pools_pressure_stop (server, fds);
+
+}
+
 static unsigned int pools_descriptors (void) {
 
 	unsigned int count = 0;
@@ -3325,6 +3537,10 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_drip_enough);
 	test_run (test_pools_pressure_kept);
 	test_run (test_pools_pressure_kept_stopped);
+	test_run (test_pools_pressure_paid);
+	test_run (test_pools_pressure_paid_dear);
+	test_run (test_pools_pressure_paid_before);
+	test_run (test_pools_pressure_paid_behind);
 
 	(void) alarm (0);
 

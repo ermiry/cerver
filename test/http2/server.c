@@ -939,6 +939,18 @@ static void server_order_stream_handler (CerverHttpContext *context) {
 
 }
 
+// the stream whose places are looked at
+static HttpConnection *server_places_stream = NULL;
+
+// GET /member/places
+static void server_order_places_handler (CerverHttpContext *context) {
+
+	__atomic_store_n (&server_places_stream, context->connection, __ATOMIC_SEQ_CST);
+
+	server_order_stream_handler (context);
+
+}
+
 // GET /member/pause: more than what a connection keeps, then nothing for some seconds, and then all that its client takes
 static void server_order_pause_handler (CerverHttpContext *context) {
 
@@ -1012,6 +1024,7 @@ static void server_order_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (waits, HTTP_POOL_DEFAULT_NAME);
 
 	server_order_pool_route (member, "stream", server_order_stream_handler);
+	server_order_pool_route (member, "places", server_order_places_handler);
 	server_order_pool_route (member, "pause", server_order_pause_handler);
 	server_order_pool_route (member, "late", server_order_paused_handler);
 
@@ -5498,6 +5511,182 @@ static void test_server_pressure_own (void) {
 	for (unsigned int index = 0; index <= SERVER_TEST_THREADS; index++) http2_client_response_end (&taken[index]);
 	http2_client_close (&other);
 	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the connections with two responses each one, that keep all the threads; the window of each response, that pays for six
+// seconds; the buffer of the clients; the milliseconds between the steps, and after the first response took its window; and
+// the ones in which none ends: less than what the window pays for, and less than twice that, as two of them share the cost
+#define SERVER_PAID_CLIENTS					(SERVER_TEST_THREADS / 2)
+#define SERVER_PAID_WINDOW					(6 << 16)
+#define SERVER_PAID_BUFFER					(1 << 16)
+#define SERVER_PAID_STEP					200
+#define SERVER_PAID_APART					1000
+#define SERVER_PAID_WATCHED					4500
+#define SERVER_PAID_SHARED					8000
+#define SERVER_PAID_SECONDS					30
+
+// reads the frames of a client until one of its streams took some bytes
+static void server_paid_until (Http2TestClient *client, const u32 stream_id, const size_t bytes) {
+
+	size_t taken = 0;
+
+	Http2TestFrame frame;
+	while ((taken < bytes) && http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == stream_id)) {
+			taken += frame.header.length;
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (taken, bytes, NULL);
+
+}
+
+static void server_paid_open (Http2TestClient *client, const ServerTest *server) {
+
+	static const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	static const u32 window = SERVER_PAID_WINDOW;
+
+	http2_client_open (client, server->port);
+
+	const int size = SERVER_PAID_BUFFER;
+	(void) setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	http2_client_start (client, &setting, &window, 1);
+	client->auto_window = false;
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 1 << 30);
+
+}
+
+// a cerver without the relief keeps nothing of its streams for it, and they have it from when it is turned on
+static void test_server_pressure_places (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+	__atomic_store_n (&server_places_stream, NULL, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	server_paid_open (&client, server);
+	http2_client_request (&client, 1, "GET", "/member/places", NULL, 0, true);
+	server_paid_until (&client, 1, SERVER_PAID_WINDOW);
+
+	const HttpConnection *stream = __atomic_load_n (&server_places_stream, __ATOMIC_SEQ_CST);
+	test_check_ptr (stream);
+	test_check_null_ptr (__atomic_load_n (&stream->output_places, __ATOMIC_ACQUIRE));
+
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_PAID_WINDOW);
+	server_paid_until (&client, 1, SERVER_PAID_WINDOW);
+	test_check_ptr (__atomic_load_n (&stream->output_places, __ATOMIC_ACQUIRE));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a response whose client took all its window, while another one of its connection fills the socket behind it, or also
+// between its bytes: what waits there of the other one is not of the first one, that has the time of what it took
+static void server_pressure_paid_others (const bool between) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	// each step has the time to leave: the bytes are in this machine in the order of the steps
+	Http2TestClient clients[SERVER_PAID_CLIENTS];
+	for (unsigned int step = 0; step < 4; step++) {
+		for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+			Http2TestClient *client = &clients[index];
+
+			if (!step) {
+				server_paid_open (client, server);
+				http2_client_request (client, 1, "GET", "/member/stream", NULL, 0, true);
+			}
+
+			else if (step == 1) http2_client_request (client, 3, "GET", "/member/stream", NULL, 0, true);
+
+			else if (step == 2) {
+				if (between) http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_PAID_WINDOW);
+			}
+
+			else http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, 1 << 28);
+		}
+
+		server_order_sleep (SERVER_PAID_STEP);
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	// the clients take the first window and nothing after it
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+		server_paid_until (&clients[index], 1, SERVER_PAID_WINDOW);
+	}
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+
+	server_order_sleep (SERVER_PAID_WATCHED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "what waits of another response was taken from a client"
+	);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+static void test_server_pressure_paid_others (void) { server_pressure_paid_others (false); }
+
+static void test_server_pressure_paid_between (void) { server_pressure_paid_others (true); }
+
+// two responses of each connection took all their windows, the second one a second later: they share what their silence
+// costs, so each one has twice the time that it would have alone, and after it one of them ends
+static void test_server_pressure_paid_shares (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	Http2TestClient clients[SERVER_PAID_CLIENTS];
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) server_paid_open (&clients[index], server);
+
+	for (u32 stream_id = 1; stream_id <= 3; stream_id += 2) {
+		for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+			http2_client_request (&clients[index], stream_id, "GET", "/member/stream", NULL, 0, true);
+			server_paid_until (&clients[index], stream_id, SERVER_PAID_WINDOW);
+		}
+
+		if (stream_id == 1) server_order_sleep (SERVER_PAID_APART);
+	}
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+
+	const double start = test_wait_now ();
+	server_order_sleep (SERVER_PAID_SHARED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "two responses of a client paid as two clients"
+	);
+
+	while (!cerver_http_get_send_pressure_cuts (server->http_cerver)) {
+		test_check (
+			(test_wait_now () - start) < (SERVER_PAID_SECONDS * test_time_scale ()),
+			"a response had more time than what it paid for"
+		);
+		(void) usleep (1000);
+	}
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) http2_client_close (&clients[index]);
 	server_test_stop (server);
 
 }
@@ -10190,6 +10379,10 @@ void http2_tests_server (void) {
 	test_run (test_server_pressure_late);
 	test_run (test_server_pressure_own);
 	test_run (test_server_pressure_far);
+	test_run (test_server_pressure_places);
+	test_run (test_server_pressure_paid_others);
+	test_run (test_server_pressure_paid_between);
+	test_run (test_server_pressure_paid_shares);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
 	test_run (test_server_files_relief);

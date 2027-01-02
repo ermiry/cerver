@@ -687,6 +687,7 @@ static Http2OutputTurn http2_output_data (
 
 	if (end) stream->end_sent = true;
 
+	http_connection_stream_body_left (request, size);
 	http_connection_stream_output_taken (request, size);
 
 	return HTTP2_OUTPUT_TURN_MOVED;

@@ -11,7 +11,7 @@
 #include "http3.h"
 
 // a guard for a test that hangs
-#define HTTP3_TEST_ALARM			(1 << 7)
+#define HTTP3_TEST_ALARM			(1 << 8)
 
 int main (void) {
 

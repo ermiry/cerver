@@ -26,6 +26,7 @@
 
 #include "cerver/http/core/files.h"
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/requests/body.h"
 
@@ -955,6 +956,15 @@ struct HttpConnection {
 	u64 output_began;
 	/** @internal @brief Of a connection of HTTP/3: the round trip to its client in microseconds, 0 until it is measured. Atomic: its loop writes it. */
 	u64 output_round_trip;
+	/** @internal @brief What was left of the responses before when its request started, that #output_sent counts as it leaves. */
+	size_t output_before;
+	/** @internal @brief Of a connection that carries streams: what its client took of all of them. */
+	HttpPressureCarrier output_pressure;
+	/** @internal @brief Of a stream: the bytes of its body that left it, of its loop, and where they are between the ones of the others, in HTTP/2: atomic, NULL until the first ones. */
+	u64 output_body;
+	HttpPressurePlaces *output_places;
+	/** @internal @brief Of a stream of HTTP/3: the ones that its client confirmed. Atomic: its loop writes it. */
+	u64 output_arrived;
 	/**
 	 * @internal
 	 * @brief Of a stream: the window that its output waits for, a value of HttpPressureWindow. Atomic: its loop writes it,
@@ -1906,6 +1916,12 @@ CERVER_HIDDEN const char *http_connection_stream_output_bytes (HttpConnectionOut
  * @since 3.0b-22
  */
 CERVER_HIDDEN void http_connection_stream_output_taken (HttpConnection *stream, const size_t bytes);
+
+/** @internal @brief Some bytes of the body of the response of a stream left it, for the relief of its pool. */
+CERVER_HIDDEN void http_connection_stream_body_left (HttpConnection *stream, const size_t bytes);
+
+/** @internal @brief The bytes of a stream of HTTP/3 that its client did not confirm yet, with its frames, for the relief of its pool. */
+CERVER_HIDDEN void http_connection_stream_body_waits (HttpConnection *stream, const u64 waits);
 
 /**
  * @internal

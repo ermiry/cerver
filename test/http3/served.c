@@ -2057,6 +2057,45 @@ static void test_served_pressure_far (void) {
 
 }
 
+// the secs in which a response ends for a client that confirms nothing, far less than what its other ones would pay
+#define SERVED_UNCONFIRMED_SECONDS	10
+
+// the responses of a client that were given whole to its connection, and that it never confirmed, give no time to the ones
+// that keep the threads
+static void test_served_pressure_unconfirmed (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
+
+	H3Client *client = h3_client_create (test.port);
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) (void) served_get (client, "/pool/endless");
+	for (unsigned int i = 0; i < SERVED_WHOLE_REQUESTS; i++) (void) served_get (client, "/h3/whole");
+	h3_client_send_only (client);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	H3Client *other = h3_client_create (test.port);
+	const H3Exchange *text = served_get (other, "/pool/text");
+
+	const double start = test_wait_now ();
+	h3_client_wait (other);
+	served_check_text (text, "hello from cerver");
+	test_check (
+		(test_wait_now () - start) < (SERVED_UNCONFIRMED_SECONDS * test_time_scale ()),
+		"what a client did not confirm gave it more time"
+	);
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (test.http_cerver), 1, NULL);
+
+	h3_client_delete (client);
+	h3_client_delete (other);
+	served_stop (&test);
+
+}
+
 // the window of a client that reads a little at a time, the bytes per second of one that takes less than the least and of
 // one that takes more, and the secs in which a response ends, in which none does, and before the request
 #define SERVED_DRIP_WINDOW			4096
@@ -2141,6 +2180,88 @@ static void test_served_pressure_drip (void) { served_pressure_drip (SERVED_THRE
 static void test_served_pressure_drip_enough (void) { served_pressure_drip (0); }
 
 static void test_served_pressure_drip_one (void) { served_pressure_drip (1); }
+
+// the window of a client that opens it in large steps, half of it at a time, the bytes per second that it reads, that leave
+// more than three secs between two of them, and the secs that the request waits
+#define SERVED_STEPS_WINDOW			(1 << 20)
+#define SERVED_STEPS_SPEED			(1 << 17)
+#define SERVED_STEPS_SECONDS		13
+// the window of one that fills it and never reads, and the secs that it pays for at least, of the four of all of it
+#define SERVED_STEPS_STOPPED		(1 << 18)
+#define SERVED_STEPS_PAID			3
+
+// each thread waits for a client that took a window of its response. One that reads at an even speed says it only when it
+// read half of the window, and keeps its response between two of those times. One that never reads keeps it for as long as
+// what it took pays for, and then a response ends for the request that waits
+static void served_pressure_steps (const bool reads) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
+
+	H3Client *clients[SERVED_THREADS];
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+		clients[i] = h3_client_create_window (test.port, reads ? SERVED_STEPS_WINDOW : SERVED_STEPS_STOPPED);
+		clients[i]->paced = true;
+
+		(void) served_get (clients[i], "/pool/endless");
+		h3_client_send_only (clients[i]);
+	}
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	H3Client *other = h3_client_create (test.port);
+	const H3Exchange *text = served_get (other, "/pool/text");
+
+	const double start = test_wait_now ();
+	const double end = start + (reads ? SERVED_STEPS_SECONDS : (SERVED_DRIP_SECONDS * test_time_scale ()));
+
+	double last = start;
+	while (!text->ended && (test_wait_now () < end)) {
+		(void) usleep (1000);
+
+		const double now = test_wait_now ();
+		const size_t due = (size_t) ((now - last) * SERVED_STEPS_SPEED);
+		if (due) last = now;
+
+		for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+			if (reads) clients[i]->budget += due;
+			h3_client_step (clients[i]);
+		}
+
+		h3_client_step (other);
+	}
+
+	const double took = test_wait_now () - start;
+	const u64 cuts = cerver_http_get_send_pressure_cuts (test.http_cerver);
+
+	if (reads) {
+		test_check_unsigned_eq (cuts, 0, "a client that opens its window in large steps lost its response");
+		test_check_false (text->ended);
+		for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+			test_check_false (clients[i]->exchanges[0].ended || clients[i]->exchanges[0].cancelled);
+			test_check_unsigned_gt (clients[i]->exchanges[0].length, SERVED_STEPS_WINDOW);
+		}
+	}
+
+	else {
+		served_check_text (text, "hello from cerver");
+		test_check_unsigned_eq (cuts, 1, NULL);
+		test_check (took >= SERVED_STEPS_PAID, "what a client took did not pay for its silence");
+	}
+
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) h3_client_delete (clients[i]);
+	h3_client_delete (other);
+	served_stop (&test);
+
+}
+
+static void test_served_pressure_steps (void) { served_pressure_steps (true); }
+
+static void test_served_pressure_steps_stopped (void) { served_pressure_steps (false); }
 
 // the requests that wait, more than twice the threads, and the ms after its first wait in which no response ends
 #define SERVED_LATE_WAITING			((2 * SERVED_THREADS) + 1)
@@ -2838,9 +2959,12 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_pressure_silent);
 	test_run (test_served_pressure_healthy);
 	test_run (test_served_pressure_far);
+	test_run (test_served_pressure_unconfirmed);
 	test_run (test_served_pressure_drip);
 	test_run (test_served_pressure_drip_enough);
 	test_run (test_served_pressure_drip_one);
+	test_run (test_served_pressure_steps);
+	test_run (test_served_pressure_steps_stopped);
 	test_run (test_served_pressure_late);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
