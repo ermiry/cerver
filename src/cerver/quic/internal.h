@@ -1377,6 +1377,70 @@ CERVER_PRIVATE u64 quic_recovery_timeout (const QuicRecovery *recovery, const Qu
 
 #pragma endregion
 
+#pragma region crypto
+
+/**
+ * @internal
+ * @brief The bytes of the handshake of a level, in both ways.
+ */
+typedef struct QuicCrypto {
+
+	/** @internal @brief The bytes of the peer from #read, NULL without them. */
+	u8 *bytes;
+	/** @internal @brief The room of #bytes. */
+	size_t size;
+	/** @internal @brief The offset of the first byte of #bytes: the ones before were used. */
+	u64 read;
+	/** @internal @brief The bytes from #read without a gap. */
+	size_t ready;
+	/** @internal @brief The ones that TLS has now: they do not move until it releases them. */
+	size_t lent;
+	/** @internal @brief The buffer that TLS has, when it is not #bytes anymore. */
+	u8 *lent_bytes;
+	/** @internal @brief The pieces after a gap, in order, by their offset from #read; the last one is not included. */
+	struct {
+		size_t start;
+		size_t end;
+	} pieces[QUIC_CRYPTO_PIECES_MAX];
+	/** @internal @brief How many. */
+	size_t n_pieces;
+
+	/** @internal @brief The bytes of this side. */
+	QuicOutput output;
+
+} QuicCrypto;
+
+/** @internal @brief The bytes from the first one that was not used to the last one that came. */
+CERVER_PRIVATE size_t quic_crypto_held (const QuicCrypto *crypto);
+
+/**
+ * @internal
+ * @brief Takes some bytes of the peer.
+ *
+ * @param[in] limit the most bytes that the level can hold
+ * @return #QUIC_ERROR_NONE, #QUIC_ERROR_CRYPTO_BUFFER_EXCEEDED, or #QUIC_ERROR_INTERNAL without memory
+ */
+CERVER_PRIVATE QuicError quic_crypto_receive (
+	QuicCrypto *crypto, const u64 offset, const u8 *data, const size_t length, const size_t limit
+);
+
+/** @internal @brief Lends the bytes that are ready. @return how many, 0 without them */
+CERVER_PRIVATE size_t quic_crypto_lend (QuicCrypto *crypto, const u8 **bytes);
+
+/** @internal @brief The bytes that were lent were used. */
+CERVER_PRIVATE void quic_crypto_release (QuicCrypto *crypto);
+
+/** @internal @brief True when it has bytes that can go out now. */
+CERVER_PRIVATE bool quic_crypto_waits (const QuicCrypto *crypto);
+
+/** @internal @brief Writes a CRYPTO with the next bytes that fit. @return 0 on success, 1 without bytes or without room */
+CERVER_PRIVATE u8 quic_crypto_write (QuicCrypto *crypto, QuicWriter *writer, QuicSentPacket *packet);
+
+/** @internal @brief Releases everything. */
+CERVER_PRIVATE void quic_crypto_end (QuicCrypto *crypto);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
