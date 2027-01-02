@@ -18,6 +18,13 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   streams of one connection of HTTP/2 use half of the threads of the pool at the most: more downloads than that in one
   connection wait for their turn, and the ones that wait more than that time have a 503, that is sent after what the
   connection already had to send. Several connections can have all the threads.
+- **A client that keeps taking a deferred response (`http_receive_defer ()`) can also keep the thread of the
+  application that sends it for longer than 32 seconds,** and the relief of the pools does not end that response,
+  because that thread is not of a pool. It lasts until `http_cerver_set_send_max_milliseconds ()`, or until
+  `http_cerver_set_deferred_timeout ()` passed since it was deferred, what comes first: 60 seconds with the defaults,
+  and 10 minutes in a cerver without a deferred timeout. A stream by pieces is only bounded by the deferred timeout.
+  To bound that thread, choose a send timeout, that is not renewed, or a shorter deferred timeout; a shorter
+  `http_cerver_set_send_max_milliseconds ()` also does it for the responses that are not streams by pieces.
 - **A client that does not read can take two send timeouts to be ended,** 64 seconds by default, and not one: what is
   measured is what the kernel of the peer confirmed, and a system with room for 256 KiB or more of the response
   confirms them in the first one. In HTTP/2, what fits in the window that a client starts with counts the same way.

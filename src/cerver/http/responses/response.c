@@ -1317,7 +1317,9 @@ static u64 http_response_renew_now (void) {
 }
 
 // the send timeout that nobody chose is the time that a client has to take a part of its response, and not all of it:
-// with the relief of the pools on, a client that takes long does not keep a thread that another request needs
+// with the relief of the pools on, a client that takes long does not keep a thread of a pool that another request needs
+// a thread of the application that sends a deferred response is not watched by the relief, and it is renewed too: what
+// bounds it is all the time of a response that is not a stream by pieces, and the time to complete what was deferred
 static bool http_response_renew_applies (const HttpReceive *http_receive) {
 
 	const HttpCerver *http_cerver = http_receive->http_cerver;

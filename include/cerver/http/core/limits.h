@@ -324,6 +324,15 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * use half of the threads of the pool at the most, and the 503 of one that waited goes after what its connection
  * already had to send.
  *
+ * A response that was deferred (http_receive_defer ()) and that a thread of the application sends is renewed too, and
+ * the relief does not watch that thread: no request that waits ends it. A client that keeps taking it has that thread
+ * for longer than one send timeout: until http_cerver_set_send_max_milliseconds (), or until
+ * http_cerver_set_deferred_timeout () passed since it was deferred, what comes first. That is 60 seconds with the
+ * defaults, and 10 minutes without a deferred timeout. A stream by pieces is only bounded by the deferred timeout, and
+ * without one it lasts while its client takes it. An application whose threads can not wait that long chooses a
+ * send timeout, that is not renewed, or a shorter deferred timeout; a shorter most time bounds the responses that are
+ * not streams by pieces. A client that does not read ends as the one of any other response, see above.
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] progress false for the send timeout to be all the time of the sends of a response, as before 2.5
  * @since 2.5
