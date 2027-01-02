@@ -53,6 +53,10 @@ typedef struct TestCertificates {
 	char huge_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char huge_key[TEST_CERTIFICATE_PATH_SIZE];
 
+	// its comment can not be compressed
+	char noise_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char noise_key[TEST_CERTIFICATE_PATH_SIZE];
+
 	// signed by the authority, with the name of the server only in its common name: it has no alternative names
 	char unnamed_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char unnamed_key[TEST_CERTIFICATE_PATH_SIZE];
