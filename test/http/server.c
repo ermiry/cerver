@@ -1439,11 +1439,18 @@ typedef struct ServerTestOptions {
 	// the milliseconds that a request can wait for a thread, 0 for no time
 	u32 queue_timeout;
 
-	// the bytes per second that a client has to take in a pool under pressure, 0 keeps the default
-	u64 send_min_rate;
-
 	// a pool whose threads wait for clients that do not read ends one of their responses, false keeps the default
 	bool send_relief;
+
+	// the tests of the send deadline that is renewed: the milliseconds of a send timeout that counts as the default
+	// one, that nobody chose, 0 for none; the renewal is off; the most milliseconds of all the sends of a response, 0
+	// keeps the default; and the bytes per second that a client has to take, 0 keeps the default
+	unsigned int renewed_send_timeout;
+	// the send timeout of the cerver, that server_test_cerver_create () always sets, counts as one that nobody chose
+	bool send_timeout_unchosen;
+	bool send_progress_off;
+	unsigned int send_max;
+	u64 send_min_rate;
 
 } ServerTestOptions;
 
@@ -1478,8 +1485,9 @@ static ServerTestOptions server_test_options_default (void) {
 		false,
 		false,
 		0,
-		0, 0,
-		false
+		0,
+		false,
+		0, false, false, 0, 0
 	};
 
 	return options;
@@ -2022,8 +2030,6 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_request_timeout (http_cerver, options->request_timeout);
 	http_cerver_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
 
-	if (options->send_min_rate) http_cerver_set_send_pressure_min_rate (http_cerver, options->send_min_rate);
-
 	if (options->send_relief) http_cerver_set_send_pressure_relief (http_cerver, true);
 
 	if (options->max_body_size) http_cerver_set_max_body_size (http_cerver, options->max_body_size);
@@ -2039,6 +2045,21 @@ static Cerver *server_test_cerver_create (
 	// the clients of these tests read each response until the cerver closes its connection,
 	// the connections that are kept have their own tests (keepalive.c)
 	http_cerver_set_keep_alive (http_cerver, options->keep_alive);
+
+	// the send deadline is only renewed with the send timeout that nobody chose, 32 seconds: a test can not wait for
+	// some of them, so it writes a short one in the fields, and takes back that it was set, as
+	// cerver_set_send_timeout () above did; no function of the library does this, on purpose
+	if (options->renewed_send_timeout) {
+		http_cerver->send_timeout = test_milliseconds (options->renewed_send_timeout);
+		http_cerver->send_timeout_set = false;
+		cerver->send_timeout_set = false;
+	}
+
+	if (options->send_timeout_unchosen) cerver->send_timeout_set = false;
+
+	if (options->send_progress_off) http_cerver_set_send_progress (http_cerver, false);
+	if (options->send_max) http_cerver_set_send_max_milliseconds (http_cerver, test_milliseconds (options->send_max));
+	if (options->send_min_rate) http_cerver_set_send_pressure_min_rate (http_cerver, options->send_min_rate);
 	http_cerver_set_keep_alive_timeout_milliseconds (http_cerver, options->keep_alive_timeout);
 
 	if (options->health) {
@@ -5738,6 +5759,499 @@ static void test_server_pressure_next (void) {
 
 }
 
+// the send deadline of a response is renewed while its client takes it: the tests use a send timeout of two seconds
+// that counts as the one that nobody chose, and clients far from the least rate that they set, 64 KiB per second,
+// because what a kernel confirms comes in steps
+#define SERVER_TEST_RENEW_TIMEOUT				2000
+#define SERVER_TEST_RENEW_MIN_RATE				((u64) 1 << 16)
+#define SERVER_TEST_RENEW_BUFFER				4096
+
+// the bytes of a read and the reads of a second of a client that takes 2 MiB per second: all the big response in
+// eight seconds, four send timeouts; and the ones of one that takes 1 KiB per second. With the scale of the run, the
+// reads are that much apart, as its send timeout is that much longer
+#define SERVER_TEST_RENEW_READS					20
+#define SERVER_TEST_RENEW_FAST_PIECE			((size_t) 104858)
+#define SERVER_TEST_RENEW_SLOW_PIECE			((size_t) 51)
+
+// the most seconds of a client that is taken to the end of its response
+#define SERVER_TEST_RENEW_PATIENCE				100.0
+
+static ServerTestOptions server_test_renew_options (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_PRESSURE_THREADS;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.renewed_send_timeout = SERVER_TEST_RENEW_TIMEOUT;
+	options.send_min_rate = SERVER_TEST_RENEW_MIN_RATE;
+
+	return options;
+
+}
+
+static ServerTest *server_test_renew_start (const ServerTestOptions *options) {
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	__atomic_store_n (&big_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
+
+	return server_test_start (options);
+
+}
+
+// the send timeout of the tests, in seconds
+static double server_test_renew_timeout (void) {
+
+	return (double) test_milliseconds (SERVER_TEST_RENEW_TIMEOUT) / 1000.0;
+
+}
+
+// takes the big response of a connection, a piece each time and some times a second, until it has all of it, its
+// cerver ends it or the patience of the test ends; a piece of 0 never reads: it only waits for its cerver
+// what a test measures is when its cerver gave the response up, and not when its client ends: a slow one still takes
+// for a long time what its kernel kept, so the handler that failed is looked at in each turn, and the client stops
+// returns the bytes that it took, and the seconds until the handler failed, 0 if it did not
+static size_t server_test_renew_take (const int fd, const size_t piece, double *failed) {
+
+	char *buffer = (char *) malloc (piece ? piece : 1);
+	test_check_ptr (buffer);
+
+	size_t taken = 0;
+	*failed = 0;
+
+	const double start = test_wait_now ();
+	const double patience = SERVER_TEST_RENEW_PATIENCE * (double) test_time_scale ();
+
+	bool ended = false;
+	while (!ended && (taken < SERVER_TEST_BIG_RESPONSE_SIZE) && ((test_wait_now () - start) < patience)) {
+		// a piece is what it takes each time, in as many reads as its kernel gives it
+		size_t left = piece;
+		while (left && !ended) {
+			const ssize_t bytes = recv (fd, buffer, left, MSG_DONTWAIT);
+			if (bytes > 0) {
+				taken += (size_t) bytes;
+				left -= (size_t) bytes;
+			}
+
+			else {
+				if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) ended = true;
+				left = 0;
+			}
+		}
+
+		if (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST)) {
+			*failed = test_wait_now () - start;
+			ended = true;
+		}
+
+		else if (!piece && __atomic_load_n (&big_sent, __ATOMIC_SEQ_CST)) {
+			ended = true;
+		}
+
+		if (!ended) server_test_sleep ((1000000000L / SERVER_TEST_RENEW_READS) * (long) test_time_scale ());
+	}
+
+	free (buffer);
+
+	return taken;
+
+}
+
+// takes all the big response of a connection, while the responses of other clients of the test can fail
+static size_t server_test_renew_take_whole (const int fd, const size_t piece) {
+
+	char *buffer = (char *) malloc (piece);
+	test_check_ptr (buffer);
+
+	size_t taken = 0;
+
+	const double start = test_wait_now ();
+	const double patience = SERVER_TEST_RENEW_PATIENCE * (double) test_time_scale ();
+
+	bool ended = false;
+	while (!ended && (taken < SERVER_TEST_BIG_RESPONSE_SIZE) && ((test_wait_now () - start) < patience)) {
+		size_t left = piece;
+		while (left && !ended) {
+			const ssize_t bytes = recv (fd, buffer, left, MSG_DONTWAIT);
+			if (bytes > 0) {
+				taken += (size_t) bytes;
+				left -= (size_t) bytes;
+			}
+
+			else {
+				if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) ended = true;
+				left = 0;
+			}
+		}
+
+		if (!ended) server_test_sleep ((1000000000L / SERVER_TEST_RENEW_READS) * (long) test_time_scale ());
+	}
+
+	free (buffer);
+
+	return taken;
+
+}
+
+// a client that takes its response has a buffer where a piece fits, and one that does not take it a small one: what
+// the kernel of that one confirms without it is far under the least rate
+static int server_test_renew_client (const ServerTest *server, const size_t piece) {
+
+	return server_test_pressure_connect (
+		server->port, "127.0.0.2", big_request,
+		(piece >= SERVER_TEST_RENEW_FAST_PIECE) ? SERVER_TEST_PRESSURE_FAST_BUFFER : SERVER_TEST_RENEW_BUFFER
+	);
+
+}
+
+// the seconds that the cerver takes to give up the big response of a client that takes a piece each time, counted
+// until its handler fails; the send timeouts that some tests choose are not scaled, and they do not need to be: the
+// clients of a run with a scale are slower, and what is measured does not wait for them
+static double server_test_renew_ends (const ServerTest *server, const size_t piece, size_t *taken) {
+
+	const int client = server_test_renew_client (server, piece);
+
+	double failed = 0;
+	*taken = server_test_renew_take (client, piece, &failed);
+
+	test_check (failed > 0, "the handler of the response did not fail");
+
+	(void) close (client);
+
+	return failed;
+
+}
+
+// a client that takes its response for longer than its send timeout, four of them, has all of it
+static void test_server_renew_whole (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	const double start = test_wait_now ();
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_FAST_PIECE, &failed);
+
+	test_check (taken >= SERVER_TEST_BIG_RESPONSE_SIZE, "a client that took its response was not sent all of it");
+	test_check (
+		(test_wait_now () - start) > (2.0 * server_test_renew_timeout ()),
+		"the response did not take more than two send timeouts: the test did not need its deadline to be renewed"
+	);
+
+	test_check_unsigned_eq (test_wait_counter (&big_sent, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the same client, with the renewal off: its response ends after its send timeout, as before
+static void test_server_renew_off (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_progress_off = true;
+	ServerTest *server = server_test_renew_start (&options);
+
+	test_check_false (http_cerver_get_send_progress ((const HttpCerver *) server->cerver->cerver_data));
+
+	size_t taken = 0;
+	const double seconds = server_test_renew_ends (server, SERVER_TEST_RENEW_FAST_PIECE, &taken);
+
+	test_check (
+		taken < SERVER_TEST_BIG_RESPONSE_SIZE,
+		"a response that takes four send timeouts was sent whole without the renewal"
+	);
+	test_check (seconds < (2.0 * server_test_renew_timeout ()), "the response did not end after its send timeout");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the response of a client that does not take the least rate ends after its send timeout: one that never reads, and
+// one that takes 1 KiB per second
+static void server_test_renew_cut (const size_t piece, const char *message) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	size_t taken = 0;
+	const double seconds = server_test_renew_ends (server, piece, &taken);
+
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, message);
+	test_check (seconds >= (0.9 * server_test_renew_timeout ()), "the response ended before its send timeout");
+	test_check (seconds < (1.8 * server_test_renew_timeout ()), message);
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_no_reader (void) {
+
+	server_test_renew_cut (0, "the response of a client that does not read was given its send timeout again");
+
+}
+
+static void test_server_renew_slow (void) {
+
+	server_test_renew_cut (
+		SERVER_TEST_RENEW_SLOW_PIECE, "the response of a client under the least rate was given its send timeout again"
+	);
+
+}
+
+// all the time of a response ends it, also while its client takes it
+#define SERVER_TEST_RENEW_MAX					5000
+
+static void test_server_renew_max (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	size_t taken = 0;
+	const double seconds = server_test_renew_ends (server, SERVER_TEST_RENEW_FAST_PIECE, &taken);
+
+	const double max = (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0;
+
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, "a response took more than all its time");
+	test_check (
+		seconds >= (2.0 * server_test_renew_timeout ()),
+		"the deadline of the response was not renewed before all its time"
+	);
+	test_check (seconds < (max + (0.8 * server_test_renew_timeout ())), "the response did not end with all its time");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a send timeout that its user chose is all the time of the sends of a response: the one of the HTTP cerver, and the
+// one of the cerver, in seconds
+#define SERVER_TEST_RENEW_CHOSEN_SECONDS		2
+
+static void server_test_renew_chosen (const bool http) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_PRESSURE_THREADS;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.send_min_rate = SERVER_TEST_RENEW_MIN_RATE;
+	// only the one of the two that is tested was chosen: any of them alone ends the renewal
+	if (http) {
+		options.response_send_timeout = SERVER_TEST_RENEW_CHOSEN_SECONDS * 1000;
+		options.send_timeout_unchosen = true;
+	}
+
+	else {
+		options.send_timeout = SERVER_TEST_RENEW_CHOSEN_SECONDS;
+	}
+
+	ServerTest *server = server_test_renew_start (&options);
+
+	const HttpCerver *http_cerver = (const HttpCerver *) server->cerver->cerver_data;
+	test_check_bool_eq (http_cerver->send_timeout_set, http, NULL);
+	test_check_bool_eq (server->cerver->send_timeout_set, !http, NULL);
+
+	size_t taken = 0;
+	const double seconds = server_test_renew_ends (server, SERVER_TEST_RENEW_FAST_PIECE, &taken);
+
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, "a send timeout that was chosen was renewed");
+	test_check (
+		seconds < (2.0 * (double) SERVER_TEST_RENEW_CHOSEN_SECONDS), "a send timeout that was chosen was renewed"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_chosen_http (void) { server_test_renew_chosen (true); }
+
+static void test_server_renew_chosen_cerver (void) { server_test_renew_chosen (false); }
+
+// two responses, one after the other, in the same connection: the second one starts from nothing. Each one takes
+// four send timeouts and all the time of a response is six of them: the second one is sent whole because its time
+// started with it, and not with the first one
+#define SERVER_TEST_RENEW_AGAIN_MAX				12000
+
+static void test_server_renew_again (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.keep_alive = true;
+	options.send_max = SERVER_TEST_RENEW_AGAIN_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	for (unsigned int idx = 1; idx <= 2; idx++) {
+		if (idx > 1) server_test_send (client, big_request);
+
+		double failed = 0;
+		const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_FAST_PIECE, &failed);
+		test_check (taken >= SERVER_TEST_BIG_RESPONSE_SIZE, "a response of a kept connection was not sent whole");
+		test_check_unsigned_eq (test_wait_counter (&big_sent, idx, TEST_WAIT_SECONDS), idx, NULL);
+
+		// what is left of it: the bytes of its head
+		char rest[SERVER_TEST_RESPONSE_SIZE];
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+		while (recv (client, rest, SERVER_TEST_RESPONSE_SIZE, MSG_DONTWAIT) > 0);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the renewal and the relief of the pools together: every thread of the pool sends to a client, three that take their
+// responses and one whose kernel had room for a part of it and that never reads. Its send timeout passes and it is
+// renewed, because of what its kernel confirmed; then a request arrives and waits for a thread, and the relief ends
+// the response of the one that does not read, long before its second send timeout: it is reset, and not closed, and
+// the other three have their responses whole
+#define SERVER_TEST_RENEW_RELIEF_TIMEOUT		6000
+// 1 MiB per second: the big response in sixteen seconds
+#define SERVER_TEST_RENEW_RELIEF_PIECE			((size_t) 52429)
+#define SERVER_TEST_RENEW_RELIEF_READERS		(SERVER_TEST_PRESSURE_THREADS - 1)
+// a least rate that what the kernel of a client confirms by itself reaches in a send timeout: 96 KiB
+#define SERVER_TEST_RENEW_RELIEF_MIN_RATE		((u64) 1 << 14)
+
+typedef struct ServerTestRenewReader {
+
+	int fd;
+	size_t taken;
+	double failed;
+
+} ServerTestRenewReader;
+
+static void *server_test_renew_reader (void *reader_ptr) {
+
+	ServerTestRenewReader *reader = (ServerTestRenewReader *) reader_ptr;
+
+	reader->taken = server_test_renew_take_whole (reader->fd, SERVER_TEST_RENEW_RELIEF_PIECE);
+
+	return NULL;
+
+}
+
+static void test_server_renew_relief (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.renewed_send_timeout = SERVER_TEST_RENEW_RELIEF_TIMEOUT;
+	// its send timeout is longer with the scale of the run, and what the kernel of a client confirms is not more
+	options.send_min_rate = SERVER_TEST_RENEW_RELIEF_MIN_RATE / test_time_scale ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	const double timeout = (double) test_milliseconds (SERVER_TEST_RENEW_RELIEF_TIMEOUT) / 1000.0;
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	ServerTestRenewReader readers[SERVER_TEST_RENEW_RELIEF_READERS];
+	pthread_t threads[SERVER_TEST_RENEW_RELIEF_READERS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_RENEW_RELIEF_READERS; idx++) {
+		readers[idx].fd = server_test_pressure_connect (
+			server->port, addresses[idx], big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
+		);
+		readers[idx].taken = 0;
+		readers[idx].failed = 0;
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_renew_reader, &readers[idx]), 0, NULL);
+	}
+
+	// the one that never reads: its kernel confirms more than the least rate asks for in a send timeout
+	const double start = test_wait_now ();
+	const int lazy = server_test_pressure_connect (
+		server->port, addresses[SERVER_TEST_RENEW_RELIEF_READERS], big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
+	);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	// after its send timeout: its response goes on, and nothing ended without a request that waits
+	while ((test_wait_now () - start) < (1.1 * timeout)) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, "the send deadline was not renewed");
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+
+	// a request that waits for a thread is answered before the second send timeout of the one that does not read
+	test_check (
+		server_test_pressure_request (server) < (0.6 * timeout),
+		"a request waited for the send timeout of a client that does not read and was renewed"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+	test_check_int_eq (
+		server_test_pressure_end (lazy), ECONNRESET, "the connection of the response that ended was not reset"
+	);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_RENEW_RELIEF_READERS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		test_check (
+			readers[idx].taken >= SERVER_TEST_BIG_RESPONSE_SIZE,
+			"a client that took its response was cut with the one that did not read"
+		);
+
+		(void) close (readers[idx].fd);
+	}
+
+	(void) close (lazy);
+
+	server_test_pressure_stop (server);
+
+}
+
+// without waiting: the defaults, and a 0 that sets them again
+static void test_server_renew_defaults (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	Cerver *cerver = server->cerver;
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_check_unsigned_eq (CERVER_DEFAULT_SEND_TIMEOUT, 32, NULL);
+	test_check_true (http_cerver_get_send_progress (http_cerver));
+	test_check_unsigned_eq (http_cerver_get_send_max_milliseconds (http_cerver), 600000, NULL);
+	test_check_false (http_cerver->send_timeout_set);
+
+	http_cerver_set_send_timeout_milliseconds (http_cerver, 32000);
+	test_check_true (http_cerver->send_timeout_set);
+	http_cerver_set_send_timeout_milliseconds (http_cerver, 0);
+	test_check_false (http_cerver->send_timeout_set);
+
+	cerver_set_send_timeout (cerver, 32);
+	test_check_true (cerver->send_timeout_set);
+	cerver_set_send_timeout (cerver, 0);
+	test_check_false (cerver->send_timeout_set);
+
+	http_cerver_set_send_max_milliseconds (http_cerver, 1000);
+	test_check_unsigned_eq (http_cerver_get_send_max_milliseconds (http_cerver), 1000, NULL);
+	http_cerver_set_send_max_milliseconds (http_cerver, 0);
+	test_check_unsigned_eq (http_cerver_get_send_max_milliseconds (http_cerver), 600000, NULL);
+
+	http_cerver_set_send_progress (http_cerver, false);
+	test_check_false (http_cerver_get_send_progress (http_cerver));
+	http_cerver_set_send_progress (http_cerver, true);
+	test_check_true (http_cerver_get_send_progress (http_cerver));
+
+	test_check_false (http_cerver_get_send_progress (NULL));
+	test_check_unsigned_eq (http_cerver_get_send_max_milliseconds (NULL), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
 #pragma endregion
 
 #pragma region responses
@@ -8596,54 +9110,75 @@ void http_tests_pressure (void) {
 
 		(void) printf ("%s\n", cerver_handler_type_to_string (types[idx]));
 
+		// RELIEF_ONLY runs only the test of the renewal with the relief of the pools, to repeat it many times
+		if (getenv ("RELIEF_ONLY")) {
+			(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+			test_run (test_server_renew_relief);
+
+			(void) alarm (0);
+
+			continue;
+		}
+
+		// RENEW_ONLY runs only the tests of the renewal of the send deadline, to repeat them: the parts of the relief
+		// keep their alarms and run nothing
+		const bool renewal = (getenv ("RENEW_ONLY") != NULL);
+
 		// each part of the group has an alarm of its own, with the scale of the times of a slow machine: a test that
 		// hangs still falls soon, and the ones that take long do not use the time of the other ones
 		const double started = test_wait_now ();
 
 		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
-		test_run (test_server_send_timeout);
-		test_run (test_server_send_timeout_ends);
-		test_run (test_server_pressure_relief);
-		test_run (test_server_pressure_off);
-		test_run (test_server_pressure_address);
-		test_run (test_server_pressure_shared);
-		test_run (test_server_pressure_reader);
-		test_run (test_server_pressure_fast);
-		test_run (test_server_pressure_one);
-		test_run (test_server_pressure_stream);
-		test_run (test_server_pressure_stream_first_wait);
-		test_run (test_server_pressure_turns);
-		test_run (test_server_pressure_started_fast);
-		test_run (test_server_pressure_large_buffer);
-		test_run (test_server_pressure_buffered);
-		test_run (test_server_pressure_buffered_reader);
-		test_run (test_server_pressure_held);
-		test_run (test_server_pressure_full_reader);
-		test_run (test_server_pressure_watched);
-		test_run (test_server_pressure_watched_queued);
+		if (!renewal) {
+			test_run (test_server_send_timeout);
+			test_run (test_server_send_timeout_ends);
+			test_run (test_server_pressure_relief);
+			test_run (test_server_pressure_off);
+			test_run (test_server_pressure_address);
+			test_run (test_server_pressure_shared);
+			test_run (test_server_pressure_reader);
+			test_run (test_server_pressure_fast);
+			test_run (test_server_pressure_one);
+			test_run (test_server_pressure_stream);
+			test_run (test_server_pressure_stream_first_wait);
+			test_run (test_server_pressure_turns);
+			test_run (test_server_pressure_started_fast);
+			test_run (test_server_pressure_large_buffer);
+			test_run (test_server_pressure_buffered);
+			test_run (test_server_pressure_buffered_reader);
+			test_run (test_server_pressure_held);
+			test_run (test_server_pressure_full_reader);
+			test_run (test_server_pressure_watched);
+			test_run (test_server_pressure_watched_queued);
+		}
 
 		const double waited = test_wait_now ();
 
 		// the ones of a cerver that stops, and of the time of its queue
 		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
-		test_run (test_server_pressure_queued);
-		test_run (test_server_pressure_queued_late);
-		test_run (test_server_pressure_stop_late);
-		test_run (test_server_pressure_stop_late_plain);
-		test_run (test_server_pressure_idle);
-		test_run (test_server_pressure_kept);
-		test_run (test_server_pressure_late);
+		if (!renewal) {
+			test_run (test_server_pressure_queued);
+			test_run (test_server_pressure_queued_late);
+			test_run (test_server_pressure_stop_late);
+			test_run (test_server_pressure_stop_late_plain);
+			test_run (test_server_pressure_idle);
+			test_run (test_server_pressure_kept);
+			test_run (test_server_pressure_late);
+		}
 
 		const double stopped = test_wait_now ();
 
 		// the ones of the pause of a handler, whose client reads a whole large response
 		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
-		test_run (test_server_pressure_pause);
-		test_run (test_server_pressure_pause_stopped);
-		test_run (test_server_pressure_single);
+		if (!renewal) {
+			test_run (test_server_pressure_pause);
+			test_run (test_server_pressure_pause_stopped);
+			test_run (test_server_pressure_single);
+		}
 
 		const double paused = test_wait_now ();
 
@@ -8667,6 +9202,32 @@ void http_tests_pressure (void) {
 			waited - started, stopped - waited, paused - stopped, test_wait_now () - paused,
 			SERVER_TEST_ALARM * test_time_scale ()
 		);
+
+		// the renewal of the send deadline, in three parts more, each one with its alarm
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+		test_run (test_server_renew_defaults);
+		test_run (test_server_renew_whole);
+		test_run (test_server_renew_off);
+		test_run (test_server_renew_no_reader);
+		test_run (test_server_renew_slow);
+
+		(void) alarm (0);
+
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+		test_run (test_server_renew_max);
+		test_run (test_server_renew_chosen_http);
+		test_run (test_server_renew_chosen_cerver);
+		test_run (test_server_renew_again);
+
+		(void) alarm (0);
+
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+		test_run (test_server_renew_relief);
+
+		(void) alarm (0);
 	}
 
 	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
