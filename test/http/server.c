@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <linux/sockios.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -4224,6 +4225,9 @@ static void *server_test_pressure_asker (void *asker_ptr) {
 		if (http_cerver_get_send_pressure_relief (asker->untold) != asker->relief) asker->wrong += 1;
 
 		asker->asked += 1;
+
+		// valgrind runs one thread at a time: the one that ends the askers has to get its turn
+		(void) sched_yield ();
 	} while (!__atomic_load_n (asker->ends, __ATOMIC_ACQUIRE));
 
 	return NULL;
@@ -4305,6 +4309,9 @@ static void *server_test_pressure_taken_asker (void *taken_ptr) {
 			if (http_cerver_get_send_pressure_min_rate (taken->cervers[idx]) != taken->min_rate) wrong += 1;
 			if (http_cerver_get_send_pressure_relief (taken->cervers[idx]) != taken->relief) wrong += 1;
 		}
+
+		// valgrind runs one thread at a time: the one that ends the askers has to get its turn
+		(void) sched_yield ();
 	} while (!__atomic_load_n (&taken->ends, __ATOMIC_ACQUIRE));
 
 	(void) __atomic_add_fetch (&taken->wrong, wrong, __ATOMIC_ACQ_REL);
