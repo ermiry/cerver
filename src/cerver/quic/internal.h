@@ -1724,6 +1724,153 @@ CERVER_PRIVATE void quic_stream_release (QuicStream *stream);
 
 #pragma endregion
 
+#pragma region ids
+
+/** @internal @brief The ids that each side keeps of the other one: what is announced, and the most that is given. */
+#define QUIC_IDS_MAX							4
+/** @internal @brief The ids whose end the peer did not acknowledge: two times the ones that it can give. */
+#define QUIC_IDS_RETIRED_MAX					8
+/** @internal @brief The most ids that are given in a probe timeout. */
+#define QUIC_IDS_GIVEN_MAX						8
+
+/** @internal @brief Who finds a connection by its ids. */
+typedef struct QuicIdsOwner {
+
+	/** @internal @brief The first argument of the others. */
+	void *owner;
+	/** @internal @brief Makes an id and its reset token. @return 0 on success, 1 on error. NULL to have only the first id */
+	u8 (*make) (void *owner, QuicConnectionId *id, u8 *token);
+	/** @internal @brief An id does not lead to the connection anymore, it can be NULL. */
+	void (*retired) (void *owner, const QuicConnectionId *id);
+
+} QuicIdsOwner;
+
+/** @internal @brief An id of this side. */
+typedef struct QuicOwnId {
+
+	/** @internal @brief The id. */
+	QuicConnectionId id;
+	/** @internal @brief Its number. */
+	u64 sequence;
+	/** @internal @brief The token that ends the connection when this side forgot it. */
+	u8 token[QUIC_RESET_TOKEN_SIZE];
+	/** @internal @brief The peer can use it. */
+	bool active;
+	/** @internal @brief The peer must be told. */
+	bool due;
+	/** @internal @brief The peer knows it. */
+	bool acknowledged;
+
+} QuicOwnId;
+
+/** @internal @brief An id of the peer. */
+typedef struct QuicPeerId {
+
+	/** @internal @brief The id. */
+	QuicConnectionId id;
+	/** @internal @brief Its number. */
+	u64 sequence;
+	/** @internal @brief Its reset token. */
+	u8 token[QUIC_RESET_TOKEN_SIZE];
+	/** @internal @brief The first id of a client never has one. */
+	bool has_token;
+	/** @internal @brief It is there. */
+	bool active;
+	/** @internal @brief A path had it: another one never does. */
+	bool used;
+
+} QuicPeerId;
+
+/** @internal @brief An id of the peer that is not used anymore. */
+typedef struct QuicRetiredId {
+
+	/** @internal @brief Its number. */
+	u64 sequence;
+	/** @internal @brief The peer did not acknowledge it. */
+	bool active;
+	/** @internal @brief The peer must be told. */
+	bool due;
+
+} QuicRetiredId;
+
+/** @internal @brief The ids of a connection (RFC 9000 section 5.1). */
+typedef struct QuicIds {
+
+	/** @internal @brief Who makes them. */
+	QuicIdsOwner owner;
+
+	/** @internal @brief The ones of this side. */
+	QuicOwnId own[QUIC_IDS_MAX];
+	/** @internal @brief The number of the next one. */
+	u64 own_next;
+	/** @internal @brief The ones that were given before #give_end. */
+	unsigned int given;
+	/** @internal @brief When they are counted again. */
+	u64 give_end;
+	/** @internal @brief When more can be given, #QUIC_TIME_NEVER when none is missing. */
+	u64 give_time;
+
+	/** @internal @brief The ones of the peer. */
+	QuicPeerId peer[QUIC_IDS_MAX];
+	/** @internal @brief The numbers that came, also of the ones that are not used anymore. */
+	QuicRanges peer_seen;
+	/** @internal @brief The peer does not want the ones before this number. */
+	u64 peer_retire;
+	/** @internal @brief The ones that are not used anymore. */
+	QuicRetiredId retired[QUIC_IDS_RETIRED_MAX];
+
+} QuicIds;
+
+/** @internal @brief Starts with the first id of this side. @param[in] owner it is copied, NULL to have only one */
+CERVER_PRIVATE void quic_ids_init (QuicIds *ids, const QuicConnectionId *own, const QuicIdsOwner *owner);
+
+/** @internal @brief No id leads to the connection anymore. */
+CERVER_PRIVATE void quic_ids_end (QuicIds *ids);
+
+/** @internal @brief Whether an id is of this side. @param[out] sequence its number, only when it is */
+CERVER_PRIVATE bool quic_ids_find (const QuicIds *ids, const QuicConnectionId *id, u64 *sequence);
+
+/**
+ * @internal
+ * @brief Gives the peer the ids that it lacks.
+ *
+ * @param[in] limit the ids that the peer keeps
+ * @param[in] time the probe timeout: only #QUIC_IDS_GIVEN_MAX are given in it
+ */
+CERVER_PRIVATE void quic_ids_give (QuicIds *ids, const u64 limit, const u64 now, const u64 time);
+
+/** @internal @brief The peer does not use an id of this side. @param[in] used the number of the id of the packet that said it */
+CERVER_PRIVATE QuicError quic_ids_retired (QuicIds *ids, const u64 sequence, const u64 used);
+
+/** @internal @brief Starts the ids of the peer with the one of its handshake and what its parameters say. */
+CERVER_PRIVATE void quic_ids_start (QuicIds *ids, const QuicConnectionId *id, const QuicParameters *parameters);
+
+/** @internal @brief Takes a NEW_CONNECTION_ID. @param[in] in_use the id of the peer: with an empty one it can not have others */
+CERVER_PRIVATE QuicError quic_ids_receive (QuicIds *ids, const QuicConnectionId *in_use, const QuicIdFrame *frame);
+
+/** @internal @brief Whether an id of the peer can still be used. */
+CERVER_PRIVATE bool quic_ids_has (const QuicIds *ids, const u64 sequence);
+
+/** @internal @brief Takes an id of the peer that was never used. @return false without one */
+CERVER_PRIVATE bool quic_ids_take (QuicIds *ids, QuicConnectionId *id, u64 *sequence);
+
+/** @internal @brief An id of the peer is not used anymore. @return 0 on success, 1 when too many wait for the peer */
+CERVER_PRIVATE u8 quic_ids_leave (QuicIds *ids, const u64 sequence);
+
+/** @internal @brief Whether a datagram ends the connection. @param[in] tail its last bytes @param[in] length its whole length */
+CERVER_PRIVATE bool quic_ids_is_reset (const QuicIds *ids, const u8 *tail, const size_t length);
+
+/** @internal @brief Whether something must be said of the ids. */
+CERVER_PRIVATE bool quic_ids_wait (const QuicIds *ids);
+
+/** @internal @brief Writes what must be said of the ids. */
+CERVER_PRIVATE void quic_ids_write (QuicIds *ids, QuicWriter *writer, QuicSentPacket *packet);
+
+/** @internal @brief A frame of the ids was acknowledged or lost. */
+CERVER_PRIVATE void quic_ids_done (QuicIds *ids, const QuicSentFrame *frame, const bool lost);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
