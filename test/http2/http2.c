@@ -1,9 +1,13 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../test.h"
 #include "http2.h"
+
+// the part that has all the tests but the ones of each model of the server: a new test that is not one of a model is here
+#define HTTP2_PART_REST				"rest"
 
 int main (int argc, char **argv) {
 
@@ -53,6 +57,15 @@ int main (int argc, char **argv) {
 		return 0;
 	}
 
+	// test/run.sh runs the suite in parts at the same time; without HTTP2_PART it runs whole
+	const char *part = getenv ("HTTP2_PART");
+	if (part && strcmp (part, HTTP2_PART_REST)) {
+		const bool found = http2_tests_server_part (part);
+		if (!found) (void) fprintf (stderr, "HTTP2_PART has no tests: %s\n", part);
+
+		return found ? 0 : 1;
+	}
+
 	(void) printf ("Testing HTTP/2...\n");
 
 	http2_tests_huffman ();
@@ -73,7 +86,7 @@ int main (int argc, char **argv) {
 
 	http2_tests_queue ();
 
-	http2_tests_server ();
+	http2_tests_server (part);
 
 	http2_tests_log ();
 

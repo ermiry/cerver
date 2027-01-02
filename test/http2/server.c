@@ -79,6 +79,8 @@
 
 // the ports of the servers, after the ones of the TLS suite
 #define SERVER_TEST_PORT_BASE				((1 << 13) + (1 << 12) + (1 << 10))
+#define SERVER_TEST_PARTS_PORT_BASE			(3 << 13)
+#define SERVER_TEST_PARTS_PORTS				(1 << 11)
 
 #define SERVER_TEST_THREADS					4
 
@@ -581,6 +583,23 @@ static const char *server_test_connection_fields[] = {
 #define SERVER_TUNNEL_SMALL_WINDOW			(1 << 3)
 
 static u16 server_test_port = SERVER_TEST_PORT_BASE;
+
+// the parts of the suite that test/run.sh runs at the same time: each model of the server, with its own ports. The part
+// that is not here has everything else
+typedef struct ServerTestPart {
+
+	const char *name;
+	CerverHandlerType handler_type;
+	unsigned int io_threads;
+	u16 port;
+
+} ServerTestPart;
+
+static const ServerTestPart server_test_parts[] = {
+	{ "threads", CERVER_HANDLER_TYPE_THREADS, 0, SERVER_TEST_PARTS_PORT_BASE },
+	{ "loop", CERVER_HANDLER_TYPE_EVENTS, 1, SERVER_TEST_PARTS_PORT_BASE + SERVER_TEST_PARTS_PORTS },
+	{ "loops", CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS, SERVER_TEST_PARTS_PORT_BASE + (2 * SERVER_TEST_PARTS_PORTS) }
+};
 
 // how the cervers of the tests handle their connections
 static CerverHandlerType server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
@@ -16156,11 +16175,15 @@ static void test_server_renew_pieces_tail (void) {
 // RENEW_TEST runs one of them alone, by the end of its name, to see each one in a run where another fails
 #define SERVER_TEST_RENEW_PREFIX				"test_server_renew_"
 
+// how many of them ran: with a RENEW_TEST or a RENEW_IO that name nothing there are none, and that is not a success
+static unsigned int server_tests_renew_count = 0;
+
 // each one starts the guard again: all of them, with the three models, take more than it
 #define server_test_renew_run(test)																\
 	do {																						\
 		const char *only = getenv ("RENEW_TEST");												\
 		if (!only || !strcmp (only, &(#test)[sizeof (SERVER_TEST_RENEW_PREFIX) - 1])) {			\
+			server_tests_renew_count += 1;														\
 			(void) alarm (SERVER_TEST_ALARM * test_time_scale ());								\
 			test_run (test);																	\
 		}																						\
@@ -16294,6 +16317,8 @@ void http2_tests_pressure (void) {
 	server_tests_pressure_model (CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS);
 
 	(void) alarm (0);
+
+	test_check (server_tests_renew_count > 0, "RENEW_TEST or RENEW_IO name no test of the renewal");
 
 	free (server_test_large);
 	server_test_large = NULL;
@@ -16531,7 +16556,7 @@ static void server_tests_threads (void) {
 
 }
 
-void http2_tests_server (void) {
+void http2_tests_server (const char *part) {
 
 	(void) printf ("Testing HTTP/2 server...\n");
 
@@ -16544,11 +16569,13 @@ void http2_tests_server (void) {
 
 	test_run (test_server_uninitialized);
 
-	server_tests_model (CERVER_HANDLER_TYPE_THREADS, 0);
-	server_tests_threads ();
+	if (!part) {
+		server_tests_model (CERVER_HANDLER_TYPE_THREADS, 0);
+		server_tests_threads ();
 
-	server_tests_model (CERVER_HANDLER_TYPE_EVENTS, 1);
-	server_tests_model (CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS);
+		server_tests_model (CERVER_HANDLER_TYPE_EVENTS, 1);
+		server_tests_model (CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS);
+	}
 
 	server_tests_events ();
 
@@ -16556,5 +16583,38 @@ void http2_tests_server (void) {
 	server_test_large = NULL;
 
 	(void) printf ("Done!\n");
+
+}
+
+bool http2_tests_server_part (const char *part) {
+
+	const ServerTestPart *found = NULL;
+	for (size_t index = 0; index < (sizeof (server_test_parts) / sizeof (server_test_parts[0])); index++) {
+		if (!strcmp (part, server_test_parts[index].name)) found = &server_test_parts[index];
+	}
+
+	if (!found) return false;
+
+	(void) printf ("Testing HTTP/2 server, only %s...\n", found->name);
+
+	server_test_port = found->port;
+	server_test_large = server_test_body (SERVER_TEST_LARGE_SIZE);
+
+	ServerTest *warm = server_test_start (NULL);
+	server_test_end (warm);
+	free (warm);
+
+	server_tests_model (found->handler_type, found->io_threads);
+	if (found->handler_type == CERVER_HANDLER_TYPE_THREADS) server_tests_threads ();
+
+	free (server_test_large);
+	server_test_large = NULL;
+
+	const unsigned int ports = (unsigned int) (server_test_port - found->port);
+	(void) printf ("Done, with %u ports!\n", ports);
+
+	test_check (ports <= SERVER_TEST_PARTS_PORTS, "a part of the tests of the server used the ports of the next one");
+
+	return true;
 
 }

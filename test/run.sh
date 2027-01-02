@@ -22,6 +22,40 @@ run_models () {
 	CERVER_TEST_HANDLER=events run "$@"
 }
 
+# most of the time of the suite of HTTP/2 is of tests that wait: it runs in four processes at the same time, one for each
+# model of its server and one with the rest, each one with its own ports. All of them end, and one that fails, or that has
+# no tests, fails the run
+run_http2 () {
+	local parts=(threads loop loops rest) pids=() part code tests index=0 failed=0 started
+	local folder
+	folder=$(mktemp -d) || exit 1
+	started=$(date +%s)
+
+	for part in "${parts[@]}"; do
+		HTTP2_PART=$part $RUNNER ./test/bin/http2 > "$folder/$part" 2>&1 &
+		pids+=($!)
+	done
+	trap 'kill "${pids[@]}" 2> /dev/null; exit 1' INT TERM
+
+	for part in "${parts[@]}"; do
+		wait "${pids[$index]}"
+		code=$?
+		index=$((index + 1))
+
+		cat "$folder/$part"
+		tests=$(grep -ac '^	test_' "$folder/$part")
+		echo "./test/bin/http2 $part: $tests tests in $(($(date -r "$folder/$part" +%s) - started)) seconds, exit $code"
+		if [ "$code" -ne 0 ] || [ "$tests" -eq 0 ]; then
+			echo "./test/bin/http2 $part failed"
+			failed=1
+		fi
+	done
+
+	trap - INT TERM
+	rm -rf "$folder"
+	[ "$failed" -eq 0 ] || exit 1
+}
+
 run ./test/bin/sanitizer
 
 run ./test/bin/types
@@ -83,7 +117,7 @@ fi
 
 run ./test/bin/http
 
-run ./test/bin/http2
+run_http2
 
 run ./test/bin/clients
 
