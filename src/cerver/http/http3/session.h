@@ -193,6 +193,8 @@ CERVER_HIDDEN void http3_tunnel_output_run (Http3Request *request);
 /** @internal @brief The methods of QuicOwner, whose endpoint owner is a Http3ServerLoop. */
 CERVER_HIDDEN void *http3_session_opened (void *owner, QuicConnection *quic);
 
+CERVER_HIDDEN void http3_session_failed (void *owner, const QuicConnection *quic, const bool late);
+
 CERVER_HIDDEN void http3_session_readable (void *owner, QuicConnection *quic);
 
 CERVER_HIDDEN void http3_session_writable (void *owner, QuicConnection *quic);

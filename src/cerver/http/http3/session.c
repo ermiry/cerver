@@ -858,6 +858,36 @@ void *http3_session_opened (void *owner, QuicConnection *quic) {
 
 }
 
+// the reason that a handshake over TCP would have
+static TlsFailure http3_session_failure (const QuicConnection *quic, const bool late) {
+
+	TlsFailure failure = TLS_FAILURE_PROTOCOL;
+
+	const bool alert = !quic->error_application && (quic->error >= QUIC_ERROR_CRYPTO) && (quic->error < (QUIC_ERROR_CRYPTO << 1));
+
+	if (alert) failure = cerver_crypto_provider_tls_alert_failure ((int) (quic->error - QUIC_ERROR_CRYPTO));
+
+	else if (quic->closed_by_peer) failure = TLS_FAILURE_CLOSED;
+
+	else if (quic->error == QUIC_ERROR_INTERNAL) failure = TLS_FAILURE_MEMORY;
+
+	// the cerver only closes one without an error when it ends
+	else if ((quic->state == QUIC_CONNECTION_STATE_CLOSING) && (quic->error == QUIC_ERROR_NONE)) failure = TLS_FAILURE_REJECTED;
+
+	else if (late) failure = TLS_FAILURE_TIMEOUT;
+
+	return failure;
+
+}
+
+void http3_session_failed (void *owner, const QuicConnection *quic, const bool late) {
+
+	const Http3ServerLoop *place = (const Http3ServerLoop *) owner;
+
+	tls_counter_add (&cerver_tls_counters (place->listener->tls)->stats.failures[http3_session_failure (quic, late)], 1);
+
+}
+
 void http3_session_readable (void *owner, QuicConnection *quic) {
 
 	(void) quic;

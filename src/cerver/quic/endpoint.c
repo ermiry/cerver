@@ -386,7 +386,15 @@ static void quic_entry_leave_group (QuicEntry *entry) {
 
 		// one that did not end its handshake had its cost, also when it leaves at once
 		const bool confirmed = entry->connection && (entry->connection->state == QUIC_CONNECTION_STATE_CONFIRMED);
-		if (!confirmed) (void) quic_second_count (&endpoint->failed, endpoint->now, 1);
+		if (!confirmed) {
+			(void) quic_second_count (&endpoint->failed, endpoint->now, 1);
+
+			const QuicOwner *owner = &endpoint->settings.owner;
+			if (owner->failed && entry->connection) owner->failed (
+				endpoint->settings.endpoint_owner, entry->connection,
+				(endpoint->now >= entry->half_end) || (entry->connection->state == QUIC_CONNECTION_STATE_CLOSED)
+			);
+		}
 
 		entry->half = false;
 	}

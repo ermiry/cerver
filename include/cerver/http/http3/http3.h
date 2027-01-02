@@ -29,7 +29,7 @@
  *
  * The clients know about it by the Alt-Svc header of the responses of the same listener (RFC 7838), that cerver adds.
  *
- * Its handshakes are in the stats of TLS of the cerver too, but not the ones that failed.
+ * Its handshakes are in the stats of TLS of the cerver too, also the ones that failed, with their reason (#TlsStats).
  *
  * @warning A firewall has to let UDP in the port. The early data (0-RTT) of the clients is not taken.
  *

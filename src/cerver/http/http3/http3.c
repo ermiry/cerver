@@ -255,6 +255,7 @@ static QuicServer *http3_listener_open (
 	settings.protocol = HTTP3_ALPN;
 	settings.parameters = &parameters;
 	settings.owner.opened = http3_session_opened;
+	settings.owner.failed = http3_session_failed;
 	settings.owner.readable = http3_session_readable;
 	settings.owner.writable = http3_session_writable;
 	settings.owner.closed = http3_session_closed;

@@ -370,7 +370,7 @@ static void crypto_tls_error (char *error, const size_t error_size, const char *
 }
 
 // the reason of an alert, of the peer or of this side
-static TlsFailure crypto_tls_failure_of_alert (const int alert) {
+TlsFailure cerver_crypto_provider_tls_alert_failure (const int alert) {
 
 	TlsFailure failure = TLS_FAILURE_PROTOCOL;
 
@@ -400,7 +400,7 @@ static TlsFailure crypto_tls_failure_of_reason (const int reason) {
 		case SSL_R_NO_APPLICATION_PROTOCOL: failure = TLS_FAILURE_ALPN; break;
 
 		default:
-			if (reason > SSL_AD_REASON_OFFSET) failure = crypto_tls_failure_of_alert (reason - SSL_AD_REASON_OFFSET);
+			if (reason > SSL_AD_REASON_OFFSET) failure = cerver_crypto_provider_tls_alert_failure (reason - SSL_AD_REASON_OFFSET);
 			break;
 	}
 

@@ -492,6 +492,15 @@ CERVER_HIDDEN bool cerver_crypto_provider_tls_session_resumed (const CryptoTlsSe
 
 /**
  * @internal
+ * @brief Returns the reason of a handshake that an alert ended, of the peer or of this side.
+ *
+ * @param[in] alert the number of the alert (RFC 8446 section 6)
+ * @return the reason, #TLS_FAILURE_PROTOCOL for any alert without its own one
+ */
+CERVER_HIDDEN TlsFailure cerver_crypto_provider_tls_alert_failure (const int alert);
+
+/**
+ * @internal
  * @brief Returns whether the early data of a cerver was accepted.
  *
  * @param[in] session the session
