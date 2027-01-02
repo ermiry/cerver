@@ -659,6 +659,17 @@ CERVER_HIDDEN bool http_connection_reported (HttpConnection *connection);
  */
 CERVER_PRIVATE void http_connection_work_reported (void *connection_ptr);
 
+#ifdef CERVER_TEST_HOOKS
+
+/**
+ * @internal
+ * @brief The tests set it to stop a thread that took an idle connection, before it reads its next request. It is
+ * only in the builds of the tests.
+ */
+CERVER_PRIVATE void (*http_connection_read_hook)(const HttpConnection *connection);
+
+#endif
+
 /**
  * @internal
  * @brief A loop took the socket of an idle connection from the poller of its pool while no thread of the pool waited
