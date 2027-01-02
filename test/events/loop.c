@@ -199,11 +199,14 @@ static void *loop_test_pusher (void *item_ptr) {
 	LoopTestItem *item = (LoopTestItem *) item_ptr;
 
 	for (unsigned int push = 0; push < LOOP_TEST_PUSHES; push++) {
-		while (__atomic_load_n (&item->pushed, __ATOMIC_ACQUIRE)) (void) sched_yield ();
+		test_wait_until_with (!__atomic_load_n (&item->pushed, __ATOMIC_ACQUIRE), (void) sched_yield ());
 
 		__atomic_store_n (&item->pushed, 1, __ATOMIC_RELEASE);
 		event_loop_task_push (loop_test_loop, &item->task);
 	}
+
+	// the loop waits without a timeout, so the last wake up is looked at from here too
+	test_wait_until_with (!__atomic_load_n (&item->pushed, __ATOMIC_ACQUIRE), (void) sched_yield ());
 
 	return NULL;
 
