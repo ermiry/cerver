@@ -202,14 +202,18 @@ static bool served_certified = false;
 
 static void served_gate_handler (CerverHttpContext *context) {
 
+	const TlsCertificate *certificate = cerver_http_context_client_certificate (context);
+	const bool shown = certificate && (certificate->not_after > 0);
+
 	(void) __atomic_add_fetch (&served_waiting, 1, __ATOMIC_SEQ_CST);
 	while (!__atomic_load_n (&served_open, __ATOMIC_SEQ_CST)) (void) usleep (1000);
 
-	const bool certificate = (cerver_http_context_client_certificate (context) != NULL);
-	__atomic_store_n (&served_certified, certificate, __ATOMIC_SEQ_CST);
+	// it is read again: the one of a client that left was not released
+	const bool certified = shown && (certificate->not_after > 0);
+	__atomic_store_n (&served_certified, certified, __ATOMIC_SEQ_CST);
 	(void) __atomic_sub_fetch (&served_waiting, 1, __ATOMIC_SEQ_CST);
 
-	(void) cerver_http_response_send_text (context, certificate ? "yes" : "no", certificate ? 3 : 2);
+	(void) cerver_http_response_send_text (context, certified ? "yes" : "no", certified ? 3 : 2);
 
 }
 
