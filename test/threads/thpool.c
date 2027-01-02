@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -6,11 +7,18 @@
 #include <time.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
+
 #include <cerver/threads/thpool.h>
+
+#include "cerver/threads/internal.h"
 
 #include "../fork.h"
 #include "../test.h"
@@ -51,6 +59,18 @@
 
 // 2^24 ns
 #define THPOOL_TEST_SHORT_SLEEP			16777216L
+
+// how many times the one that sends a notice tries to take the mutex of its thpool, and how long it waits between them
+#define THPOOL_NOTICE_LOCK_TRIES		32
+#define THPOOL_NOTICE_LOCK_SLEEP		1048576L
+
+// the tests that run with one of the two ways of the notice, and the first glibc that sends it unlocked
+#define THPOOL_NOTICE_VARIABLE			"CERVER_TEST_THPOOL_NOTICE"
+#define THPOOL_NOTICE_GLIBC_MAJOR		2
+#define THPOOL_NOTICE_GLIBC_MINOR		41
+
+// how long the one that must wait for a notice is watched: it must not end before
+#define THPOOL_NOTICE_WATCH_SLEEPS		4
 
 // the child process that can not create its threads
 #define THPOOL_FAILURE_THREADS			256
@@ -1318,6 +1338,665 @@ static void test_thpool_waiter_invalid (void) {
 
 #pragma endregion
 
+#ifdef CERVER_TEST_HOOKS
+
+#pragma region notice
+
+// stops a thread where the test needs it, once, until the test lets it go
+typedef struct ThpoolTestHold {
+
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+
+	bool armed;
+	bool held;
+	bool released;
+
+	// what taking the mutex of the thpool returned to the thread that is held
+	int locked;
+
+} ThpoolTestHold;
+
+// the hook of the notice has no argument of its own
+static ThpoolTestHold *thpool_test_notice_hold = NULL;
+
+static void thpool_test_hold_init (ThpoolTestHold *hold) {
+
+	(void) pthread_mutex_init (&hold->mutex, NULL);
+	(void) pthread_cond_init (&hold->cond, NULL);
+
+	hold->armed = true;
+	hold->held = false;
+	hold->released = false;
+
+	hold->locked = 0;
+
+}
+
+static void thpool_test_hold_end (ThpoolTestHold *hold) {
+
+	(void) pthread_mutex_destroy (&hold->mutex);
+	(void) pthread_cond_destroy (&hold->cond);
+
+}
+
+// only the first thread that enters is held
+static void thpool_test_hold_enter (ThpoolTestHold *hold, const int locked) {
+
+	(void) pthread_mutex_lock (&hold->mutex);
+
+	if (hold->armed) {
+		hold->armed = false;
+		hold->held = true;
+		hold->locked = locked;
+		(void) pthread_cond_broadcast (&hold->cond);
+
+		while (!hold->released) (void) pthread_cond_wait (&hold->cond, &hold->mutex);
+	}
+
+	(void) pthread_mutex_unlock (&hold->mutex);
+
+}
+
+static void thpool_test_hold_wait_held (ThpoolTestHold *hold) {
+
+	(void) pthread_mutex_lock (&hold->mutex);
+	while (!hold->held) (void) pthread_cond_wait (&hold->cond, &hold->mutex);
+	(void) pthread_mutex_unlock (&hold->mutex);
+
+}
+
+static void thpool_test_hold_release (ThpoolTestHold *hold) {
+
+	(void) pthread_mutex_lock (&hold->mutex);
+	hold->released = true;
+	(void) pthread_cond_broadcast (&hold->cond);
+	(void) pthread_mutex_unlock (&hold->mutex);
+
+}
+
+// a thread of the thpool can have its mutex for a moment, so it is asked for some times
+static int thpool_test_notice_lock (Thpool *thpool) {
+
+	int locked = EBUSY;
+
+	for (unsigned int tries = 0; locked && (tries < THPOOL_NOTICE_LOCK_TRIES); tries++) {
+		locked = pthread_mutex_trylock (thpool->mutex);
+		if (locked) thpool_test_sleep (THPOOL_NOTICE_LOCK_SLEEP);
+	}
+
+	if (!locked) (void) pthread_mutex_unlock (thpool->mutex);
+
+	return locked;
+
+}
+
+static bool thpool_test_hold_is_armed (ThpoolTestHold *hold) {
+
+	(void) pthread_mutex_lock (&hold->mutex);
+	const bool armed = hold->armed;
+	(void) pthread_mutex_unlock (&hold->mutex);
+
+	return armed;
+
+}
+
+// only the notice that is held asks for the mutex of its thpool
+static void thpool_test_notice_hook (Thpool *thpool) {
+
+	ThpoolTestHold *hold = thpool_test_notice_hold;
+
+	if (thpool_test_hold_is_armed (hold)) {
+		thpool_test_hold_enter (hold, thpool_test_notice_lock (thpool));
+	}
+
+}
+
+// the next notice is held right before it is sent
+static void thpool_test_notice_hold_start (ThpoolTestHold *hold) {
+
+	thpool_test_hold_init (hold);
+
+	thpool_test_notice_hold = hold;
+	__atomic_store_n (&thpool_notice_hook, &thpool_test_notice_hook, __ATOMIC_SEQ_CST);
+
+}
+
+static void thpool_test_notice_hold_end (ThpoolTestHold *hold) {
+
+	__atomic_store_n (&thpool_notice_hook, NULL, __ATOMIC_SEQ_CST);
+	thpool_test_notice_hold = NULL;
+
+	thpool_test_hold_end (hold);
+
+}
+
+static void thpool_test_notice_set (Thpool *thpool, const bool unlocked) {
+
+	(void) pthread_mutex_lock (thpool->mutex);
+	thpool->notice_unlocked = unlocked;
+	(void) pthread_mutex_unlock (thpool->mutex);
+
+}
+
+// the thread that adds the job whose notice is held
+typedef struct ThpoolTestAdder {
+
+	Thpool *thpool;
+
+	void (*work) (void *);
+	void (*reject) (void *);
+	void *args;
+
+	int result;
+
+} ThpoolTestAdder;
+
+static void *thpool_test_adder_thread (void *adder_ptr) {
+
+	ThpoolTestAdder *adder = (ThpoolTestAdder *) adder_ptr;
+
+	adder->result = thpool_add_work_with_reject (adder->thpool, adder->work, adder->reject, adder->args);
+
+	return NULL;
+
+}
+
+// a thread that ends something of the thpool while the notice is held
+typedef struct ThpoolTestEnder {
+
+	Thpool *thpool;
+	unsigned int ended;
+
+} ThpoolTestEnder;
+
+static void *thpool_test_ender_destroy (void *ender_ptr) {
+
+	ThpoolTestEnder *ender = (ThpoolTestEnder *) ender_ptr;
+
+	thpool_destroy (ender->thpool);
+	thpool_test_counter_add (&ender->ended);
+
+	return NULL;
+
+}
+
+static void *thpool_test_ender_clear (void *ender_ptr) {
+
+	ThpoolTestEnder *ender = (ThpoolTestEnder *) ender_ptr;
+
+	(void) thpool_set_waiter (ender->thpool, NULL);
+	thpool_test_counter_add (&ender->ended);
+
+	return NULL;
+
+}
+
+// the one that ends must still be waiting for the notice after a while
+static void thpool_test_ender_check_waits (ThpoolTestEnder *ender) {
+
+	for (unsigned int idx = 0; idx < THPOOL_NOTICE_WATCH_SLEEPS; idx++) {
+		thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
+	}
+
+	test_check_unsigned_eq (thpool_test_counter_get (&ender->ended), 0, "it did not wait for the notice");
+
+}
+
+// with each of the two ways, the notice is sent with the mutex of the thpool locked or without it, and the job runs
+static void thpool_test_notice_way (const bool unlocked) {
+
+	Thpool *thpool = thpool_create (THPOOL_N_THREADS);
+	test_check_ptr (thpool);
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+
+	thpool_test_notice_set (thpool, unlocked);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	unsigned int ran = 0;
+	ThpoolTestAdder adder = { thpool, thpool_test_counter_add, NULL, &ran, 1 };
+
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	thpool_test_hold_wait_held (&hold);
+	test_check_int_eq (hold.locked, unlocked ? 0 : EBUSY, NULL);
+
+	thpool_test_hold_release (&hold);
+	(void) pthread_join (thread_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+
+	thpool_test_wait_counter (&ran, 1);
+
+	for (unsigned int idx = 0; idx < THPOOL_BURST_JOBS; idx++) {
+		while (thpool_add_work (thpool, thpool_test_counter_add, &ran)) thpool_wait (thpool);
+	}
+
+	thpool_wait (thpool);
+	test_check_unsigned_eq (thpool_test_counter_get (&ran), THPOOL_BURST_JOBS + 1, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+	thpool_destroy (thpool);
+
+}
+
+static bool thpool_test_notice_glibc (void) {
+
+	bool retval = false;
+
+	#ifdef __GLIBC__
+	unsigned int major = 0;
+	unsigned int minor = 0;
+	if (sscanf (gnu_get_libc_version (), "%u.%u", &major, &minor) == 2) {
+		retval = (major > THPOOL_NOTICE_GLIBC_MAJOR)
+			|| ((major == THPOOL_NOTICE_GLIBC_MAJOR) && (minor >= THPOOL_NOTICE_GLIBC_MINOR));
+	}
+	#endif
+
+	return retval;
+
+}
+
+static bool thpool_test_notice_created (void) {
+
+	Thpool *thpool = thpool_create (THPOOL_SMALL_THREADS);
+	test_check_ptr (thpool);
+
+	const bool unlocked = thpool->notice_unlocked;
+
+	thpool_destroy (thpool);
+
+	return unlocked;
+
+}
+
+// a thpool only sends its notices unlocked when the thread that creates it can use one processor, with a glibc that
+// does not lose a signal; with more processors it is created with the way that it always had
+static void test_thpool_notice_processors (void) {
+
+	cpu_set_t all;
+	CPU_ZERO (&all);
+	test_check_int_eq (sched_getaffinity (0, sizeof (cpu_set_t), &all), 0, NULL);
+
+	if (!getenv (THPOOL_NOTICE_VARIABLE)) {
+		if (CPU_COUNT (&all) > 1) test_check_false (thpool_test_notice_created ());
+
+		int first = 0;
+		while (!CPU_ISSET (first, &all)) first += 1;
+
+		cpu_set_t one;
+		CPU_ZERO (&one);
+		CPU_SET (first, &one);
+		test_check_int_eq (sched_setaffinity (0, sizeof (cpu_set_t), &one), 0, NULL);
+
+		test_check_bool_eq (thpool_test_notice_created (), thpool_test_notice_glibc (), NULL);
+
+		test_check_int_eq (sched_setaffinity (0, sizeof (cpu_set_t), &all), 0, NULL);
+	}
+
+}
+
+static void test_thpool_notice_ways (void) {
+
+	thpool_test_notice_way (false);
+	thpool_test_notice_way (true);
+
+}
+
+// the thpool is destroyed while the one that added a job is about to send its notice: the destroy waits for it,
+// without it the notice would use a thpool that was deleted
+static void test_thpool_notice_destroy (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	unsigned int ended = 0;
+	ThpoolTestAdder adder = { thpool, thpool_test_counter_add, thpool_test_counter_add, &ended, 1 };
+
+	pthread_t adder_id;
+	test_check_int_eq (pthread_create (&adder_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	thpool_test_hold_wait_held (&hold);
+
+	ThpoolTestEnder ender = { thpool, 0 };
+
+	pthread_t ender_id;
+	test_check_int_eq (pthread_create (&ender_id, NULL, thpool_test_ender_destroy, &ender), 0, NULL);
+
+	thpool_test_ender_check_waits (&ender);
+
+	thpool_test_hold_release (&hold);
+	(void) pthread_join (adder_id, NULL);
+	(void) pthread_join (ender_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&ender.ended), 1, NULL);
+
+	// no thread was told about the job: it ran, or the destroy rejected it, once
+	test_check_unsigned_eq (thpool_test_counter_get (&ended), 1, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+}
+
+// a waiter whose wake is held after it woke its thread up
+typedef struct ThpoolTestHeldWaiter {
+
+	ThpoolTestWorks works;
+	ThpoolTestHold hold;
+
+} ThpoolTestHeldWaiter;
+
+static ThpoolWaited thpool_test_held_wait (void *waiter_ptr, ThpoolJob *job) {
+
+	return thpool_test_works_wait (&((ThpoolTestHeldWaiter *) waiter_ptr)->works, job);
+
+}
+
+static void thpool_test_held_wake (void *waiter_ptr, const unsigned int count) {
+
+	ThpoolTestHeldWaiter *waiter = (ThpoolTestHeldWaiter *) waiter_ptr;
+
+	thpool_test_works_wake (&waiter->works, count);
+
+	thpool_test_hold_enter (&waiter->hold, 0);
+
+}
+
+// the waiter is cleared while the wake up of a job is still inside its wake: the clear waits for it, without it
+// the owner of the waiter could release it while the wake up still uses it
+static void test_thpool_notice_waiter_clear (void) {
+
+	Thpool *thpool = thpool_create (THPOOL_N_THREADS);
+	test_check_ptr (thpool);
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestHeldWaiter test_waiter;
+	thpool_test_works_init (&test_waiter.works);
+	thpool_test_hold_init (&test_waiter.hold);
+
+	const ThpoolWaiter waiter = { thpool_test_held_wait, thpool_test_held_wake, &test_waiter };
+	test_check_unsigned_eq (thpool_set_waiter (thpool, &waiter), 0, NULL);
+
+	thpool_test_wait_waiting (thpool, THPOOL_N_THREADS);
+
+	unsigned int ran = 0;
+	ThpoolTestAdder adder = { thpool, thpool_test_counter_add, NULL, &ran, 1 };
+
+	pthread_t adder_id;
+	test_check_int_eq (pthread_create (&adder_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	// its thread already woke up and ran the job
+	thpool_test_hold_wait_held (&test_waiter.hold);
+	thpool_test_wait_counter (&ran, 1);
+
+	ThpoolTestEnder ender = { thpool, 0 };
+
+	pthread_t ender_id;
+	test_check_int_eq (pthread_create (&ender_id, NULL, thpool_test_ender_clear, &ender), 0, NULL);
+
+	thpool_test_ender_check_waits (&ender);
+
+	thpool_test_hold_release (&test_waiter.hold);
+	(void) pthread_join (adder_id, NULL);
+	(void) pthread_join (ender_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&ender.ended), 1, NULL);
+	test_check_unsigned_eq (thpool_get_num_threads_waiting (thpool), 0, NULL);
+
+	// the threads wait for the jobs of the queue again
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_counter_add, &ran), 0, NULL);
+	thpool_test_wait_counter (&ran, 2);
+
+	thpool_destroy (thpool);
+
+	thpool_test_hold_end (&test_waiter.hold);
+	thpool_test_works_end (&test_waiter.works);
+
+}
+
+// a thpool whose threads wait on a waiter is destroyed while the wake up of a job was counted and not sent yet:
+// the one that wakes every thread up does not send it again, so the last thread only leaves with the one that is
+// held, and the job runs or is rejected once
+static void test_thpool_notice_waiter_destroy (void) {
+
+	Thpool *thpool = thpool_create (THPOOL_N_THREADS);
+	test_check_ptr (thpool);
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestWorks test_waiter;
+	thpool_test_works_init (&test_waiter);
+
+	const ThpoolWaiter waiter = { thpool_test_works_wait, thpool_test_works_wake, &test_waiter };
+	test_check_unsigned_eq (thpool_set_waiter (thpool, &waiter), 0, NULL);
+
+	thpool_test_wait_waiting (thpool, THPOOL_N_THREADS);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	unsigned int ended = 0;
+	ThpoolTestAdder adder = { thpool, thpool_test_counter_add, thpool_test_counter_add, &ended, 1 };
+
+	pthread_t adder_id;
+	test_check_int_eq (pthread_create (&adder_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	thpool_test_hold_wait_held (&hold);
+
+	// its wake up is counted, and no thread got it
+	test_check_unsigned_eq (thpool_get_num_threads_waiting (thpool), THPOOL_N_THREADS, NULL);
+
+	ThpoolTestEnder ender = { thpool, 0 };
+
+	pthread_t ender_id;
+	test_check_int_eq (pthread_create (&ender_id, NULL, thpool_test_ender_destroy, &ender), 0, NULL);
+
+	thpool_test_ender_check_waits (&ender);
+
+	thpool_test_hold_release (&hold);
+	(void) pthread_join (adder_id, NULL);
+	(void) pthread_join (ender_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&ender.ended), 1, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&ended), 1, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+	thpool_test_works_end (&test_waiter);
+
+}
+
+// the work that a thread of the thpool gives back
+typedef struct ThpoolTestReturner {
+
+	Thpool *thpool;
+
+	unsigned int ran;
+	int result;
+
+} ThpoolTestReturner;
+
+static void thpool_test_returner_work (void *returner_ptr) {
+
+	ThpoolTestReturner *returner = (ThpoolTestReturner *) returner_ptr;
+
+	returner->result = thpool_return_work (returner->thpool, thpool_test_counter_add, NULL, &returner->ran);
+
+}
+
+// a thread of the thpool that gives a work back sends its notice like the one that adds a job: without the mutex,
+// and the work that it gave back waits in the queue while its notice is held
+static void test_thpool_notice_return_work (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestReturner returner = { thpool, 0, 1 };
+
+	// the notice of the job that gives the work back is not the one that is held
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 0, NULL);
+	thpool_test_wait_working (thpool, 1);
+
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 0, NULL);
+	thpool_test_wait_working (thpool, THPOOL_SMALL_THREADS);
+
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_returner_work, &returner), 0, NULL);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	thpool_test_gate_open (&gate);
+
+	thpool_test_hold_wait_held (&hold);
+	test_check_int_eq (hold.locked, 0, NULL);
+
+	// the other thread finds it, or it waits for the thread that is held
+	thpool_test_hold_release (&hold);
+
+	thpool_test_wait_counter (&returner.ran, 1);
+	thpool_wait (thpool);
+
+	test_check_int_eq (returner.result, 0, NULL);
+
+	ThpoolStats stats;
+	thpool_get_stats (thpool, &stats);
+	test_check_unsigned_eq (stats.total_jobs, THPOOL_SMALL_THREADS + 2, NULL);
+	test_check_unsigned_eq (stats.completed_jobs, stats.total_jobs, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+	thpool_destroy (thpool);
+
+	thpool_test_gate_end (&gate);
+
+}
+
+// the job is rejected, and its args released, while its notice is held: the notice does not use them
+// (checked with valgrind / asan)
+static void test_thpool_notice_reject (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	for (unsigned int i = 0; i < THPOOL_SMALL_THREADS; i++) {
+		test_check_int_eq (thpool_add_work (thpool, thpool_test_gate_work, &gate), 0, NULL);
+	}
+
+	thpool_test_wait_working (thpool, THPOOL_SMALL_THREADS);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	ThpoolTestAdder adder = {
+		thpool, thpool_test_never_work, thpool_test_free_args, malloc (sizeof (unsigned int)), 1
+	};
+
+	pthread_t adder_id;
+	test_check_int_eq (pthread_create (&adder_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	thpool_test_hold_wait_held (&hold);
+
+	// the threads are still working: only the job that waits is rejected
+	const struct timespec passed = thpool_test_deadline (-THPOOL_TEST_DEADLINE);
+	test_check_unsigned_eq (thpool_drain_until (thpool, false, &passed), 1, NULL);
+
+	ThpoolStats stats;
+	thpool_get_stats (thpool, &stats);
+	test_check_unsigned_eq (stats.dropped_jobs, 1, NULL);
+
+	thpool_test_hold_release (&hold);
+	(void) pthread_join (adder_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+
+	thpool_test_gate_open (&gate);
+	thpool_wait (thpool);
+
+	test_check_unsigned_eq (thpool_test_counter_get (&gate.ran), THPOOL_SMALL_THREADS, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+	thpool_destroy (thpool);
+
+	thpool_test_gate_end (&gate);
+
+}
+
+// a thread that was busy takes the job before its notice is sent, and the queue is filled and emptied meanwhile:
+// the late notice wakes a thread up for nothing, and no job runs twice nor is lost
+static void test_thpool_notice_late (void) {
+
+	Thpool *thpool = thpool_test_create_small ();
+	thpool_test_notice_set (thpool, true);
+
+	ThpoolTestHold hold;
+	thpool_test_notice_hold_start (&hold);
+
+	unsigned int ran = 0;
+	ThpoolTestAdder adder = { thpool, thpool_test_counter_add, NULL, &ran, 1 };
+
+	pthread_t adder_id;
+	test_check_int_eq (pthread_create (&adder_id, NULL, thpool_test_adder_thread, &adder), 0, NULL);
+
+	thpool_test_hold_wait_held (&hold);
+
+	// the thread that the notice of the second job wakes up takes the two of them
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_counter_add, &ran), 0, NULL);
+	thpool_test_wait_counter (&ran, 2);
+
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	thpool_test_fill (thpool, &gate);
+	test_check_true (thpool_is_full (thpool));
+
+	thpool_test_gate_open (&gate);
+	thpool_wait (thpool);
+
+	thpool_test_hold_release (&hold);
+	(void) pthread_join (adder_id, NULL);
+
+	test_check_int_eq (adder.result, 0, NULL);
+
+	thpool_wait (thpool);
+
+	ThpoolStats stats;
+	thpool_get_stats (thpool, &stats);
+	test_check_unsigned_eq (stats.total_jobs, 2 + THPOOL_SMALL_THREADS + THPOOL_SMALL_QUEUE, NULL);
+	test_check_unsigned_eq (stats.completed_jobs, stats.total_jobs, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&ran), 2, NULL);
+
+	thpool_test_notice_hold_end (&hold);
+
+	thpool_destroy (thpool);
+
+	thpool_test_gate_end (&gate);
+
+}
+
+#pragma endregion
+
+#endif
+
 void threads_tests_thpool (void) {
 
 	(void) printf ("Testing THREADS thpool...\n");
@@ -1349,6 +2028,17 @@ void threads_tests_thpool (void) {
 	test_thpool_waiter ();
 	test_thpool_waiter_destroy ();
 	test_thpool_waiter_invalid ();
+
+	#ifdef CERVER_TEST_HOOKS
+	test_thpool_notice_processors ();
+	test_thpool_notice_ways ();
+	test_thpool_notice_destroy ();
+	test_thpool_notice_waiter_clear ();
+	test_thpool_notice_waiter_destroy ();
+	test_thpool_notice_return_work ();
+	test_thpool_notice_reject ();
+	test_thpool_notice_late ();
+	#endif
 
 	(void) printf ("Done!\n");
 
