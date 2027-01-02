@@ -41,6 +41,16 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   a 503. With `CERVER_DRAIN_POLICY_REJECT`, also all the ones of the event loops, and with threads the ones whose
   connection waits in the queue of the pool; one that a loop was reading when it stopped can still have a 503.
 
+- **Each piece of a stream of HTTP/1.1 is given its send timeout again while its client takes it,** as the responses
+  that are not streams: a piece that a client takes over the least rate, 8 KiB per second, is not cut when its send
+  timeout passes. Before, a piece that took longer than its send timeout ended its stream, however fast its client was
+  for its size. It needs the same things: a send timeout that nobody chose and the relief of the pools on;
+  `http_cerver_set_send_progress ()` turns it off.
+- **A stream by pieces can last longer than `http_cerver_set_send_max_milliseconds ()`:** once that time passed, a
+  piece is not given its send timeout again only when another request waits for a thread of the pool whose thread
+  sends it. The time that a handler takes between two pieces is not counted as time of its client. The pieces of a
+  stream of HTTP/2 are as before.
+
 ## 2.4.1 (from 2.4)
 
 - **Nothing:** no type, function nor default value changed, and an application of the 2.4 does not have to be built

@@ -267,7 +267,7 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * that one is still all the time that the sends of a response have together. A 0 is the default again: the deadline is
  * renewed when the two of them have a 0 or were never called. It does not apply either when
  * http_cerver_set_send_pressure_relief () is off, that is the one that protects the threads of a pool from the clients
- * that take long, nor to the pieces of a stream, that already have a deadline each one.
+ * that take long.
  *
  * In HTTP/2 a stream that waits with its window closed only has what left it, because its client can not take more
  * of it whatever it takes of its other streams. In any other moment what counts is what the client confirmed of the
@@ -283,6 +283,15 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * threads, a send timeout that ends in the middle of a frame closes the connection, with its other streams, as it
  * always did.
  *
+ * Each piece of a stream of HTTP/1.1 (http_response_stream_write ()) has a deadline of its own, as before, and is given
+ * its send timeout again in the same way, with what its client took since that piece first waited for it: the time
+ * that a handler takes between two pieces is its own. A stream can last longer than
+ * http_cerver_set_send_max_milliseconds (): once that time passed, a piece is not given its send timeout again only
+ * when another request waits for a thread of the pool whose thread sends it, as ending the stream gives it one; the
+ * one that a thread of the application sends, or one of another pool, goes on while its client takes it. A piece that
+ * leaves before its deadline never asks: such a stream is not ended by this, and one that is can take a send timeout
+ * more to end. The pieces of a stream of HTTP/2 are not renewed, each one has its send timeout.
+ *
  * So a client that stops reading ends after 32 seconds, or after 64 if its system had room to keep much of the
  * response: what is measured is what the kernel of the peer confirmed, that is not what its client read, and it counts
  * as taken in the first send timeout. A client that never reads, but whose kernel confirms 256 KiB after the sends
@@ -291,7 +300,8 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * proxy it is the proxy that is measured, and not its client. A socket whose kernel does not tell what was confirmed,
  * like one of a UNIX domain, is never renewed.
  *
- * The time that a handler takes between two sends of its response counts as the one of its client, as it always did.
+ * The time that a handler takes between two sends of a response that is not a stream counts as the one of its client,
+ * as it always did.
  *
  * No deadline is renewed while its cerver stops: its stop waits for the send timeout that was running, as before, and
  * not for the most time of a response.
@@ -323,7 +333,8 @@ CERVER_EXPORT bool http_cerver_get_send_progress (const HttpCerver *http_cerver)
  * http_cerver_set_send_progress ().
  *
  * With the ten minutes of the default, a response of 1 GiB needs a client that takes about 1.8 MB per second, and one
- * of 100 MiB about 175 KiB per second.
+ * of 100 MiB about 175 KiB per second. A stream of HTTP/1.1 by pieces is not ended by this time alone, see
+ * http_cerver_set_send_progress ().
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] send_max the milliseconds, 0 sets the default, #HTTP_CERVER_DEFAULT_SEND_MAX_MILLISECONDS
