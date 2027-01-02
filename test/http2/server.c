@@ -125,9 +125,9 @@
 // are cut then
 #define SERVER_TEST_STOP_PAUSE				(1 << 7)
 
-// the times that a client that reads slowly opens its window in that second, and the size of a file that the sockets
-// do not take whole
-#define SERVER_TEST_STOP_WINDOWS			4
+// the times that a client that reads slowly opens its window in that second, more than what one that stopped has, and
+// the size of a file that the sockets do not take whole
+#define SERVER_TEST_STOP_WINDOWS			5
 #define SERVER_TEST_STOP_SLOW_SIZE			(1 << 23)
 
 // the milliseconds between the pieces of a response that never ends: its client reads each one before the next

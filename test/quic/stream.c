@@ -402,8 +402,10 @@ static void test_stream_blocked (void) {
 	// a smaller limit does nothing
 	test_check_int_eq (stream_value (&streams, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 0, 1, 0), QUIC_ERROR_NONE, NULL);
 	test_check_false (quic_streams_wait (&streams));
+	test_check_true (streams.granted == 0);
 
 	test_check_int_eq (stream_value (&streams, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 0, 9000, 0), QUIC_ERROR_NONE, NULL);
+	test_check_true (streams.granted == (9000 - STREAM_TEST_WINDOW));
 	test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
 	test_check_unsigned_eq ((unsigned int) frame.as.data.length, 500, NULL);
 	test_check_true (frame.as.data.end);
@@ -420,7 +422,11 @@ static void test_stream_blocked (void) {
 	test_check_true (streams.blocked_limit == (STREAM_TEST_DATA + 1));
 	test_check_false (quic_streams_wait (&streams));
 
-	test_check_int_eq (stream_value (&streams, QUIC_FRAME_TYPE_MAX_DATA, 0, STREAM_TEST_DATA * 2, 0), QUIC_ERROR_NONE, NULL);
+	// what the peer opens is counted once, also when it says it again
+	for (unsigned int i = 0; i < 2; i++) {
+		test_check_int_eq (stream_value (&streams, QUIC_FRAME_TYPE_MAX_DATA, 0, STREAM_TEST_DATA * 2, 0), QUIC_ERROR_NONE, NULL);
+		test_check_true (streams.granted == ((9000 - STREAM_TEST_WINDOW) + STREAM_TEST_DATA));
+	}
 	test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
 	test_check_true (streams.sent == (STREAM_TEST_WINDOW + 500 + (STREAM_TEST_WINDOW * 2)));
 
