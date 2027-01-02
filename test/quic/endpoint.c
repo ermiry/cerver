@@ -1297,6 +1297,53 @@ static void test_endpoint_site (void) {
 
 }
 
+// a piece far from the start of a hello does not make the server keep the room of all that is before it
+static void test_endpoint_hello_room (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+
+	EndpointClient client;
+	endpoint_client (&client, ENDPOINT_TEST_HOST, 4000);
+
+	QuicSpace *space = &client.connection->spaces[QUIC_LEVEL_INITIAL];
+
+	QuicPacket packet;
+	(void) memset (&packet, 0, sizeof (QuicPacket));
+	packet.type = QUIC_PACKET_TYPE_INITIAL;
+	packet.destination = client.connection->original_id;
+	packet.source = client.connection->own_id;
+
+	// a CRYPTO of 16 bytes at the offset 60000
+	const u8 crypto[] = { 0x06, 0x80, 0x00, 0xea, 0x60, 0x10 };
+
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	const size_t header = quic_packet_header_size (&packet, 1);
+	const size_t payload = sizeof (bytes) - header - QUIC_TAG_SIZE;
+
+	(void) memset (bytes, 0, sizeof (bytes));
+	(void) memcpy (bytes + header, crypto, sizeof (crypto));
+	(void) memset (bytes + header + sizeof (crypto), 0x5a, 16);
+
+	QuicWriter writer;
+	quic_writer_init (&writer, bytes, header);
+	test_check_unsigned_eq (quic_packet_header_write (&writer, &packet, false, space->next_number, 1, payload), 0, NULL);
+	test_check_unsigned_eq (quic_protection_seal (&space->write, bytes, header - 1, 1, payload, space->next_number), 0, NULL);
+
+	(void) endpoint_give (&test, &client.address, bytes, sizeof (bytes));
+
+	const QuicEntry *entry = test.endpoint->half.first;
+	test_check (
+		!entry || !entry->connection
+		|| (entry->connection->spaces[QUIC_LEVEL_INITIAL].crypto.size <= QUIC_CRYPTO_INITIAL_MAX_SIZE),
+		"one datagram of an address that nobody proved made the server hold 64 KiB"
+	);
+
+	endpoint_client_delete (&client);
+	endpoint_delete (&test);
+
+}
+
 // what is left of a connection that the server closed answers less each time, and only to its address
 static void test_endpoint_closed (void) {
 
@@ -1430,6 +1477,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_places);
 		test_run (test_endpoint_sites);
 		test_run (test_endpoint_site);
+		test_run (test_endpoint_hello_room);
 		test_run (test_endpoint_closed);
 		test_run (test_endpoint_moves);
 

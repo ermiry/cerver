@@ -476,7 +476,10 @@ static size_t quic_connection_crypto_limit (const QuicConnection *connection, co
 		if (i != (int) level) others += quic_crypto_held (&connection->spaces[i].crypto);
 	}
 
-	return (others < QUIC_CRYPTO_MAX_SIZE) ? (QUIC_CRYPTO_MAX_SIZE - others) : 0;
+	const size_t left = (others < QUIC_CRYPTO_MAX_SIZE) ? (QUIC_CRYPTO_MAX_SIZE - others) : 0;
+	const size_t most = (level == QUIC_LEVEL_INITIAL) ? QUIC_CRYPTO_INITIAL_MAX_SIZE : QUIC_CRYPTO_MAX_SIZE;
+
+	return (left < most) ? left : most;
 
 }
 

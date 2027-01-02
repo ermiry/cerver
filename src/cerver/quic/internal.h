@@ -69,6 +69,9 @@
 
 /** @internal @brief The most bytes of the handshake that a connection holds before they are used: 2^16. */
 #define QUIC_CRYPTO_MAX_SIZE					65536
+
+/** @internal @brief The ones of the first level, that come from an address that nobody proved: a hello has less. */
+#define QUIC_CRYPTO_INITIAL_MAX_SIZE			16384
 /**
  * @internal
  * @brief The most pieces of the handshake that wait for the ones before them: 2^7.
