@@ -454,9 +454,10 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
 /**
  * @internal
  * @brief The milliseconds that a client that keeps something waiting has to take more of it, while the loop only cuts
- * the sockets that are full: one that reads can have its window or its socket full in any look.
+ * the sockets that are full: one that reads can have its window or its socket full in any look, and what it says takes a
+ * whole round trip of its network. It ends before #EVENT_LOOP_CUT_FULL_TIME.
  */
-#define EVENT_LOOP_CUT_STILL_TIME			(1 << 8)
+#define EVENT_LOOP_CUT_STILL_TIME			(1 << 9)
 
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
