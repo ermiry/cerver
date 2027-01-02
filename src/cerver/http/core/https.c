@@ -117,7 +117,7 @@ static bool http_receive_host_name (const HttpReceive *http_receive, char *name,
 bool http_receive_misdirected_rejected (HttpReceive *http_receive) {
 
 	const HttpConnection *connection = http_receive_tls_connection (http_receive);
-	if (!connection || !connection->http2 || !connection->secure.server_name) return false;
+	if (!connection || (!connection->http2 && !connection->http3) || !connection->secure.server_name) return false;
 
 	char name[HTTP_HOST_NAME_SIZE];
 	if (!http_receive_host_name (http_receive, name, sizeof (name))) return false;

@@ -3,6 +3,9 @@
 RUNNER=${RUNNER:-}
 BACKENDS=(${BACKENDS:-uring epoll})
 
+# 0 for an OpenSSL without QUIC, whose tests are not run then
+export CERVER_TEST_QUIC=${CERVER_TEST_QUIC:-1}
+
 if [ -n "$RUNNER" ]; then
 	export TEST_TIME_SCALE=${TEST_TIME_SCALE:-4}
 fi
@@ -69,6 +72,10 @@ run ./test/bin/crypto
 run ./test/bin/events
 
 run ./test/bin/tls
+
+run ./test/bin/quic
+
+run_backends ./test/bin/http3
 
 if [ -z "$RUNNER" ] && [ -x ./test/bin/faults ]; then
 	run_backends ./test/bin/faults

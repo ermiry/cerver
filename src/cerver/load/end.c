@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,7 +84,7 @@ static void balancer_teardown_release (Balancer *balancer) {
 // first ends and destroys the balancer's internal cerver
 // then disconnects from each of the registered services
 // last frees any balancer memory left
-// a balancer that the threads of its clients still use is kept, like its cerver
+// a balancer that the threads of its clients still use is kept, like its cerver, and the next call releases it
 // returns 0 on success, 1 on error
 u8 balancer_teardown (Balancer *balancer) {
 

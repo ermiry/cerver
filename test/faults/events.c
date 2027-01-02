@@ -56,6 +56,13 @@
 #define EVENTS_FAULTS_LISTENER_PORT			7019
 #define EVENTS_FAULTS_LISTENERS				2
 
+// more precise clocks than the places that a heap has at first
+#define EVENTS_FAULTS_CLOCKS				64
+
+// what a mailbox allocates: itself and its places
+#define EVENTS_FAULTS_MAILBOX_ALLOCATIONS	2
+#define EVENTS_FAULTS_MAILBOX_CAPACITY		8
+
 // a cerver that asks for any port, with more than one event loop
 #define EVENTS_FAULTS_ANY_PORT				0
 #define EVENTS_FAULTS_LOOPS					2
@@ -492,9 +499,145 @@ static void test_faults_events_deferred_expired (void) {
 
 }
 
+static void events_faults_precise_expired (EventPrecise *precise, const u64 now) {
+
+	(void) now;
+
+	*((unsigned int *) precise->owner) += 1;
+
+}
+
+// a precise clock that has no memory for its place in the heap of its loop is not armed, and the ones that were
+// armed are as they were: with its first clock, and when the heap grows
+static void test_faults_events_precise (void) {
+
+	EventPrecise clocks[EVENTS_FAULTS_CLOCKS];
+	unsigned int expired = 0;
+
+	EventLoop *loop = event_loop_create_alone (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (loop);
+
+	(void) memset (clocks, 0, sizeof (clocks));
+	for (unsigned int idx = 0; idx < EVENTS_FAULTS_CLOCKS; idx++) {
+		clocks[idx].owner = &expired;
+		clocks[idx].expired = events_faults_precise_expired;
+	}
+
+	const u64 deadline = event_clock_nanoseconds ();
+
+	unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_ANY_SIZE);
+
+	test_check_unsigned_eq (event_loop_precise_set (loop, &clocks[0], deadline), 1, NULL);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, NULL);
+	test_check_unsigned_eq (clocks[0].position, 0, NULL);
+	test_check_unsigned_eq (event_loop_precise_armed (loop), 0, NULL);
+
+	// with memory the same clock is armed; the heap grows until it has no memory again
+	unsigned int armed = 0;
+	bool refused = false;
+	while ((armed < EVENTS_FAULTS_CLOCKS) && !refused) {
+		triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+		// only the clock that grows the heap asks for memory: the others leave it armed, and it is used later
+		faults_disarm (FAULTS_FUNCTION_REALLOC);
+		if (armed) faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_ANY_SIZE);
+
+		if (event_loop_precise_set (loop, &clocks[armed], deadline + armed)) {
+			test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, NULL);
+			test_check_unsigned_eq (clocks[armed].position, 0, NULL);
+
+			refused = true;
+		}
+
+		else {
+			armed += 1;
+		}
+	}
+
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	test_check_true (refused);
+	test_check_true (armed > 1);
+	test_check_unsigned_eq (event_loop_precise_armed (loop), armed, NULL);
+
+	// the one that was refused is armed with memory, and every one of them expires
+	test_check_unsigned_eq (event_loop_precise_set (loop, &clocks[armed], deadline + armed), 0, NULL);
+
+	test_check_int_gt (event_loop_step (loop, EVENTS_FAULTS_SHORT_WAIT), -1);
+
+	test_check_unsigned_eq (expired, armed + 1, NULL);
+	test_check_unsigned_eq (event_loop_precise_armed (loop), 0, NULL);
+
+	event_loop_delete (loop);
+
+}
+
+static void events_faults_mailbox_received (void *owner, void *data, const u64 value) {
+
+	(void) data;
+	(void) value;
+
+	*((unsigned int *) owner) += 1;
+
+}
+
+// a mailbox that has no memory, for itself or for its places, is not created: nothing of it is left and its loop
+// does not count it
+static void test_faults_events_mailbox (void) {
+
+	unsigned int received = 0;
+
+	EventLoop *loop = event_loop_create_alone (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (loop);
+
+	for (unsigned int passed = 0; passed < EVENTS_FAULTS_MAILBOX_ALLOCATIONS; passed++) {
+		const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+		faults_watch_start (FAULTS_ANY_SIZE);
+		faults_arm_after (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE, passed);
+
+		EventMailbox *mailbox = event_mailbox_create (
+			loop, EVENTS_FAULTS_MAILBOX_CAPACITY, events_faults_mailbox_received, NULL, &received
+		);
+
+		faults_disarm (FAULTS_FUNCTION_CALLOC);
+		faults_watch_stop ();
+
+		test_check_null_ptr (mailbox);
+		test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, NULL);
+		test_check_unsigned_eq (faults_watch_alive (), 0, "a mailbox that was not created left memory");
+		test_check_unsigned_eq (event_loop_sources (loop), 0, NULL);
+	}
+
+	// with memory the same loop has its mailbox, that receives
+	EventMailbox *mailbox = event_mailbox_create (
+		loop, EVENTS_FAULTS_MAILBOX_CAPACITY, events_faults_mailbox_received, NULL, &received
+	);
+
+	test_check_ptr (mailbox);
+	test_check_unsigned_eq (event_mailbox_send (mailbox, NULL, 0), EVENT_MAILBOX_RESULT_NONE, NULL);
+
+	test_check_int_gt (event_loop_step (loop, 0), -1);
+	test_check_unsigned_eq (received, 1, NULL);
+
+	event_loop_finish (loop);
+	event_loop_run (loop);
+
+	test_check_unsigned_eq (event_mailbox_delete (mailbox), 0, NULL);
+
+	event_loop_delete (loop);
+
+}
+
 void faults_tests_events (void) {
 
 	(void) printf ("\nTesting EVENTS faults...\n");
+
+	test_run (test_faults_events_precise);
+	test_run (test_faults_events_mailbox);
 
 	test_run (test_faults_events_listens);
 	test_run (test_faults_events_any_port);

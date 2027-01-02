@@ -24,6 +24,9 @@
 
 // the characters of the comment of the large certificate, more than a small socket takes at once
 #define CERTIFICATES_LARGE_COMMENT_SIZE			(1 << 16)
+
+// the ticket of a session has the certificate of its client, and OpenSSL makes none of 64 KB
+#define CERTIFICATES_NOISE_COMMENT_SIZE			45000
 // the ones of the comment of the huge certificate, more than the output of a connection of TLS holds
 #define CERTIFICATES_HUGE_COMMENT_SIZE			(1 << 17)
 #define CERTIFICATES_LARGE_COMMENT_CHARACTER	'c'
@@ -215,13 +218,19 @@ static void certificates_issuer (TestCertificates *certificates, X509 *authority
 // a certificate with a comment of a size, signed again with it
 static void certificates_large (
 	const CertificateRequest *request, X509 *authority, EVP_PKEY *authority_key,
-	const char *chain_path, const char *key_path, const size_t comment_size
+	const char *chain_path, const char *key_path, const size_t comment_size, const bool noise
 ) {
 
 	char *comment = (char *) malloc (comment_size + 1);
 	test_check_ptr (comment);
 	(void) memset (comment, CERTIFICATES_LARGE_COMMENT_CHARACTER, comment_size);
 	comment[comment_size] = '\0';
+
+	unsigned int state = 1;
+	for (size_t i = 0; noise && (i < comment_size); i++) {
+		state = (state * 1103515245u) + 12345u;
+		comment[i] = (char) ('0' + ((state >> 16) & 63));
+	}
 
 	EVP_PKEY *key = certificates_key ();
 	X509 *certificate = certificates_make (request, key, authority, authority_key);
@@ -262,14 +271,21 @@ void test_certificates_create (TestCertificates *certificates) {
 	certificates_path (certificates->large_key, certificates->directory, "large.key");
 	certificates_large (
 		&server, authority, authority_key,
-		certificates->large_chain, certificates->large_key, CERTIFICATES_LARGE_COMMENT_SIZE
+		certificates->large_chain, certificates->large_key, CERTIFICATES_LARGE_COMMENT_SIZE, false
 	);
 
 	certificates_path (certificates->huge_chain, certificates->directory, "huge.pem");
 	certificates_path (certificates->huge_key, certificates->directory, "huge.key");
 	certificates_large (
 		&server, authority, authority_key,
-		certificates->huge_chain, certificates->huge_key, CERTIFICATES_HUGE_COMMENT_SIZE
+		certificates->huge_chain, certificates->huge_key, CERTIFICATES_HUGE_COMMENT_SIZE, false
+	);
+
+	certificates_path (certificates->noise_chain, certificates->directory, "noise.pem");
+	certificates_path (certificates->noise_key, certificates->directory, "noise.key");
+	certificates_large (
+		&server, authority, authority_key,
+		certificates->noise_chain, certificates->noise_key, CERTIFICATES_NOISE_COMMENT_SIZE, true
 	);
 
 	const CertificateRequest wide = { "wide.test", "DNS:wide.test", false, -1, CERTIFICATES_VALID_DAYS, 10 };
@@ -277,7 +293,7 @@ void test_certificates_create (TestCertificates *certificates) {
 	certificates_path (certificates->wide_key, certificates->directory, "wide.key");
 	certificates_large (
 		&wide, authority, authority_key,
-		certificates->wide_chain, certificates->wide_key, CERTIFICATES_LARGE_COMMENT_SIZE
+		certificates->wide_chain, certificates->wide_key, CERTIFICATES_LARGE_COMMENT_SIZE, false
 	);
 
 	const CertificateRequest other = { "other.test", "DNS:other.test", false, -1, CERTIFICATES_VALID_DAYS, 3 };
@@ -345,6 +361,7 @@ void test_certificates_delete (TestCertificates *certificates) {
 		certificates->large_chain, certificates->large_key,
 		certificates->wide_chain, certificates->wide_key,
 		certificates->huge_chain, certificates->huge_key,
+		certificates->noise_chain, certificates->noise_key,
 		certificates->unnamed_chain, certificates->unnamed_key,
 		certificates->issuer_chain, certificates->issuer_key,
 		certificates->issued_chain, certificates->issued_key,

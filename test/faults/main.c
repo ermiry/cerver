@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "cerver/quic/provider.h"
+
 #include "../test.h"
 #include "body.h"
 #include "client.h"
@@ -14,9 +16,11 @@
 #include "gateway.h"
 #include "http.h"
 #include "http2.h"
+#include "http3.h"
 #include "json.h"
 #include "jwt.h"
 #include "multiplex.h"
+#include "quic.h"
 #include "requests.h"
 #include "sweep.h"
 #include "tls.h"
@@ -46,8 +50,11 @@ int main (void) {
 	faults_tests_jwt ();
 	faults_tests_compression ();
 	faults_tests_tls ();
+	test_quic_check (quic_provider_available ());
+	faults_tests_quic ();
 	faults_tests_websockets ();
 	faults_tests_http2 ();
+	faults_tests_http3 ();
 
 	faults_tests_clock ();
 

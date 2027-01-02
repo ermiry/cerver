@@ -1041,6 +1041,9 @@ static void secure_routes (CerverHttp *http_cerver) {
 static bool secure_http2 = false;
 // the milliseconds that the next cerver waits for more bytes of a request, 0 for the default ones
 static unsigned int secure_idle_timeout = 0;
+
+// the relief of the pools is on and the send timeout is a default one, so a response has it again while its client takes it
+static bool secure_renews = false;
 // the next cerver asks its clients for a certificate, that they can have or not
 static bool secure_client_verify = false;
 // the next cerver takes early data
@@ -1126,6 +1129,11 @@ static SecureServer *secure_server_start (const SecureOptions *options) {
 	cerver_http_set_delete_custom_data (http_cerver, secure_release);
 
 	if (secure_idle_timeout) cerver_http_set_idle_timeout_milliseconds (http_cerver, secure_idle_timeout);
+
+	if (secure_renews) {
+		cerver->send_timeout = (u32) test_time_scale ();
+		cerver_http_set_send_pressure_relief (http_cerver, true);
+	}
 
 	if (secure_http2) test_check_unsigned_eq (cerver_http_set_http2 (http_cerver, true), 0, NULL);
 
@@ -2826,6 +2834,58 @@ static size_t secure_stream_body (const SecureClient *client, bool *equal) {
 	}
 
 	return size;
+
+}
+
+// the send timeouts that a client takes to read a response, and the ms between its reads
+#define SECURE_RENEW_TIMES					4
+#define SECURE_RENEW_PACE					10
+
+// a client reads a large response for longer than its send timeout, with TLS: what its system confirms are its records
+static void test_secure_renew (void) {
+
+	secure_renews = true;
+	SecureServer *server = secure_server_start (NULL);
+	secure_renews = false;
+
+	SecureClient *client = secure_client_connect (server);
+
+	const int size = SECURE_SLOW_BUFFER_SIZE;
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (size)), 0, NULL);
+
+	secure_client_send (client, secure_big_request);
+
+	static char chunk[SECURE_PART_SIZE];
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t read = 0;
+	while ((client->length < SECURE_BIG_SIZE) && !client->failed && !client->ended) {
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * (double) (SECURE_BIG_SIZE / SECURE_RENEW_TIMES));
+
+		if (due > read) {
+			const size_t left = due - read;
+			const ssize_t received = recv (client->fd, chunk, (left < sizeof (chunk)) ? left : sizeof (chunk), 0);
+
+			if (received > 0) {
+				read += (size_t) received;
+				if (!raw_tls_give (client->raw, chunk, (size_t) received)) client->failed = true;
+				secure_client_decrypt (client);
+			}
+
+			else client->ended = true;
+		}
+
+		else (void) usleep (SECURE_RENEW_PACE * 1000);
+	}
+
+	test_check (!client->failed && !client->ended, "the response of a client that takes it ended");
+	test_check (((test_wait_now () - start) / scale) > (SECURE_RENEW_TIMES - 1), "the client did not take its time");
+
+	secure_client_delete (client);
+
+	secure_server_stop (server);
 
 }
 
@@ -7326,6 +7386,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_evicted_queued);
 	test_run (test_secure_parts_unread);
 	test_run (test_secure_parts_slow);
+	test_run (test_secure_renew);
 	test_run (test_secure_upgrade);
 	test_run (test_secure_upgrade_frames);
 	test_run (test_secure_web_socket_large);

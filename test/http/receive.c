@@ -6180,6 +6180,12 @@ static void test_receive_loop_parked (Cerver *cerver) {
 // the milliseconds that a client waits for its connection to be closed
 #define TEST_RECEIVE_ACCEPT_WAIT				1024
 
+// the most fds that are opened to leave only the places of the loop
+#define TEST_RECEIVE_ACCEPT_FDS					1024
+
+static int accept_fds[TEST_RECEIVE_ACCEPT_FDS];
+static unsigned int accept_n_fds = 0;
+
 // valgrind runs the binary with its preload, and it keeps fds of its own
 #define TEST_RECEIVE_PRELOAD_VARIABLE			"LD_PRELOAD"
 #define TEST_RECEIVE_VALGRIND_PRELOAD			"vgpreload"
@@ -6227,7 +6233,54 @@ static int test_receive_accept_client (const struct sockaddr_in *address) {
 
 }
 
+// the highest fd that the process has open
+static int test_receive_accept_last_fd (void) {
+
+	DIR *directory = opendir ("/proc/self/fd");
+	test_check_ptr (directory);
+
+	int last_fd = -1;
+	for (const struct dirent *entry = readdir (directory); entry; entry = readdir (directory)) {
+		const int fd = atoi (entry->d_name);
+		if (fd > last_fd) last_fd = fd;
+	}
+
+	(void) closedir (directory);
+
+	return last_fd;
+
+}
+
+// every free fd under the last one is opened, and then only the places of the loop are closed
+// returns the highest fd that the process can get
+static int test_receive_accept_fds_open (const int listen_fd) {
+
+	const int last_fd = test_receive_accept_last_fd ();
+
+	int fd = -1;
+	accept_n_fds = 0;
+	while ((fd < last_fd) || (accept_n_fds < TEST_RECEIVE_ACCEPT_PLACES)) {
+		test_check (accept_n_fds < TEST_RECEIVE_ACCEPT_FDS, "the process has too many free fds");
+
+		fd = dup (listen_fd);
+		test_check (fd > -1, "dup () failed");
+
+		accept_fds[accept_n_fds] = fd;
+		accept_n_fds += 1;
+	}
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_PLACES; idx++) {
+		accept_n_fds -= 1;
+		(void) close (accept_fds[accept_n_fds]);
+	}
+
+	return fd;
+
+}
+
 // the process can only open the fds of the connections that the loop can accept;
+// the limit goes over every fd that is open: the reserve fd of the cerver was opened before,
+// and with a number over the limit its close does not leave a place to reject a connection
 // returns the limit that it had
 static rlim_t test_receive_accept_limit_set (const int listen_fd) {
 
@@ -6236,12 +6289,7 @@ static rlim_t test_receive_accept_limit_set (const int listen_fd) {
 
 	const rlim_t previous = limit.rlim_cur;
 
-	// the next fd that the process gets, the limit counts the numbers of the fds
-	const int next_fd = dup (listen_fd);
-	test_check (next_fd > -1, "dup () failed");
-	(void) close (next_fd);
-
-	limit.rlim_cur = (rlim_t) next_fd + TEST_RECEIVE_ACCEPT_PLACES;
+	limit.rlim_cur = (rlim_t) test_receive_accept_fds_open (listen_fd) + 1;
 	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
 
 	return previous;
@@ -6255,6 +6303,10 @@ static void test_receive_accept_limit_restore (const rlim_t previous) {
 
 	limit.rlim_cur = previous;
 	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	for (unsigned int idx = 0; idx < accept_n_fds; idx++) (void) close (accept_fds[idx]);
+
+	accept_n_fds = 0;
 
 }
 

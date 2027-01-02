@@ -1796,7 +1796,11 @@ static Http2Error http2_connection_on_window_update (
 
 		error = http2_window_increase (&connection->send_window, increment);
 
-		if (error == HTTP2_ERROR_NO_ERROR) http2_connection_blocked_release (connection);
+		if (error == HTTP2_ERROR_NO_ERROR) {
+			connection->granted += increment;
+
+			http2_connection_blocked_release (connection);
+		}
 
 		return error;
 	}
@@ -1818,6 +1822,8 @@ static Http2Error http2_connection_on_window_update (
 	if (http2_window_increase (&stream->send_window, increment) != HTTP2_ERROR_NO_ERROR) {
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_FLOW_CONTROL_ERROR);
 	}
+
+	connection->granted += increment;
 
 	if (stream->list == &connection->blocked) {
 		http2_stream_output_schedule (connection, stream);
@@ -2034,11 +2040,20 @@ u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
 
 }
 
-void http2_connection_output_waits (
+bool http2_connection_output_waits (
 	Http2Connection *connection, const size_t queued, const u64 deadline
 ) {
 
-	if (http2_output_progress_arm (&connection->progress, queued)) connection->output_deadline = deadline;
+	const bool starts = http2_output_progress_arm (&connection->progress, queued);
+	if (starts) connection->output_deadline = deadline;
+
+	return starts;
+
+}
+
+void http2_connection_output_extend (Http2Connection *connection, const u64 deadline) {
+
+	connection->output_deadline = deadline;
 
 }
 

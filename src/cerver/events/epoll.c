@@ -210,6 +210,35 @@ static unsigned int epoll_writable (EventBackend *backend, EventHandle *handle) 
 
 }
 
+// a socket that is known to have bytes is told before the next wait; any other waits for them in epoll.
+// Its owner reads it: what the backend knew of its bytes is forgotten
+static unsigned int epoll_readable (EventBackend *backend, EventHandle *handle) {
+
+	unsigned int retval = 1;
+
+	EventBackendEpoll *epoll = (EventBackendEpoll *) backend;
+
+	if (handle->operations & (EVENT_OPERATION_RECEIVE | EVENT_OPERATION_READABLE)) {
+		// its backend reads it, or it was already asked
+	}
+
+	else if (handle->readable) {
+		handle->readable = false;
+		handle->operations |= EVENT_OPERATION_READABLE;
+
+		epoll_tries_push (epoll, handle);
+
+		retval = 0;
+	}
+
+	else {
+		retval = epoll_ask (epoll, handle, EVENT_OPERATION_READABLE, EPOLLIN);
+	}
+
+	return retval;
+
+}
+
 // a handle that is stopped by a handler can have an event that waits in the same wait: its owner can
 // release its memory at once, so that event is marked as nobody's (the backend itself is never a handle)
 static void epoll_batch_forget (EventBackendEpoll *epoll, const EventHandle *handle) {
@@ -348,6 +377,20 @@ static int epoll_give_writable (
 
 }
 
+// the socket leaves epoll, that would report its bytes in every wait until its owner reads them
+static int epoll_give_readable (
+	EventBackendEpoll *epoll, EventHandle *handle,
+	const EventCompletionHandler handler, void *args
+) {
+
+	handle->operations &= ~EVENT_OPERATION_READABLE;
+
+	(void) epoll_unwatch (epoll, handle, EPOLLIN);
+
+	return epoll_give (epoll, handle, EVENT_OPERATION_READABLE, 0, NULL, NULL, handler, args);
+
+}
+
 // the errors of an accept that only tell to try the next connection
 static bool epoll_accept_is_retried (const int error) {
 
@@ -431,6 +474,7 @@ static int epoll_reported_connection (
 
 	if ((events & (EPOLLIN | EPOLLRDHUP)) || failed) {
 		if (handle->operations & EVENT_OPERATION_RECEIVE) count += epoll_try_receive (epoll, handle, handler, args);
+		else if (handle->operations & EVENT_OPERATION_READABLE) count += epoll_give_readable (epoll, handle, handler, args);
 		else if (handle->interest & EPOLLIN) epoll_unasked (epoll, handle);
 	}
 
@@ -517,6 +561,13 @@ static int epoll_tries (EventBackendEpoll *epoll, const EventCompletionHandler h
 
 		if ((handle->operations & EVENT_OPERATION_RECEIVE) && !(handle->interest & EPOLLIN)) {
 			count += epoll_try_receive (epoll, handle, handler, args);
+		}
+
+		if (
+			(epoll->current == handle)
+			&& (handle->operations & EVENT_OPERATION_READABLE) && !(handle->interest & EPOLLIN)
+		) {
+			count += epoll_give_readable (epoll, handle, handler, args);
 		}
 
 		if (
@@ -637,6 +688,7 @@ EventBackend *event_backend_epoll_create (const EventBackendSettings *settings) 
 		epoll->backend.receive = epoll_receive;
 		epoll->backend.send = epoll_send;
 		epoll->backend.writable = epoll_writable;
+		epoll->backend.readable = epoll_readable;
 		epoll->backend.stop = epoll_stop;
 		epoll->backend.wait = epoll_backend_wait;
 

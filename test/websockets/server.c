@@ -2997,7 +2997,7 @@ static void test_server_late (void) {
 #define SERVER_TEST_FRAME_SLOW_PAUSE		(test_milliseconds (10) * 1000)
 #define SERVER_TEST_FRAME_LATE				(2 * SERVER_TEST_SEND_TIMEOUT)
 #define SERVER_TEST_FRAME_READ_SIZE			(1 << 16)
-#define SERVER_TEST_FRAME_WAIT				5000
+#define SERVER_TEST_FRAME_WAIT				(test_milliseconds (5000))
 
 static int server_test_frame_busy_fds[SERVER_TEST_FRAME_BUSY];
 static bool server_test_frame_busy_on = false;
@@ -3112,7 +3112,10 @@ static size_t server_test_frame_read (const int fd, const size_t expected, const
 // the milliseconds until the connection of a frame ends, that some seconds are waited for
 static unsigned int server_test_frame_ended (const double start, const unsigned int closed) {
 
-	test_check_unsigned_eq (test_wait_counter (&counters.closed, closed, TEST_WAIT_SECONDS), closed, "the connection did not end");
+	test_check_unsigned_eq (
+		test_wait_counter (&counters.closed, closed, TEST_WAIT_SECONDS * test_time_scale ()), closed,
+		"the connection did not end"
+	);
 
 	return (unsigned int) ((test_wait_now () - start) * 1000);
 

@@ -95,6 +95,7 @@ Cerver *cerver_new (void) {
 		cerver->drained = true;
 
 		cerver->send_timeout = CERVER_DEFAULT_SEND_TIMEOUT;
+		cerver->send_timeout_set = false;
 
 		cerver_stop_pipe_create (cerver);
 
@@ -182,6 +183,7 @@ Cerver *cerver_new (void) {
 		cerver->max_connections = CERVER_DEFAULT_MAX_CONNECTIONS;
 		cerver->overload_wait_timeout = CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT;
 		cerver->event_loops = NULL;
+		cerver->event_accepted = NULL;
 		cerver->events_backend = 0;
 		cerver->io_threads_affinity = false;
 
@@ -226,6 +228,8 @@ Cerver *cerver_new (void) {
 		cerver->listener_tls.disabled = false;
 
 		cerver->start_failed = false;
+		cerver->start_running = false;
+		cerver->start_thread_id = 0;
 
 		cerver->poll_send_timeout = CERVER_DEFAULT_POLL_SEND_TIMEOUT;
 	}
@@ -605,7 +609,10 @@ void cerver_set_send_timeout (
 	Cerver *cerver, u32 send_timeout
 ) {
 
-	if (cerver) cerver->send_timeout = send_timeout;
+	if (cerver) {
+		cerver->send_timeout = send_timeout;
+		cerver->send_timeout_set = (send_timeout > 0);
+	}
 
 }
 

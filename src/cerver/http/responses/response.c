@@ -39,6 +39,7 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/http2/priority.h"
+#include "cerver/http/http3/session.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/compression.h"
@@ -1411,6 +1412,8 @@ static const char http_response_file_ranges_unit[] = { "bytes" };
 
 static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
 
+static const char http_response_alt_svc_name[] = { "Alt-Svc" };
+
 // the headers of a response that a 304 keeps (RFC 9110 section 15.4.5)
 static const CerverHttpHeader http_response_not_modified_headers[] = {
 	HTTP_HEADER_CACHE_CONTROL,
@@ -1509,8 +1512,8 @@ static void http_response_extra_add_header (
 
 }
 
-// a 304 keeps the headers of its list, and the Vary and the Strict-Transport-Security of the response, that have no
-// type: without its own, it would get the one of the cerver
+// a 304 keeps the headers of its list, and the Vary, the Strict-Transport-Security and the Alt-Svc of the response,
+// that have no type: without its own, it would get the one of the cerver
 static bool http_response_not_modified_keeps_header (
 	const CerverHttpHeader type, const char *name, const size_t name_length
 ) {
@@ -1521,6 +1524,9 @@ static bool http_response_not_modified_keeps_header (
 	) || (
 		(name_length == (sizeof (http_response_hsts_name) - 1))
 		&& !strncasecmp (name, http_response_hsts_name, name_length)
+	) || (
+		(name_length == (sizeof (http_response_alt_svc_name) - 1))
+		&& !strncasecmp (name, http_response_alt_svc_name, name_length)
 	);
 
 	for (size_t i = 0; !keeps && (i < http_response_n_not_modified_headers); i++) {
@@ -1891,6 +1897,28 @@ static void http_response_extra_hsts (
 
 }
 
+// where the cerver also serves HTTP/3 (RFC 7838)
+static void http_response_extra_alt_svc (
+	const HttpReceive *http_receive, HttpResponseMessage *message
+) {
+
+	size_t length = 0;
+	const char *value = http3_alt_svc (http_receive, &length);
+
+	if (
+		value && !http_response_message_find (
+			message, HTTP_HEADER_UNDEFINED,
+			http_response_alt_svc_name, sizeof (http_response_alt_svc_name) - 1, NULL, NULL
+		)
+	) {
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_alt_svc_name, sizeof (http_response_alt_svc_name) - 1, value, length
+		);
+	}
+
+}
+
 // the headers that every response of the request has
 static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
@@ -1903,6 +1931,8 @@ static void http_response_extra_common (
 	http_response_extra_request_id (http_receive, message);
 
 	http_response_extra_hsts (http_receive, message);
+
+	http_response_extra_alt_svc (http_receive, message);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	const bool cors = endpoint && endpoint->resolved.cors;
@@ -2454,6 +2484,13 @@ static void http_response_head_list (
 
 }
 
+// the protocol of a response without a socket of its own, for the logs
+static const char *http_response_stream_protocol (const HttpReceive *http_receive) {
+
+	return http_receive->connection->http3_request ? "http3" : "http2";
+
+}
+
 // the head and the bytes of the body of the response of a stream of HTTP/2 go to its output; a head after
 // which no body can come ends its stream, and the bytes of a body that it does not have are not sent
 // returns 0 on success, 1 on error
@@ -2488,7 +2525,7 @@ static u8 http_response_stream_send (
 	if (retval) {
 		http_response_sent_bytes (http_receive, sent);
 
-		http_response_send_failed (http_receive, "http2", error ? error : EPIPE, body_length - sent);
+		http_response_send_failed (http_receive, http_response_stream_protocol (http_receive), error ? error : EPIPE, body_length - sent);
 	}
 
 	free (head->bytes);
@@ -2524,7 +2561,7 @@ u8 http_response_tunnel_send (
 		retval = http_connection_send_head (http_receive->connection, head.bytes, head.used, &error);
 	}
 
-	if (retval) http_response_send_failed (http_receive, "http2", error ? error : EPIPE, head.used);
+	if (retval) http_response_send_failed (http_receive, http_response_stream_protocol (http_receive), error ? error : EPIPE, head.used);
 	else http_response_sent (http_receive, HTTP_STATUS_OK, head.used);
 
 	free (head.bytes);

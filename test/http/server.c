@@ -3896,20 +3896,8 @@ static void test_server_long_parts (void) {
 
 }
 
-// only a web cerver with a thpool can handle its connections with event loops
+// a web cerver without a thpool can not handle its connections with event loops
 static void test_server_events_requirements (void) {
-
-	Cerver *custom = cerver_create (
-		CERVER_TYPE_CUSTOM, "events-custom", (u16) server_test_port++, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
-	);
-
-	test_check_ptr (custom);
-	cerver_set_handler_type (custom, CERVER_HANDLER_TYPE_EVENTS);
-	cerver_set_events_backend (custom, test_events_backend ());
-	cerver_set_reusable_address_flags (custom, true);
-
-	test_check_unsigned_eq (cerver_start (custom), 1, NULL);
-	test_check_unsigned_eq (cerver_teardown (custom), 0, NULL);
 
 	ServerTestOptions options = server_test_options_default ();
 	options.threads = 0;

@@ -29,6 +29,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/http3/session.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -40,7 +41,120 @@
 
 #define EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND	1000000L
 
+#pragma region hold
+
+struct EventLoopHold {
+
+	// the loops, NULL once they are released: only who is inside reads it
+	EventLoopGroup *group;
+
+	// the group and each one that asked for it; atomic
+	unsigned int references;
+	// the threads that are inside; atomic
+	unsigned int inside;
+	// no one else enters; atomic
+	bool closed;
+
+};
+
+static EventLoopHold *event_loop_hold_create (EventLoopGroup *group) {
+
+	EventLoopHold *hold = (EventLoopHold *) calloc (1, sizeof (EventLoopHold));
+	if (hold) {
+		hold->group = group;
+		hold->references = 1;
+	}
+
+	return hold;
+
+}
+
+// the flag goes first and the look at the threads after it: a thread that enters counts itself before it looks
+// at the flag, so either this sees it or it sees that the hold is closed
+static void event_loop_hold_close (EventLoopHold *hold) {
+
+	const struct timespec interval = { 0, EVENT_LOOP_GROUP_POLL * EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND };
+
+	__atomic_store_n (&hold->closed, true, __ATOMIC_SEQ_CST);
+
+	while (__atomic_load_n (&hold->inside, __ATOMIC_SEQ_CST)) (void) nanosleep (&interval, NULL);
+
+	hold->group = NULL;
+
+}
+
+EventLoopHold *event_loop_group_hold (const struct _Cerver *cerver) {
+
+	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+	EventLoopHold *hold = group ? group->hold : NULL;
+
+	if (hold) (void) __atomic_add_fetch (&hold->references, 1, __ATOMIC_SEQ_CST);
+
+	return hold;
+
+}
+
+bool event_loop_hold_enter (EventLoopHold *hold) {
+
+	bool entered = false;
+
+	if (hold) {
+		(void) __atomic_add_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+
+		entered = !__atomic_load_n (&hold->closed, __ATOMIC_SEQ_CST);
+
+		if (!entered) (void) __atomic_sub_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+	}
+
+	return entered;
+
+}
+
+void event_loop_hold_leave (EventLoopHold *hold) {
+
+	if (hold) (void) __atomic_sub_fetch (&hold->inside, 1, __ATOMIC_SEQ_CST);
+
+}
+
+EventLoop *event_loop_hold_loop (const EventLoopHold *hold, const unsigned int idx) {
+
+	const EventLoopGroup *group = hold ? hold->group : NULL;
+
+	return (group && (idx < group->n_loops)) ? group->loops[idx] : NULL;
+
+}
+
+unsigned int event_loop_hold_inside (const EventLoopHold *hold) {
+
+	return hold ? __atomic_load_n (&hold->inside, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+void event_loop_hold_delete (EventLoopHold *hold) {
+
+	if (hold && !__atomic_sub_fetch (&hold->references, 1, __ATOMIC_SEQ_CST)) free (hold);
+
+}
+
+#pragma endregion
+
 #pragma region loops
+
+// the HTTP cerver of a web cerver: the data of any other one is of its own type
+static HttpCerver *event_loop_group_http (const Cerver *cerver) {
+
+	return (cerver->type == CERVER_TYPE_WEB) ? (HttpCerver *) cerver->cerver_data : NULL;
+
+}
+
+// a web cerver keeps the connections that its loops accept; any other one needs who takes them, and without it
+// its loops only run their sources
+static bool event_loop_group_accepts (const Cerver *cerver) {
+
+	return (cerver->type == CERVER_TYPE_WEB) || (cerver->event_accepted != NULL);
+
+}
 
 // the processor of a loop is the one with its position among the ones that the process can use,
 // the loops after the last one start again from the first
@@ -71,6 +185,8 @@ static void event_loop_group_thread_affinity (const EventLoop *loop) {
 static void *event_loop_group_thread (void *loop_ptr) {
 
 	EventLoop *loop = (EventLoop *) loop_ptr;
+
+	(void) cerver_thread_enter (loop->cerver);
 
 	(void) thread_set_name ("events-%u", loop->id);
 
@@ -112,7 +228,7 @@ static unsigned int event_loop_group_loop_listen (
 
 	unsigned int errors = 0;
 
-	const u32 n_listeners = cerver_get_n_listeners (group->cerver);
+	const u32 n_listeners = event_loop_group_accepts (group->cerver) ? cerver_get_n_listeners (group->cerver) : 0;
 
 	for (u32 listener = CERVER_LISTENER_MAIN; (listener < n_listeners) && !errors; listener++) {
 		errors = loop->id ?
@@ -171,6 +287,12 @@ static void event_loop_group_free (EventLoopGroup *group) {
 			free (group->loops);
 		}
 
+		// who still has a reference of it finds it closed
+		if (group->hold) {
+			event_loop_hold_close (group->hold);
+			event_loop_hold_delete (group->hold);
+		}
+
 		free (group);
 	}
 
@@ -193,12 +315,15 @@ static void event_loop_group_dispatcher_set (EventLoopGroup *group, const HttpPo
 }
 
 // the first dispatcher gives the jobs to the thpool of the cerver, the default pool;
-// each named pool of its HTTP cerver that has threads has its own, in its position
+// each named pool of its HTTP cerver that has threads has its own, in its position.
+// A cerver that is not a web one has no requests to give: what its sources do runs in its loops
 static void event_loop_group_dispatchers (EventLoopGroup *group) {
 
-	const HttpCerver *http_cerver = (const HttpCerver *) group->cerver->cerver_data;
+	const HttpCerver *http_cerver = event_loop_group_http (group->cerver);
 
-	event_dispatcher_thpool (&group->dispatchers[EVENT_LOOP_LANE_DEFAULT], group->cerver->thpool);
+	if (http_cerver) event_dispatcher_thpool (&group->dispatchers[EVENT_LOOP_LANE_DEFAULT], group->cerver->thpool);
+	else event_dispatcher_inline (&group->dispatchers[EVENT_LOOP_LANE_DEFAULT]);
+
 	group->n_dispatchers = EVENT_LOOP_LANE_DEFAULT + 1;
 
 	const unsigned int n_pools = http_cerver ? http_cerver->n_pools : 0;
@@ -241,8 +366,9 @@ static EventLoopGroup *event_loop_group_create (Cerver *cerver) {
 
 		group->n_loops = event_loop_group_count (cerver);
 		group->loops = (EventLoop **) calloc (group->n_loops, sizeof (EventLoop *));
+		group->hold = event_loop_hold_create (group);
 
-		if (!group->loops || event_loop_group_loops_create (group)) {
+		if (!group->loops || !group->hold || event_loop_group_loops_create (group)) {
 			cerver_log_error (
 				"Failed to create the event loops of cerver %s!", cerver->info->name
 			);
@@ -285,17 +411,70 @@ static const EventLoopGroup *event_loop_group_get (const struct _Cerver *cerver)
 
 }
 
+// whether the drain of the cerver told its loops to end: the ones that started and were not told still run
+static bool event_loop_group_was_finished (const EventLoopGroup *group) {
+
+	bool finished = true;
+
+	for (unsigned int idx = 0; (idx < group->n_loops) && finished; idx++) {
+		const EventLoop *loop = group->loops[idx];
+
+		finished = !loop || !loop->started || __atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST);
+	}
+
+	return finished;
+
+}
+
 void event_loop_group_delete (struct _Cerver *cerver) {
 
 	if (cerver && cerver->event_loops) {
 		// the HTTP clients of the cerver give no more requests to its loops, and no thread is giving one
-		http_clients_close ((HttpCerver *) cerver->cerver_data);
+		http_clients_close (event_loop_group_http (cerver));
 
 		EventLoopGroup *group = cerver->event_loops;
-		cerver->event_loops = NULL;
+
+		// the threads that are not of the loops enter no more, and the ones that were inside left: the loops
+		// can be released
+		event_loop_hold_close (group->hold);
+
+		// the drain of the cerver tells its loops to end and waits for them with its timeout; a cerver whose
+		// drain timed out is not released, and its loops are never deleted. This is only the net under it: loops
+		// that reach here without having been told are told and joined, a loop is never released while its
+		// thread runs it. It has no timeout, there is nothing safe to do after one: a source that never leaves
+		// keeps this waiting
+		if (!event_loop_group_was_finished (group)) {
+			(void) event_loop_group_finish (group, EVENT_LOOP_GROUP_NO_DEADLINE);
+		}
+
+		__atomic_store_n (&cerver->event_loops, NULL, __ATOMIC_SEQ_CST);
+
+		http3_server_end (cerver);
 
 		event_loop_group_free (group);
 	}
+
+}
+
+void event_loop_group_set_accepted (struct _Cerver *cerver, const EventLoopAccepted accepted) {
+
+	if (cerver && (cerver->type != CERVER_TYPE_WEB)) cerver->event_accepted = accepted;
+
+}
+
+EventLoop *event_loop_group_loop (const struct _Cerver *cerver, const unsigned int idx) {
+
+	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+	return (group && (idx < group->n_loops)) ? group->loops[idx] : NULL;
+
+}
+
+unsigned int event_loop_group_loops (const struct _Cerver *cerver) {
+
+	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+	return group ? group->n_loops : 0;
 
 }
 
@@ -417,19 +596,12 @@ u64 event_loop_group_ended (const struct _Cerver *cerver) {
 
 #pragma region run
 
-// the event loops are for the connections of a web cerver: they give the requests to its thpool
+// the loops of a web cerver give its requests to its thpool; the ones of any other cerver run what its sources do
 static bool event_loop_group_can_run (const Cerver *cerver) {
 
 	bool can_run = false;
 
-	if (cerver->type != CERVER_TYPE_WEB) {
-		cerver_log_error (
-			"Can't start cerver %s in CERVER_HANDLER_TYPE_EVENTS - it is not a web cerver!",
-			cerver->info->name
-		);
-	}
-
-	else if (!cerver->thpool) {
+	if ((cerver->type == CERVER_TYPE_WEB) && !cerver->thpool) {
 		cerver_log_error (
 			"Can't start cerver %s in CERVER_HANDLER_TYPE_EVENTS - it has no thpool threads!",
 			cerver->info->name
@@ -486,12 +658,21 @@ static void event_loop_group_log_ready_listener (const EventLoopGroup *group, co
 
 }
 
-// every listener of the cerver, the main one and the ones that were added to it
+// every listener of the cerver, the main one and the ones that were added to it; a cerver that accepts nothing
+// has only its loops
 static void event_loop_group_log_ready (const EventLoopGroup *group) {
 
-	const u32 n_listeners = cerver_get_n_listeners (group->cerver);
+	const u32 n_listeners = event_loop_group_accepts (group->cerver) ? cerver_get_n_listeners (group->cerver) : 0;
 	for (u32 listener = CERVER_LISTENER_MAIN; listener < n_listeners; listener++) {
 		event_loop_group_log_ready_listener (group, listener);
+	}
+
+	if (!n_listeners) {
+		cerver_log (
+			LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
+			"Cerver %s is ready with %u event loops (%s) - it accepts no connections!",
+			group->cerver->info->name, group->n_loops, group->loops[0]->backend->name
+		);
 	}
 
 }
@@ -554,7 +735,7 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 	__atomic_store_n (&cerver->event_loops, group, __ATOMIC_SEQ_CST);
 
 	// the HTTP clients of the cerver can give their requests to its loops from now on
-	http_clients_open ((HttpCerver *) cerver->cerver_data);
+	http_clients_open (event_loop_group_http (cerver));
 
 	(void) time (&cerver->info->time_started);
 
@@ -562,6 +743,8 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 
 	if (!event_loop_group_threads_start (group)) {
 		event_loop_group_log_ready (group);
+
+		http3_server_start (cerver, group->loops, group->n_loops);
 
 		event_loop_group_wait (cerver);
 
@@ -580,8 +763,9 @@ u8 event_loop_group_run (struct _Cerver *cerver) {
 	u8 retval = 1;
 
 	if (cerver && event_loop_group_can_run (cerver)) {
-		// every listener of the cerver listens or none does: one that fails closes them all
-		if (!cerver_listeners_listen (cerver)) {
+		// every listener of the cerver listens or none does: one that fails closes them all.
+		// The sockets of a cerver that accepts nothing do not listen: its clients are refused, not left to wait
+		if (!event_loop_group_accepts (cerver) || !cerver_listeners_listen (cerver)) {
 			EventLoopGroup *group = event_loop_group_create (cerver);
 
 			if (group && !event_loop_group_stop_pipe_check (cerver)) {
@@ -630,6 +814,12 @@ static bool event_loop_group_has_ended (const EventLoopGroup *group) {
 	}
 
 	return ended;
+
+}
+
+bool event_loop_group_is_over (const EventLoopGroup *group) {
+
+	return !group || event_loop_group_has_ended (group);
 
 }
 

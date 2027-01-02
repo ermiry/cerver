@@ -120,6 +120,12 @@
 	(CERVER_HTTP_DEFAULT_IDLE_TIMEOUT * HTTP_MILLISECONDS_PER_SECOND)
 
 /**
+ * @brief The most milliseconds that the sends of a response take together while its client takes it: ten minutes, see
+ * cerver_http_set_send_max_milliseconds ().
+ */
+#define CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS		600000
+
+/**
  * @brief The default seconds that a connection that is kept waits for its next request, more than the time that
  * a proxy keeps its idle connections: the proxy closes them first.
  *

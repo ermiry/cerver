@@ -6,7 +6,11 @@
 
 int main (void) {
 
+	int result = 0;
+
 	test_output_init ();
+
+	if (events_tools_run (&result)) return result;
 
 	(void) printf ("Testing EVENTS...\n");
 
@@ -14,7 +18,15 @@ int main (void) {
 
 	events_tests_backend ();
 
+	events_tests_datagram ();
+
 	events_tests_dispatch ();
+
+	events_tests_group ();
+
+	events_tests_mailbox ();
+
+	events_tests_precise ();
 
 	events_tests_settings ();
 

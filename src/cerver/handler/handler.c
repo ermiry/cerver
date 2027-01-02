@@ -580,6 +580,8 @@ static void *handler_do (void *handler_ptr) {
 	pthread_mutex_t *handlers_lock = handler ? handler_owner_lock (handler) : NULL;
 
 	if (handlers_lock) {
+		// the one of a client has no cerver
+		if (handler->type != HANDLER_TYPE_CLIENT) (void) cerver_thread_enter (handler->cerver);
 
 		// set the thread name
 		if (handler->id >= 0) {
@@ -735,18 +737,6 @@ bool handler_direct_is_current (const Cerver *cerver) {
 bool handler_is_current (const Handler *handler) {
 
 	return handler && handler->joinable && pthread_equal (handler->thread_id, pthread_self ());
-
-}
-
-bool handler_detach_current (Handler *handler) {
-
-	const bool current = handler_is_current (handler);
-	if (current) {
-		(void) pthread_detach (handler->thread_id);
-		handler->joinable = false;
-	}
-
-	return current;
 
 }
 

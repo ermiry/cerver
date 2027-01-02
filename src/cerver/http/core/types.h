@@ -22,6 +22,7 @@
 
 #include "cerver/http/core/context.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/routes/internal.h"
 #include "cerver/http/routes/route.h"
@@ -245,15 +246,25 @@ struct _HttpCerver {
 
 	/** @brief The most milliseconds that all the sends of a response take together, 0 uses the send timeout of the cerver (seconds). */
 	unsigned int send_timeout;
+	/** @brief A response whose client takes it gets its send timeout again, see cerver_http_set_send_progress (). Atomic. */
+	bool send_progress;
+	/** @brief The most milliseconds that the sends of a response take together when it does. Atomic. */
+	unsigned int send_max;
 
 	/** @brief What the responses that their clients did not read yet keep: only its limit is set before the cerver starts. */
 	HttpOutputHeld output;
+
+	/** @brief The responses that end before their send timeout when their pool has no threads left. */
+	HttpPressure pressure;
 
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct CerverHttpWebSocketRegistry *web_sockets;
 
 	/** @brief The settings and the stats of HTTP/2, NULL in a cerver that does not serve it. */
 	struct Http2Server *http2;
+
+	/** @internal @brief HTTP/3 of the cerver, NULL when it does not serve it. */
+	struct Http3Server *http3;
 
 	/**
 	 * @brief The event loops of the cerver exist: its HTTP clients (cerver/http/clients/client.h) can give them

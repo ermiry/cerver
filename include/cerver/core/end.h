@@ -95,10 +95,38 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * the actions that run with the lock of the game cerver (game_cerver_lock ()): they use cerver_shutdown (). When the
  * end of every game starts another one, it does not return.
  *
+ * When a handler made that call, the memory is released by another call to cerver_teardown (), from another thread and
+ * after the first one: it waits for the handler, up to #CERVER_DRAIN_GRACE_TIMEOUT seconds, and releases nothing when it
+ * did not return. When a wait ended before a handler or a connection did, the return does not tell it: the cerver is not
+ * torn down again, and its memory and the threads that ended later are kept until the process ends.
+ *
+ * When two threads call it, only one tears the cerver down. The other one waits for it, and tears it down when the first
+ * one did not release it: so the memory is released when a handler and the main thread call it. A thread that the
+ * cerver waits for (one of its handlers, connections, events or updates) does not wait: it returns 0 at once, and the
+ * cerver is still being torn down.
+ *
+ * It waits first for cerver_start () to return in its thread, up to the drain timeout and #CERVER_DRAIN_GRACE_TIMEOUT
+ * more seconds, or without a limit when the drain timeout is 0. When it did not return, neither the memory nor the port
+ * are released. The drain starts after that wait, with its own time: when both use all of theirs, the call takes twice
+ * the drain timeout and the grace, and what the admins take. A thread that did not enter cerver_start () yet is not
+ * seen: who created it waits until it did. The thread of cerver_start () can call it, from a signal handler or an
+ * event: the cerver stops, and another call releases its memory and its port once cerver_start () returned.
+ *
+ * When a thread that the drain waits for calls it (one of an event loop, of a thpool or of a connection, in one of their
+ * handlers), the drain can not finish. That call has a limit also when the drain timeout is 0: then it waits for
+ * #CERVER_DRAIN_GRACE_TIMEOUT seconds, and the grace. The port of a cerver with event loops stays open after it, and the
+ * next call closes it: nothing else does.
+ *
+ * A thread of the application is not known by the cerver: one that has a request without its response, taken with
+ * cerver_http_pool_take () or deferred, completes it before this call, or sets a drain timeout. With a drain timeout of
+ * 0 the drain waits for that response without a limit, also when another thread is already tearing down the cerver.
+ *
  * An event with its own thread can not call it in any cerver, because it waits for that thread.
  *
- * @param[in] cerver the cerver, invalid after the call when it returns 0
- * @retval 0 the cerver was torn down
+ * @param[in] cerver the cerver, nobody uses it after the call when it returns 0, except the handler that called it, until
+ * it returns, and the next call that releases what that handler kept. Who calls it from two threads makes sure that the
+ * cerver was not released yet when the second one enters
+ * @retval 0 the cerver was torn down, or another thread is doing it
  * @retval 1 the cerver is NULL, or it is a game cerver and the thread has its lock, or runs one of its lobbies or the
  * end of one: nothing changed, and it can be called again by another thread or without the lock
  * @warning If some connections did not finish before the drain timeout, the memory of the cerver is not

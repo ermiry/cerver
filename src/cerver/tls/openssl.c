@@ -266,6 +266,9 @@ struct CryptoTlsSession {
 
 	char destination[TLS_DESTINATION_SIZE];
 
+	// the only protocol of ALPN that it takes, NULL for the ones of its context
+	const char *protocol;
+
 };
 
 #pragma endregion
@@ -367,7 +370,7 @@ static void crypto_tls_error (char *error, const size_t error_size, const char *
 }
 
 // the reason of an alert, of the peer or of this side
-static TlsFailure crypto_tls_failure_of_alert (const int alert) {
+TlsFailure cerver_crypto_provider_tls_alert_failure (const int alert) {
 
 	TlsFailure failure = TLS_FAILURE_PROTOCOL;
 
@@ -397,7 +400,7 @@ static TlsFailure crypto_tls_failure_of_reason (const int reason) {
 		case SSL_R_NO_APPLICATION_PROTOCOL: failure = TLS_FAILURE_ALPN; break;
 
 		default:
-			if (reason > SSL_AD_REASON_OFFSET) failure = crypto_tls_failure_of_alert (reason - SSL_AD_REASON_OFFSET);
+			if (reason > SSL_AD_REASON_OFFSET) failure = cerver_crypto_provider_tls_alert_failure (reason - SSL_AD_REASON_OFFSET);
 			break;
 	}
 
@@ -590,7 +593,16 @@ static int crypto_tls_alpn_select_callback (
 
 	int result = SSL_TLSEXT_ERR_ALERT_FATAL;
 
-	unsigned int at = 0;
+	const CryptoTlsSession *session = (const CryptoTlsSession *) SSL_get_app_data (ssl);
+	const char *only = session ? session->protocol : NULL;
+	if (only && crypto_tls_alpn_offers (in, in_size, (const u8 *) only, strlen (only))) {
+		*out = (const unsigned char *) only;
+		*out_size = (unsigned char) strlen (only);
+
+		result = SSL_TLSEXT_ERR_OK;
+	}
+
+	unsigned int at = only ? context->alpn_size : 0;
 	while ((result != SSL_TLSEXT_ERR_OK) && (at < context->alpn_size)) {
 		const u8 *protocol = context->alpn + at + 1;
 		const size_t length = context->alpn[at];
@@ -2592,6 +2604,12 @@ CryptoTlsSession *cerver_crypto_provider_tls_session_create (
 
 }
 
+void cerver_crypto_provider_tls_session_protocol_set (CryptoTlsSession *session, const char *protocol) {
+
+	session->protocol = protocol;
+
+}
+
 void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *session) {
 
 	if (session) {
@@ -2602,6 +2620,13 @@ void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *session) {
 
 		free (session);
 	}
+
+}
+
+// the SSL of a session, for the part of the provider that speaks QUIC (quic/openssl.c)
+void *cerver_crypto_provider_tls_session_handle (const CryptoTlsSession *session) {
+
+	return session->ssl;
 
 }
 

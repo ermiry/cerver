@@ -2,6 +2,7 @@
 #define _CERVER_TESTS_H_
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -282,6 +283,18 @@ static inline unsigned int test_time_scale (void) {
 	const unsigned long value = scale ? strtoul (scale, NULL, TEST_TIME_SCALE_BASE) : 0;
 
 	return value ? (unsigned int) value : TEST_TIME_SCALE_DEFAULT;
+
+}
+
+// an older OpenSSL has no QUIC, and what needs it is not tested. CERVER_TEST_QUIC in 0 allows it: test/run.sh asks for it
+static inline void test_quic_check (const bool available) {
+
+	const char *needed = getenv ("CERVER_TEST_QUIC");
+
+	if (!available) {
+		(void) printf ("WITHOUT the tests of the connections of QUIC: this OpenSSL does not have it\n");
+		test_check (!needed || !strcmp (needed, "0"), "the tests need an OpenSSL with QUIC");
+	}
 
 }
 

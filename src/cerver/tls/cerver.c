@@ -1131,6 +1131,7 @@ static void *cerver_tls_maintenance_thread (void *maintenance_ptr) {
 	CerverTls *tls = maintenance->tls;
 
 	(void) thread_set_name ("%s", CERVER_TLS_MAINTENANCE_NAME);
+	(void) cerver_thread_enter (maintenance->cerver);
 
 	while (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
 		struct pollfd fds[CERVER_TLS_MAINTENANCE_FDS] = {

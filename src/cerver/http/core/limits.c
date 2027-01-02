@@ -239,6 +239,34 @@ void cerver_http_set_send_timeout_milliseconds (
 
 }
 
+void cerver_http_set_send_progress (HttpCerver *http_cerver, const bool progress) {
+
+	if (http_cerver) __atomic_store_n (&http_cerver->send_progress, progress, __ATOMIC_RELAXED);
+
+}
+
+bool cerver_http_get_send_progress (const HttpCerver *http_cerver) {
+
+	return http_cerver && __atomic_load_n (&http_cerver->send_progress, __ATOMIC_RELAXED);
+
+}
+
+void cerver_http_set_send_max_milliseconds (HttpCerver *http_cerver, const unsigned int send_max) {
+
+	if (http_cerver) {
+		__atomic_store_n (
+			&http_cerver->send_max, send_max ? send_max : CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS, __ATOMIC_RELAXED
+		);
+	}
+
+}
+
+unsigned int cerver_http_get_send_max_milliseconds (const HttpCerver *http_cerver) {
+
+	return http_cerver ? __atomic_load_n (&http_cerver->send_max, __ATOMIC_RELAXED) : 0;
+
+}
+
 void cerver_http_set_max_output_memory (HttpCerver *http_cerver, const size_t max_memory) {
 
 	if (http_cerver) http_cerver->output.max_memory = max_memory;

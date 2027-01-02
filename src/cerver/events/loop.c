@@ -29,6 +29,7 @@
 
 #include "cerver/http/core/connection.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http3/session.h"
 
 #include "cerver/tls/internal.h"
 
@@ -119,6 +120,9 @@ void event_loop_delete (EventLoop *loop) {
 		// the backend had the handles of the sockets that accept
 		free (loop->listens);
 
+		// and the one of the timer of the precise clocks
+		event_precise_heap_end (&loop->precise);
+
 		free (loop->secure_buffer);
 		free (loop->secure_file_buffer);
 		tls_blocks_delete (loop->secure_blocks);
@@ -183,6 +187,10 @@ static EventLoop *event_loop_new (void) {
 		loop->now = loop->clock ();
 
 		event_wheel_init (&loop->wheel, loop->now);
+
+		loop->precise_clock = event_clock_nanoseconds;
+
+		event_precise_heap_init (&loop->precise, loop);
 
 		loop->recycle_limit = EVENT_LOOP_RECYCLE_LIMIT;
 
@@ -1171,6 +1179,14 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 
 }
 
+bool event_loop_has_place (EventLoop *loop) {
+
+	if (event_loop_is_at_limit (loop)) event_loop_idle_evict (loop);
+
+	return !event_loop_is_at_limit (loop);
+
+}
+
 // at the limit of connections of the cerver, a new connection can only take the place of a connection
 // of the loop that waits idle for its next request, or of one that ends and only waits for a slow client: they never
 // keep new clients out
@@ -1273,6 +1289,16 @@ static void event_loop_accept_place (
 
 }
 
+// the connections of a cerver that is not a web one are of who takes them: the loop does not count them, their
+// limit is of their owner. One that is not taken is closed
+static void event_loop_accept_give (
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+) {
+
+	if (loop->cerver->event_accepted (loop, fd, address, listener)) (void) close (fd);
+
+}
+
 // a loop that stops does not take the connections that were on their way: its cerver can not run their requests
 // anymore (they would wait for the drain to end and get a 503), so their clients try another one. Its listener
 // counts every connection that it accepted, also the ones that are closed here and the ones that wait for a place
@@ -1283,6 +1309,7 @@ static void event_loop_accepted (
 	cerver_listener_accepted_add (loop->cerver, listen->listener);
 
 	if (event_loop_is_stopping (loop)) (void) close (fd);
+	else if (loop->cerver->event_accepted) event_loop_accept_give (loop, fd, address, listen->listener);
 	else if (event_loop_accept_has_place (loop)) event_loop_accept_place (loop, fd, address, listen->listener);
 	else event_loop_accept_hold (loop, fd, listen->listener);
 
@@ -1725,6 +1752,33 @@ static void event_loop_cut_connections (EventLoop *loop) {
 
 }
 
+// a socket of TCP goes on alone with what was written in it, but nobody would send the bytes of QUIC again once its
+// source ends: the clients that did not confirm the last ones have a while to do it. It counts from the last response
+// that was still being sent: those have the time of the drain, as the ones of TCP, until the loop cuts them all
+static bool event_loop_lingers (EventLoop *loop) {
+
+	bool lingers = false;
+	bool answers = false;
+
+	for (const HttpConnection *connection = loop->active; connection && !answers; connection = connection->active_next) {
+		if (connection->http3) {
+			answers = http3_session_answers (connection->http3);
+			lingers = lingers || answers || http3_session_lingers (connection->http3);
+		}
+	}
+
+	if (!loop->linger_end || answers) loop->linger_end = loop->now + EVENT_LOOP_LINGER_TIME;
+
+	// the ones that are cut only have to be told
+	const u64 last = loop->cut_all_at + EVENT_LOOP_CUT_WAIT;
+	if (loop->cut_all_at && (loop->linger_end > last)) loop->linger_end = last;
+
+	loop->lingers = lingers && (loop->now < loop->linger_end);
+
+	return loop->lingers;
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1737,13 +1791,17 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
-		event_loop_sources_stop (loop);
-
 		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
 
 		event_loop_cancel_bodies (loop);
 
 		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
+
+		// after them: what they answer in HTTP/3 leaves through a source
+		if (!event_loop_lingers (loop)) event_loop_sources_stop (loop);
+
+		// the clocks are of the sources: without them nobody waits for one
+		if (!__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST)) event_loop_precise_stop (loop);
 	}
 
 }
@@ -1830,6 +1888,10 @@ static void event_loop_completion (const EventCompletion *completion, void *loop
 			event_loop_source_completed ((EventSource *) completion->handle->owner, completion);
 			break;
 
+		case EVENT_HANDLE_TYPE_PRECISE:
+			event_loop_precise_completed (loop, completion);
+			break;
+
 		default:
 			http_connection_completion ((HttpConnection *) completion->handle->owner, completion);
 			break;
@@ -1905,6 +1967,10 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 	if (!event_queue_has_nodes (&loop->queue) && !event_loop_parked_has_place (loop) && !loop->settling) {
 		wait = event_loop_wait_shortest (timeout, event_wheel_next (&loop->wheel, loop->now));
 		wait = event_loop_wait_shortest (wait, event_loop_accept_wait (loop));
+
+		if (loop->lingers) {
+			wait = event_loop_wait_shortest (wait, (loop->linger_end > loop->now) ? (int) (loop->linger_end - loop->now) : 0);
+		}
 	}
 
 	// a loop that only looks does not sleep: nobody has to wake it up
@@ -1993,6 +2059,9 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		event_loop_work_end (loop);
 
+		// the kernel wakes the loop at the first deadline of its precise clocks: what the last step armed
+		event_loop_precise_arm (loop);
+
 		const int completions = event_backend_wait (
 			loop->backend, event_loop_wait_time (loop, timeout), event_loop_completion, loop
 		);
@@ -2007,6 +2076,11 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		handled = (completions > 0) ? completions : 0;
 
 		handled += event_loop_queue_handle (loop);
+
+		// the precise clocks that are due, also when the loop came back late and not by their timer
+		handled += (int) event_loop_precise_expire (loop);
+
+		event_loop_settle (loop);
 
 		// the timers expire at the time that the loop read before it looked at what was ready: a timer that
 		// is armed by a look is never due in this step, and one that is due between the two times waits for
@@ -2041,6 +2115,7 @@ static bool event_loop_is_finished (const EventLoop *loop) {
 	return __atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)
 		&& !__atomic_load_n (&loop->n_connections, __ATOMIC_ACQUIRE)
 		&& !loop->n_ending && !loop->n_secure_nodes && !event_loop_listens_busy (loop)
+		&& !event_loop_precise_is_busy (loop)
 		&& !__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST);
 
 }

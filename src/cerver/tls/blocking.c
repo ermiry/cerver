@@ -20,6 +20,7 @@
 #include "cerver/connection/end.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/core/internal.h"
 
 #include "cerver/crypto/provider.h"
 
@@ -1243,6 +1244,8 @@ static void *tls_handshakes_thread (void *thread_ptr) {
 
 	TlsHandshakesThread *thread = (TlsHandshakesThread *) thread_ptr;
 
+	(void) cerver_thread_enter (thread->handshakes->cerver);
+
 	(void) thread_set_name (TLS_HANDSHAKES_THREAD_NAME, thread->number);
 
 	unsigned int count = 0;
@@ -1387,7 +1390,7 @@ static u8 tls_handshakes_registers_start (TlsHandshakes *handshakes) {
 
 		retval = (u8) (
 			thpool_set_queue_size (handshakes->registers, TLS_REGISTER_QUEUE)
-			|| thpool_init (handshakes->registers)
+			|| thpool_init_of (handshakes->registers, handshakes->cerver)
 		);
 	}
 

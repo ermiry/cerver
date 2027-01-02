@@ -294,6 +294,12 @@ typedef struct Http2RequestHead {
 	/** @internal @brief The limits of the target and of the fields, the ones of the requests of HTTP/1.1. */
 	CerverHttpParserLimits limits;
 
+	/** @internal @brief A request without a host, or with an empty one, is malformed: the rule of HTTP/3 (RFC 9114 section 4.3.1). */
+	bool needs_host;
+
+	/** @internal @brief The peer was not told that it can use :protocol, so a request with it is malformed (RFC 8441 section 4). */
+	bool no_tunnels;
+
 	/** @internal @brief What the rules of RFC 9113 section 8 need of the fields, and the rule that was broken. */
 	Http2RequestFields fields;
 	Http2FieldsError fields_error;
@@ -986,6 +992,8 @@ typedef struct Http2Connection {
 	Http2Scheduler files;
 	/** @internal @brief The ones that wait for a window. */
 	Http2StreamList blocked;
+	/** @internal @brief All that its client added to the windows of the connection and of its streams. */
+	u64 granted;
 
 	/**
 	 * @internal
@@ -1125,10 +1133,14 @@ CERVER_HIDDEN u64 http2_connection_deadline (Http2Connection *connection, const 
  * @param[in,out] connection the connection
  * @param[in] queued the bytes that wait in the output of its carrier
  * @param[in] deadline the milliseconds of the loop when a deadline that starts now ends
+ * @return true when one started
  */
-CERVER_HIDDEN void http2_connection_output_waits (
+CERVER_HIDDEN bool http2_connection_output_waits (
 	Http2Connection *connection, const size_t queued, const u64 deadline
 );
+
+/** @internal @brief The deadline of the output that runs ends later: its client took enough of what its connection sent. */
+CERVER_HIDDEN void http2_connection_output_extend (Http2Connection *connection, const u64 deadline);
 
 /**
  * @internal
@@ -1527,6 +1539,12 @@ CERVER_HIDDEN void http2_stream_priority_apply (Http2Connection *connection, Htt
 CERVER_HIDDEN void http2_stream_priority_route (
 	Http2Connection *connection, Http2Stream *stream, const Http2Priority *priority
 );
+
+/**
+ * @internal
+ * @brief Keeps the members that a value of the header of the priority of a response has.
+ */
+CERVER_HIDDEN void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length);
 
 /**
  * @internal

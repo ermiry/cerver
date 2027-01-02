@@ -4,6 +4,7 @@ clang-tidy src/cerver/http/http2/output.c bugprone-casting-through-void
 clang-tidy src/cerver/http/responses/compression.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/responses/response.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/websockets/output.c cert-msc30-c
+clang-tidy src/cerver/network/datagram.c bugprone-casting-through-void
 cppcheck src/cerver/crypto/provider.h preprocessorErrorDirective
 cppcheck src/cerver/events/ring.h preprocessorErrorDirective
 gcc src/cerver/http/core/health.c analyzer-fd-leak
@@ -29,3 +30,9 @@ scan-build src/cerver/collections/arena.c core.NullDereference
 
 # the entries of a table are only used after it has room for one: its limit is of 1 at least, and its count is not over its size
 scan-build src/cerver/http/http2/hpack.c core.DivideZero
+
+# quic_input_reserve () keeps the block in its input, and quic_input_read () and quic_input_end () free it
+gcc src/cerver/quic/buffer.c analyzer-malloc-leak
+
+# http3_stream_payload_add () only copies when it has bytes, and then the payload already has its room
+scan-build src/cerver/http/http3/connection.c core.NonNullParamChecker

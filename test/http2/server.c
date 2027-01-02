@@ -40,6 +40,7 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include "../far.h"
 #include "../handler.h"
 #include "../test.h"
 #include "../websockets/raw.h"
@@ -124,6 +125,11 @@
 // the milliseconds of the last second of a drain when a handler that waited answers: only the sockets that are full
 // are cut then
 #define SERVER_TEST_STOP_PAUSE				(1 << 7)
+
+// the times that a client that reads slowly opens its window in that second, more than what one that stopped has, and
+// the size of a file that the sockets do not take whole
+#define SERVER_TEST_STOP_WINDOWS			5
+#define SERVER_TEST_STOP_SLOW_SIZE			(1 << 23)
 
 // the milliseconds between the pieces of a response that never ends: its client reads each one before the next
 #define SERVER_TEST_ENDLESS_PAUSE			(1 << 3)
@@ -366,6 +372,15 @@
 // the ones that its output takes before the thread waits
 #define SERVER_ORDER_ENDLESS_SIZE			(1 << 25)
 #define SERVER_ORDER_WAITS_SIZE				(1 << 21)
+#define SERVER_DRIP_PIECE					4096
+// in ms, more than the time between two looks of the threads of a pool and less than the one that an end counts
+#define SERVER_DRIP_LEAVES					150
+// less than what a connection keeps, and the ms that a handler stops after it
+#define SERVER_LATE_SIZE					(HTTP_CONNECTION_OUTPUT_LIMIT - (1 << 17))
+#define SERVER_LATE_PAUSE					600
+#define SERVER_PAUSE_SIZE					(HTTP_CONNECTION_OUTPUT_LIMIT + (1 << 21))
+// the milliseconds that a handler takes before it writes more
+#define SERVER_PAUSE_LONG					6000
 
 // what is left of the file whose handler cuts it after it wrote the head of its response: less than a frame
 #define SERVER_TEST_FILE_SHORT_SIZE			(1 << 10)
@@ -422,6 +437,8 @@ static unsigned int server_test_max_connections = 0;
 
 // the milliseconds that a response of the next cerver that a test starts has to leave, 0 for the default
 static unsigned int server_test_send_timeout = 0;
+// the secs of the one that nobody chose
+static u32 server_test_default_send_timeout = 0;
 
 // the milliseconds of the headers timeout of the next cerver that starts; 0 keeps the default
 static unsigned int server_test_headers_timeout = 0;
@@ -731,6 +748,12 @@ static void server_test_file_handler (CerverHttpContext *context) {
 
 }
 
+static void server_test_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, server_test_file_name);
+
+}
+
 // a response that only ends when its client, or its cerver, does not take more of it
 static void server_test_endless_handler (CerverHttpContext *context) {
 
@@ -893,6 +916,106 @@ static void server_order_waits_handler (CerverHttpContext *context) {
 
 }
 
+static void server_order_sleep (const unsigned int milliseconds) {
+
+	const struct timespec pause = {
+		(time_t) (milliseconds / SERVER_TEST_MILLISECONDS),
+		(long) (milliseconds % SERVER_TEST_MILLISECONDS) * SERVER_TEST_NANOSECONDS_PER_MILLISECOND
+	};
+
+	(void) nanosleep (&pause, NULL);
+
+}
+
+#define SERVER_ORDER_PIECE					(1 << 21)
+
+// GET /member/stream: its thread takes a moment to go back when its response ends, and only one ends meanwhile
+static void server_order_stream_handler (CerverHttpContext *context) {
+
+	test_counter_add (&server_test_handled);
+
+	static const char piece[SERVER_DRIP_PIECE] = { 0 };
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	while (!failed) failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
+
+	server_order_sleep (SERVER_DRIP_LEAVES);
+
+}
+
+// GET /member/piece: all of it in one write, more than what a client that is slow takes in some send timeouts
+static void server_order_piece_handler (CerverHttpContext *context) {
+
+	test_counter_add (&server_test_handled);
+
+	char *piece = (char *) calloc (1, SERVER_ORDER_PIECE);
+	test_check_ptr (piece);
+
+	// the thread goes back when the piece left, or when it was refused
+	if (!cerver_http_response_stream_begin (context)) (void) cerver_http_response_stream_write (context, piece, SERVER_ORDER_PIECE);
+
+	free (piece);
+
+}
+
+// the stream whose places are looked at
+static HttpConnection *server_places_stream = NULL;
+
+// GET /member/places
+static void server_order_places_handler (CerverHttpContext *context) {
+
+	__atomic_store_n (&server_places_stream, context->connection, __ATOMIC_SEQ_CST);
+
+	server_order_stream_handler (context);
+
+}
+
+// GET /member/pause: more than what a connection keeps, then nothing for some seconds, and then all that its client takes
+static void server_order_pause_handler (CerverHttpContext *context) {
+
+	test_counter_add (&server_test_handled);
+
+	static const char piece[SERVER_DRIP_PIECE] = { 0 };
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (size_t sent = 0; !failed && (sent < SERVER_PAUSE_SIZE); sent += SERVER_DRIP_PIECE) {
+		failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
+	}
+
+	server_order_sleep (SERVER_PAUSE_LONG);
+
+	while (!failed) failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
+
+}
+
+// GET /member/late: less than what a connection keeps, then nothing for a moment, and then all that its client takes: its
+// first wait is after that
+static void server_order_paused_handler (CerverHttpContext *context) {
+
+	test_counter_add (&server_test_handled);
+
+	static const char piece[SERVER_DRIP_PIECE] = { 0 };
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (size_t sent = 0; !failed && (sent < SERVER_LATE_SIZE); sent += SERVER_DRIP_PIECE) {
+		failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
+	}
+
+	server_order_sleep (SERVER_LATE_PAUSE);
+	test_counter_add (&server_test_handled);
+
+	while (!failed) failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
+
+}
+
+static void server_order_pool_route (CerverHttpGroup *group, const char *name, const CerverHttpHandler handler) {
+
+	CerverHttpEndpoint *endpoint = cerver_http_group_get (group, name, handler);
+	test_check_ptr (endpoint);
+	cerver_http_endpoint_set_pool (endpoint, HTTP_POOL_DEFAULT_NAME);
+
+}
+
 static void server_order_routes (CerverHttp *http_cerver) {
 
 	CerverHttpGroup *order = cerver_http_group_create (http_cerver, "order");
@@ -918,6 +1041,16 @@ static void server_order_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *waits = cerver_http_group_get (member, "waits", server_order_waits_handler);
 	test_check_ptr (waits);
 	cerver_http_endpoint_set_pool (waits, HTTP_POOL_DEFAULT_NAME);
+
+	server_order_pool_route (member, "stream", server_order_stream_handler);
+	server_order_pool_route (member, "piece", server_order_piece_handler);
+	server_order_pool_route (member, "places", server_order_places_handler);
+	server_order_pool_route (member, "pause", server_order_pause_handler);
+	server_order_pool_route (member, "late", server_order_paused_handler);
+
+	// the same in a pool of its own, with one thread
+	server_turns_route (member, "narrow", server_order_waits_handler);
+	server_turns_route (member, "narrow/ok", server_test_ok_handler);
 
 }
 
@@ -1020,6 +1153,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *file = cerver_http_group_get (group, "file", server_test_file_handler);
 	test_check_ptr (file);
 	cerver_http_endpoint_set_pool (file, HTTP_POOL_DEFAULT_NAME);
+
+	CerverHttpEndpoint *video = cerver_http_group_get (group, "video", server_test_video_handler);
+	test_check_ptr (video);
+	cerver_http_endpoint_set_pool (video, HTTP_POOL_DEFAULT_NAME);
 
 	test_check_ptr (cerver_http_group_get (group, "file/short", server_test_file_short_handler));
 
@@ -1199,6 +1336,10 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 
 	if (server_test_send_timeout) cerver_http_set_send_timeout_milliseconds (http_cerver, server_test_send_timeout);
 	server_test_send_timeout = 0;
+
+	// without its setter: nobody chose it
+	if (server_test_default_send_timeout) cerver->send_timeout = server_test_default_send_timeout;
+	server_test_default_send_timeout = 0;
 
 	if (server_test_headers_timeout) {
 		cerver_http_set_headers_timeout_milliseconds (http_cerver, server_test_headers_timeout);
@@ -3194,6 +3335,50 @@ static void test_server_file_short (void) {
 
 }
 
+// more videos than threads, over the files that can stay open: the thread of each one ends before its client reads any
+// of it, and all of them are whole when it does
+static void test_server_videos (void) {
+
+	// more than what a stream takes without a wait
+	server_test_file_create (SERVER_TEST_HUGE_SIZE);
+
+	// far more than the waits of the test: only a thread that does not wait for its client ends before that
+	server_test_send_timeout = SERVER_TEST_UNREAD_SEND_TIMEOUT * SERVER_TEST_MILLISECONDS;
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse responses[SERVER_TEST_READERS];
+	for (u32 index = 0; index < SERVER_TEST_READERS; index++) {
+		const u32 id = (index * 2) + 1;
+		http2_client_request (&client, id, "GET", "/http2/video", NULL, 0, true);
+		http2_client_response_init (&responses[index], id);
+
+		server_test_completed_wait (server, index + 1);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), 1, NULL);
+
+	client.auto_window = true;
+	test_check_true (http2_client_collect (&client, responses, SERVER_TEST_READERS, HTTP2_TEST_CLIENT_TIMEOUT));
+	for (unsigned int index = 0; index < SERVER_TEST_READERS; index++) {
+		test_check_unsigned_eq (responses[index].status, SERVER_TEST_STATUS_OK, NULL);
+		test_check_true (responses[index].ended && !responses[index].reset);
+		test_check_true (responses[index].body_size == SERVER_TEST_HUGE_SIZE);
+		test_check_true (server_test_body_check (responses[index].body, responses[index].body_size));
+		http2_client_response_end (&responses[index]);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
 // a file that does not stay open is whole while it is the same one; when another one takes its name its stream is reset,
 // also with the same bytes, and the other ones go on
 static void test_server_file_closed (void) {
@@ -4680,6 +4865,9 @@ static void test_server_order_threads (void) {
 
 	ServerTest *server = server_test_start (NULL);
 
+	// the relief of the pool ends one of them before that
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = HTTP2_WINDOW_MAX_SIZE;
 	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
@@ -4730,6 +4918,10 @@ static void test_server_order_threads (void) {
 	// close to two times: they waited for their turn, and their client was reading
 	test_check_true (waited > ((1.5 * (double) send_timeout) / SERVER_TEST_MILLISECONDS));
 
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a stream of a client that reads ended"
+	);
+
 	const Http2Stats stats = server_test_stats (server);
 	test_check_true (stats.n_timeout_streams >= 1);
 	test_check_true (stats.n_stream_errors == 0);
@@ -4738,6 +4930,986 @@ static void test_server_order_threads (void) {
 	http2_client_close (&other);
 	http2_client_close (&client);
 
+	server_test_stop (server);
+
+}
+
+// the secs that the client of a pressure test reads before it stops, and the ones that it stops for
+#define SERVER_PRESSURE_READS				1
+#define SERVER_PRESSURE_STOPS				2
+// the milliseconds that its responses have, far more than the test
+#define SERVER_PRESSURE_TIMEOUT				(1 << 20)
+
+// a client keeps all the threads of a pool with its streams, that it does not read yet, and a request waits for one
+static ServerTest *server_pressure_start_with (
+	Http2TestClient *client, Http2TestClient *other,
+	const char *pool_name, const unsigned int threads, const char *waits, const char *asked
+) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const HttpPool *pool = cerver_http_pool_get_with_name (server->http_cerver, pool_name);
+	test_check_ptr (pool);
+	Thpool *thpool = pool->thpool ? pool->thpool : server->cerver->thpool;
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = HTTP2_WINDOW_MAX_SIZE;
+	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;
+
+	http2_client_open (client, server->port);
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
+	http2_client_start (client, &setting, &window, 1);
+	http2_client_send_word (
+		client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_MAX_SIZE - HTTP2_WINDOW_DEFAULT_SIZE
+	);
+	client->auto_window = false;
+
+	// the first one is all that the responses of a connection keep in memory: the threads of the next ones wait
+	unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 1;
+	server_order_request (client, 1, "/order/endless", NULL);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	handled += threads;
+	for (unsigned int index = 1; index <= threads; index++) {
+		server_order_request (client, (2 * index) + 1, waits, "u=7");
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	http2_client_connect (other, server->port);
+	http2_client_request (other, 1, "GET", asked, NULL, 0, true);
+
+	const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+	while (!thpool_get_queued (thpool)) {
+		test_check (test_wait_now () < end, "the request does not wait for a thread");
+		(void) usleep (SERVER_ORDER_WAITS_PAUSE * 1000);
+	}
+
+	return server;
+
+}
+
+static ServerTest *server_pressure_start (Http2TestClient *client, Http2TestClient *other) {
+
+	return server_pressure_start_with (
+		client, other, HTTP_POOL_DEFAULT_NAME, SERVER_TEST_THREADS, "/member/waits", "/http2/pool"
+	);
+
+}
+
+static void server_pressure_silent (ServerTest *server, Http2TestClient *client, Http2TestClient *other) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (other, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (other);
+	http2_client_close (client);
+	server_test_stop (server);
+
+}
+
+// one of the streams of a client that does not read ends for the request that waits, and only one
+static void test_server_pressure_silent (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start (&client, &other);
+
+	server_pressure_silent (server, &client, &other);
+
+}
+
+// the same in the pool that the endpoint chose: the threads of the default one are free, and are not the ones it needs
+static void test_server_pressure_pool (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start_with (
+		&client, &other, server_test_narrow_name, 1, "/member/narrow", "/member/narrow/ok"
+	);
+
+	server_pressure_silent (server, &client, &other);
+
+}
+
+static void server_pressure_read (Http2TestClient *client) {
+
+	const double end = test_wait_now () + SERVER_PRESSURE_READS;
+	while (test_wait_now () < end) {
+		Http2TestFrame frame;
+		if (http2_client_next (client, &frame, SERVER_ORDER_WAITS_PAUSE)) http2_client_frame_delete (&frame);
+		(void) usleep (SERVER_ORDER_WAITS_PAUSE * 1000);
+	}
+
+}
+
+// a client that reads and stops for a moment keeps all its streams, however long the request waits
+static void test_server_pressure_healthy (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start (&client, &other);
+
+	server_pressure_read (&client);
+	(void) sleep (SERVER_PRESSURE_STOPS);
+	server_pressure_read (&client);
+
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a stream of a client that reads ended"
+	);
+
+	http2_client_close (&other);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the bytes per second of a client that takes less than the least, and of one that takes more
+#define SERVER_DRIP_SLOW					3072
+#define SERVER_DRIP_ENOUGH					32768
+// the secs in which a response ends, the ones in which none does, and the ones before the request, without slow clients
+// and with them
+#define SERVER_DRIP_SECONDS					10
+#define SERVER_DRIP_HEALTHY					6
+#define SERVER_DRIP_BEFORE					1
+#define SERVER_DRIP_WATCHED					4.03
+// between the starts of two clients, in ms: their threads look each 250, that is the same in a slow run, so this one is
+// not scaled either: with four times as much they would look at the same time
+#define SERVER_DRIP_APART					62
+#define SERVER_DRIP_PACE					250
+// the milliseconds in which each one reads what came
+#define SERVER_DRIP_TAKE					5
+
+// each thread of the pool waits for a client that opens its windows a little, again and again, each one at its turn: what
+// is counted changes each time that they close. The last ones take less than the least that is asked: one of them ends
+// for the request that waits, and never the ones of the others. With none of them, no response ends. A client opens the
+// window of its stream and the one of its connection, or only the last one
+static void server_pressure_drip (const unsigned int n_slow, const unsigned int every, const bool connection_only) {
+
+	const unsigned int n_healthy = SERVER_TEST_THREADS - n_slow;
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	// its connection is there before the threads are taken
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = 1 << 24;
+
+	// each thread looks at its response at a time of its own, and the ones of the slow clients after the other ones: the
+	// one that looks is not the one whose client takes the least
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST);
+	double start = 0;
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	Http2TestResponse taken[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], &setting, &window, connection_only ? 1 : 0);
+		clients[index].auto_window = false;
+
+		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
+		http2_client_response_init (&taken[index], 1);
+
+		const unsigned int expected = handled + index + 1;
+		test_check_unsigned_eq (test_wait_counter (&server_test_handled, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+		start = test_wait_now ();
+		server_order_sleep (SERVER_DRIP_APART);
+	}
+
+	// the slow ones were watched for long enough when the request comes, that is after the last look of all of them
+	const double asks = start + (n_slow ? SERVER_DRIP_WATCHED : SERVER_DRIP_BEFORE);
+	const double end = asks + (n_slow ? (SERVER_DRIP_SECONDS * test_time_scale ()) : SERVER_DRIP_HEALTHY);
+
+	double opened[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) opened[index] = test_wait_now ();
+
+	bool asked = false;
+	bool answered = false;
+	for (unsigned int turn = 0; !answered && (test_wait_now () < end); turn++) {
+		const unsigned int index = turn % SERVER_TEST_THREADS;
+		const double now = test_wait_now ();
+		const u32 bytes = (u32) ((now - opened[index]) * ((index >= n_healthy) ? SERVER_DRIP_SLOW : SERVER_DRIP_ENOUGH));
+
+		if (!taken[index].reset && bytes) {
+			opened[index] = now;
+
+			http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, bytes);
+			if (!connection_only) http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, bytes);
+
+			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_DRIP_TAKE);
+		}
+
+		if (!asked && (test_wait_now () >= asks)) {
+			test_check_unsigned_eq (
+				cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a response ended without a request that waits"
+			);
+
+			http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+			asked = true;
+		}
+
+		answered = http2_client_collect (&other, &response, 1, (int) (every / SERVER_TEST_THREADS) - SERVER_DRIP_TAKE);
+	}
+
+	// nobody opens a window from here, and the request can still wait: no client is judged for that
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+
+	const u64 cuts = cerver_http_get_send_pressure_cuts (server->http_cerver);
+	if (n_slow) {
+		test_check (answered, "a request waited for the clients that open their windows a little at a time");
+		server_test_check_ok (&response);
+		test_check_unsigned_eq (cuts, 1, NULL);
+	}
+
+	else {
+		test_check_false (answered);
+		test_check_unsigned_eq (cuts, 0, "a client that takes more than the least lost its response");
+	}
+
+	for (unsigned int index = 0; index < n_healthy; index++) {
+		(void) http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET);
+		test_check_false (taken[index].reset);
+	}
+
+	http2_client_response_end (&response);
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_response_end (&taken[index]);
+		http2_client_close (&clients[index]);
+	}
+
+	server_test_stop (server);
+
+}
+
+static void test_server_pressure_drip (void) {
+
+	server_pressure_drip (SERVER_TEST_THREADS, SERVER_DRIP_PACE, false);
+
+}
+
+// faster and slower than the looks at a response, and than what makes two of them follow each other
+static void test_server_pressure_drip_paces (void) {
+
+	static const unsigned int paces[] = { 40, 600, 900 };
+
+	for (size_t index = 0; index < (sizeof (paces) / sizeof (paces[0])); index++) {
+		server_pressure_drip (SERVER_TEST_THREADS, paces[index], false);
+	}
+
+}
+
+static void test_server_pressure_drip_connection (void) {
+
+	server_pressure_drip (SERVER_TEST_THREADS, SERVER_DRIP_PACE, true);
+
+}
+
+static void test_server_pressure_drip_enough (void) {
+
+	server_pressure_drip (0, SERVER_DRIP_PACE, false);
+	server_pressure_drip (0, SERVER_DRIP_PACE, true);
+
+}
+
+// only the slow one of a pool of clients that read
+static void test_server_pressure_drip_one (void) {
+
+	server_pressure_drip (1, SERVER_DRIP_PACE, false);
+
+}
+
+// the least that the clients of the next test have to take, that take twice as much, and the secs that it goes on
+#define SERVER_PAUSE_MIN_RATE				(1 << 20)
+#define SERVER_PAUSE_PACE					40
+#define SERVER_PAUSE_SECONDS				14
+
+// the clients take all that they have at once, and then nothing for as long as their handlers do not write: that time is
+// not theirs, and no response ends for the request that waits when they write more
+static void test_server_pressure_pause (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+	cerver_http_set_send_pressure_min_rate (server->http_cerver, SERVER_PAUSE_MIN_RATE);
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	Http2TestResponse taken[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_connect (&clients[index], server->port);
+		clients[index].auto_window = false;
+		http2_client_request (&clients[index], 1, "GET", "/member/pause", NULL, 0, true);
+		http2_client_response_init (&taken[index], 1);
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	// it waits for a thread until the end
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+
+	const u32 bytes = (SERVER_PAUSE_MIN_RATE / SERVER_TEST_MILLISECONDS) * 2 * SERVER_PAUSE_PACE;
+	size_t given[SERVER_TEST_THREADS] = { 0 };
+	const double end = test_wait_now () + SERVER_PAUSE_SECONDS;
+	double next = test_wait_now ();
+	while (next < end) {
+		next += (double) SERVER_PAUSE_PACE / SERVER_TEST_MILLISECONDS;
+
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			// what a pause does not take is not kept for later
+			const u32 opens = (u32) (taken[index].body_size + bytes - given[index]);
+			if (opens) {
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, opens);
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, opens);
+				given[index] += opens;
+			}
+
+			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_PAUSE_PACE / (2 * SERVER_TEST_THREADS));
+			test_check (!taken[index].reset, "a stream ended for the time that its handler took");
+		}
+
+		// no faster than that
+		const double left = next - test_wait_now ();
+		if (left > 0) server_order_sleep ((unsigned int) (left * SERVER_TEST_MILLISECONDS));
+	}
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 0, NULL);
+	test_check_false (http2_client_collect (&other, &response, 1, SERVER_PAUSE_PACE));
+
+	http2_client_response_end (&response);
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_response_end (&taken[index]);
+		http2_client_close (&clients[index]);
+	}
+
+	server_test_stop (server);
+
+}
+
+// the secs in which a client that never reads loses its response: what its kernel took by itself does not make it a fast
+// one, that would keep its thread for the four seconds of the last two windows
+#define SERVER_PRESSURE_BUFFERED			3.7
+
+static void test_server_pressure_buffered (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = 1 << 24;
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], &setting, &window, 1);
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, window);
+		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	const double start = test_wait_now ();
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&other, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check (
+		(test_wait_now () - start) < (SERVER_PRESSURE_BUFFERED * test_time_scale ()),
+		"what the kernel of a client took counts as read"
+	);
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+// the bytes of its windows that a healthy client opens again each time that it read them, the milliseconds that it takes
+// to read them, 50 KiB per second, the requests that wait, more than twice the threads, and the secs that they do
+#define SERVER_WINDOW_READ					32768
+#define SERVER_WINDOW_PACE					640
+#define SERVER_WINDOW_WAITING				((2 * SERVER_TEST_THREADS) + 1)
+#define SERVER_WINDOW_SECONDS				5
+
+// a connection has only a part of a pool for its streams, so each request that waits has its own; they are open before the
+// threads are taken
+static void server_pressure_wait_open (Http2TestClient *waiting, const ServerTest *server) {
+
+	for (unsigned int index = 0; index < SERVER_WINDOW_WAITING; index++) http2_client_connect (&waiting[index], server->port);
+
+}
+
+static void server_pressure_wait_ask (Http2TestClient *waiting, const ServerTest *server) {
+
+	for (unsigned int index = 0; index < SERVER_WINDOW_WAITING; index++) {
+		http2_client_request (&waiting[index], 1, "GET", "/http2/pool", NULL, 0, true);
+	}
+
+	const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+	while (thpool_get_queued (server->cerver->thpool) < (2 * SERVER_TEST_THREADS)) {
+		test_check (test_wait_now () < end, "the requests do not wait for a thread");
+		(void) usleep (1000);
+	}
+
+}
+
+// each thread waits for a client that spent the first window of its stream before that wait, and that opens half of it
+// when it read that much: the first time is after the response settled, so nothing is counted then. No response ends,
+// however many requests wait
+static void test_server_pressure_window (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	Http2TestClient waiting[SERVER_WINDOW_WAITING];
+	server_pressure_wait_open (waiting, server);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	Http2TestResponse taken[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_connect (&clients[index], server->port);
+		clients[index].auto_window = false;
+		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
+		http2_client_response_init (&taken[index], 1);
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	server_pressure_wait_ask (waiting, server);
+
+	const double every = (double) SERVER_WINDOW_PACE / SERVER_TEST_MILLISECONDS;
+	double next = test_wait_now () + every;
+	const double end = test_wait_now () + SERVER_WINDOW_SECONDS;
+	while (next < end) {
+		const double left = next - test_wait_now ();
+		if (left > 0) server_order_sleep ((unsigned int) (left * SERVER_TEST_MILLISECONDS));
+		next += every;
+
+		for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+			(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_DRIP_TAKE);
+
+			if (!taken[index].reset) {
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_WINDOW_READ);
+				http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_WINDOW_READ);
+			}
+		}
+	}
+
+	// nobody opens a window from here
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a client that reads its windows lost its response"
+	);
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		(void) http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET);
+		test_check_false (taken[index].reset);
+		test_check (taken[index].body_size > HTTP2_WINDOW_DEFAULT_SIZE, "a client did not read what it opened");
+
+		http2_client_response_end (&taken[index]);
+		http2_client_close (&clients[index]);
+	}
+
+	for (unsigned int index = 0; index < SERVER_WINDOW_WAITING; index++) http2_client_close (&waiting[index]);
+	server_test_stop (server);
+
+}
+
+// the milliseconds after their first wait in which no response ends
+#define SERVER_LATE_WATCHED					1500
+
+// the first wait of each thread comes when its client had no room for a while, as its handler took a moment to write
+// more: the clients are watched for two seconds all the same, and one of the responses ends after them
+static void test_server_pressure_late (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	Http2TestClient waiting[SERVER_WINDOW_WAITING];
+	server_pressure_wait_open (waiting, server);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST);
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_connect (&clients[index], server->port);
+		http2_client_request (&clients[index], 1, "GET", "/member/late", NULL, 0, true);
+	}
+
+	// each handler counts twice, the second time when it goes on
+	const unsigned int started = handled + SERVER_TEST_THREADS;
+	test_check (test_wait_counter (&server_test_handled, started, TEST_WAIT_SECONDS) >= started, NULL);
+	server_pressure_wait_ask (waiting, server);
+
+	const unsigned int first = started + 1;
+	test_check (test_wait_counter (&server_test_handled, first, TEST_WAIT_SECONDS) >= first, NULL);
+	server_order_sleep (SERVER_LATE_WATCHED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "a response ended before its client was watched"
+	);
+
+	const double end = test_wait_now () + (SERVER_DRIP_SECONDS * test_time_scale ());
+	while (!cerver_http_get_send_pressure_cuts (server->http_cerver)) {
+		test_check (test_wait_now () < end, "no response ended for the requests that wait");
+		(void) usleep (1000);
+	}
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+	for (unsigned int index = 0; index < SERVER_WINDOW_WAITING; index++) http2_client_close (&waiting[index]);
+	server_test_stop (server);
+
+}
+
+// a client that reads one stream fast and never opens the windows of the other ones: they keep all the threads of a pool,
+// and what it takes of its connection does not speak for them
+static void test_server_pressure_own (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	client.auto_window = false;
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 1 << 30);
+
+	Http2TestResponse taken[SERVER_TEST_THREADS + 1];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_request (&client, (2 * index) + 1, "GET", "/member/stream", NULL, 0, true);
+		http2_client_response_init (&taken[index], (2 * index) + 1);
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	const u32 fast = (2 * SERVER_TEST_THREADS) + 1;
+	http2_client_request (&client, fast, "GET", "/order/endless", NULL, 0, true);
+	http2_client_response_init (&taken[SERVER_TEST_THREADS], fast);
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+
+	bool answered = false;
+	const double end = test_wait_now () + (SERVER_DRIP_SECONDS * test_time_scale ());
+	while (!answered && (test_wait_now () < end)) {
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, fast, SERVER_DRIP_ENOUGH / 4);
+		(void) http2_client_collect (&client, taken, SERVER_TEST_THREADS + 1, SERVER_PAUSE_PACE);
+
+		answered = http2_client_collect (&other, &response, 1, SERVER_PAUSE_PACE);
+	}
+
+	test_check (answered, "a stream that its client reads spoke for the ones that it does not");
+	server_test_check_ok (&response);
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_response_end (&response);
+	for (unsigned int index = 0; index <= SERVER_TEST_THREADS; index++) http2_client_response_end (&taken[index]);
+	http2_client_close (&other);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the connections with two responses each one, that keep all the threads; the window of each response, that pays for six
+// seconds; the buffer of the clients; the milliseconds between the steps, and after the first response took its window; and
+// the ones in which none ends: less than what the window pays for, and less than twice that, as two of them share the cost
+#define SERVER_PAID_CLIENTS					(SERVER_TEST_THREADS / 2)
+#define SERVER_PAID_WINDOW					(6 << 16)
+#define SERVER_PAID_BUFFER					(1 << 16)
+#define SERVER_PAID_STEP					200
+#define SERVER_PAID_APART					1000
+#define SERVER_PAID_WATCHED					4500
+#define SERVER_PAID_SHARED					8000
+#define SERVER_PAID_SECONDS					30
+
+// reads the frames of a client until one of its streams took some bytes
+static void server_paid_until (Http2TestClient *client, const u32 stream_id, const size_t bytes) {
+
+	size_t taken = 0;
+
+	Http2TestFrame frame;
+	while ((taken < bytes) && http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == stream_id)) {
+			taken += frame.header.length;
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (taken, bytes, NULL);
+
+}
+
+static void server_paid_open (Http2TestClient *client, const ServerTest *server) {
+
+	static const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	static const u32 window = SERVER_PAID_WINDOW;
+
+	http2_client_open (client, server->port);
+
+	const int size = SERVER_PAID_BUFFER;
+	(void) setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	http2_client_start (client, &setting, &window, 1);
+	client->auto_window = false;
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 1 << 30);
+
+}
+
+// a cerver without the relief keeps nothing of its streams for it, and they have it from when it is turned on
+static void test_server_pressure_places (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+	__atomic_store_n (&server_places_stream, NULL, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	server_paid_open (&client, server);
+	http2_client_request (&client, 1, "GET", "/member/places", NULL, 0, true);
+	server_paid_until (&client, 1, SERVER_PAID_WINDOW);
+
+	const HttpConnection *stream = __atomic_load_n (&server_places_stream, __ATOMIC_SEQ_CST);
+	test_check_ptr (stream);
+	test_check_null_ptr (__atomic_load_n (&stream->output_places, __ATOMIC_ACQUIRE));
+
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_PAID_WINDOW);
+	server_paid_until (&client, 1, SERVER_PAID_WINDOW);
+	test_check_ptr (__atomic_load_n (&stream->output_places, __ATOMIC_ACQUIRE));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a response whose client took all its window, while another one of its connection fills the socket behind it, or also
+// between its bytes: what waits there of the other one is not of the first one, that has the time of what it took
+static void server_pressure_paid_others (const bool between) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	// each step has the time to leave: the bytes are in this machine in the order of the steps
+	Http2TestClient clients[SERVER_PAID_CLIENTS];
+	for (unsigned int step = 0; step < 4; step++) {
+		for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+			Http2TestClient *client = &clients[index];
+
+			if (!step) {
+				server_paid_open (client, server);
+				http2_client_request (client, 1, "GET", "/member/stream", NULL, 0, true);
+			}
+
+			else if (step == 1) http2_client_request (client, 3, "GET", "/member/stream", NULL, 0, true);
+
+			else if (step == 2) {
+				if (between) http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_PAID_WINDOW);
+			}
+
+			else http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, 1 << 28);
+		}
+
+		server_order_sleep (SERVER_PAID_STEP);
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	// the clients take the first window and nothing after it
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+		server_paid_until (&clients[index], 1, SERVER_PAID_WINDOW);
+	}
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+
+	server_order_sleep (SERVER_PAID_WATCHED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "what waits of another response was taken from a client"
+	);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+static void test_server_pressure_paid_others (void) { server_pressure_paid_others (false); }
+
+static void test_server_pressure_paid_between (void) { server_pressure_paid_others (true); }
+
+// two responses of each connection took all their windows, the second one a second later: they share what their silence
+// costs, so each one has twice the time that it would have alone, and after it one of them ends
+static void test_server_pressure_paid_shares (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	Http2TestClient clients[SERVER_PAID_CLIENTS];
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) server_paid_open (&clients[index], server);
+
+	for (u32 stream_id = 1; stream_id <= 3; stream_id += 2) {
+		for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) {
+			http2_client_request (&clients[index], stream_id, "GET", "/member/stream", NULL, 0, true);
+			server_paid_until (&clients[index], stream_id, SERVER_PAID_WINDOW);
+		}
+
+		if (stream_id == 1) server_order_sleep (SERVER_PAID_APART);
+	}
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	http2_client_request (&other, 1, "GET", "/http2/pool", NULL, 0, true);
+
+	const double start = test_wait_now ();
+	server_order_sleep (SERVER_PAID_SHARED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (server->http_cerver), 0, "two responses of a client paid as two clients"
+	);
+
+	while (!cerver_http_get_send_pressure_cuts (server->http_cerver)) {
+		test_check (
+			(test_wait_now () - start) < (SERVER_PAID_SECONDS * test_time_scale ()),
+			"a response had more time than what it paid for"
+		);
+		(void) usleep (1000);
+	}
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_PAID_CLIENTS; index++) http2_client_close (&clients[index]);
+	server_test_stop (server);
+
+}
+
+// the round trip that the clients tell, longer than what a response waits for, in microseconds; the secs in which nothing
+// is confirmed; and the ones before which no response ends, and in which one does
+#define SERVER_FAR_ROUND_TRIP				10000000
+#define SERVER_FAR_CONFIRMS					3600.0
+#define SERVER_FAR_LEAST					3.5
+#define SERVER_FAR_MOST						7.0
+
+// the clients are far away and never open the windows of their streams: one response ends, later than the one of a client
+// that is near, and not after all the distance that it tells
+static void test_server_pressure_far (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	test_far_start (SERVER_FAR_ROUND_TRIP, true, SERVER_FAR_CONFIRMS);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	static const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	static const u32 closed = 0;
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], &setting, &closed, 1);
+		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	const double start = test_wait_now ();
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	Http2TestResponse response;
+	http2_client_get (&other, 1, "/http2/pool", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	const double took = test_wait_now () - start;
+	test_check (took >= SERVER_FAR_LEAST, "a client that is far away was judged as one that is near");
+	test_check (took < (SERVER_FAR_MOST * test_time_scale ()), "a response waited for all the distance of its client");
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	test_far_end ();
+	server_test_stop (server);
+
+}
+
+// the bytes that a client takes in each send timeout, much over the least that is asked, the window of a client that only
+// its socket limits, the ms between two of its reads, and the send timeouts that it is watched for
+#define SERVER_RENEW_SPEED					(1 << 18)
+#define SERVER_RENEW_WINDOW					(1 << 30)
+#define SERVER_RENEW_BUFFER					(1 << 16)
+#define SERVER_RENEW_PACE					20
+#define SERVER_RENEW_TIMES					4.5
+#define SERVER_RENEW_PIECE_TIMES			5.5
+#define SERVER_RENEW_SLOW					(1 << 12)
+
+// a thread sends a stream to a client that takes it slowly, with the window that it opens or with what it reads of its
+// socket: it goes on for several send timeouts with the relief when it takes more than the least
+static void server_renew_path (
+	const char *path, const unsigned int most, const double times, const bool relief, const bool socket, const size_t speed
+) {
+
+	server_test_default_send_timeout = (u32) test_time_scale ();
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, relief);
+	if (most) cerver_http_set_send_max_milliseconds (server->http_cerver, most * 1000 * (unsigned int) test_time_scale ());
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 1;
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = socket ? SERVER_RENEW_WINDOW : SERVER_RENEW_BUFFER;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	const int size = SERVER_RENEW_BUFFER;
+	if (socket) test_check_int_eq (setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int)), 0, NULL);
+	http2_client_start (&client, &setting, &window, 1);
+	client.auto_window = false;
+
+	// the window of the connection is never the one that closes
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_RENEW_WINDOW);
+	http2_client_request (&client, 1, "GET", path, NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	char *piece = (char *) malloc (SERVER_RENEW_SPEED);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t taken = 0;
+	bool works = true;
+	while (works && ((test_wait_now () - start) < (times * scale))) {
+		server_order_sleep (SERVER_RENEW_PACE);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * (double) speed) - taken;
+		if (due) {
+			if (socket) (void) recv (client.fd, piece, (due < SERVER_RENEW_SPEED) ? due : SERVER_RENEW_SPEED, MSG_DONTWAIT);
+
+			else {
+				while (recv (client.fd, piece, SERVER_RENEW_SPEED, MSG_DONTWAIT) > 0);
+				http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, (u32) due);
+			}
+		}
+		taken += due;
+
+		works = thpool_get_num_threads_working (server->cerver->thpool) > 0;
+	}
+
+	test_check_bool_eq (works, relief && (speed == SERVER_RENEW_SPEED), "the response went on");
+
+	free (piece);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static void server_renew (const bool relief, const bool socket, const size_t speed) {
+
+	server_renew_path ("/member/stream", 0, SERVER_RENEW_TIMES, relief, socket, speed);
+
+}
+
+// one piece takes longer than the most time and the time of the thread that waits for it together, and nobody needs it
+static void test_server_renew_piece (void) {
+
+	server_renew_path ("/member/piece", 1, SERVER_RENEW_PIECE_TIMES, true, false, SERVER_RENEW_SPEED);
+
+}
+
+static void test_server_renew (void) { server_renew (true, false, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_off (void) { server_renew (false, false, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_socket (void) { server_renew (true, true, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_socket_off (void) { server_renew (false, true, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_slow (void) { server_renew (true, false, SERVER_RENEW_SLOW); }
+
+// a client that never opens the window of one of its streams has only that one ended, whatever it takes of the other
+static void test_server_renew_own (void) {
+
+	server_test_default_send_timeout = (u32) test_time_scale ();
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 2;
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = 0;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, &setting, &window, 1);
+	client.auto_window = false;
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_RENEW_WINDOW);
+
+	http2_client_request (&client, 1, "GET", "/member/stream", NULL, 0, true);
+	http2_client_request (&client, 3, "GET", "/member/stream", NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	char *piece = (char *) malloc (SERVER_RENEW_SPEED);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t taken = 0;
+	while ((test_wait_now () - start) < (SERVER_RENEW_TIMES * scale)) {
+		server_order_sleep (SERVER_RENEW_PACE);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * SERVER_RENEW_SPEED) - taken;
+		while (recv (client.fd, piece, SERVER_RENEW_SPEED, MSG_DONTWAIT) > 0);
+		if (due) http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, (u32) due);
+		taken += due;
+	}
+
+	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), 1, "the stream that is closed goes on");
+
+	free (piece);
+	http2_client_close (&client);
 	server_test_stop (server);
 
 }
@@ -5088,9 +6260,8 @@ static void server_test_files_fill (ServerTestFiles *files) {
 
 }
 
-// a client that does not read and that asks for its files a byte at a time: all the frames of files that its
-// connection takes wait in its output, and its streams still have more
-static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams) {
+// a client that does not read, with its streams closed until it opens them
+static ServerTest *server_test_files_start (ServerTestFiles *files) {
 
 	server_test_file_create (SERVER_TEST_LARGE_SIZE);
 
@@ -5124,6 +6295,16 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 
 	// all of them stay open, also the ones that fill the sockets
 	__atomic_store_n (&server->http_cerver->output.max_carrier_files, SERVER_TEST_FILES_STREAMS * 2, __ATOMIC_SEQ_CST);
+
+	return server;
+
+}
+
+// a client that does not read and that asks for its files a byte at a time: all the frames of files that its
+// connection takes wait in its output, and its streams still have more
+static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams) {
+
+	ServerTest *server = server_test_files_start (files);
 
 	for (unsigned int index = 0; index < SERVER_TEST_FILES_STREAMS; index++) {
 		streams[index] = server_test_files_open (files);
@@ -5252,6 +6433,69 @@ static void test_server_files_unread (void) {
 	server_test_stop (server);
 
 	(void) remove (server_test_file_name);
+
+}
+
+// asks for a path with all the threads of a pool, that wait for a client that does not read
+static u32 server_test_files_threads (ServerTestFiles *files, const char *path) {
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	const u32 first = files->next_id;
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_request (&files->client, files->next_id, "GET", path, NULL, 0, true);
+		files->next_id += 2;
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	return first;
+
+}
+
+// the relief ends one of those streams for a request that waits
+static void server_test_files_relieved (const ServerTest *server, Http2TestClient *other) {
+
+	Http2TestResponse response;
+	http2_client_get (other, 1, "/http2/pool", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+}
+
+static void server_test_files_leave (ServerTest *server, ServerTestFiles *files, Http2TestClient *other) {
+
+	http2_client_close (&files->client);
+	test_check (server_test_descriptors_wait (0, false) == 0, "the descriptors of a client that left are open");
+	test_check_unsigned_eq (__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), 0, NULL);
+
+	http2_client_close (other);
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// a stream of a client ends for a request that waits: the frames of its files, that wait in the connection, keep their
+// descriptors until it leaves
+static void test_server_files_relief (void) {
+
+	Http2TestClient other;
+	ServerTestFiles files;
+	u32 streams[SERVER_TEST_FILES_STREAMS];
+	ServerTest *server = server_test_files_hold (&files, streams);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+	http2_client_connect (&other, server->port);
+
+	(void) server_test_files_threads (&files, "/member/stream");
+	server_test_files_relieved (server, &other);
+
+	server_test_files_handled (&files);
+	test_check_true (server_test_descriptors () == files.descriptors);
+
+	server_test_files_leave (server, &files, &other);
 
 }
 
@@ -5738,6 +6982,90 @@ static void test_server_stop_file (void) {
 	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
 
 	test_check_true (server_test_stop_read (fd) > SERVER_TEST_STOP_FILE_SIZE);
+
+	(void) close (fd);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// the milliseconds of a pause of a client that reads slowly
+static void server_test_stop_pause (const unsigned int seconds) {
+
+	const struct timespec pause = { (time_t) seconds, (long) SERVER_TEST_STOP_PAUSE * 1000000L };
+	(void) nanosleep (&pause, NULL);
+
+}
+
+// a client whose window is used each time that the loop looks at it, but that opens it again a little later, gets its
+// whole response in the last second of the drain
+static void test_server_stop_slow_window (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_window_take (&client, 1, "/http2/large");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+
+	const size_t left = SERVER_TEST_LARGE_SIZE - HTTP2_WINDOW_DEFAULT_SIZE;
+	const u32 part = (u32) ((left / SERVER_TEST_STOP_WINDOWS) + 1);
+	for (unsigned int index = 0; index < SERVER_TEST_STOP_WINDOWS; index++) {
+		server_test_stop_pause (index ? 0 : (SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1));
+
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, part);
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, part);
+	}
+
+	size_t received = 0;
+	bool ended = false;
+
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if ((frame.header.stream_id == 1) && (frame.header.type == HTTP2_FRAME_TYPE_DATA)) {
+			received += frame.header.length;
+			ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_true (ended);
+	test_check_unsigned_eq (received, left, NULL);
+
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+}
+
+// and one of HTTP/1.1 whose socket is full when the loop looks at it, that reads a little later
+static void test_server_stop_slow_socket (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+	server_test_file_create (SERVER_TEST_STOP_SLOW_SIZE);
+
+	ServerTest *server = server_test_start (NULL);
+
+	static const char request[] = { "GET /http2/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	const int fd = server_test_stop_connect (server->port);
+	const ssize_t sent = send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
+	test_check (sent == (ssize_t) (sizeof (request) - 1), "send () failed");
+	server_test_stop_pause (0);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+	server_test_stop_pause (SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1);
+
+	test_check_true (server_test_stop_read (fd) > SERVER_TEST_STOP_SLOW_SIZE);
 
 	(void) close (fd);
 
@@ -9134,6 +10462,7 @@ void http2_tests_server (void) {
 	test_run (test_server_file);
 	test_run (test_server_file_range);
 	test_run (test_server_file_short);
+	test_run (test_server_videos);
 	test_run (test_server_file_closed);
 
 	test_run (test_server_echo);
@@ -9193,6 +10522,8 @@ void http2_tests_server (void) {
 	test_run (test_server_stop_unread);
 	test_run (test_server_stop_waits);
 	test_run (test_server_stop_file);
+	test_run (test_server_stop_slow_window);
+	test_run (test_server_stop_slow_socket);
 	test_run (test_server_stop_endless);
 	test_run (test_server_stop_endless_slow);
 	test_run (test_server_stop_endless_head);
@@ -9206,8 +10537,34 @@ void http2_tests_server (void) {
 	test_run (test_server_order_updates);
 	test_run (test_server_order_updates_many);
 	test_run (test_server_order_threads);
+	test_run (test_server_pressure_silent);
+	test_run (test_server_pressure_pool);
+	test_run (test_server_pressure_healthy);
+	test_run (test_server_pressure_drip);
+	test_run (test_server_pressure_drip_paces);
+	test_run (test_server_pressure_drip_connection);
+	test_run (test_server_pressure_drip_enough);
+	test_run (test_server_pressure_drip_one);
+	test_run (test_server_pressure_pause);
+	test_run (test_server_pressure_buffered);
+	test_run (test_server_pressure_window);
+	test_run (test_server_pressure_late);
+	test_run (test_server_pressure_own);
+	test_run (test_server_pressure_far);
+	test_run (test_server_renew);
+	test_run (test_server_renew_off);
+	test_run (test_server_renew_socket);
+	test_run (test_server_renew_socket_off);
+	test_run (test_server_renew_slow);
+	test_run (test_server_renew_piece);
+	test_run (test_server_renew_own);
+	test_run (test_server_pressure_places);
+	test_run (test_server_pressure_paid_others);
+	test_run (test_server_pressure_paid_between);
+	test_run (test_server_pressure_paid_shares);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
+	test_run (test_server_files_relief);
 	test_run (test_server_files_canceled);
 	test_run (test_server_files_waiting);
 

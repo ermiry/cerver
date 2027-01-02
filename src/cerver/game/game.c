@@ -253,6 +253,12 @@ bool game_thread_is_of_cerver (const Cerver *cerver) {
 
 }
 
+bool game_thread_is_working (void) {
+
+	return game_lock_levels || game_work;
+
+}
+
 // takes the lock of the game cerver of the cerver, NULL is safe
 void game_cerver_lock (const Cerver *cerver) {
 

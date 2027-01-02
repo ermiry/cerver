@@ -9,6 +9,7 @@
 
 #include "cerver/http/core/connection.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http3/session.h"
 #include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/events.h"
 #include "cerver/http/websockets/internal.h"
@@ -425,8 +426,11 @@ static bool cerver_http_web_socket_events_yields (const CerverHttpWebSocket *web
 // the jobs of the streams of a connection of HTTP/2 are of its part of the pool, as the ones of its requests
 static void cerver_http_web_socket_events_job_count (CerverHttpWebSocket *web_socket) {
 
-	EventTurn *turn = web_socket->tunnel ?
-		http2_connection_turn (web_socket->tunnel->carrier->http2, web_socket->events.lane) : NULL;
+	const HttpConnection *tunnel = web_socket->tunnel;
+
+	EventTurn *turn = NULL;
+	if (tunnel && tunnel->http3_request) turn = http3_request_turn (tunnel->http3_request, web_socket->events.lane);
+	else if (tunnel) turn = http2_connection_turn (tunnel->carrier->http2, web_socket->events.lane);
 
 	if (turn) {
 		turn->n_running += 1;

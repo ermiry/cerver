@@ -26,6 +26,7 @@
 #define URING_TAG_WRITABLE					4u
 #define URING_TAG_STOP						5u
 #define URING_TAG_WAKE						6u
+#define URING_TAG_READABLE					7u
 #define URING_TAG_MASK						7u
 
 typedef struct EventBackendUring {
@@ -150,6 +151,30 @@ static unsigned int uring_writable (EventBackend *backend, EventHandle *handle) 
 		submission->poll32_events = POLLOUT;
 
 		handle->operations |= EVENT_OPERATION_WRITABLE;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+// its owner reads the socket: the backend would take its bytes with a read of its own. Asked once at a time: a
+// second one would complete for a handle that its owner already released
+static unsigned int uring_readable (EventBackend *backend, EventHandle *handle) {
+
+	unsigned int retval = 1;
+
+	const bool busy = (handle->operations & (EVENT_OPERATION_RECEIVE | EVENT_OPERATION_READABLE)) != 0;
+
+	struct io_uring_sqe *submission = busy ? NULL : uring_submission (
+		(EventBackendUring *) backend, handle, URING_TAG_READABLE, IORING_OP_POLL_ADD
+	);
+
+	if (submission) {
+		submission->poll32_events = POLLIN;
+
+		handle->operations |= EVENT_OPERATION_READABLE;
 
 		retval = 0;
 	}
@@ -311,7 +336,7 @@ static int uring_completed_receive (
 
 }
 
-// the result of a send is its bytes, the one of a socket that can be written is only that it can
+// the result of a send is its bytes, the one of a socket that can be written or read is only that it can
 static int uring_completed_other (
 	EventBackendUring *uring, EventHandle *handle, const unsigned int operation, const int result,
 	const EventCompletionHandler handler, void *args
@@ -328,7 +353,7 @@ static int uring_completed_other (
 	else if (operation != EVENT_OPERATION_STOP) {
 		count = uring_give (
 			uring, handle, operation,
-			((operation == EVENT_OPERATION_WRITABLE) && (result > 0)) ? 0 : result,
+			((operation != EVENT_OPERATION_SEND) && (result > 0)) ? 0 : result,
 			NULL, handler, args
 		);
 	}
@@ -375,6 +400,10 @@ static int uring_completed (
 
 		case URING_TAG_STOP:
 			count = uring_completed_other (uring, handle, EVENT_OPERATION_STOP, result, handler, args);
+			break;
+
+		case URING_TAG_READABLE:
+			count = uring_completed_other (uring, handle, EVENT_OPERATION_READABLE, result, handler, args);
 			break;
 
 		case URING_TAG_WAKE:
@@ -510,6 +539,7 @@ EventBackend *event_backend_uring_create (const EventBackendSettings *settings) 
 		uring->backend.receive = uring_receive;
 		uring->backend.send = uring_send;
 		uring->backend.writable = uring_writable;
+		uring->backend.readable = uring_readable;
 		uring->backend.stop = uring_stop;
 		uring->backend.wait = uring_wait;
 

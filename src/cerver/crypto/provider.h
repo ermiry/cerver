@@ -394,6 +394,24 @@ CERVER_HIDDEN void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *
 
 /**
  * @internal
+ * @brief Sets the only protocol of ALPN that a session of a server takes, instead of the ones of its context.
+ *
+ * @param[in,out] session the session, before its handshake
+ * @param[in] protocol the protocol, that lives more than the session
+ */
+CERVER_HIDDEN void cerver_crypto_provider_tls_session_protocol_set (CryptoTlsSession *session, const char *protocol);
+
+/**
+ * @internal
+ * @brief The session of the provider itself, for the part of it that speaks QUIC (quic/provider.h).
+ *
+ * @param[in] session the session
+ * @return what the provider has, the session keeps it
+ */
+CERVER_HIDDEN void *cerver_crypto_provider_tls_session_handle (const CryptoTlsSession *session);
+
+/**
+ * @internal
  * @brief Runs the handshake as far as the received records allow.
  *
  * @param[in,out] session the session
@@ -471,6 +489,15 @@ CERVER_HIDDEN void cerver_crypto_provider_tls_session_close (CryptoTlsSession *s
  * @return true when it was resumed
  */
 CERVER_HIDDEN bool cerver_crypto_provider_tls_session_resumed (const CryptoTlsSession *session);
+
+/**
+ * @internal
+ * @brief Returns the reason of a handshake that an alert ended, of the peer or of this side.
+ *
+ * @param[in] alert the number of the alert (RFC 8446 section 6)
+ * @return the reason, #TLS_FAILURE_PROTOCOL for any alert without its own one
+ */
+CERVER_HIDDEN TlsFailure cerver_crypto_provider_tls_alert_failure (const int alert);
 
 /**
  * @internal

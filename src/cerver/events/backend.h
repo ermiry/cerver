@@ -48,6 +48,8 @@ extern "C" {
 #define EVENT_OPERATION_WRITABLE			(1u << 3)
 /** @internal @brief The end of the operations of a handle that were stopped: its owner can release it. */
 #define EVENT_OPERATION_STOP				(1u << 4)
+/** @internal @brief A completion when a socket can be read, once: its bytes stay in the socket, its owner reads them. @since 3.0b-52 */
+#define EVENT_OPERATION_READABLE			(1u << 5)
 
 /** @internal @brief A wait without a timeout. */
 #define EVENT_BACKEND_WAIT_FOREVER			(-1)
@@ -74,7 +76,9 @@ typedef enum EventHandleType {
 	/** @internal @brief A connection. */
 	EVENT_HANDLE_TYPE_CONNECTION			= 2,
 	/** @internal @brief The socket of a source of a loop (struct EventSource): its completions go to its methods. */
-	EVENT_HANDLE_TYPE_SOURCE				= 3
+	EVENT_HANDLE_TYPE_SOURCE				= 3,
+	/** @internal @brief The timer of the precise clocks of a loop (struct EventPreciseHeap). @since 3.0b-52 */
+	EVENT_HANDLE_TYPE_PRECISE				= 4
 
 } EventHandleType;
 
@@ -133,7 +137,7 @@ typedef struct EventCompletion {
 	/**
 	 * @internal
 	 * @brief The result: the fd of a connection that was accepted, the bytes that were read (0 when the peer ended)
-	 * or sent, 0 for a socket that can be written and for a stop, or the negative errno of an error.
+	 * or sent, 0 for a socket that can be written or read and for a stop, or the negative errno of an error.
 	 */
 	int result;
 	/** @internal @brief The bytes of a read, valid only during the call that gets the completion. */
@@ -215,6 +219,9 @@ struct EventBackend {
 
 	/** @internal @brief Its counters. */
 	EventBackendStats stats;
+
+	/** @internal @brief event_backend_readable (); after what every backend had before it, that keeps its place. */
+	unsigned int (*readable) (EventBackend *backend, EventHandle *handle);
 
 };
 
@@ -369,6 +376,23 @@ static inline unsigned int event_backend_send (
 static inline unsigned int event_backend_writable (EventBackend *backend, EventHandle *handle) {
 
 	return backend->writable (backend, handle);
+
+}
+
+/**
+ * @internal
+ * @brief Asks for a completion when a socket can be read, once: with bytes, with a peer that ended or with an
+ * error, that its owner finds when it reads. The backend takes nothing from the socket.
+ *
+ * @param[in,out] backend the backend
+ * @param[in,out] handle the handle of the socket, without #EVENT_OPERATION_READABLE and without
+ * #EVENT_OPERATION_RECEIVE: a socket is read by its backend or by its owner, never by both
+ * @return 0 on success, 1 on error
+ * @since 3.0b-52
+ */
+static inline unsigned int event_backend_readable (EventBackend *backend, EventHandle *handle) {
+
+	return backend->readable (backend, handle);
 
 }
 

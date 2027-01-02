@@ -230,6 +230,7 @@ extern "C" {
 
 struct _Balancer;
 struct _Cerver;
+struct EventLoop;
 struct _CerverListener;
 struct _CerverTls;
 struct _AdminCerver;
@@ -315,6 +316,8 @@ struct _Cerver {
 
 	/** @brief The SO_SNDTIMEO in seconds of the accepted connections, 0 disables it. */
 	u32 send_timeout;
+	/** @brief Somebody chose #send_timeout, also when it is the default: the responses of HTTP never get it again. */
+	bool send_timeout_set;
 
 	/**
 	 * @brief The pipe that wakes up the threads of the cerver that sleep when the cerver stops: the stop writes a
@@ -623,10 +626,31 @@ struct _Cerver {
 	bool start_failed;
 
 	/**
+	 * @brief A thread is in cerver_start (), so the cerver is not released; read and written with __atomic.
+	 * @since 3.0b-52
+	 */
+	bool start_running;
+	/**
+	 * @brief The thread of #start_running.
+	 * @since 3.0b-52
+	 */
+	pthread_t start_thread_id;
+
+	/**
 	 * @brief The milliseconds that a send of the main poll waits for a client, 0 for only #send_timeout; see
 	 * cerver_set_poll_send_timeout_milliseconds ().
 	 */
 	u32 poll_send_timeout;
+
+	/**
+	 * @brief Takes the connections that the event loops of a cerver that is not a web one accept, each one in the
+	 * thread of its loop; internal, NULL without one: its loops accept nothing then.
+	 *
+	 * @since 3.0b-52
+	 */
+	unsigned int (*event_accepted) (
+		struct EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
+	);
 
 };
 

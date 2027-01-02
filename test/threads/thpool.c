@@ -1177,6 +1177,50 @@ static void test_thpool_waiter (void) {
 
 }
 
+typedef struct ThpoolTestThread {
+
+	const Thpool *own;
+	const Thpool *other;
+	bool is_of_own;
+	bool is_of_other;
+
+} ThpoolTestThread;
+
+static void thpool_test_thread_ask (void *test_ptr) {
+
+	ThpoolTestThread *test = (ThpoolTestThread *) test_ptr;
+
+	test->is_of_own = thpool_is_of_thread (test->own);
+	test->is_of_other = thpool_is_of_thread (test->other);
+
+}
+
+// a thread is only of the thpool that created it
+static void test_thpool_is_of_thread (void) {
+
+	Thpool *thpool = thpool_create (THPOOL_N_THREADS);
+	test_check_ptr (thpool);
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+
+	Thpool *other = thpool_create (THPOOL_N_THREADS);
+	test_check_ptr (other);
+	test_check_unsigned_eq (thpool_init (other), 0, NULL);
+
+	ThpoolTestThread test = { thpool, other, false, true };
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_thread_ask, &test), 0, NULL);
+	thpool_wait (thpool);
+
+	test_check_true (test.is_of_own);
+	test_check_false (test.is_of_other);
+
+	test_check_false (thpool_is_of_thread (thpool));
+	test_check_false (thpool_is_of_thread (NULL));
+
+	thpool_destroy (other);
+	thpool_destroy (thpool);
+
+}
+
 // a thpool whose threads wait on a waiter is destroyed without clearing it: its wake makes them return
 static void test_thpool_waiter_destroy (void) {
 
@@ -1244,6 +1288,7 @@ void threads_tests_thpool (void) {
 	test_thpool_destroy_full ();
 	test_thpool_signals ();
 	test_thpool_init_failure ();
+	test_thpool_is_of_thread ();
 	test_thpool_waiter ();
 	test_thpool_waiter_destroy ();
 	test_thpool_waiter_invalid ();

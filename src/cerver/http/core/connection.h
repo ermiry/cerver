@@ -26,6 +26,7 @@
 
 #include "cerver/http/core/files.h"
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/requests/body.h"
 
@@ -80,6 +81,9 @@ struct _TlsConnection;
  * one more, so its loop is always the one that decides.
  */
 #define HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS		3
+
+/** @internal @brief The milliseconds between the two looks at who waits for the thread of a response that had its most time. */
+#define HTTP_CONNECTION_RENEW_LOOK					1000
 
 /**
  * @internal
@@ -178,7 +182,10 @@ typedef enum HttpConnectionProtocol {
 	/** @internal @brief HTTP/1.1: its bytes are the text of its requests. */
 	HTTP_CONNECTION_PROTOCOL_HTTP1			= 1,
 	/** @internal @brief HTTP/2: its bytes are frames. */
-	HTTP_CONNECTION_PROTOCOL_HTTP2			= 2
+	HTTP_CONNECTION_PROTOCOL_HTTP2			= 2,
+
+	/** @internal @brief A request of HTTP/3, that has no socket. */
+	HTTP_CONNECTION_PROTOCOL_HTTP3			= 3
 
 } HttpConnectionProtocol;
 
@@ -683,6 +690,36 @@ typedef struct HttpConnectionWatch {
 
 /**
  * @internal
+ * @brief What a client took of a response since its send timeout started, to give it again, see
+ * cerver_http_set_send_progress ().
+ * Of the loop of its connection, but for #applies, that its thread reads too.
+ */
+typedef struct HttpConnectionRenew {
+
+	/** @internal @brief Nobody chose the send timeout of the response, and the cerver gives it again. */
+	bool applies;
+	/** @internal @brief The count started: #taken, #left and #given are known. */
+	bool counts;
+
+	/** @internal @brief The milliseconds of the loop of its first wait, 0 before it. */
+	u64 started;
+	/** @internal @brief What the client had confirmed of its whole connection when the count started, and what had left the stream. */
+	u64 taken;
+	u64 left;
+	/** @internal @brief The milliseconds of waiting that the count is for. */
+	u64 given;
+	/** @internal @brief Its most time passed and a request waited for its thread: it is looked at again before it ends. */
+	bool waited;
+
+	/** @internal @brief Of a connection: what its client confirmed, when its loop asked, so each step asks once. */
+	u64 asked;
+	u64 confirmed;
+	bool known;
+
+} HttpConnectionRenew;
+
+/**
+ * @internal
  * @brief A connection of an event loop with the request that it is receiving.
  *
  * Its loop owns the connection and its socket: only the loop reads, sends and closes. The thread of a pool that
@@ -799,6 +836,14 @@ struct HttpConnection {
 
 	/**
 	 * @internal
+	 * @brief Of a connection that carries the requests of HTTP/3, without a socket: its session. Of one of its
+	 * requests: what it is in it, with #carrier and without #stream. NULL in any other.
+	 */
+	struct Http3Session *http3;
+	struct Http3Request *http3_request;
+
+	/**
+	 * @internal
 	 * @brief Of a stream: its client reset it. Atomic: its loop sets it, the handler that asks for its client
 	 * reads it.
 	 *
@@ -901,6 +946,12 @@ struct HttpConnection {
 	bool output_failed;
 	/**
 	 * @internal
+	 * @brief The relief of its pool ended its response, that its client does not read: its socket is reset, so the kernel
+	 * keeps nothing of it. Atomic: the thread that waited sets it before #output_failed. Never of a stream.
+	 */
+	bool output_relieved;
+	/**
+	 * @internal
 	 * @brief Who writes the response of its request: nobody yet, its handler or who completes it, or its loop, that
 	 * answers a deferred request that nobody completed. Atomic: the first one that writes takes it.
 	 *
@@ -921,6 +972,13 @@ struct HttpConnection {
 	u64 output_since;
 	/** @internal @brief Its output waits for its client: that time is taken from #output_budget when it is sent. */
 	bool output_waits;
+	/** @internal @brief What gives the response its send timeout again. */
+	HttpConnectionRenew output_renew;
+	/** @internal @brief Its response is sent by pieces, and the thread that waits is one of its pool. Atomic, its thread writes them. */
+	bool output_pieces;
+	bool output_pooled;
+	/** @internal @brief The times that its loop gave its response more time: the thread that waits counts its own again. Atomic. */
+	u32 output_renewed;
 	/** @internal @brief A thread waits for its client to take what it wrote (http_connection_output_wait ()). Atomic. */
 	bool output_thread;
 	/**
@@ -930,6 +988,36 @@ struct HttpConnection {
 	 * Atomic: its loop adds, the thread that owns its request reads.
 	 */
 	size_t output_sent;
+	/**
+	 * @internal
+	 * @brief When its thread wrote the first part of its response that could wait for its client, see http_pressure_now (),
+	 * 0 before it. Atomic, as a response that is given to another thread is written by it.
+	 */
+	u64 output_began;
+	/** @internal @brief Of a connection of HTTP/3: the round trip to its client in microseconds, 0 until it is measured. Atomic: its loop writes it. */
+	u64 output_round_trip;
+	/** @internal @brief What was left of the responses before when its request started, that #output_sent counts as it leaves. */
+	size_t output_before;
+	/** @internal @brief Of a connection that carries streams: what its client took of all of them. */
+	HttpPressureCarrier output_pressure;
+	/** @internal @brief Of a stream: the bytes of its body that left it, of its loop, and where they are between the ones of the others, in HTTP/2: atomic, NULL until the first ones. */
+	u64 output_body;
+	HttpPressurePlaces *output_places;
+	/** @internal @brief Of a stream of HTTP/3: the ones that its client confirmed. Atomic: its loop writes it. */
+	u64 output_arrived;
+	/**
+	 * @internal
+	 * @brief Of a stream: the window that its output waits for, a value of HttpPressureWindow. Atomic: its loop writes it,
+	 * the thread that waits for its client reads it.
+	 */
+	unsigned int output_window;
+	/**
+	 * @internal
+	 * @brief What its client had taken, or let its cerver send, when it was seen to move last, and the milliseconds of
+	 * the loop of that look: 0 while nothing waits for it. Only for a loop that cuts its connections.
+	 */
+	u64 cut_taken;
+	u64 cut_since;
 	/** @internal @brief What follows when the output was sent, in #HTTP_CONNECTION_STATE_WRITE. */
 	HttpConnectionNext next;
 	/**
@@ -1534,9 +1622,9 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
 
 /**
  * @internal
- * @brief Ends a connection of the loop that has something to send and whose socket is full, before its send timeout:
- * the time of its cerver to stop is ending. One that waits for something else, like the handler of its request, is not
- * changed.
+ * @brief Ends a connection of the loop that has something to send and whose client took nothing more of it in
+ * #EVENT_LOOP_CUT_STILL_TIME, before its send timeout: the time of its cerver to stop is ending. One that waits for
+ * something else, like the handler of its request, is not changed.
  *
  * @param[in,out] connection the connection
  * @param[in] all whether it ends too with a socket that takes more, or when it only waits for its client to close
@@ -1869,6 +1957,35 @@ CERVER_HIDDEN const char *http_connection_stream_output_bytes (HttpConnectionOut
  */
 CERVER_HIDDEN void http_connection_stream_output_taken (HttpConnection *stream, const size_t bytes);
 
+/** @internal @brief Some bytes of the body of the response of a stream left it, for the relief of its pool. */
+CERVER_HIDDEN void http_connection_stream_body_left (HttpConnection *stream, const size_t bytes);
+
+/** @internal @brief The bytes of a stream of HTTP/3 that its client did not confirm yet, with its frames, for the relief of its pool. */
+CERVER_HIDDEN void http_connection_stream_body_waits (HttpConnection *stream, const u64 waits);
+
+/**
+ * @internal
+ * @brief Tells the thread of a stream which window its output waits for, if it waits for one.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] own the window of the stream is closed
+ * @param[in] shared the window of its connection is closed
+ */
+CERVER_HIDDEN void http_connection_stream_output_window (HttpConnection *stream, const bool own, const bool shared);
+
+/**
+ * @internal
+ * @brief Counts bytes that the client of a carrier without a socket took, of any of its streams.
+ *
+ * The one of a carrier with a socket is counted when its bytes leave. It is what tells a client that reads from one that
+ * does not, whatever the stream that it reads.
+ *
+ * @param[in,out] carrier the connection that carries the streams
+ * @param[in] bytes the bytes that it took
+ * @since 3.0b-52
+ */
+CERVER_HIDDEN void http_connection_carrier_output_taken (HttpConnection *carrier, const size_t bytes);
+
 /**
  * @internal
  * @brief The output of a stream can not go on (its response broke the rules of its stream): what it has is
@@ -1992,6 +2109,93 @@ CERVER_HIDDEN EventDispatcher *http_connection_pool_dispatcher (
  * @return its name
  */
 CERVER_PRIVATE const char *http_connection_state_string (const HttpConnectionState state);
+
+#pragma region http3
+
+/**
+ * @internal
+ * @brief Prepares a connection without a socket for a request of a carrier, as http_connection_stream_start () does.
+ *
+ * @return 0 on success, 1 on error: the connection went back to its loop
+ */
+CERVER_HIDDEN unsigned int http_connection_stream_begin (
+	HttpConnection *stream, HttpConnection *carrier, const HttpConnectionTransport *transport,
+	const HttpConnectionProtocol protocol
+);
+
+/** @internal @brief Gives bytes of the body to a request that its loop reads. @param[in] ended nothing follows them */
+CERVER_HIDDEN void http_connection_stream_body (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+);
+
+/** @internal @brief Its handler takes its body by pieces: they are of http_connection_stream_piece (), also after the last one. */
+CERVER_HIDDEN bool http_connection_stream_has_pieces (const HttpConnection *stream);
+
+/** @internal @brief Gives a piece of its body. @return the bytes that were taken: none while it is paused, or after its end */
+CERVER_HIDDEN size_t http_connection_stream_piece (HttpConnection *stream, const char *bytes, const size_t length);
+
+/** @internal @brief Its body ended after its last piece. @return false while it is paused: it has to be told again */
+CERVER_HIDDEN bool http_connection_stream_pieces_end (HttpConnection *stream);
+
+/** @internal @brief Its client can not send its body because of its cerver: only the time of its whole request runs. */
+CERVER_HIDDEN void http_connection_stream_held (HttpConnection *stream);
+
+/** @internal @brief Keeps bytes of its client for its WebSocket. @return 0 on success, 1 without memory */
+CERVER_HIDDEN u8 http_connection_stream_incoming_add (HttpConnection *stream, const char *bytes, const size_t length);
+
+/** @internal @brief The response of its handshake was sent: its WebSocket starts from the queue of the loop. */
+CERVER_HIDDEN void http_connection_stream_tunnel (HttpConnection *stream);
+
+/** @internal @brief Whether the bytes of its body that still arrive are of nobody. */
+CERVER_HIDDEN bool http_connection_stream_drops (const HttpConnection *stream);
+
+/** @internal @brief What HttpConnectionTransport execute does for a request without a socket. */
+CERVER_HIDDEN unsigned int http_connection_stream_execute (
+	HttpConnection *connection, const char *bytes, const size_t length, size_t *parsed
+);
+
+/** @internal @brief What HttpConnectionTransport client_state does for a request without a socket. */
+CERVER_HIDDEN CerverHttpClientState http_connection_stream_client_state (HttpConnection *connection);
+
+/** @internal @brief A transport with nothing to do. */
+CERVER_HIDDEN void http_connection_transport_nothing (HttpConnection *connection);
+
+/** @internal @brief Sets the deadline of a request. */
+CERVER_HIDDEN void http_connection_stream_deadline (HttpConnection *stream, const u64 deadline);
+
+/** @internal @brief The milliseconds that the client of a carrier has to take what it is sent. */
+CERVER_HIDDEN u64 http_connection_carrier_send_timeout (const HttpConnection *carrier);
+
+/** @internal @brief The milliseconds of the loop when a response waited for its client for the first time, 0 when it did not. */
+CERVER_HIDDEN u64 http_connection_renew_started (const HttpConnection *connection);
+
+/** @internal @brief Whether the responses of a connection get their send timeout again while its client takes them. */
+CERVER_HIDDEN bool http_connection_carrier_renews (const HttpConnection *carrier);
+
+/** @internal @brief Sets the deadline of its output, when it has none. */
+CERVER_HIDDEN void http_connection_stream_output_deadline (HttpConnection *stream);
+
+/** @internal @brief Its request ends: it is logged, and its transport leaves its loop. */
+CERVER_HIDDEN void http_connection_stream_end (HttpConnection *stream);
+
+/** @internal @brief It left its loop, and waits for its memory to go back. */
+CERVER_HIDDEN void http_connection_stream_ending (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief Creates the connection without a socket that carries the requests of a session; it is one of its loop.
+ *
+ * @return the carrier, that releases the session with it; NULL on error, and the session is not released
+ */
+CERVER_HIDDEN HttpConnection *http_connection_carrier_create (
+	struct EventLoop *loop, const struct sockaddr_storage *address, const HttpConnectionTransport *transport,
+	struct Http3Session *session
+);
+
+/** @internal @brief A carrier without a socket leaves its loop; it is released with the last of its requests. */
+CERVER_HIDDEN void http_connection_carrier_leave (HttpConnection *carrier);
+
+#pragma endregion
 
 #ifdef __cplusplus
 }

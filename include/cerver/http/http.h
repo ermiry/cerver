@@ -31,6 +31,7 @@
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
+#include "cerver/http/http3/http3.h"
 #include "cerver/http/http2/huffman.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/parser/body.h"

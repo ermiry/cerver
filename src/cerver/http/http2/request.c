@@ -369,7 +369,7 @@ static Http2RequestError http2_request_head_authority (Http2RequestHead *head, c
 
 	if (!http2_request_is_visible (field->value, field->value_length)) return HTTP2_REQUEST_ERROR_TARGET;
 
-	if (!field->value_length) return HTTP2_REQUEST_ERROR_NONE;
+	if (!field->value_length) return head->needs_host ? HTTP2_REQUEST_ERROR_HOST : HTTP2_REQUEST_ERROR_NONE;
 
 	if (!http2_request_head_keep (head, field->value, field->value_length, &head->authority)) {
 		return HTTP2_REQUEST_ERROR_MEMORY;
@@ -404,6 +404,8 @@ static Http2RequestError http2_request_head_host (Http2RequestHead *head, const 
 	if (head->has_host || !http2_request_is_visible (field->value, field->value_length)) {
 		return HTTP2_REQUEST_ERROR_TARGET;
 	}
+
+	if (head->needs_host && !field->value_length) return HTTP2_REQUEST_ERROR_HOST;
 
 	if (!http2_request_head_keep (head, field->value, field->value_length, &head->host)) {
 		return HTTP2_REQUEST_ERROR_MEMORY;
@@ -582,7 +584,7 @@ Http2RequestError http2_request_head_add (Http2RequestHead *head, const Http2Hpa
 // the host of a request is its authority; a host field can only say the same
 static Http2RequestError http2_request_head_complete_host (Http2RequestHead *head) {
 
-	if (!head->has_authority && !head->has_host) return HTTP2_REQUEST_ERROR_NONE;
+	if (!head->has_authority && !head->has_host) return head->needs_host ? HTTP2_REQUEST_ERROR_HOST : HTTP2_REQUEST_ERROR_NONE;
 
 	const char *bytes = head->bytes.bytes;
 
@@ -658,7 +660,7 @@ Http2RequestError http2_request_head_complete (Http2RequestHead *head, CerverHtt
 		return head->error;
 	}
 
-	head->fields_error = http2_request_fields_end (&head->fields, true);
+	head->fields_error = http2_request_fields_end (&head->fields, !head->no_tunnels);
 	if (head->fields_error != HTTP2_FIELDS_ERROR_NONE) head->error = HTTP2_REQUEST_ERROR_FIELDS;
 
 	if (head->error == HTTP2_REQUEST_ERROR_NONE) head->error = http2_request_head_complete_host (head);

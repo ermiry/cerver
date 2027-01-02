@@ -93,6 +93,8 @@ void http2_stream_output_schedule (Http2Connection *connection, Http2Stream *str
 	if (!stream->schedule.queued || stream->files_waits) {
 		http2_stream_output_remove (connection, stream);
 
+		if (stream->connection) http_connection_stream_output_window (stream->connection, false, false);
+
 		http2_scheduler_add (&connection->ready, &stream->schedule);
 	}
 
@@ -135,7 +137,7 @@ void http2_stream_priority_route (
 }
 
 // only the members that a value has are set: one that it does not have keeps each of two different priorities
-static void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
+void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
 
 	Http2Priority first = { 0, false };
 	Http2Priority second = { HTTP2_PRIORITY_URGENCIES - 1, true };
@@ -685,6 +687,7 @@ static Http2OutputTurn http2_output_data (
 
 	if (end) stream->end_sent = true;
 
+	http_connection_stream_body_left (request, size);
 	http_connection_stream_output_taken (request, size);
 
 	return HTTP2_OUTPUT_TURN_MOVED;
@@ -829,6 +832,10 @@ void http2_output_run (Http2Connection *connection) {
 			case HTTP2_OUTPUT_TURN_BLOCKED:
 				http2_stream_output_remove (connection, stream);
 				http2_stream_list_add (&connection->blocked, stream);
+
+				http_connection_stream_output_window (
+					stream->connection, stream->send_window <= 0, connection->send_window <= 0
+				);
 				break;
 
 			default:
