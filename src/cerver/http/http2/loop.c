@@ -73,6 +73,9 @@
 // a timer goes past its deadline, never before it
 #define HTTP2_LOOP_TIMER_MARGIN					1
 
+// the part of a send timeout that the responses without a count wait for the next write of their connection
+#define HTTP2_LOOP_COUNT_PART					32
+
 // the bytes of a file that are read at once
 #define HTTP2_LOOP_FILE_SIZE					(1 << 14)
 
@@ -398,6 +401,7 @@ static void http2_loop_send_counted (Http2Connection *connection, Http2Stream *s
 	if (stream->send_uncounted) {
 		stream->send_uncounted = false;
 		connection->n_uncounted -= 1;
+		if (!connection->n_uncounted) connection->count_deadline = 0;
 	}
 
 }
@@ -1776,8 +1780,18 @@ static void http2_loop_write (Http2Connection *connection) {
 		|| http2_connection_has_sender (connection)
 	);
 
-	// with more to write that the socket can take, the next write comes at once and can be the last one of them
-	if (connection->n_uncounted && !connection->writes_more) http2_loop_count_sends (connection);
+	// with more to write that the socket can take, the next write comes at once and can be the last one of them. But the
+	// socket can be full now, and then that write only comes once its client read a good part of it, that can take longer
+	// than a send timeout: they only wait for it a part of that time (http2_loop_expire_count ())
+	if (connection->n_uncounted) {
+		if (!connection->writes_more) http2_loop_count_sends (connection);
+
+		else if ((connection->count_deadline <= 0) && (connection->loop_state == HTTP2_LOOP_STATE_OPEN)) {
+			connection->count_deadline = http2_loop_seconds (connection->loop->now)
+				+ (http2_loop_send_time (connection) / HTTP2_LOOP_COUNT_PART);
+			http2_loop_deadline_add (connection, connection->count_deadline);
+		}
+	}
 
 	// a connection that has nothing to send does not keep memory for it
 	if (taken && !connection->writes_more) http2_queue_clear (&connection->queue);
@@ -3231,6 +3245,23 @@ static void http2_loop_expire_responses (Http2Connection *connection, const doub
 
 }
 
+// the next write did not come soon: the responses that wait for it have their count from now, whether the socket is full
+// or not. It gives no time to a client: the least that it has to take is the one of the time of its count
+static void http2_loop_expire_count (Http2Connection *connection, const double now) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if ((connection->count_deadline > 0) && (now >= connection->count_deadline)) {
+		if (connection->n_uncounted && (connection->loop_state == HTTP2_LOOP_STATE_OPEN)) http2_loop_count_sends (connection);
+
+		// also in a connection that ends: a time that passed would be the next one of its timer again
+		connection->count_deadline = 0;
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 // returns true when the wait for the client of a connection that ends is over
 static bool http2_loop_linger_expired (Http2Connection *connection, const double now) {
 
@@ -3308,6 +3339,7 @@ static void http2_loop_deadlines (Http2Connection *connection) {
 	}
 
 	http2_loop_deadline_add (connection, connection->output_deadline);
+	http2_loop_deadline_add (connection, connection->count_deadline);
 	http2_loop_deadline_add (connection, connection->linger_deadline);
 	http2_loop_deadline_add (connection, connection->block_deadline);
 
@@ -3335,6 +3367,8 @@ void http2_loop_timeout (Http2Connection *connection) {
 		http2_loop_expire_waiting (connection, now);
 		http2_loop_expire_responses (connection, now);
 	}
+
+	http2_loop_expire_count (connection, now);
 
 	http2_loop_deferred_check (connection);
 

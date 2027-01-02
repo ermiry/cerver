@@ -1384,6 +1384,9 @@ static u8 server_test_whole[SERVER_TEST_WHOLE_SIZE];
 
 #define SERVER_TEST_TAIL_SIZE					(1 << 17)
 
+// 1 while the handlers of GET /tail wait for the loop to be in its first write, so that none of them is in it
+static int server_test_tail_waits = 0;
+
 // GET /tail, a response that fits in what a stream keeps to send: its handler returns before its client takes it
 static void server_test_tail_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1392,6 +1395,11 @@ static void server_test_tail_handler (
 	(void) request;
 
 	test_counter_add (&server_large_started);
+
+	const double limit = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while (__atomic_load_n (&server_test_tail_waits, __ATOMIC_SEQ_CST) && (test_wait_now () < limit)) {
+		(void) usleep (SERVER_TEST_MICROSECONDS);
+	}
 
 	const u8 result = http_response_render_text (
 		http_receive, HTTP_STATUS_OK, (const char *) server_test_whole, SERVER_TEST_TAIL_SIZE
@@ -13976,11 +13984,78 @@ static bool server_test_tcp_unknown = false;
 // it does not say it once, the next time that a thread that is not the one of a large response asks for it
 static bool server_test_tcp_unknown_once = false;
 
+// where the loop of the test of a write that is taken whole is: the calls to send () with the socket of its cerver
+typedef enum ServerTestWhole {
+
+	SERVER_TEST_WHOLE_NONE,
+
+	// its next write, the one of the answer to a PING, waits until the handlers ended, so that the output is only
+	// written once with their responses
+	SERVER_TEST_WHOLE_HOLD,
+	SERVER_TEST_WHOLE_HELD,
+
+	// the first output is taken in part, and then the socket is full
+	SERVER_TEST_WHOLE_PARTED,
+
+	// the next time that the kernel is asked for what the client confirmed is in the first deadline of the response
+	SERVER_TEST_WHOLE_WAITS,
+
+	// the write that follows is taken whole, and then the socket is full again
+	SERVER_TEST_WHOLE_RENEWED,
+	SERVER_TEST_WHOLE_TAKEN,
+
+	// the test did not get to its state: a write was not taken as it asks, or the count of the responses already started
+	// in one before it
+	SERVER_TEST_WHOLE_FAILED
+
+} ServerTestWhole;
+
+static int server_test_send_whole = SERVER_TEST_WHOLE_NONE;
+
+// the port of the cerver of that test: its client has its own writes in this program
+static u16 server_test_send_port = 0;
+
+// when the last write of that loop ended, and the seconds after it in which the kernel is asked for the counts that start
+// in that write, and not for the ones of a deadline
+static double server_test_send_last = 0;
+#define SERVER_TEST_WHOLE_COUNTS				0.02
+
+// the microseconds between the write that is taken whole and the next one, 0 without one
+static u64 server_test_send_after = 0;
+
+// what the socket took since the handlers ended
+static u64 server_test_send_total = 0;
+
+static void server_test_send_whole_set (const ServerTestWhole state) {
+
+	__atomic_store_n (&server_test_send_whole, (int) state, __ATOMIC_SEQ_CST);
+
+}
+
+static ServerTestWhole server_test_send_whole_get (void) {
+
+	return (ServerTestWhole) __atomic_load_n (&server_test_send_whole, __ATOMIC_SEQ_CST);
+
+}
+
+// what a client confirmed is asked for in a deadline, before the write that follows; only the loop asks for it
+static void server_test_whole_asked (void) {
+
+	if (server_test_send_whole_get () == SERVER_TEST_WHOLE_WAITS) {
+		const bool counts = (test_wait_now () - server_test_send_last) < SERVER_TEST_WHOLE_COUNTS;
+
+		server_test_send_whole_set (counts ? SERVER_TEST_WHOLE_FAILED : SERVER_TEST_WHOLE_RENEWED);
+	}
+
+}
+
 // before the kernel answers (test/far.h): false hides what it says
 static bool server_test_tcp_before (const int level, const int name) {
 
 	if ((level == IPPROTO_TCP) && (name == TCP_INFO)) {
 		(void) __atomic_add_fetch (&server_test_tcp_asked, 1, __ATOMIC_SEQ_CST);
+
+		server_test_whole_asked ();
 
 		if (
 			(!server_test_huge_sends && __atomic_exchange_n (&server_test_tcp_unknown_once, false, __ATOMIC_SEQ_CST))
@@ -14223,6 +14298,323 @@ static void test_server_renew_uncounted (void) {
 	test_server_renew_tail ();
 
 	__atomic_store_n (&server_test_tcp_unknown, false, __ATOMIC_SEQ_CST);
+
+}
+
+// where the kernel keeps what the other end of a connection confirmed, in its TCP_INFO
+#define SERVER_TEST_TCP_ACKED					120
+
+// the bytes that the only connection of a cerver gave to its socket so far: what its client confirmed and what the
+// kernel still has; 0 when it does not say it
+static u64 server_test_socket_written (const u16 port) {
+
+	u64 written = 0;
+	for (int fd = 0; fd < SERVER_TEST_MAX_FD; fd++) {
+		if (server_test_is_accepted (fd, port)) {
+			char info[SERVER_TEST_TCP_ACKED + sizeof (u64)] = { 0 };
+			socklen_t length = sizeof (info);
+			int waiting = 0;
+
+			// a confirmation between the two is counted twice, or in none: they are asked until nothing changed
+			u64 before = 0;
+			u64 acked = 1;
+			while (before != acked) {
+				(void) syscall (SYS_getsockopt, fd, IPPROTO_TCP, TCP_INFO, info, &length);
+				(void) memcpy (&before, info + SERVER_TEST_TCP_ACKED, sizeof (u64));
+				(void) ioctl (fd, TIOCOUTQ, &waiting);
+				(void) syscall (SYS_getsockopt, fd, IPPROTO_TCP, TCP_INFO, info, &length);
+				(void) memcpy (&acked, info + SERVER_TEST_TCP_ACKED, sizeof (u64));
+			}
+
+			written = acked ? (acked + (u64) waiting) : 0;
+		}
+	}
+
+	return written;
+
+}
+
+// the responses of the next test: the first output of their connection has the first two, and the last one waits for it
+#define SERVER_TEST_RENEW_WHOLE_STREAMS			3
+
+// a connection runs at a time the requests that fit in half of the pool: all of these ones
+#define SERVER_TEST_RENEW_WHOLE_POOL			8
+
+// what the socket has when it takes a part of that output, and when it takes all of what is left of it. The kernel
+// doubles them, and the last one is more than what a machine gives without its limits changed: it is its largest one
+#define SERVER_TEST_RENEW_WHOLE_PART			(90 * 1024)
+#define SERVER_TEST_RENEW_WHOLE_BUFFER			(1 << 20)
+
+// what the socket of its client keeps, and what that client takes each 50 milliseconds, 48 KiB per second: in a send
+// timeout, more than what its socket had when it started and the least of the cerver
+#define SERVER_TEST_RENEW_WHOLE_RECEIVE			8192
+#define SERVER_TEST_RENEW_WHOLE_PIECE			2458
+
+// the milliseconds that the last handler has to leave its response, once it rendered it: few, so that the deadlines of
+// the responses and the one of the output pass together
+#define SERVER_TEST_RENEW_WHOLE_LEAVES			10
+
+// the send timeouts in which another write is the one that comes at once: less than what the responses wait for it
+#define SERVER_TEST_WHOLE_SOON					0.015
+
+// the times that the test can miss its state: the loop can wake up between those deadlines
+#define SERVER_TEST_RENEW_WHOLE_TRIES			6
+
+typedef ssize_t (*ServerTestSend) (int fd, const void *data, size_t size, int flags);
+
+static ServerTestSend server_test_send_next (void) {
+
+	static ServerTestSend next = NULL;
+
+	ServerTestSend found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "send");
+
+		(void) memcpy (&found, &symbol, sizeof (ServerTestSend));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+// one write with a buffer, and then the socket has more than what it can have: it takes nothing else until its client
+// reads almost all of it
+static ssize_t server_test_send_with (
+	ServerTestSend next, int fd, const void *data, size_t size, int flags, const int buffer
+) {
+
+	const int full = SERVER_TEST_PAUSE_BUFFER;
+
+	(void) setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (int));
+	const ssize_t sent = next (fd, data, size, flags);
+	const int error = errno;
+	(void) setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &full, sizeof (int));
+	errno = error;
+
+	return sent;
+
+}
+
+TEST_FAR_LINKAGE ssize_t send (int fd, const void *data, size_t size, int flags) {
+
+	ServerTestSend next = server_test_send_next ();
+
+	ServerTestWhole state = server_test_send_whole_get ();
+	if ((state != SERVER_TEST_WHOLE_NONE) && !server_test_is_accepted (fd, server_test_send_port)) {
+		state = SERVER_TEST_WHOLE_NONE;
+	}
+
+	ssize_t sent = -1;
+	if (!next) errno = ENOSYS;
+
+	else if (state == SERVER_TEST_WHOLE_HOLD) {
+		server_test_send_whole_set (SERVER_TEST_WHOLE_HELD);
+		__atomic_store_n (&server_test_tail_waits, 0, __ATOMIC_SEQ_CST);
+
+		(void) test_wait_counter (&server_large_ended, SERVER_TEST_RENEW_WHOLE_STREAMS, TEST_WAIT_SECONDS);
+		(void) usleep ((useconds_t) (SERVER_TEST_RENEW_WHOLE_LEAVES * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+
+		sent = next (fd, data, size, flags);
+	}
+
+	else if (state == SERVER_TEST_WHOLE_HELD) {
+		sent = server_test_send_with (next, fd, data, size, flags, SERVER_TEST_RENEW_WHOLE_PART);
+		server_test_send_whole_set (
+			((sent > 0) && (sent < (ssize_t) size)) ? SERVER_TEST_WHOLE_PARTED : SERVER_TEST_WHOLE_FAILED
+		);
+	}
+
+	else if (state == SERVER_TEST_WHOLE_RENEWED) {
+		sent = server_test_send_with (next, fd, data, size, flags, SERVER_TEST_RENEW_WHOLE_BUFFER);
+
+		// with nothing more to send there is no response that waits
+		const u64 total = __atomic_load_n (&server_test_send_total, __ATOMIC_SEQ_CST) + size;
+		const bool more = total < (SERVER_TEST_RENEW_WHOLE_STREAMS * SERVER_TEST_TAIL_SIZE);
+		server_test_send_whole_set (((sent == (ssize_t) size) && more) ? SERVER_TEST_WHOLE_TAKEN : SERVER_TEST_WHOLE_FAILED);
+	}
+
+	else sent = next (fd, data, size, flags);
+
+	if (state != SERVER_TEST_WHOLE_NONE) {
+		const int error = errno;
+		const double now = test_wait_now ();
+
+		if ((state == SERVER_TEST_WHOLE_TAKEN) && !__atomic_load_n (&server_test_send_after, __ATOMIC_SEQ_CST)) {
+			const u64 after = (u64) ((now - server_test_send_last) * SERVER_TEST_MILLISECONDS_PER_SECOND * SERVER_TEST_MICROSECONDS) + 1;
+			__atomic_store_n (&server_test_send_after, after, __ATOMIC_SEQ_CST);
+		}
+
+		if (sent > 0) (void) __atomic_add_fetch (&server_test_send_total, (u64) sent, __ATOMIC_SEQ_CST);
+		server_test_send_last = now;
+		errno = error;
+	}
+
+	return sent;
+
+}
+
+// the loop reads all the requests together, and it only writes once their handlers ended: the socket takes a part of the
+// first output, and it is full
+static void server_test_renew_whole_held (ServerTest *server, Http2TestClient *client) {
+
+	int cork = 1;
+	test_check_int_eq (setsockopt (client->fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof (int)), 0, NULL);
+	server_test_send_port = server->port;
+	__atomic_store_n (&server_test_send_total, 0, __ATOMIC_SEQ_CST);
+	server_test_send_whole_set (SERVER_TEST_WHOLE_HOLD);
+	__atomic_store_n (&server_test_tail_waits, 1, __ATOMIC_SEQ_CST);
+
+	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping_payload, HTTP2_FRAME_PING_SIZE);
+	for (unsigned int index = 0; index < SERVER_TEST_RENEW_WHOLE_STREAMS; index++) {
+		http2_client_request (client, 1 + (2 * index), "GET", "/tail", NULL, 0, true);
+	}
+
+	cork = 0;
+	test_check_int_eq (setsockopt (client->fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof (int)), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_ended, SERVER_TEST_RENEW_WHOLE_STREAMS, TEST_WAIT_SECONDS),
+		SERVER_TEST_RENEW_WHOLE_STREAMS, NULL
+	);
+
+}
+
+// the socket of a client that does not read is full with the first response, that left whole its cerver, so it confirms
+// nothing of the other ones: they wait behind a full socket
+static void server_test_renew_whole_unread (ServerTest *server, Http2TestClient *client) {
+
+	const int buffer = SERVER_TEST_RENEW_WHOLE_BUFFER;
+	for (int fd = 0; fd < SERVER_TEST_MAX_FD; fd++) {
+		if (server_test_is_accepted (fd, server->port)) {
+			test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (int)), 0, NULL);
+		}
+	}
+
+	for (unsigned int index = 0; index < SERVER_TEST_RENEW_WHOLE_STREAMS; index++) {
+		http2_client_request (client, 1 + (2 * index), "GET", "/tail", NULL, 0, true);
+
+		if (!index) {
+			test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+			(void) usleep ((useconds_t) (SERVER_TEST_RENEW_EVERY * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+
+			server_test_renew_counted_fill (server->port);
+		}
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_ended, SERVER_TEST_RENEW_WHOLE_STREAMS, TEST_WAIT_SECONDS),
+		SERVER_TEST_RENEW_WHOLE_STREAMS, NULL
+	);
+
+}
+
+// what is left of a response whose handler ended waits behind an output that the socket took in part. Its deadline
+// passes and it is given more time, and in the write that follows the socket takes all that was left of that output,
+// with more to send, and it is full again: the next write only comes once their client read almost all of it, later
+// than another send timeout. A client that reads is given more time then too, and one that does not read ends in its
+// first send timeout
+// returns false when the test did not get to that state, and nothing was checked
+static bool server_test_renew_whole_write (const bool reads) {
+
+	server_test_renew_pool = SERVER_TEST_RENEW_WHOLE_POOL;
+	server_test_renew_rate_scaled = true;
+	ServerTest *server = server_test_renew_start (true, 0);
+	server_test_renew_rate_scaled = false;
+	server_test_renew_pool = 0;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const int size = SERVER_TEST_RENEW_WHOLE_RECEIVE;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { SERVER_TEST_RENEW_COUNTED_WINDOW };
+	http2_client_start (&client, ids, values, 1);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_COUNTED_WINDOW);
+	(void) usleep ((useconds_t) (SERVER_TEST_RENEW_EVERY * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+
+	if (reads) server_test_renew_whole_held (server, &client);
+	else server_test_renew_whole_unread (server, &client);
+
+	static char piece[SERVER_TEST_RENEW_WHOLE_PIECE];
+
+	const double start = test_wait_now ();
+	double passed = 0;
+	double ended = 0;
+	bool closed = false;
+	while (!closed && (passed < 2.6) && (reads || (ended <= 0))) {
+		const ServerTestWhole state = server_test_send_whole_get ();
+
+		// the counts that start in the first write are before this moment, and the first deadline is after it
+		if (reads && (state == SERVER_TEST_WHOLE_PARTED) && (passed >= 0.6)) {
+			server_test_send_whole_set (SERVER_TEST_WHOLE_WAITS);
+		}
+
+		if (reads) {
+			const ssize_t bytes = recv (client.fd, piece, SERVER_TEST_RENEW_WHOLE_PIECE, MSG_DONTWAIT);
+			closed = !bytes || ((bytes < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK));
+		}
+
+		passed = (test_wait_now () - start) / server_test_renew_timeout ();
+
+		// the response ends, or all its connection does
+		const bool gone = !server_test_socket_written (server->port) || server_test_stats (server).n_stream_errors;
+		if ((ended <= 0) && gone) ended = passed;
+
+		(void) usleep ((useconds_t) (SERVER_TEST_RENEW_SLOW_TURN * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+	}
+
+	const ServerTestWhole state = server_test_send_whole_get ();
+	server_test_send_whole_set (SERVER_TEST_WHOLE_NONE);
+
+	const double after = (double) __atomic_exchange_n (&server_test_send_after, 0, __ATOMIC_SEQ_CST)
+		/ SERVER_TEST_MICROSECONDS / SERVER_TEST_MILLISECONDS_PER_SECOND / server_test_renew_timeout ();
+
+	(void) printf (
+		"a response behind a full socket, of a client that %s: given up after %.2f send timeouts, stream errors %u, "
+		"state %d, the socket took %lu bytes, the next write came %.3f after the one that was taken whole\n",
+		reads ? "reads" : "does not read", ended, (unsigned int) server_test_stats (server).n_stream_errors, (int) state,
+		(unsigned long) __atomic_load_n (&server_test_send_total, __ATOMIC_SEQ_CST), after
+	);
+
+	// a write that comes at once also starts the count, so nothing was tried
+	const bool reached = !reads || ((state == SERVER_TEST_WHOLE_TAKEN) && ((after <= 0) || (after >= SERVER_TEST_WHOLE_SOON)));
+
+	if (reads) test_check (!reached || (!closed && (ended <= 0)), "a client that takes its connection was given up");
+
+	else {
+		test_check ((ended >= 0.9) && (ended < 1.6), "a client that does not read was given more time");
+	}
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+	return reached;
+
+}
+
+// what is left of a response is counted from each time that it is given more time, also when the write that follows is
+// taken whole
+static void test_server_renew_whole_write (void) {
+
+	// with a thread for each connection a handler does not end before its response left
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) {
+		(void) printf ("Skipped: only an event loop keeps what is left of a response\n");
+		return;
+	}
+
+	bool reached = false;
+	for (unsigned int index = 0; !reached && (index < SERVER_TEST_RENEW_WHOLE_TRIES); index++) {
+		reached = server_test_renew_whole_write (true);
+	}
+
+	test_check (reached, "the test never got to its state");
+
+	(void) server_test_renew_whole_write (false);
 
 }
 
@@ -16986,6 +17378,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_short_waits);
 	server_test_renew_run (test_server_renew_files);
 	server_test_renew_run (test_server_renew_counted);
+	server_test_renew_run (test_server_renew_whole_write);
 	server_test_renew_run (test_server_renew_uncounted);
 	server_test_renew_run (test_server_renew_part_late);
 	server_test_renew_run (test_server_renew_downloads);

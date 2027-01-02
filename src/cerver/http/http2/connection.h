@@ -545,6 +545,9 @@ struct Http2Connection {
 	// the responses whose handler ended and whose loop did not ask yet what their client confirmed
 	unsigned int n_uncounted;
 
+	// when their count starts, if no write that starts it came before; 0 when none of them waits for the next write
+	double count_deadline;
+
 	// a write of a WebSocket waits for a place in the queue
 	bool tunnels_blocked;
 
