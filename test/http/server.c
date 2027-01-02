@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/tcp.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -6326,8 +6327,9 @@ static void test_server_renew_again (void) {
 }
 
 // the renewal and the relief of the pools together: every thread of the pool sends to a client, three that take their
-// responses and one whose kernel had room for a part of it and that never reads. Its send timeout passes and it is
-// renewed, because of what its kernel confirmed; then a request arrives and waits for a thread, and the relief ends
+// responses and one whose kernel had room for a part of it, that reads 256 KiB once, toward the middle of its first
+// send timeout, and never again. Its send timeout passes and it is renewed, because of what its kernel confirmed
+// after that; then a request arrives and waits for a thread, and the relief ends
 // the response of the one that does not read, long before its second send timeout: it is reset, and not closed, and
 // the other three have their responses whole
 #define SERVER_TEST_RENEW_RELIEF_TIMEOUT		6000
@@ -6355,6 +6357,18 @@ static void *server_test_renew_reader (void *reader_ptr) {
 
 }
 
+// what the kernel of a client received of its connection, that is what the kernel of its cerver has confirmed
+static u64 server_test_renew_received (const int fd) {
+
+	struct tcp_info info;
+	socklen_t size = sizeof (struct tcp_info);
+	(void) memset (&info, 0, sizeof (struct tcp_info));
+	(void) getsockopt (fd, IPPROTO_TCP, TCP_INFO, &info, &size);
+
+	return (u64) info.tcpi_bytes_received;
+
+}
+
 static void test_server_renew_relief (void) {
 
 	ServerTestOptions options = server_test_renew_options ();
@@ -6379,7 +6393,7 @@ static void test_server_renew_relief (void) {
 		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_renew_reader, &readers[idx]), 0, NULL);
 	}
 
-	// the one that never reads: its kernel confirms more than the least rate asks for in a send timeout
+	// the one that does not take its response: its kernel confirms more than the least rate asks for in a send timeout
 	const double start = test_wait_now ();
 	const int lazy = server_test_pressure_connect (
 		server->port, addresses[SERVER_TEST_RENEW_RELIEF_READERS], big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
@@ -6390,8 +6404,35 @@ static void test_server_renew_relief (void) {
 		SERVER_TEST_PRESSURE_THREADS, NULL
 	);
 
+	// it reads 256 KiB once, when the count of its response already started: its kernel confirms about as much after
+	// that, twice what the least rate asks for, however full its buffer was when the count started
+	while ((test_wait_now () - start) < (0.5 * timeout)) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
+	const u64 before = server_test_renew_received (lazy);
+
+	static char drained[1 << 16];
+	size_t once = 0;
+	while ((once < SERVER_TEST_PRESSURE_FAST_BUFFER) && ((test_wait_now () - start) < (0.8 * timeout))) {
+		const size_t left = SERVER_TEST_PRESSURE_FAST_BUFFER - once;
+		const ssize_t bytes = recv (lazy, drained, (left < sizeof (drained)) ? left : sizeof (drained), MSG_DONTWAIT);
+		if (bytes > 0) once += (size_t) bytes;
+		else server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	test_check_unsigned_eq (
+		(unsigned int) once, SERVER_TEST_PRESSURE_FAST_BUFFER,
+		"the client did not have a buffer of its response to read"
+	);
+
 	// after its send timeout: its response goes on, and nothing ended without a request that waits
 	while ((test_wait_now () - start) < (1.1 * timeout)) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
+	// what its kernel received since it read: without it, the deadline could not be renewed
+	test_check (
+		(server_test_renew_received (lazy) - before)
+			>= (SERVER_TEST_RENEW_RELIEF_MIN_RATE * (SERVER_TEST_RENEW_RELIEF_TIMEOUT / 1000)),
+		"the kernel of the client did not confirm what the least rate asks for in a send timeout"
+	);
 
 	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, "the send deadline was not renewed");
 	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
