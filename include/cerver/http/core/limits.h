@@ -181,7 +181,8 @@ CERVER_EXPORT void http_cerver_set_request_timeout_milliseconds (
  * to be completed, from the deferral.
  *
  * A request that is not completed in time is answered with 503, or its connection is cut when its response already
- * started.
+ * started. The response starts when a thread begins to send it: when the time ends right then, the connection can be
+ * cut before its first byte.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] timeout the milliseconds, 0 for no limit; the default is #HTTP_CERVER_DEFAULT_DEFERRED_TIMEOUT
