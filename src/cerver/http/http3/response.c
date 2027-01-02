@@ -212,7 +212,7 @@ Http3ResponseResult http3_response_head_send (
 			if (!http3_response_head_read (&own, head, size, status)) {
 				const size_t bound = http3_response_head_bound (&own);
 
-				if ((bound <= QUIC_STREAM_OUTPUT_MAX) && (http3_stream_room (stream->quic) < bound)) {
+				if ((bound <= QUIC_STREAM_OUTPUT_MAX) && (quic_stream_room (stream->quic) < bound)) {
 					result = HTTP3_RESPONSE_RESULT_WAITS;
 				}
 

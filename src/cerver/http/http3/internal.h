@@ -477,9 +477,6 @@ CERVER_PRIVATE size_t http3_stream_data_send (Http3Stream *stream, const u8 *byt
  */
 CERVER_PRIVATE size_t http3_connection_heads_cut (Http3Connection *connection, const u64 now, const u64 timeout);
 
-/** @internal @brief The bytes that a stream of QUIC still takes. */
-CERVER_HIDDEN size_t http3_stream_room (const QuicStream *quic);
-
 /** @internal @brief The owner ends a request with an error, and does not use it after this. */
 CERVER_PRIVATE void http3_stream_reset (Http3Stream *stream, const Http3Error error);
 

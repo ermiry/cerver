@@ -768,6 +768,7 @@ u8 quic_streams_done (QuicStreams *streams, const QuicSentFrame *frame, const bo
 					const u64 base = stream->output.base;
 					retval = quic_output_acknowledged (&stream->output, frame->offset, frame->length);
 					streams->confirmed += stream->output.base - base;
+					streams->held -= stream->output.base - base;
 
 					if (frame->end) {
 						stream->end_acknowledged = true;
@@ -884,15 +885,36 @@ QuicStream *quic_streams_accept (QuicStreams *streams) {
 
 }
 
+void quic_streams_set_window (QuicStreams *streams, const u64 window) {
+
+	const u64 held = window * QUIC_STREAMS_OUTPUT_WINDOWS;
+
+	streams->held_max = (held < QUIC_STREAMS_OUTPUT_MAX) ? held : QUIC_STREAMS_OUTPUT_MAX;
+
+}
+
+size_t quic_stream_room (const QuicStream *stream) {
+
+	const QuicStreams *streams = stream->streams;
+
+	const u64 used = stream->output.end - stream->output.base;
+	const u64 own = (used < QUIC_STREAM_OUTPUT_MAX) ? (QUIC_STREAM_OUTPUT_MAX - used) : 0;
+	const u64 shared = (streams->held < streams->held_max) ? (streams->held_max - streams->held) : 0;
+
+	return (size_t) ((own > shared) ? own : shared);
+
+}
+
 size_t quic_stream_write (QuicStream *stream, const u8 *data, const size_t length, const bool end) {
 
 	size_t taken = 0;
 
 	if (stream->sends && !stream->end && !stream->reset) {
-		const size_t room = QUIC_STREAM_OUTPUT_MAX - (size_t) (stream->output.end - stream->output.base);
+		const size_t room = quic_stream_room (stream);
 
 		taken = (length < room) ? length : room;
 		if (quic_output_append (&stream->output, data, taken)) taken = 0;
+		stream->streams->held += taken;
 
 		if (end && (taken == length)) {
 			stream->end = true;
@@ -1056,6 +1078,7 @@ void quic_stream_reset (QuicStream *stream, const u64 error) {
 		stream->blocked_due = false;
 
 		// nothing else is sent; its offsets stay for the final size
+		stream->streams->held -= stream->output.end - stream->output.base;
 		quic_output_end (&stream->output);
 
 		quic_stream_wake (stream);

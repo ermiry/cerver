@@ -570,6 +570,8 @@ static void quic_connection_ack (
 			}
 		}
 
+		quic_streams_set_window (&connection->streams, connection->recovery.congestion.window);
+
 		// an old ACK that comes late has old counts
 		if (space->sent.acknowledged > before) quic_connection_ack_ecn (connection, space, ack, ecn);
 

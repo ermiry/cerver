@@ -1446,6 +1446,12 @@ CERVER_PRIVATE void quic_crypto_end (QuicCrypto *crypto);
 /** @internal @brief The most bytes of a stream that wait to be sent or acknowledged: 2^18. */
 #define QUIC_STREAM_OUTPUT_MAX					262144
 
+/** @internal @brief The windows of its network that a connection keeps in its streams: one on its way and the next one. */
+#define QUIC_STREAMS_OUTPUT_WINDOWS				2
+
+/** @internal @brief The most bytes that they are. */
+#define QUIC_STREAMS_OUTPUT_MAX					4194304
+
 /** @internal @brief The kinds of streams: the ones of both ways and the ones of one way. */
 #define QUIC_STREAM_KINDS						2
 
@@ -1635,6 +1641,10 @@ typedef struct QuicStreams {
 	u64 sent;
 	/** @internal @brief The bytes that the peer confirmed in all the streams, without gaps. */
 	u64 confirmed;
+	/** @internal @brief The bytes that all the streams keep, until the peer confirms them. */
+	u64 held;
+	/** @internal @brief The ones that they can keep over #QUIC_STREAM_OUTPUT_MAX each one, as its network takes more. */
+	u64 held_max;
 	/** @internal @brief The ones that the peer lets. */
 	u64 send_limit;
 	/** @internal @brief All that the peer added to this limit and to the ones of the streams. */
@@ -1713,6 +1723,16 @@ CERVER_PRIVATE QuicStream *quic_streams_accept (QuicStreams *streams);
  * @return the ones that fit
  */
 CERVER_PRIVATE size_t quic_stream_write (QuicStream *stream, const u8 *data, const size_t length, const bool end);
+
+/**
+ * @internal
+ * @brief The bytes that a stream takes now: up to #QUIC_STREAM_OUTPUT_MAX of its own, or more when the window of its
+ * network is larger, that is shared by the streams of the connection.
+ */
+CERVER_PRIVATE size_t quic_stream_room (const QuicStream *stream);
+
+/** @internal @brief The window of the network changed: the streams keep enough to fill it. */
+CERVER_PRIVATE void quic_streams_set_window (QuicStreams *streams, const u64 window);
 
 /** @internal @brief The next bytes of a stream, without a copy, until it is read or changes. @return how many */
 CERVER_PRIVATE size_t quic_stream_peek (const QuicStream *stream, const u8 **data);

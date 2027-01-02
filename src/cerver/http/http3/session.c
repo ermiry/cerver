@@ -225,7 +225,7 @@ static Http3ResponseResult http3_request_file_send (Http3Request *request, const
 
 	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_WAITS;
 
-	const size_t room = http3_stream_room (request->stream->quic);
+	const size_t room = quic_stream_room (request->stream->quic);
 	size_t length = (output->file_length < HTTP3_SESSION_FILE_CHUNK) ? output->file_length : HTTP3_SESSION_FILE_CHUNK;
 
 	// only what fits is read

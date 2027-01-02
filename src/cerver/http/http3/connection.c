@@ -139,14 +139,6 @@ static void http3_connection_clean (Http3Connection *connection) {
 
 #pragma region send
 
-size_t http3_stream_room (const QuicStream *quic) {
-
-	const u64 used = quic->output.end - quic->output.base;
-
-	return (used < QUIC_STREAM_OUTPUT_MAX) ? (size_t) (QUIC_STREAM_OUTPUT_MAX - used) : 0;
-
-}
-
 static u8 http3_frame_send (
 	QuicStream *quic, const Http3FrameType type, const u8 *payload, const size_t length, const bool end
 ) {
@@ -159,7 +151,7 @@ static u8 http3_frame_send (
 
 	if (
 		!http3_frame_header_write (&writer, type, length)
-		&& (http3_stream_room (quic) >= (writer.length + length))
+		&& (quic_stream_room (quic) >= (writer.length + length))
 		&& (quic_stream_write (quic, bytes, writer.length, end && !length) == writer.length)
 	) {
 		retval = (length && (quic_stream_write (quic, payload, length, end) != length)) ? 1 : 0;
@@ -202,7 +194,7 @@ size_t http3_stream_data_send (Http3Stream *stream, const u8 *bytes, const size_
 
 	size_t sent = 0;
 
-	const size_t room = http3_stream_room (stream->quic);
+	const size_t room = quic_stream_room (stream->quic);
 
 	if (!length) {
 		if (end) (void) quic_stream_write (stream->quic, NULL, 0, true);
