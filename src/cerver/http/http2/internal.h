@@ -1133,10 +1133,14 @@ CERVER_HIDDEN u64 http2_connection_deadline (Http2Connection *connection, const 
  * @param[in,out] connection the connection
  * @param[in] queued the bytes that wait in the output of its carrier
  * @param[in] deadline the milliseconds of the loop when a deadline that starts now ends
+ * @return true when one started
  */
-CERVER_HIDDEN void http2_connection_output_waits (
+CERVER_HIDDEN bool http2_connection_output_waits (
 	Http2Connection *connection, const size_t queued, const u64 deadline
 );
+
+/** @internal @brief The deadline of the output that runs ends later: its client took enough of what its connection sent. */
+CERVER_HIDDEN void http2_connection_output_extend (Http2Connection *connection, const u64 deadline);
 
 /**
  * @internal

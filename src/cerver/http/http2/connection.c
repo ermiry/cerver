@@ -2040,11 +2040,20 @@ u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
 
 }
 
-void http2_connection_output_waits (
+bool http2_connection_output_waits (
 	Http2Connection *connection, const size_t queued, const u64 deadline
 ) {
 
-	if (http2_output_progress_arm (&connection->progress, queued)) connection->output_deadline = deadline;
+	const bool starts = http2_output_progress_arm (&connection->progress, queued);
+	if (starts) connection->output_deadline = deadline;
+
+	return starts;
+
+}
+
+void http2_connection_output_extend (Http2Connection *connection, const u64 deadline) {
+
+	connection->output_deadline = deadline;
 
 }
 

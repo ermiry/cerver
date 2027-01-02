@@ -437,6 +437,8 @@ static unsigned int server_test_max_connections = 0;
 
 // the milliseconds that a response of the next cerver that a test starts has to leave, 0 for the default
 static unsigned int server_test_send_timeout = 0;
+// the secs of the one that nobody chose
+static u32 server_test_default_send_timeout = 0;
 
 // the milliseconds of the headers timeout of the next cerver that starts; 0 keeps the default
 static unsigned int server_test_headers_timeout = 0;
@@ -925,6 +927,8 @@ static void server_order_sleep (const unsigned int milliseconds) {
 
 }
 
+#define SERVER_ORDER_PIECE					(1 << 21)
+
 // GET /member/stream: its thread takes a moment to go back when its response ends, and only one ends meanwhile
 static void server_order_stream_handler (CerverHttpContext *context) {
 
@@ -936,6 +940,21 @@ static void server_order_stream_handler (CerverHttpContext *context) {
 	while (!failed) failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
 
 	server_order_sleep (SERVER_DRIP_LEAVES);
+
+}
+
+// GET /member/piece: all of it in one write, more than what a client that is slow takes in some send timeouts
+static void server_order_piece_handler (CerverHttpContext *context) {
+
+	test_counter_add (&server_test_handled);
+
+	char *piece = (char *) calloc (1, SERVER_ORDER_PIECE);
+	test_check_ptr (piece);
+
+	// the thread goes back when the piece left, or when it was refused
+	if (!cerver_http_response_stream_begin (context)) (void) cerver_http_response_stream_write (context, piece, SERVER_ORDER_PIECE);
+
+	free (piece);
 
 }
 
@@ -1024,6 +1043,7 @@ static void server_order_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (waits, HTTP_POOL_DEFAULT_NAME);
 
 	server_order_pool_route (member, "stream", server_order_stream_handler);
+	server_order_pool_route (member, "piece", server_order_piece_handler);
 	server_order_pool_route (member, "places", server_order_places_handler);
 	server_order_pool_route (member, "pause", server_order_pause_handler);
 	server_order_pool_route (member, "late", server_order_paused_handler);
@@ -1316,6 +1336,10 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 
 	if (server_test_send_timeout) cerver_http_set_send_timeout_milliseconds (http_cerver, server_test_send_timeout);
 	server_test_send_timeout = 0;
+
+	// without its setter: nobody chose it
+	if (server_test_default_send_timeout) cerver->send_timeout = server_test_default_send_timeout;
+	server_test_default_send_timeout = 0;
 
 	if (server_test_headers_timeout) {
 		cerver_http_set_headers_timeout_milliseconds (http_cerver, server_test_headers_timeout);
@@ -5746,6 +5770,146 @@ static void test_server_pressure_far (void) {
 	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
 
 	test_far_end ();
+	server_test_stop (server);
+
+}
+
+// the bytes that a client takes in each send timeout, much over the least that is asked, the window of a client that only
+// its socket limits, the ms between two of its reads, and the send timeouts that it is watched for
+#define SERVER_RENEW_SPEED					(1 << 18)
+#define SERVER_RENEW_WINDOW					(1 << 30)
+#define SERVER_RENEW_BUFFER					(1 << 16)
+#define SERVER_RENEW_PACE					20
+#define SERVER_RENEW_TIMES					4.5
+#define SERVER_RENEW_PIECE_TIMES			5.5
+#define SERVER_RENEW_SLOW					(1 << 12)
+
+// a thread sends a stream to a client that takes it slowly, with the window that it opens or with what it reads of its
+// socket: it goes on for several send timeouts with the relief when it takes more than the least
+static void server_renew_path (
+	const char *path, const unsigned int most, const double times, const bool relief, const bool socket, const size_t speed
+) {
+
+	server_test_default_send_timeout = (u32) test_time_scale ();
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, relief);
+	if (most) cerver_http_set_send_max_milliseconds (server->http_cerver, most * 1000 * (unsigned int) test_time_scale ());
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 1;
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = socket ? SERVER_RENEW_WINDOW : SERVER_RENEW_BUFFER;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	const int size = SERVER_RENEW_BUFFER;
+	if (socket) test_check_int_eq (setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int)), 0, NULL);
+	http2_client_start (&client, &setting, &window, 1);
+	client.auto_window = false;
+
+	// the window of the connection is never the one that closes
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_RENEW_WINDOW);
+	http2_client_request (&client, 1, "GET", path, NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	char *piece = (char *) malloc (SERVER_RENEW_SPEED);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t taken = 0;
+	bool works = true;
+	while (works && ((test_wait_now () - start) < (times * scale))) {
+		server_order_sleep (SERVER_RENEW_PACE);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * (double) speed) - taken;
+		if (due) {
+			if (socket) (void) recv (client.fd, piece, (due < SERVER_RENEW_SPEED) ? due : SERVER_RENEW_SPEED, MSG_DONTWAIT);
+
+			else {
+				while (recv (client.fd, piece, SERVER_RENEW_SPEED, MSG_DONTWAIT) > 0);
+				http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, (u32) due);
+			}
+		}
+		taken += due;
+
+		works = thpool_get_num_threads_working (server->cerver->thpool) > 0;
+	}
+
+	test_check_bool_eq (works, relief && (speed == SERVER_RENEW_SPEED), "the response went on");
+
+	free (piece);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static void server_renew (const bool relief, const bool socket, const size_t speed) {
+
+	server_renew_path ("/member/stream", 0, SERVER_RENEW_TIMES, relief, socket, speed);
+
+}
+
+// one piece takes longer than the most time and the time of the thread that waits for it together, and nobody needs it
+static void test_server_renew_piece (void) {
+
+	server_renew_path ("/member/piece", 1, SERVER_RENEW_PIECE_TIMES, true, false, SERVER_RENEW_SPEED);
+
+}
+
+static void test_server_renew (void) { server_renew (true, false, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_off (void) { server_renew (false, false, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_socket (void) { server_renew (true, true, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_socket_off (void) { server_renew (false, true, SERVER_RENEW_SPEED); }
+
+static void test_server_renew_slow (void) { server_renew (true, false, SERVER_RENEW_SLOW); }
+
+// a client that never opens the window of one of its streams has only that one ended, whatever it takes of the other
+static void test_server_renew_own (void) {
+
+	server_test_default_send_timeout = (u32) test_time_scale ();
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + 2;
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	const u32 window = 0;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, &setting, &window, 1);
+	client.auto_window = false;
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_RENEW_WINDOW);
+
+	http2_client_request (&client, 1, "GET", "/member/stream", NULL, 0, true);
+	http2_client_request (&client, 3, "GET", "/member/stream", NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	char *piece = (char *) malloc (SERVER_RENEW_SPEED);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t taken = 0;
+	while ((test_wait_now () - start) < (SERVER_RENEW_TIMES * scale)) {
+		server_order_sleep (SERVER_RENEW_PACE);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * SERVER_RENEW_SPEED) - taken;
+		while (recv (client.fd, piece, SERVER_RENEW_SPEED, MSG_DONTWAIT) > 0);
+		if (due) http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, (u32) due);
+		taken += due;
+	}
+
+	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), 1, "the stream that is closed goes on");
+
+	free (piece);
+	http2_client_close (&client);
 	server_test_stop (server);
 
 }
@@ -10387,6 +10551,13 @@ void http2_tests_server (void) {
 	test_run (test_server_pressure_late);
 	test_run (test_server_pressure_own);
 	test_run (test_server_pressure_far);
+	test_run (test_server_renew);
+	test_run (test_server_renew_off);
+	test_run (test_server_renew_socket);
+	test_run (test_server_renew_socket_off);
+	test_run (test_server_renew_slow);
+	test_run (test_server_renew_piece);
+	test_run (test_server_renew_own);
 	test_run (test_server_pressure_places);
 	test_run (test_server_pressure_paid_others);
 	test_run (test_server_pressure_paid_between);

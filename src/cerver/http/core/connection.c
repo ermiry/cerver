@@ -4589,11 +4589,18 @@ static void http_connection_multiplexed_settle (HttpConnection *connection) {
 
 		// what still waits for its client has the send timeout of the cerver to leave, counted from the first
 		// time that it waited: a deadline that runs is not moved, only its bytes leaving end it
-		http2_connection_output_waits (
+		const bool waits = http2_connection_output_waits (
 			connection->http2,
 			__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST),
 			connection->loop->now + http_connection_send_timeout (connection)
 		);
+
+		if (waits && http_connection_renews (connection)) {
+			connection->output_renew.started = connection->loop->now;
+			connection->output_renew.counts = false;
+
+			http_connection_renew_count (connection, http_connection_send_timeout (connection));
+		}
 
 		// its client had the chance to take the answers to its frames that were written until now
 		http2_connection_answers_settled (connection->http2);
@@ -5300,6 +5307,24 @@ static void http_connection_read_timeout (HttpConnection *connection) {
 
 }
 
+// what waited in the output of a connection with streams did not leave in its time: a client that took enough meanwhile
+// gives it again. One that ends, as an idle one does, can have the last response there
+static void http_connection_carrier_output_expired (HttpConnection *connection) {
+
+	const u64 time = http_connection_renews (connection) ? http_connection_renew_time (connection) : 0;
+	if (time) {
+		connection->output_renew.counts = false;
+		http_connection_renew_count (connection, time);
+
+		http2_connection_output_extend (connection->http2, connection->loop->now + time);
+
+		event_loop_settle_add (connection->loop, connection);
+	}
+
+	else http_connection_output_fail (connection, EAGAIN);
+
+}
+
 static void http_connection_expired (HttpConnection *connection) {
 
 	// a connection whose session of TLS failed, or whose handshake did not end in time, is answered nothing
@@ -5348,7 +5373,7 @@ static void http_connection_expired (HttpConnection *connection) {
 			}
 
 			else if (http2_connection_output_expired (connection->http2, connection->loop->now)) {
-				http_connection_output_fail (connection, EAGAIN);
+				http_connection_carrier_output_expired (connection);
 			}
 
 			else {
