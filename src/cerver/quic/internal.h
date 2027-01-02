@@ -1085,6 +1085,298 @@ CERVER_PRIVATE void quic_input_end (QuicInput *input);
 
 #pragma endregion
 
+#pragma region recovery
+
+/** @internal @brief The levels of encryption that a connection keeps, each one with its own numbers. */
+typedef enum QuicLevel {
+
+	QUIC_LEVEL_INITIAL			= 0,
+	QUIC_LEVEL_HANDSHAKE		= 1,
+	QUIC_LEVEL_APPLICATION		= 2,
+
+	QUIC_LEVEL_COUNT			= 3
+
+} QuicLevel;
+
+/** @internal @brief A time that never comes; the times are microseconds of a clock that only grows, given by the caller. */
+#define QUIC_TIME_NEVER							((u64) -1)
+/** @internal @brief The precision of the timers: 1 millisecond (RFC 9002 section 6.1.2). */
+#define QUIC_TIME_GRANULARITY					1000
+/** @internal @brief The round trip before it is measured: 333 milliseconds (RFC 9002 section 6.2.2). */
+#define QUIC_RTT_INITIAL						333000
+/** @internal @brief The packets after a lost one that tell its loss (RFC 9002 section 6.1.1). */
+#define QUIC_LOSS_PACKETS						3
+/** @internal @brief The probe timeouts of a persistent congestion (RFC 9002 section 7.6.1), and of the ends of a connection. */
+#define QUIC_TIMEOUTS_LONG						3
+/** @internal @brief The most times that a probe timeout doubles. */
+#define QUIC_PROBES_SHIFT_MAX					8
+
+/** @internal @brief The packets of the first congestion window (RFC 9002 section 7.2). */
+#define QUIC_WINDOW_PACKETS_INITIAL				10
+/** @internal @brief The packets of the smallest congestion window. */
+#define QUIC_WINDOW_PACKETS_MIN					2
+/** @internal @brief The largest congestion window: 2^24 bytes. */
+#define QUIC_WINDOW_MAX							16777216
+
+/** @internal @brief The frames of a packet that are remembered: no more are written in it. */
+#define QUIC_SENT_FRAMES_MAX					8
+/** @internal @brief The first room of the packets that were sent, a power of two. */
+#define QUIC_SENT_PACKETS_MIN					16
+/** @internal @brief The most packets of a level that are remembered: 2^14. */
+#define QUIC_SENT_PACKETS_MAX					16384
+/** @internal @brief The packets that were lost and are remembered, in case that they only came late: 2^9. */
+#define QUIC_SENT_LOST_MAX						512
+/** @internal @brief The numbers that were skipped and are remembered: 2^6. */
+#define QUIC_SENT_SKIPPED_MAX					64
+/** @internal @brief The numbers that were skipped and wait: with these ones no other is skipped, 2^7. */
+#define QUIC_SENT_SKIPPED_WAITING				128
+/** @internal @brief One of each these packets can be one that is not needed, before all of those leave. */
+#define QUIC_SENT_SPARE_PART					4
+
+/** @internal @brief The round trip of a path (RFC 9002 section 5). */
+typedef struct QuicRtt {
+
+	/** @internal @brief The last sample. */
+	u64 latest;
+	/** @internal @brief The smallest one. */
+	u64 min;
+	/** @internal @brief Its mean. */
+	u64 smoothed;
+	/** @internal @brief Its variation. */
+	u64 variation;
+	/** @internal @brief When the first sample was taken. */
+	u64 first_time;
+	/** @internal @brief There is a sample. */
+	bool sampled;
+
+} QuicRtt;
+
+/** @internal @brief Starts with the values of a path that nobody measured. */
+CERVER_PRIVATE void quic_rtt_init (QuicRtt *rtt);
+
+/** @internal @brief Takes a sample. @param[in] delay the time that the peer says that it waited, already limited */
+CERVER_PRIVATE void quic_rtt_sample (QuicRtt *rtt, const u64 latest, const u64 delay, const u64 now);
+
+/** @internal @brief The probe timeout, without its backoff (RFC 9002 section 6.2.1). */
+CERVER_PRIVATE u64 quic_rtt_timeout (const QuicRtt *rtt, const u64 max_delay);
+
+/**
+ * @internal
+ * @brief How much can be in the network: NewReno (RFC 9002 section 7). Only its functions know the algorithm.
+ */
+typedef struct QuicCongestion {
+
+	/** @internal @brief The bytes that can be in flight. */
+	u64 window;
+	/** @internal @brief Below this window it doubles in each round trip. */
+	u64 threshold;
+	/** @internal @brief The bytes of the packets without an answer. */
+	u64 in_flight;
+	/** @internal @brief The bytes acknowledged since the last growth of one packet, after #threshold. */
+	u64 credit;
+	/** @internal @brief When the last recovery started: the packets before it do not change the window again. */
+	u64 recovery_time;
+	/** @internal @brief There was a recovery. */
+	bool recovering;
+	/** @internal @brief The window is what limits this side: only then it grows. */
+	bool full;
+	/** @internal @brief The bytes that can be sent now without waiting (RFC 9002 section 7.7). */
+	u64 pace;
+	/** @internal @brief When #pace grew for the last time. */
+	u64 pace_time;
+
+} QuicCongestion;
+
+/** @internal @brief Starts with the first window. */
+CERVER_PRIVATE void quic_congestion_init (QuicCongestion *congestion);
+
+/** @internal @brief Whether another packet fits in the window. */
+CERVER_PRIVATE bool quic_congestion_has_room (const QuicCongestion *congestion);
+
+/** @internal @brief The bytes that can be sent grow with the time. @param[in] smoothed the round trip */
+CERVER_PRIVATE void quic_congestion_pace (QuicCongestion *congestion, const u64 smoothed, const u64 now);
+
+/** @internal @brief Whether another packet does not have to wait: some of them can go together. */
+CERVER_PRIVATE bool quic_congestion_is_paced (const QuicCongestion *congestion);
+
+/** @internal @brief When the next packet can be sent. */
+CERVER_PRIVATE u64 quic_congestion_pace_end (const QuicCongestion *congestion, const u64 smoothed);
+
+/** @internal @brief A packet left. */
+CERVER_PRIVATE void quic_congestion_sent (QuicCongestion *congestion, const size_t size);
+
+/** @internal @brief A packet in flight was acknowledged. @param[in] time when it was sent */
+CERVER_PRIVATE void quic_congestion_acknowledged (QuicCongestion *congestion, const size_t size, const u64 time);
+
+/** @internal @brief A packet is not in flight anymore, it was lost or its keys were discarded: the window stays. */
+CERVER_PRIVATE void quic_congestion_removed (QuicCongestion *congestion, const size_t size);
+
+/** @internal @brief Some packets were lost. @param[in] time when the last one of them was sent */
+CERVER_PRIVATE void quic_congestion_event (QuicCongestion *congestion, const u64 time, const u64 now);
+
+/** @internal @brief Everything was lost for a long time (RFC 9002 section 7.6). */
+CERVER_PRIVATE void quic_congestion_collapse (QuicCongestion *congestion);
+
+/** @internal @brief What a packet carried, to send it again if it is lost. */
+typedef struct QuicSentFrame {
+
+	/** @internal @brief The type. */
+	QuicFrameType type;
+	/** @internal @brief The bytes of a CRYPTO or of a STREAM. */
+	u32 length;
+	/** @internal @brief The stream, when the frame has one. */
+	u64 stream;
+	/** @internal @brief Where the bytes start, or the limit that was said. */
+	u64 offset;
+	/** @internal @brief The STREAM ended. */
+	bool end;
+
+} QuicSentFrame;
+
+/** @internal @brief What happened to a packet. */
+typedef enum QuicSentState {
+
+	/** @internal @brief Its number was never sent: only a peer that lies acknowledges it (RFC 9000 section 21.4). */
+	QUIC_SENT_STATE_SKIPPED				= 0,
+	/** @internal @brief It has no answer. */
+	QUIC_SENT_STATE_SENT				= 1,
+	/** @internal @brief It was acknowledged. */
+	QUIC_SENT_STATE_ACKNOWLEDGED		= 2,
+	/** @internal @brief It was taken as lost; its acknowledgement can still come. */
+	QUIC_SENT_STATE_LOST				= 3,
+
+	/** @internal @brief How many. */
+	QUIC_SENT_STATES					= 4
+
+} QuicSentState;
+
+/** @internal @brief A packet that was sent and counts in the network; the ones with only an ACK are not here. */
+typedef struct QuicSentPacket {
+
+	/** @internal @brief Its number. */
+	u64 number;
+	/** @internal @brief When it was sent. */
+	u64 time;
+	/** @internal @brief The number after the largest one of its ACK, 0 without an ACK. */
+	u64 acknowledged;
+	/** @internal @brief Its bytes, with its header and its tag. */
+	u16 size;
+	/** @internal @brief It left with a mark of ECN. */
+	bool marked;
+	/** @internal @brief The changes of path before it: a mark only says something of its own path. */
+	u64 moves;
+	/** @internal @brief The window that it counts in, 0 for none: another one does not know it. */
+	unsigned int generation;
+	/** @internal @brief It asks for an acknowledgement; without it, it only has padding. */
+	bool eliciting;
+	/** @internal @brief How many #frames. */
+	u8 n_frames;
+	/** @internal @brief What happened to it. */
+	QuicSentState state;
+	/** @internal @brief A packet that was between the one before it and this one was acknowledged, and left. */
+	bool separated;
+	/** @internal @brief What it carried. */
+	QuicSentFrame frames[QUIC_SENT_FRAMES_MAX];
+
+} QuicSentPacket;
+
+/** @internal @brief The packets of a level that were sent, in order. */
+typedef struct QuicSent {
+
+	/** @internal @brief The level. */
+	QuicLevel level;
+	/** @internal @brief A ring with room for #size packets, NULL without them. */
+	QuicSentPacket *packets;
+	/** @internal @brief A power of two, or 0. */
+	size_t size;
+	/** @internal @brief Where the oldest one is. */
+	size_t start;
+	/** @internal @brief How many. */
+	size_t count;
+	/** @internal @brief How many of each #QuicSentState. */
+	size_t states[QUIC_SENT_STATES];
+	/** @internal @brief The ones that ask for an acknowledgement and have no answer. */
+	size_t waiting;
+	/** @internal @brief When the last one that asks for it was sent. */
+	u64 last_time;
+	/** @internal @brief When the next one is taken as lost, #QUIC_TIME_NEVER without one. */
+	u64 loss_time;
+	/** @internal @brief The number after the largest one that the peer acknowledged, 0 without one. */
+	u64 acknowledged;
+	/** @internal @brief The packets with a mark of ECN that the last ACK acknowledged for the first time. */
+	unsigned int ack_marked;
+	/** @internal @brief When the newest packet of the last ACK was sent, 0 when it does not count in the window. */
+	u64 ack_time;
+
+} QuicSent;
+
+/** @internal @brief A frame of a packet was acknowledged or lost. */
+typedef void (*QuicSentDone) (void *owner, const QuicLevel level, const QuicSentFrame *frame, const bool lost);
+
+/** @internal @brief What the levels of a connection share to know what was lost. */
+typedef struct QuicRecovery {
+
+	/** @internal @brief The round trip. */
+	QuicRtt rtt;
+	/** @internal @brief The congestion. */
+	QuicCongestion congestion;
+	/** @internal @brief The number of the window: it changes when it starts again. */
+	unsigned int generation;
+	/** @internal @brief The probe timeouts since the last acknowledgement. */
+	unsigned int probes;
+	/** @internal @brief The most that the peer waits to acknowledge 1-RTT, in microseconds. */
+	u64 max_delay;
+	/** @internal @brief Gets each frame that is done. */
+	QuicSentDone done;
+	/** @internal @brief The first argument of #done. */
+	void *owner;
+
+	/** @internal @brief The changes of path. */
+	u64 moves;
+
+} QuicRecovery;
+
+/** @internal @brief Starts. */
+CERVER_PRIVATE void quic_recovery_init (QuicRecovery *recovery, QuicSentDone done, void *owner);
+
+/** @internal @brief The peer is in another network: nothing that was measured is of it (RFC 9000 section 9.4). */
+CERVER_PRIVATE void quic_recovery_restart (QuicRecovery *recovery);
+
+/** @internal @brief Starts the packets of a level. */
+CERVER_PRIVATE void quic_sent_init (QuicSent *sent, const QuicLevel level);
+
+/** @internal @brief Releases the packets of a level, that are not in flight anymore (RFC 9002 section 6.4). */
+CERVER_PRIVATE void quic_sent_end (QuicSent *sent, QuicRecovery *recovery);
+
+/** @internal @brief Makes room for some packets more. @return 0 on success, 1 without memory or with too many of them */
+CERVER_PRIVATE u8 quic_sent_reserve (QuicSent *sent, const size_t count);
+
+/** @internal @brief Adds a packet that was sent, or a number that was skipped; its room was already reserved. */
+CERVER_PRIVATE void quic_sent_add (QuicSent *sent, QuicRecovery *recovery, const QuicSentPacket *packet);
+
+/**
+ * @internal
+ * @brief Takes an ACK, whose largest number was sent.
+ *
+ * @param[in] delay the time that the peer says that it waited, already limited, in microseconds
+ * @param[out] heard the number after the largest one of the ACKs of this side that the peer has now, 0 without one
+ * @return 0 on success, 1 when it acknowledges a number that was skipped
+ */
+CERVER_PRIVATE u8 quic_recovery_ack (
+	QuicRecovery *recovery, QuicSent *sent, const QuicAckFrame *ack, const u64 delay, const u64 now, u64 *heard
+);
+
+/** @internal @brief Takes as lost the packets that are too old (RFC 9002 section 6.1). */
+CERVER_PRIVATE void quic_recovery_detect (QuicRecovery *recovery, QuicSent *sent, const u64 now);
+
+/** @internal @brief Gives again what the oldest packets carried, for a probe: they are not lost (RFC 9002 section 6.2.4). */
+CERVER_PRIVATE void quic_recovery_probe (QuicRecovery *recovery, const QuicSent *sent, const unsigned int count);
+
+/** @internal @brief The probe timeout of a level with its backoff. */
+CERVER_PRIVATE u64 quic_recovery_timeout (const QuicRecovery *recovery, const QuicLevel level);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
