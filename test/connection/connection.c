@@ -311,7 +311,10 @@ static void test_connection_start_meet (ConnectionTestStart *start) {
 
 	(void) __atomic_add_fetch (&start->ready, 1, __ATOMIC_RELAXED);
 	unsigned int looks = 0;
+	const double limit = test_wait_limit ();
 	while (__atomic_load_n (&start->ready, __ATOMIC_RELAXED) < CONNECTION_TEST_END_THREADS) {
+		test_wait_check (limit, "the other thread of the start");
+
 		// valgrind runs one thread at a time
 		looks += 1;
 		if (!(looks % CONNECTION_TEST_START_LOOKS)) (void) sched_yield ();

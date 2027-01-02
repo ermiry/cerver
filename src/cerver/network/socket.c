@@ -368,8 +368,16 @@ void socket_deadline_create_milliseconds (
 
 }
 
-// returns the milliseconds that are left until the deadline, 0 if it has expired
-int socket_deadline_remaining (const struct timespec *deadline) {
+// the deadline of the sends of its thread that can be renewed when it passes, see socket_deadline_renew_set ()
+static __thread SocketDeadlineRenew *socket_deadline_renew = NULL;
+
+void socket_deadline_renew_set (SocketDeadlineRenew *renew) {
+
+	socket_deadline_renew = renew;
+
+}
+
+static int socket_deadline_left (const struct timespec *deadline) {
 
 	struct timespec now = { 0, 0 };
 	(void) clock_gettime (CLOCK_MONOTONIC, &now);
@@ -379,6 +387,22 @@ int socket_deadline_remaining (const struct timespec *deadline) {
 		+ ((deadline->tv_nsec - now.tv_nsec) / SOCKET_NANOSECONDS_PER_MILLISECOND);
 
 	return (remaining > 0) ? (int) remaining : 0;
+
+}
+
+// returns the milliseconds that are left until the deadline, 0 if it has expired
+int socket_deadline_remaining (const struct timespec *deadline) {
+
+	int remaining = socket_deadline_left (deadline);
+
+	// the one deadline that its thread can renew is asked each time, so that it knows when its sends started to wait;
+	// when it passed and it was written again, what it has left now is the answer
+	SocketDeadlineRenew *renew = socket_deadline_renew;
+	if (renew && (renew->deadline == deadline) && renew->renew (renew, !remaining)) {
+		remaining = socket_deadline_left (deadline);
+	}
+
+	return remaining;
 
 }
 
@@ -440,6 +464,29 @@ static __thread SocketWaitWatch *socket_wait_watch = NULL;
 void socket_wait_watch_set (SocketWaitWatch *watch) {
 
 	socket_wait_watch = watch;
+
+}
+
+// the sends with another deadline, as the ones to another server while a response is made, are not of its client
+static SocketWaitWatch *socket_wait_watch_of (const struct timespec *deadline) {
+
+	SocketWaitWatch *watch = socket_wait_watch;
+
+	return (watch && deadline && (watch->deadline == deadline)) ? watch : NULL;
+
+}
+
+void socket_wait_watch_written (const struct timespec *deadline, const size_t written) {
+
+	SocketWaitWatch *watch = socket_wait_watch_of (deadline);
+	if (watch) watch->written += (u64) written;
+
+}
+
+void socket_wait_watch_kept (const struct timespec *deadline, const size_t kept) {
+
+	SocketWaitWatch *watch = socket_wait_watch_of (deadline);
+	if (watch) watch->kept = (u64) kept;
 
 }
 
@@ -614,6 +661,23 @@ static bool socket_send_lock_until (pthread_mutex_t *mutex, const struct timespe
 
 }
 
+// without the clock of the mutex a wait only looks at it from time to time, and takes it late: there is no moment
+bool socket_send_lock_moment (pthread_mutex_t *mutex, const unsigned int milliseconds) {
+
+	#ifdef SOCKET_SEND_CLOCK_LOCK
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create_milliseconds (&deadline, milliseconds);
+
+	return socket_send_lock_until (mutex, &deadline);
+	#else
+	(void) mutex;
+	(void) milliseconds;
+
+	return false;
+	#endif
+
+}
+
 // waits for the mutex until the deadline (NULL for none), or until the stop of the cerver ends the send
 static bool socket_send_lock_wait (pthread_mutex_t *mutex, const struct timespec *deadline) {
 
@@ -777,6 +841,7 @@ u8 socket_send_vector_until_cancelled (
 		}
 
 		total += (size_t) result;
+		socket_wait_watch_written (deadline, (size_t) result);
 		socket_send_parts_advance (&parts, &n_parts, (size_t) result);
 	}
 
@@ -1007,6 +1072,7 @@ static u8 socket_send_file_actual (
 		}
 
 		total += (size_t) result;
+		socket_wait_watch_written (deadline, (size_t) result);
 	}
 
 	socket_file_send_end (&file);

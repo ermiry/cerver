@@ -7,16 +7,40 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
+
 #include "cerver/core/internal.h"
 
+#include "cerver/threads/internal.h"
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
+
+// the first glibc whose condition does not lose a signal (its bug 25847)
+#define THPOOL_NOTICE_GLIBC_MAJOR			2
+#define THPOOL_NOTICE_GLIBC_MINOR			41
+
+#define THPOOL_NOTICE_GLIBC_FORMAT			"%u.%u"
+#define THPOOL_NOTICE_GLIBC_FIELDS			2
+
+// the notice is only sent without the mutex when the threads run in one processor: there the thread that wakes up
+// takes the processor from the one that woke it; with more, some numbers of threads were slower without the mutex
+#define THPOOL_NOTICE_PROCESSORS			1
+
+// how long the one that waits for the notices that are on their way sleeps between its checks
+#define THPOOL_NOTICE_PAUSE_NANOSECONDS		50000
+
+// the tests run with each of the two ways of the notice: unlocked, or any other value for the locked one
+#define THPOOL_NOTICE_TEST_VARIABLE			"CERVER_TEST_THPOOL_NOTICE"
+#define THPOOL_NOTICE_TEST_UNLOCKED			"unlocked"
 
 static void *thread_do (void *thread_ptr);
 
@@ -169,6 +193,9 @@ static Thpool *thpool_new (void) {
 
 		thpool->jobs_size = 0;
 		thpool->queue_returned = 0;
+
+		thpool->notice_unlocked = false;
+		thpool->notices = 0;
 	}
 
 	return thpool;
@@ -300,11 +327,124 @@ static void thpool_queue_changed (Thpool *thpool) {
 
 }
 
+#pragma region notice
+
+// the notice of a job that entered the queue: the one that pushed it sends it once it unlocked the mutex, so the
+// thread that wakes up does not find the mutex locked
+typedef struct ThpoolNotice {
+
+	Thpool *thpool;
+	ThpoolWaiter waiter;
+	bool wake;
+
+} ThpoolNotice;
+
+// with a glibc that can lose a signal, and with any other library, the notice is still sent with the mutex locked:
+// without it a thread can start to wait while another one signals, one more of the crossings that the bug needs
+static bool thpool_notice_glibc_is_unlocked (void) {
+
+	bool retval = false;
+
+	#ifdef __GLIBC__
+	unsigned int major = 0;
+	unsigned int minor = 0;
+	if (sscanf (gnu_get_libc_version (), THPOOL_NOTICE_GLIBC_FORMAT, &major, &minor) == THPOOL_NOTICE_GLIBC_FIELDS) {
+		retval = (major > THPOOL_NOTICE_GLIBC_MAJOR)
+			|| ((major == THPOOL_NOTICE_GLIBC_MAJOR) && (minor >= THPOOL_NOTICE_GLIBC_MINOR));
+	}
+	#endif
+
+	return retval;
+
+}
+
+// the processors that the thread that creates the thpool can use, 0 when they can not be read: the threads that it
+// starts inherit them
+static unsigned int thpool_notice_processors (void) {
+
+	unsigned int retval = 0;
+
+	cpu_set_t processors;
+	CPU_ZERO (&processors);
+	if (!sched_getaffinity (0, sizeof (cpu_set_t), &processors)) {
+		retval = (unsigned int) CPU_COUNT (&processors);
+	}
+
+	return retval;
+
+}
+
+static bool thpool_notice_is_unlocked (void) {
+
+	#ifdef CERVER_TEST_HOOKS
+	const char *forced = getenv (THPOOL_NOTICE_TEST_VARIABLE);
+	if (forced) return !strcmp (forced, THPOOL_NOTICE_TEST_UNLOCKED);
+	#endif
+
+	return thpool_notice_glibc_is_unlocked () && (thpool_notice_processors () == THPOOL_NOTICE_PROCESSORS);
+
+}
+
+#ifdef CERVER_TEST_HOOKS
+
+void (*thpool_notice_hook)(Thpool *thpool) = NULL;
+
+static void thpool_notice_test (Thpool *thpool) {
+
+	void (*hook)(Thpool *) = __atomic_load_n (&thpool_notice_hook, __ATOMIC_SEQ_CST);
+	if (hook) hook (thpool);
+
+}
+
+#endif
+
+// neither the job nor its args are touched here: a thread can have taken it, and a drain can have rejected it
+static void thpool_notice_send (const ThpoolNotice *notice) {
+
+	Thpool *thpool = notice->thpool;
+
+	#ifdef CERVER_TEST_HOOKS
+	thpool_notice_test (thpool);
+	#endif
+
+	(void) pthread_cond_signal (thpool->has_jobs);
+
+	if (notice->wake) notice->waiter.wake (notice->waiter.args, 1);
+
+	// the last time that the thpool is used: the one that deletes it, or that clears its waiter, waits for it
+	(void) __atomic_sub_fetch (&thpool->notices, 1, __ATOMIC_RELEASE);
+
+}
+
+// the notice that was not sent with the mutex locked, once it is unlocked
+static void thpool_notice_send_pending (const ThpoolNotice *notice) {
+
+	if (notice->thpool) thpool_notice_send (notice);
+
+}
+
+// waits until no notice is on its way: the ones that send them do not take the mutex, and a wait that spins would
+// keep the only processor from them
+// must be called with the mutex locked, so that no other notice starts
+static void thpool_notices_wait (Thpool *thpool) {
+
+	const struct timespec pause = { 0, THPOOL_NOTICE_PAUSE_NANOSECONDS };
+
+	while (__atomic_load_n (&thpool->notices, __ATOMIC_ACQUIRE)) {
+		(void) nanosleep (&pause, NULL);
+	}
+
+}
+
+#pragma endregion
+
 // the queue methods must be called with the mutex locked
+// the notice is sent here when the thpool keeps the mutex for it; if not, the caller sends it once it unlocked it
 static void thpool_queue_push (
 	Thpool *thpool,
 	void (*work) (void *), void (*reject) (void *),
-	void *args, const bool returned
+	void *args, const bool returned,
+	ThpoolNotice *notice
 ) {
 
 	unsigned int idx = (thpool->queue_start + thpool->queue_count) & (thpool->jobs_size - 1);
@@ -321,13 +461,23 @@ static void thpool_queue_push (
 
 	thpool_stats_queued (thpool);
 
-	(void) pthread_cond_signal (thpool->has_jobs);
+	notice->thpool = thpool;
+	notice->waiter = thpool->waiter;
+	notice->wake = false;
 
 	// a thread that waits on the waiter does not see the condition: one more wake up only when no other one
 	// is already going to wake each of them
+	// a wake up that is counted is always sent: the one that wakes every thread up does not send it again
 	if (thpool->waiter.wake && (thpool->num_threads_waiting > thpool->waiter_wakes)) {
 		thpool->waiter_wakes += 1;
-		thpool->waiter.wake (thpool->waiter.args, 1);
+		notice->wake = true;
+	}
+
+	(void) __atomic_add_fetch (&thpool->notices, 1, __ATOMIC_RELEASE);
+
+	if (!thpool->notice_unlocked) {
+		thpool_notice_send (notice);
+		notice->thpool = NULL;
 	}
 
 }
@@ -626,6 +776,8 @@ static int thpool_add_work_internal (
 
 	int retval = 1;
 
+	ThpoolNotice notice = { NULL, { NULL, NULL, NULL }, false };
+
 	(void) pthread_mutex_lock (thpool->mutex);
 
 	if (wait && thpool->accepting && thpool_queue_is_full (thpool)) {
@@ -637,7 +789,7 @@ static int thpool_add_work_internal (
 	}
 
 	if (thpool->accepting && !thpool_queue_is_full (thpool)) {
-		thpool_queue_push (thpool, work, reject, args, false);
+		thpool_queue_push (thpool, work, reject, args, false, &notice);
 		retval = 0;
 	}
 
@@ -646,6 +798,8 @@ static int thpool_add_work_internal (
 	}
 
 	(void) pthread_mutex_unlock (thpool->mutex);
+
+	thpool_notice_send_pending (&notice);
 
 	return retval;
 
@@ -678,6 +832,8 @@ Thpool *thpool_create (unsigned int n_threads) {
 		thpool->threads_all_idle = thpool_cond_create ();
 
 		thpool->space_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+		thpool->notice_unlocked = thpool_notice_is_unlocked ();
 
 		if (!thpool_is_valid (thpool)) {
 			thpool_delete (thpool);
@@ -877,6 +1033,9 @@ static void thpool_waiter_clear (Thpool *thpool) {
 		(void) pthread_cond_wait (thpool->threads_all_idle, thpool->mutex);
 	}
 
+	// a notice that copied the waiter can still be on its way: its owner can end it after the call
+	thpool_notices_wait (thpool);
+
 }
 
 unsigned int thpool_set_waiter (Thpool *thpool, const ThpoolWaiter *waiter) {
@@ -1071,10 +1230,12 @@ int thpool_return_work (
 	int retval = 1;
 
 	if (thpool && work) {
+		ThpoolNotice notice = { NULL, { NULL, NULL, NULL }, false };
+
 		(void) pthread_mutex_lock (thpool->mutex);
 
 		if (thpool->accepting && (thpool->queue_count < thpool->jobs_size)) {
-			thpool_queue_push (thpool, work, reject, args, true);
+			thpool_queue_push (thpool, work, reject, args, true, &notice);
 			retval = 0;
 		}
 
@@ -1083,6 +1244,8 @@ int thpool_return_work (
 		}
 
 		(void) pthread_mutex_unlock (thpool->mutex);
+
+		thpool_notice_send_pending (&notice);
 	}
 
 	return retval;
@@ -1272,6 +1435,11 @@ void thpool_destroy (Thpool *thpool) {
 
 		// a job that was added while the threads stopped
 		thpool_queue_reject_all (thpool);
+
+		// the one that added the last job can still be about to send its notice
+		(void) pthread_mutex_lock (thpool->mutex);
+		thpool_notices_wait (thpool);
+		(void) pthread_mutex_unlock (thpool->mutex);
 
 		thpool_delete (thpool);
 	}

@@ -257,11 +257,9 @@ static void log_test_outside (void *data) {
 
 static void log_test_run_outside (Cerver *cerver) {
 
-	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
-
 	__atomic_store_n (&log_test_outside_done, false, __ATOMIC_RELEASE);
 	test_check_int_eq (thpool_add_work (cerver->thpool, log_test_outside, NULL), 0, NULL);
-	while (!__atomic_load_n (&log_test_outside_done, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+	test_wait_until (__atomic_load_n (&log_test_outside_done, __ATOMIC_ACQUIRE));
 
 }
 
@@ -344,8 +342,7 @@ static void log_test_request (const u16 port, const char *request) {
 
 	// it is not answered until another request completes it
 	if (strstr (request, "/api/hold")) {
-		const struct timespec interval = { 0, LOG_TEST_INTERVAL };
-		while (!__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+		test_wait_until (__atomic_load_n (&log_test_held, __ATOMIC_ACQUIRE));
 
 		log_test_held_fd = fd;
 

@@ -96,7 +96,7 @@ static void load_slow (const HttpReceive *receive, const HttpRequest *request) {
 
 	(void) __atomic_add_fetch (&load_slow_started, 1, __ATOMIC_RELEASE);
 
-	while (!__atomic_load_n (&load_gate, __ATOMIC_ACQUIRE)) (void) usleep (LOAD_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&load_gate, __ATOMIC_ACQUIRE));
 
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "slow");
 

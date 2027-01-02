@@ -8,6 +8,11 @@
 #include <string.h>
 #include <time.h>
 
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
 // setvbuf () allocates the buffer with its default size
 #define TEST_OUTPUT_DEFAULT_BUFFER_SIZE		0
 
@@ -347,6 +352,83 @@ static inline uint64_t test_wait_counter_64 (
 	return value;
 
 }
+
+// the most that a test waits for a condition of another thread, with the scale of the run. It is much more than what
+// any of them takes in a slow machine: it is not a check of the time, a condition that never comes fails its test
+#ifndef TEST_WAIT_LIMIT_SECONDS
+	#define TEST_WAIT_LIMIT_SECONDS			64
+#endif
+
+// when a wait that starts now has to end, for test_wait_check ()
+static inline double test_wait_limit (void) {
+
+	return test_wait_now () + (double) (TEST_WAIT_LIMIT_SECONDS * test_time_scale ());
+
+}
+
+// less than PIPE_BUF: a pipe that can be written has a place for all of it
+#define TEST_WAIT_MESSAGE_SIZE				1024
+#define TEST_WAIT_MESSAGE_MILLISECONDS		1000
+
+// ends the test with the condition that did not come and the place that waited for it. Any thread can wait, and others
+// can hold the locks of the output, that fprintf () takes, exit () too, and _exit () with TSan: nothing here takes one.
+// A full pipe that nobody reads loses the message
+static inline void test_wait_expired (const char *condition, const char *file, const int line) {
+
+	char message[TEST_WAIT_MESSAGE_SIZE] = { 0 };
+	(void) snprintf (message, TEST_WAIT_MESSAGE_SIZE, "%s:%d -> Waited too long for: %s\n", file, line, condition);
+
+	struct pollfd output = { STDERR_FILENO, POLLOUT, 0 };
+	if (poll (&output, 1, TEST_WAIT_MESSAGE_MILLISECONDS) > 0) {
+		const ssize_t written = write (STDERR_FILENO, message, strlen (message));
+		(void) written;
+	}
+
+	(void) kill (getpid (), SIGKILL);
+
+	// kill () of the own process does not return
+	_exit (EXIT_FAILURE);
+
+}
+
+static inline void test_wait_pause (void) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	(void) nanosleep (&interval, NULL);
+
+}
+
+// a pause that leaves the mutex to the thread that changes the condition
+static inline void test_wait_pause_unlocked (pthread_mutex_t *mutex) {
+
+	(void) pthread_mutex_unlock (mutex);
+	test_wait_pause ();
+	(void) pthread_mutex_lock (mutex);
+
+}
+
+// for a loop with more than a pause: each turn checks the limit that test_wait_limit () gave before the first one
+#define																\
+	test_wait_check(limit, condition)								\
+	({																\
+		if (test_wait_now () >= (limit)) {							\
+			test_wait_expired (condition, __FILE__, __LINE__);		\
+		}															\
+	})
+
+// waits for the condition with the pause between its looks, that can be any statement
+#define																\
+	test_wait_until_with(condition, pause)							\
+	({																\
+		const double test_wait_end = test_wait_limit ();			\
+		while (!(condition)) {										\
+			test_wait_check (test_wait_end, #condition);			\
+			pause;													\
+		}															\
+	})
+
+// a loop that waits for another thread uses this one, so it can not wait forever
+#define test_wait_until(condition) test_wait_until_with (condition, test_wait_pause ())
 
 // adds one to a counter that is read by other threads
 static inline void test_counter_add (unsigned int *counter) {

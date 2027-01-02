@@ -57,7 +57,7 @@ static size_t websocket_expected_size = 0;
 static void websocket_echo (HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size) {
 
 	// the test waits for every message: the queue keeps them
-	while (http_web_socket_send (web_socket, type, data, size) == HTTP_WEB_SOCKET_SEND_DROPPED) (void) usleep (1 << 10);
+	test_wait_until (http_web_socket_send (web_socket, type, data, size) != HTTP_WEB_SOCKET_SEND_DROPPED);
 
 }
 
@@ -158,9 +158,9 @@ static void websocket_exchange (HttpWebSocketClient *client, const unsigned int 
 	websocket_expect (size);
 
 	for (unsigned int index = 0; index < count; index++) {
-		while (http_web_socket_client_send_binary (client, websocket_expected, size) == HTTP_WEB_SOCKET_SEND_DROPPED) {
-			(void) usleep (1 << 10);
-		}
+		test_wait_until (
+			http_web_socket_client_send_binary (client, websocket_expected, size) != HTTP_WEB_SOCKET_SEND_DROPPED
+		);
 	}
 
 	test_check_unsigned_eq (test_wait_counter (&websocket_counters.messages, count, TEST_WAIT_SECONDS), count, NULL);

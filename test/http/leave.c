@@ -128,7 +128,7 @@ static void leave_hold (const HttpReceive *receive, const HttpRequest *request) 
 
 	(void) __atomic_add_fetch (&leave_held, 1, __ATOMIC_RELEASE);
 
-	while (!__atomic_load_n (&leave_gate, __ATOMIC_ACQUIRE)) (void) usleep (LEAVE_LISTEN_INTERVAL);
+	test_wait_until (__atomic_load_n (&leave_gate, __ATOMIC_ACQUIRE));
 
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "held");
 
@@ -819,7 +819,7 @@ static void leave_queue_hold (void) {
 
 	__atomic_store_n (&leave_blocked, true, __ATOMIC_SEQ_CST);
 
-	while (!__atomic_load_n (&leave_queued, __ATOMIC_SEQ_CST)) (void) usleep (LEAVE_LISTEN_INTERVAL);
+	test_wait_until (__atomic_load_n (&leave_queued, __ATOMIC_SEQ_CST));
 
 }
 
@@ -1079,7 +1079,7 @@ static void leave_queue_events_start (LeaveServer *server, const u32 timeout, in
 	static const char request[] = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n";
 	*held = leave_connect (server->port);
 	test_check_true (send (*held, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
-	while (!__atomic_load_n (&leave_held, __ATOMIC_ACQUIRE)) (void) usleep (LEAVE_LISTEN_INTERVAL);
+	test_wait_until (__atomic_load_n (&leave_held, __ATOMIC_ACQUIRE));
 
 }
 

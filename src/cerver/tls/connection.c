@@ -331,6 +331,8 @@ static bool tls_connection_wait_writable (
 
 	const int fd = tls_connection_fd (connection);
 
+	if (deadline) socket_wait_watch_kept (deadline, tls_connection_output_waiting (connection));
+
 	return deadline ?
 		socket_wait_writable_idle (fd, idle, deadline, cancelled) :
 		tls_connection_wait (fd, POLLOUT, deadline);
@@ -1204,6 +1206,7 @@ static void tls_send_join_flush (TlsSend *send) {
 
 	if (send->joined && !send->failed) {
 		send->failed = !tls_connection_encrypt (send->connection, tls_connection_send_scratch, send->joined);
+		if (!send->failed) socket_wait_watch_written (send->deadline, send->joined);
 		send->joined = 0;
 
 		if (send->failed) send->error = EPIPE;
@@ -1221,8 +1224,9 @@ static void tls_send_part (TlsSend *send, const u8 *data, size_t size) {
 		if (!send->joined && (size >= TLS_RECORD_PLAINTEXT_SIZE)) {
 			send->failed = !tls_connection_encrypt (send->connection, data, TLS_RECORD_PLAINTEXT_SIZE);
 			if (send->failed) send->error = EPIPE;
-			else if (send->blocking && tls_send_flush_over_mark (send)) {
-				send->failed = true;
+			else {
+				socket_wait_watch_written (send->deadline, TLS_RECORD_PLAINTEXT_SIZE);
+				if (send->blocking && tls_send_flush_over_mark (send)) send->failed = true;
 			}
 
 			data += TLS_RECORD_PLAINTEXT_SIZE;
@@ -1352,7 +1356,11 @@ static u8 tls_connection_send_file_ktls (
 				const int failure = errno;
 				(void) pthread_mutex_unlock (&connection->mutex);
 
-				if (result > 0) total += (size_t) result;
+				if (result > 0) {
+					total += (size_t) result;
+					socket_wait_watch_written (deadline, (size_t) result);
+				}
+
 				else if (!result || ((failure != EINTR) && !tls_connection_would_block (failure))) {
 					if (error) *error = result ? failure : 0;
 					retval = 1;

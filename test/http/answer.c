@@ -106,7 +106,7 @@ static void answer_gate_set (const bool open) {
 
 static void answer_gate_wait (void) {
 
-	while (!__atomic_load_n (&answer_gate, __ATOMIC_ACQUIRE)) (void) usleep (ANSWER_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&answer_gate, __ATOMIC_ACQUIRE));
 
 }
 
@@ -119,7 +119,7 @@ static void answer_last (const HttpReceive *receive, const HttpRequest *request)
 
 	answer_count (&answer_started);
 
-	while (!__atomic_load_n (&answer_last_gate, __ATOMIC_ACQUIRE)) (void) usleep (ANSWER_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&answer_last_gate, __ATOMIC_ACQUIRE));
 
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "last");
 

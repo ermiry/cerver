@@ -39,8 +39,6 @@
 // a delay that only a second request to stop ends in time
 #define LEAVE_DELAY_MILLISECONDS			(1 << 16)
 
-#define LEAVE_MICROSECONDS					1000
-
 // the turns that the client waits for the GOAWAY of a connection that already answered
 #define LEAVE_GOAWAY_ATTEMPTS				(1 << 9)
 #define LEAVE_GOAWAY_MILLISECONDS			(1 << 4)
@@ -65,7 +63,7 @@ static void leave_slow (const HttpReceive *receive, const HttpRequest *request) 
 
 	(void) __atomic_add_fetch (&leave_slow_started, 1, __ATOMIC_RELEASE);
 
-	while (!__atomic_load_n (&leave_gate, __ATOMIC_ACQUIRE)) (void) usleep (LEAVE_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&leave_gate, __ATOMIC_ACQUIRE));
 
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "slow");
 

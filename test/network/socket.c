@@ -431,8 +431,7 @@ static void test_socket_send_turn (void) {
 	// a thread whose stop ended its sends does not wait for the others
 	const bool stopped = true;
 	socket_send_set_stop (&stopped, SOCKET_TEST_STOP_TIMEOUT);
-	const struct timespec interval = { 0, SOCKET_TEST_TURN_NANOSECONDS };
-	while (!socket_send_stop_expired ()) (void) nanosleep (&interval, NULL);
+	test_wait_until (socket_send_stop_expired ());
 
 	__atomic_store_n (&turn.socket->send_waiting, 1, __ATOMIC_SEQ_CST);
 

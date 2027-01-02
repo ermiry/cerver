@@ -63,9 +63,6 @@
 #define FAULTS_TEST_STREAM_WORD				4
 #define FAULTS_TEST_STREAM_ID				1
 
-// the microseconds between two looks at the faults
-#define FAULTS_TEST_STREAM_WAIT				1000
-
 // a header block with only the static field of :status 200
 #define FAULTS_TEST_STREAM_STATUS			0x88
 
@@ -386,7 +383,7 @@ static void *faults_test_stream_thread (void *stream_ptr) {
 	faults_test_stream_open (fd);
 
 	// the client fills the buffers of the socket meanwhile
-	while (faults_triggered (FAULTS_FUNCTION_POLL) == stream->triggered) (void) usleep (FAULTS_TEST_STREAM_WAIT);
+	test_wait_until (faults_triggered (FAULTS_FUNCTION_POLL) != stream->triggered);
 
 	// the bytes that the client sent before and after the failure
 	Http2Frame frame;

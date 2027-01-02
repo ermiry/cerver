@@ -29,6 +29,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
@@ -231,6 +232,9 @@ struct Http2Stream {
 	// when a whole write is in the queue. With the mutex of the connection
 	u64 response_framed;
 
+	// where its last bytes are between the ones of the other streams of its connection
+	HttpPressurePlaces places;
+
 	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
 	bool tunnel;
 
@@ -288,6 +292,19 @@ struct Http2Stream {
 	// when the response has to be out once its handler ended, and what the connection had sent when it was set
 	double send_deadline;
 	u64 send_framed;
+
+	// when that time was set, what had left the stream then, and the first time that it was set for the response
+	double send_since;
+	u64 send_left;
+	double send_first;
+	// what its client had confirmed of the connection, if it is known, and when: its loop asks for it after it wrote,
+	// only when the response is still there, and until then the response is one of the uncounted ones of the connection
+	u64 send_acked;
+	double send_acked_since;
+	bool send_known;
+	bool send_uncounted;
+	// its handler gave it by pieces, so the most time of all its sends does not end what is left of it
+	bool send_pieces;
 
 	// the WebSocket of the stream, that its loop has: what its client sent and it did not read, a write that waits
 	// for a place in the queue, and an abort of the WebSocket that resets the stream
@@ -529,6 +546,12 @@ struct Http2Connection {
 	u64 framed;
 	unsigned int n_senders;
 
+	// the responses whose handler ended and whose loop did not ask yet what their client confirmed
+	unsigned int n_uncounted;
+
+	// when their count starts, if no write that starts it came before; 0 when none of them waits for the next write
+	double count_deadline;
+
 	// a write of a WebSocket waits for a place in the queue
 	bool tunnels_blocked;
 
@@ -541,9 +564,32 @@ struct Http2Connection {
 	// the timer of the loop has that deadline
 	bool timer_set;
 
+	// the bytes that left the streams and that the socket did not take in the last write of the loop, or all the ones
+	// of the output since it was filled: never less than what waits above the socket
+	size_t output_kept;
+
+	// what left all the streams, of the bodies of their responses: with atomic operations, a thread that writes its
+	// stream has not the mutex. And how many of them had their time taken, and until when they pay for the silence of
+	// their client from the moment that each one left
+	u64 responses_left;
+	u64 responses_timed;
+	u64 responses_paid;
+
+	// what its client took of them that already paid for its silence, until when it did, and when it was looked at
+	// last: with the mutex of the relief
+	u64 pressure_taken;
+	u64 pressure_paid;
+	u64 pressure_looked;
+
 	// only of the loop: when the output has to be written, and the end of the linger
 	double output_deadline;
 	double linger_deadline;
+
+	// only of the loop: when the count of that deadline started, 0 if what its client confirmed is not known; what
+	// its client had confirmed of the connection then; and the last time that data of a response went to the output
+	double output_since;
+	u64 output_acked;
+	double output_data;
 
 	// it is in the list of its loop of the ones that wait for their client to receive the end, with the links of idle
 	bool lingers;

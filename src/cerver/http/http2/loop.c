@@ -30,6 +30,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limits.h"
 #include "cerver/http/core/pressure.h"
 #include "cerver/http/events/internal.h"
 #include "cerver/http/headers/fields.h"
@@ -71,6 +72,9 @@
 
 // a timer goes past its deadline, never before it
 #define HTTP2_LOOP_TIMER_MARGIN					1
+
+// the part of a send timeout that the responses without a count wait for the next write of their connection
+#define HTTP2_LOOP_COUNT_PART					32
 
 // the bytes of a file that are read at once
 #define HTTP2_LOOP_FILE_SIZE					(1 << 14)
@@ -391,7 +395,20 @@ static void http2_loop_tunnel_notify (Http2Stream *stream) {
 
 }
 
+// called with the mutex of the connection
+static void http2_loop_send_counted (Http2Connection *connection, Http2Stream *stream) {
+
+	if (stream->send_uncounted) {
+		stream->send_uncounted = false;
+		connection->n_uncounted -= 1;
+		if (!connection->n_uncounted) connection->count_deadline = 0;
+	}
+
+}
+
 void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
+
+	http2_loop_send_counted (connection, stream);
 
 	http2_loop_sending_remove (connection, stream);
 
@@ -703,12 +720,19 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 
 			connection->n_senders += 1;
 
+			// what its client took so far, for a send deadline that is renewed while it takes the response
+			http_response_renew_stream (stream->receive, stream->send_window <= 0, stream->response_framed);
+
 			// a pool that needs the thread ends the wait, as the time of the send does
 			const int waited = http_pressure_stream_wait (
 				stream->receive, stream->send_window <= 0,
-				(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_framed
+				(stream->send_window <= 0) || (connection->send_window <= 0),
+				stream->response_framed, connection->output_kept, &stream->places
 			) ?
 				ETIMEDOUT : http2_connection_wait_part (connection, &connection->condition, stream->send_until);
+
+			// its wait with its window closed is over, whatever its window is now
+			http_response_renew_stream_left (stream->receive);
 
 			stream->send_error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 
@@ -916,6 +940,19 @@ static int http2_loop_end_sends (Http2Stream *stream) {
 
 }
 
+// the send timeout that nobody chose is the time that a client has to take a part of what its connection sends, and
+// not all of it, as the one of each response is (http_cerver_set_send_progress ())
+static bool http2_loop_output_renews (const Http2Connection *connection) {
+
+	const HttpCerver *http_cerver = connection->http_cerver;
+	const Cerver *cerver = connection->cerver;
+
+	return http_cerver && http_cerver->send_progress && !http_cerver->send_timeout_set
+		&& cerver && !cerver->send_timeout_set
+		&& http_cerver_get_send_pressure_relief (http_cerver);
+
+}
+
 // the time that what is left of a response has, once its handler ended
 // called with the mutex of the connection
 static void http2_loop_send_deadline_set (Http2Stream *stream, const double now) {
@@ -924,6 +961,18 @@ static void http2_loop_send_deadline_set (Http2Stream *stream, const double now)
 
 	stream->send_deadline = now + http2_loop_send_time (connection);
 	stream->send_framed = connection->framed;
+
+	stream->send_since = now;
+	stream->send_left = stream->response_framed;
+	if (stream->send_first <= 0) stream->send_first = now;
+
+	// what its client confirmed is not asked for here: it is a call to the kernel, and almost all the responses leave
+	// whole in the next write (http2_loop_count_sends ())
+	stream->send_known = false;
+	if (stream->in_table && !stream->tunnel && !stream->send_uncounted && http2_loop_output_renews (connection)) {
+		stream->send_uncounted = true;
+		connection->n_uncounted += 1;
+	}
 
 	http2_loop_deadline_add (connection, stream->send_deadline);
 
@@ -1474,9 +1523,17 @@ static u8 http2_loop_fill_data (Http2Connection *connection, Http2Stream *stream
 		connection->queued[stream->schedule.priority.urgency] -= length;
 
 		stream->response_framed += length;
+		if (length) {
+			http_pressure_sent (
+				connection->http_cerver, connection, &stream->places, stream->response_framed, length
+			);
+		}
 
 		http2_connection_updates_sent (connection, (u32) length);
 		connection->framed += length;
+
+		// the most time of an output that is renewed is counted from the last data of a response
+		if (length) connection->output_data = http2_time ();
 
 		if (end) http2_loop_answered (stream, HTTP2_STREAM_EVENT_SEND_DATA_END);
 	}
@@ -1541,6 +1598,8 @@ static void http2_loop_fill (Http2Connection *connection) {
 
 	if (failed) __atomic_store_n (&connection->broken, true, __ATOMIC_RELEASE);
 
+	connection->output_kept = http2_bytes_count (&queue->output);
+
 	// what only has trailers or resets left them in the frames that are ready
 	http2_queue_take_control (queue);
 
@@ -1566,6 +1625,15 @@ static bool http2_loop_output_is_pending (const Http2Connection *connection) {
 	TlsConnection *tls = http2_loop_tls (connection);
 
 	return http2_bytes_count (&connection->queue.output) || (tls && tls_connection_output_waiting (tls));
+
+}
+
+// the bytes of it
+static size_t http2_loop_output_left (const Http2Connection *connection) {
+
+	TlsConnection *tls = http2_loop_tls (connection);
+
+	return http2_bytes_count (&connection->queue.output) + (tls ? tls_connection_output_waiting (tls) : 0);
 
 }
 
@@ -1614,6 +1682,81 @@ static bool http2_loop_write_records (Http2Connection *connection) {
 
 }
 
+// the count of an output that waits for its socket starts: what its client confirmed so far
+static void http2_loop_output_count (Http2Connection *connection, const double now) {
+
+	u64 acked = 0;
+	bool closed = false;
+	const bool known = http_pressure_acked (connection->socket->sock_fd, &acked, &closed);
+
+	connection->output_since = known ? now : 0;
+	connection->output_acked = acked;
+
+}
+
+// an output waited a send timeout for its socket. With its connection open, its client is given that time again when
+// it confirmed, since the count started, what the least rate asks for, and something: one that takes its responses
+// slowly is not one that left. A connection that ends, that lingers or whose cerver stops keeps the time that it had.
+// Each response has the most time of its own (http_cerver_set_send_max_milliseconds ()); the output has the same
+// one from the last data of a response that it took, so that a client that only asks for frames of control, that
+// are answered, is not given the time forever
+static bool http2_loop_output_renewed (Http2Connection *connection, const double now) {
+
+	bool renewed = false;
+
+	u64 acked = 0;
+	bool closed = false;
+
+	if (
+		(connection->loop_state == HTTP2_LOOP_STATE_OPEN) && (connection->drain == HTTP2_DRAIN_NONE)
+		&& !cerver_is_stopping (connection->cerver) && (connection->output_since > 0)
+		&& http2_loop_output_renews (connection)
+		&& http_pressure_acked (connection->socket->sock_fd, &acked, &closed)
+	) {
+		const u64 took = (acked > connection->output_acked) ? (acked - connection->output_acked) : 0;
+		const double least = (double) http_cerver_get_send_pressure_min_rate (connection->http_cerver)
+			* (now - connection->output_since);
+		const double most = http2_loop_seconds (connection->http_cerver->send_max);
+
+		if (took && ((double) took >= least) && ((now - connection->output_data) < most)) {
+			connection->output_deadline = now + http2_loop_send_time (connection);
+			connection->output_since = now;
+			connection->output_acked = acked;
+
+			renewed = true;
+		}
+	}
+
+	return renewed;
+
+}
+
+// the responses whose handler ended and that are still there after a write have their count from now: what their client
+// confirmed of the connection so far, that is asked for once for all of them. One whose count could not start is only
+// given more time by what leaves its stream, or by its turn
+// called with the mutex of the connection
+static void http2_loop_count_sends (Http2Connection *connection) {
+
+	u64 acked = 0;
+	bool closed = false;
+	const bool known = http_pressure_acked (connection->socket->sock_fd, &acked, &closed);
+	const double now = http2_time ();
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		Http2Stream *stream = connection->streams[index];
+
+		if (stream && stream->send_uncounted) {
+			stream->send_known = known;
+			stream->send_acked = acked;
+			stream->send_acked_since = now;
+
+			http2_loop_send_counted (connection, stream);
+		}
+	}
+
+}
+
 // writes what the socket takes, one output at most: the other connections of the loop have their turns
 static void http2_loop_write (Http2Connection *connection) {
 
@@ -1629,13 +1772,21 @@ static void http2_loop_write (Http2Connection *connection) {
 
 	if (taken && http2_bytes_count (&connection->queue.output)) taken = http2_loop_write_output (connection);
 
+	const size_t kept = taken ? 0 : http2_loop_output_left (connection);
+
 	(void) pthread_mutex_lock (&connection->mutex);
 
-	// a full output has a time to be written, it is not a new one with each byte that the client reads
+	connection->output_kept = kept;
+
+	// a full output has a time to be written, it is not a new one with each byte that the client reads: when it
+	// passes, the client that confirmed enough of it is given another one (http2_loop_output_renewed ())
 	if (taken) connection->output_deadline = 0;
 
 	else if (connection->output_deadline <= 0) {
-		connection->output_deadline = http2_time () + http2_loop_send_time (connection);
+		const double now = http2_time ();
+
+		connection->output_deadline = now + http2_loop_send_time (connection);
+		http2_loop_output_count (connection, now);
 		http2_loop_deadline_add (connection, connection->output_deadline);
 	}
 
@@ -1649,6 +1800,19 @@ static void http2_loop_write (Http2Connection *connection) {
 		http2_bytes_count (&connection->queue.control)
 		|| http2_connection_has_sender (connection)
 	);
+
+	// with more to write that the socket can take, the next write comes at once and can be the last one of them. But the
+	// socket can be full now, and then that write only comes once its client read a good part of it, that can take longer
+	// than a send timeout: they only wait for it a part of that time (http2_loop_expire_count ())
+	if (connection->n_uncounted) {
+		if (!connection->writes_more) http2_loop_count_sends (connection);
+
+		else if ((connection->count_deadline <= 0) && (connection->loop_state == HTTP2_LOOP_STATE_OPEN)) {
+			connection->count_deadline = http2_loop_seconds (connection->loop->now)
+				+ (http2_loop_send_time (connection) / HTTP2_LOOP_COUNT_PART);
+			http2_loop_deadline_add (connection, connection->count_deadline);
+		}
+	}
 
 	// a connection that has nothing to send does not keep memory for it
 	if (taken && !connection->writes_more) http2_queue_clear (&connection->queue);
@@ -3013,13 +3177,64 @@ static void http2_loop_expire_waiting (Http2Connection *connection, const double
 
 }
 
-// what is left of a response whose handler ended has a time to leave: it gets another one only when its stream has
-// a window and the connection sent at least an output in it, so it only waited for its turn
+// what is left of a response whose handler ended, of a client that takes it: with the send timeout that nobody
+// chose and its connection open, what left the stream since its time was set is what the least rate asks for, and
+// something, and the response did not pass the most time of all its sends. A stream by pieces has no such time here:
+// its handler ended, so no thread waits for it to end, and what is left is at the most what a stream and its
+// connection keep to send, that ends by itself at the least rate
+// called with the mutex of the connection
+static bool http2_loop_response_taken (const Http2Connection *connection, const Http2Stream *stream, const double now) {
+
+	bool taken = false;
+
+	if (
+		!stream->tunnel && (connection->loop_state == HTTP2_LOOP_STATE_OPEN)
+		&& (connection->drain == HTTP2_DRAIN_NONE) && !cerver_is_stopping (connection->cerver)
+		&& http2_loop_output_renews (connection)
+	) {
+		// with a window closed, only what left the stream: its client can not take more of it. With the two open,
+		// what its client confirmed of the connection: the socket can take nothing for a while from a client that
+		// reads, and a stream that waits for its turn is not one that nobody takes
+		// each one is counted from its own moment
+		u64 took = 0;
+		double since = stream->send_since;
+		if ((stream->send_window <= 0) || (connection->send_window <= 0)) {
+			took = stream->response_framed - stream->send_left;
+		}
+
+		else {
+			u64 acked = 0;
+			bool closed = false;
+			if (
+				stream->send_known && http_pressure_acked (connection->socket->sock_fd, &acked, &closed)
+				&& (acked > stream->send_acked)
+			) {
+				took = acked - stream->send_acked;
+				since = stream->send_acked_since;
+			}
+		}
+
+		const double least = (double) http_cerver_get_send_pressure_min_rate (connection->http_cerver)
+			* (now - since);
+		const double most = http2_loop_seconds (connection->http_cerver->send_max);
+
+		taken = took && ((double) took >= least)
+			&& (stream->send_pieces || ((now - stream->send_first) < most));
+	}
+
+	return taken;
+
+}
+
+// what is left of a response whose handler ended has a time to leave: it gets another one when its stream has a
+// window and the connection sent at least an output in it, so it only waited for its turn, or when its client took
+// enough of it (http2_loop_response_taken ())
 // called with the mutex of the connection
 static void http2_loop_expire_response (Http2Connection *connection, Http2Stream *stream, const double now) {
 
-	const bool turns = (stream->send_window > 0)
-		&& ((connection->framed - stream->send_framed) >= HTTP2_QUEUE_OUTPUT_SIZE);
+	const bool turns = ((stream->send_window > 0)
+		&& ((connection->framed - stream->send_framed) >= HTTP2_QUEUE_OUTPUT_SIZE))
+		|| http2_loop_response_taken (connection, stream, now);
 
 	if (turns) http2_loop_send_deadline_set (stream, now);
 
@@ -3051,6 +3266,23 @@ static void http2_loop_expire_responses (Http2Connection *connection, const doub
 
 }
 
+// the next write did not come soon: the responses that wait for it have their count from now, whether the socket is full
+// or not. It gives no time to a client: the least that it has to take is the one of the time of its count
+static void http2_loop_expire_count (Http2Connection *connection, const double now) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if ((connection->count_deadline > 0) && (now >= connection->count_deadline)) {
+		if (connection->n_uncounted && (connection->loop_state == HTTP2_LOOP_STATE_OPEN)) http2_loop_count_sends (connection);
+
+		// also in a connection that ends: a time that passed would be the next one of its timer again
+		connection->count_deadline = 0;
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 // returns true when the wait for the client of a connection that ends is over
 static bool http2_loop_linger_expired (Http2Connection *connection, const double now) {
 
@@ -3063,7 +3295,8 @@ static bool http2_loop_linger_expired (Http2Connection *connection, const double
 
 static void http2_loop_expire_connection (Http2Connection *connection, const double now) {
 
-	const bool output = (connection->output_deadline > 0) && (now >= connection->output_deadline);
+	const bool output = (connection->output_deadline > 0) && (now >= connection->output_deadline)
+		&& !http2_loop_output_renewed (connection, now);
 
 	if (output || http2_loop_linger_expired (connection, now)) {
 		if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) http2_loop_end (connection, false);
@@ -3127,6 +3360,7 @@ static void http2_loop_deadlines (Http2Connection *connection) {
 	}
 
 	http2_loop_deadline_add (connection, connection->output_deadline);
+	http2_loop_deadline_add (connection, connection->count_deadline);
 	http2_loop_deadline_add (connection, connection->linger_deadline);
 	http2_loop_deadline_add (connection, connection->block_deadline);
 
@@ -3154,6 +3388,8 @@ void http2_loop_timeout (Http2Connection *connection) {
 		http2_loop_expire_waiting (connection, now);
 		http2_loop_expire_responses (connection, now);
 	}
+
+	http2_loop_expire_count (connection, now);
 
 	http2_loop_deferred_check (connection);
 

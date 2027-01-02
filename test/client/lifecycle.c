@@ -1043,8 +1043,7 @@ static void *lifecycle_closing_delete_again (void *event_data_ptr) {
 	if (connection) {
 		lifecycle_connection_shut (connection);
 
-		const struct timespec interval = { 0, 1000000 };
-		while (!__atomic_load_n (&connection->ending, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+		test_wait_until (__atomic_load_n (&connection->ending, __ATOMIC_ACQUIRE));
 	}
 
 	client_delete (client);
@@ -1660,9 +1659,10 @@ static void test_lifecycle_receive_teardown (void) {
 
 		if (i) test_check_unsigned_eq (client_connection_get_next_packet (client, connection), 0, NULL);
 		else {
-			while (!__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST)) {
-				test_check_unsigned_eq (client_receive (client, connection), 0, NULL);
-			}
+			test_wait_until_with (
+				__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST),
+				test_check_unsigned_eq (client_receive (client, connection), 0, NULL)
+			);
 		}
 
 		test_check_unsigned_eq (__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST), 1, NULL);
@@ -2303,7 +2303,10 @@ static void *lifecycle_start_once (void *connection_ptr) {
 	// without a sleep, so all of them start it in the same microsecond
 	(void) __atomic_add_fetch (&lifecycle_start_ready, 1, __ATOMIC_SEQ_CST);
 	unsigned int looks = 0;
+	const double limit = test_wait_limit ();
 	while (__atomic_load_n (&lifecycle_start_ready, __ATOMIC_SEQ_CST) < LIFECYCLE_START_THREADS) {
+		test_wait_check (limit, "the threads that start the connection");
+
 		// valgrind runs one thread at a time
 		looks += 1;
 		if (!(looks % LIFECYCLE_START_LOOKS)) (void) sched_yield ();

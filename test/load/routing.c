@@ -71,7 +71,6 @@
 #define ROUTING_REQUEST_HOLD			3
 
 #define ROUTING_SLOW_MICROSECONDS		250000
-#define ROUTING_HOLD_MICROSECONDS		10000
 
 // more bytes than the ones that the sockets between the balancer and a service keep
 #define ROUTING_STUCK_BODY_SIZE			(1 << 26)
@@ -174,7 +173,7 @@ static void routing_hold (void) {
 
 	test_counter_add (&held);
 
-	while (!__atomic_load_n (&released, __ATOMIC_SEQ_CST)) (void) usleep (ROUTING_HOLD_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&released, __ATOMIC_SEQ_CST));
 
 }
 

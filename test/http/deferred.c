@@ -120,7 +120,9 @@ typedef enum DeferredWork {
 	DEFERRED_WORK_JSON			= 3,
 	DEFERRED_WORK_TEXT			= 4,
 	// like them, around the deadline of its request
-	DEFERRED_WORK_EDGE			= 5
+	DEFERRED_WORK_EDGE			= 5,
+	// answers with a body that its client takes for longer than the send timeout
+	DEFERRED_WORK_LARGE			= 6
 
 } DeferredWork;
 
@@ -218,6 +220,31 @@ static void deferred_render (const HttpReceive *receive, const unsigned int id, 
 
 }
 
+// a body that a client takes for some send timeouts: a thread of the application sends it, and not the one that
+// handled its request
+#define DEFERRED_LARGE_SIZE					((size_t) 1 << 24)
+
+static unsigned int deferred_large_sent = 0;
+static unsigned int deferred_large_failed = 0;
+
+static void deferred_large (const HttpReceive *receive) {
+
+	char *body = (char *) malloc (DEFERRED_LARGE_SIZE);
+	test_check_ptr (body);
+	(void) memset (body, 'a', DEFERRED_LARGE_SIZE);
+
+	if (http_response_render_text (receive, HTTP_STATUS_OK, body, DEFERRED_LARGE_SIZE)) {
+		test_counter_add (&deferred_large_failed);
+	}
+
+	else {
+		test_counter_add (&deferred_large_sent);
+	}
+
+	free (body);
+
+}
+
 static void deferred_complete (const HttpReceive *receive) {
 
 	if (http_receive_complete (receive)) test_counter_add (&deferred_late);
@@ -265,6 +292,7 @@ static void deferred_job_run (const DeferredJob *job) {
 			deferred_edge_sleep (job->id);
 			deferred_render (job->receive, job->id, (job->id % DEFERRED_PIPELINED) ? DEFERRED_WORK_JSON : DEFERRED_WORK_TEXT);
 			break;
+		case DEFERRED_WORK_LARGE: deferred_large (job->receive); break;
 		default: break;
 	}
 
@@ -358,6 +386,19 @@ static void deferred_open (const HttpReceive *receive, const HttpRequest *reques
 static void *deferred_other_thread_work (void *receive_ptr) {
 
 	return http_receive_defer ((const HttpReceive *) receive_ptr) ? receive_ptr : NULL;
+
+}
+
+static void deferred_notice (const HttpDeferredAbandon reason, void *args);
+static void deferred_delete (void *args);
+
+// its response is sent later, by a thread of the application
+static void deferred_large_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	void *args = malloc (sizeof (unsigned int));
+	test_check_unsigned_eq (http_receive_defer_with (receive, deferred_notice, args, deferred_delete), 0, NULL);
+
+	deferred_push (receive, deferred_request_id (request), DEFERRED_WORK_LARGE);
 
 }
 
@@ -466,6 +507,35 @@ static void deferred_hold (const HttpReceive *receive, const HttpRequest *reques
 	deferred_waiting[id] = job;
 
 	test_counter_add (&deferred_held);
+
+}
+
+static unsigned int deferred_relayed = 0;
+
+// deferred without a notice, for the handler of another request: without event loops, the thread that waits for one with
+// a notice looks at its socket, and ThreadSanitizer takes the reset of a connection for the creation of its socket
+static void deferred_kept (const HttpReceive *receive, const HttpRequest *request) {
+
+	test_check_unsigned_eq (http_receive_defer (receive), 0, NULL);
+
+	const DeferredJob job = { receive, deferred_request_id (request), DEFERRED_WORK_LARGE };
+	deferred_waiting[job.id] = job;
+
+	test_counter_add (&deferred_held);
+
+}
+
+// the handler of another request, in a thread of the pool, sends the response of the first one, that was deferred, and
+// completes it; then it answers its own
+static void deferred_relay (const HttpReceive *receive, const HttpRequest *request) {
+
+	test_counter_add (&deferred_relayed);
+
+	const HttpReceive *held = deferred_waiting[1].receive;
+	deferred_large (held);
+	deferred_complete (held);
+
+	deferred_answer (receive, deferred_request_id (request));
 
 }
 
@@ -676,6 +746,7 @@ static HttpCerver *deferred_server_prepare (DeferredServer *server, const Cerver
 	http_group_add_before (group, deferred_middleware_before);
 	http_group_add_after (group, deferred_middleware_after);
 	(void) http_group_get (group, "thread/:id", deferred_other_thread);
+	(void) http_group_get (group, "large/:id", deferred_large_handler);
 	http_endpoint_set_body_streaming (http_group_post (group, "pieces/:id", deferred_pieces), true);
 	(void) http_group_get (group, "inline/:id", deferred_inline);
 	(void) http_group_get (group, "race/:id", deferred_race);
@@ -685,6 +756,8 @@ static HttpCerver *deferred_server_prepare (DeferredServer *server, const Cerver
 	(void) http_group_get (group, "hold/:id", deferred_hold);
 	(void) http_group_post (group, "hold/:id", deferred_hold);
 	(void) http_group_get (group, "full/:id", deferred_full);
+	(void) http_group_get (group, "kept/:id", deferred_kept);
+	(void) http_group_get (group, "relay/:id", deferred_relay);
 	(void) http_group_get (group, "slow/:id", deferred_slow);
 	(void) http_group_get (group, "started/:id", deferred_started);
 	(void) http_group_get (group, "sent/:id", deferred_sent);
@@ -1721,6 +1794,315 @@ static void deferred_test_edge (const CerverHandlerType type) {
 
 }
 
+// the send deadline of a deferred response is renewed while its client takes it, as the one of any other: the thread
+// that sends it is one of the application, and the next response of the same connection can be sent by another, so
+// what is kept of the renewal is of the response, and nothing of it stays in a thread when its send ends. The send
+// timeout is two seconds that count as the default one: only that one is renewed, and it is 32 seconds, so the test
+// writes the fields; each response takes four of them
+#define DEFERRED_RENEW_TIMEOUT				2000
+#define DEFERRED_RENEW_MIN_RATE				((u64) 1 << 16)
+#define DEFERRED_RENEW_BUFFER				(1 << 18)
+#define DEFERRED_RENEW_READS				20
+#define DEFERRED_RENEW_PIECE				((size_t) 104858)
+#define DEFERRED_RENEW_PATIENCE				100.0
+#define DEFERRED_RENEW_RESPONSES			2
+// the time that the application has to complete a deferred response, far from the one that each one takes
+#define DEFERRED_RENEW_DEFERRED_TIMEOUT		60000
+
+// takes a response, a piece each time and some times a second, slower with the scale of the run, until it has all of
+// it, its cerver ends it or the patience of the test ends; a piece of 0 never reads. When its cerver gave it up is when
+// the thread that sends it failed: its client can still take for a while what its kernel kept
+// returns the bytes that it took, and the seconds until that thread failed, 0 if it did not
+static size_t deferred_renew_take (const int fd, const size_t piece, double *failed) {
+
+	char *buffer = (char *) malloc (piece ? piece : 1);
+	test_check_ptr (buffer);
+
+	size_t taken = 0;
+	*failed = 0;
+
+	const double start = test_wait_now ();
+	const double patience = DEFERRED_RENEW_PATIENCE * (double) test_time_scale ();
+
+	bool ended = false;
+	while (!ended && (taken < DEFERRED_LARGE_SIZE) && ((test_wait_now () - start) < patience)) {
+		size_t left = piece;
+		while (left && !ended) {
+			const ssize_t bytes = recv (fd, buffer, left, MSG_DONTWAIT);
+			if (bytes > 0) {
+				taken += (size_t) bytes;
+				left -= (size_t) bytes;
+			}
+
+			else {
+				if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) ended = true;
+				left = 0;
+			}
+		}
+
+		// a connection that was cut is seen by its client before the thread that sends in it counts its failure
+		if (ended) (void) test_wait_counter (&deferred_large_failed, 1, TEST_WAIT_SECONDS);
+
+		if (__atomic_load_n (&deferred_large_failed, __ATOMIC_SEQ_CST)) {
+			*failed = test_wait_now () - start;
+			ended = true;
+		}
+
+		if (!ended) (void) usleep ((useconds_t) ((1000000 / DEFERRED_RENEW_READS) * test_time_scale ()));
+	}
+
+	free (buffer);
+
+	return taken;
+
+}
+
+static double deferred_renew_seconds (const unsigned int milliseconds) {
+
+	return (double) test_milliseconds (milliseconds) / 1000.0;
+
+}
+
+static void deferred_large_reset (void) {
+
+	__atomic_store_n (&deferred_large_sent, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&deferred_large_failed, 0, __ATOMIC_SEQ_CST);
+
+}
+
+static HttpCerver *deferred_renew_prepare (
+	DeferredServer *server, const CerverHandlerType type, const u32 deferred_timeout
+) {
+
+	HttpCerver *http_cerver = deferred_server_prepare (server, type, deferred_timeout);
+
+	http_cerver->send_timeout = test_milliseconds (DEFERRED_RENEW_TIMEOUT);
+	http_cerver->send_timeout_set = false;
+	server->cerver->send_timeout_set = false;
+	// no deadline is renewed without the relief of the pools, that is off by default
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
+	http_cerver_set_send_pressure_min_rate (http_cerver, DEFERRED_RENEW_MIN_RATE);
+
+	deferred_large_reset ();
+
+	return http_cerver;
+
+}
+
+// what the kernel of a client that does not read confirms by itself is far under the least rate with a small buffer
+static int deferred_renew_connect (const u16 port, const bool reads) {
+
+	const int fd = deferred_connect (port);
+
+	const int size = reads ? DEFERRED_RENEW_BUFFER : DEFERRED_FULL_BUFFER;
+	(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	return fd;
+
+}
+
+static void deferred_test_renew (const CerverHandlerType type) {
+
+	DeferredServer server;
+	(void) deferred_renew_prepare (&server, type, DEFERRED_RENEW_DEFERRED_TIMEOUT);
+
+	deferred_server_run (&server);
+
+	const int fd = deferred_renew_connect (server.port, true);
+
+	const double timeout = deferred_renew_seconds (DEFERRED_RENEW_TIMEOUT);
+
+	for (unsigned int idx = 1; idx <= DEFERRED_RENEW_RESPONSES; idx++) {
+		const double start = test_wait_now ();
+
+		deferred_send (fd, "deferred/large", idx, 1);
+
+		double failed = 0;
+		const size_t taken = deferred_renew_take (fd, DEFERRED_RENEW_PIECE, &failed);
+
+		test_check (taken >= DEFERRED_LARGE_SIZE, "a deferred response that its client took was not sent whole");
+		test_check (
+			(test_wait_now () - start) > (2.0 * timeout),
+			"the deferred response did not take more than two send timeouts"
+		);
+
+		test_check_unsigned_eq (test_wait_counter (&deferred_large_sent, idx, TEST_WAIT_SECONDS), idx, NULL);
+
+		// what is left of it: the bytes of its head
+		char rest[DEFERRED_PIECE_SIZE];
+		(void) usleep (DEFERRED_LISTEN_INTERVAL);
+		while (recv (fd, rest, sizeof (rest), MSG_DONTWAIT) > 0);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&deferred_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) close (fd);
+
+	deferred_server_stop (&server);
+
+}
+
+// the time of a deferred response that a thread of the application sends is not the one of the relief of the pools,
+// that does not watch that thread: a client that does not read ends after its first send timeout, and one that takes
+// its response is renewed until all the time of the response ends, or the one that the application has to complete it
+#define DEFERRED_RENEW_MAX					5000
+
+typedef struct DeferredRenewEnd {
+
+	// what the client takes each time, 0 for one that does not read
+	size_t piece;
+	// the milliseconds of all the sends of the response, 0 for the default
+	unsigned int send_max;
+	u32 deferred_timeout;
+	// the seconds between which its thread is given back
+	double least;
+	double most;
+	// whether it ended because the application did not complete it in time
+	bool abandoned;
+
+} DeferredRenewEnd;
+
+static void deferred_test_renew_ends (
+	const CerverHandlerType type, const DeferredRenewEnd *end, const char *message
+) {
+
+	DeferredServer server;
+	HttpCerver *http_cerver = deferred_renew_prepare (&server, type, end->deferred_timeout);
+	if (end->send_max) http_cerver_set_send_max_milliseconds (http_cerver, test_milliseconds (end->send_max));
+
+	deferred_server_run (&server);
+
+	const int fd = deferred_renew_connect (server.port, end->piece > 0);
+
+	deferred_send (fd, "deferred/large", 1, 1);
+
+	double failed = 0;
+	const size_t taken = deferred_renew_take (fd, end->piece, &failed);
+
+	(void) printf ("\t\t\t%zu bytes, its thread was given back after %.2f s\n", taken, failed);
+
+	test_check (failed > 0, message);
+	test_check (taken < DEFERRED_LARGE_SIZE, message);
+	test_check (failed >= end->least, "the deferred response ended before its time");
+	test_check (failed < end->most, message);
+
+	test_check_unsigned_eq (__atomic_load_n (&deferred_large_sent, __ATOMIC_SEQ_CST), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&deferred_large_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	deferred_check_total (1);
+	if (end->abandoned) test_check_unsigned_eq (__atomic_load_n (&deferred_late, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// the application is told once, and only when its time is the one that ended
+	const unsigned int told = end->abandoned ? 1 : 0;
+	test_check_unsigned_eq (
+		test_wait_counter (&deferred_notices[HTTP_DEFERRED_ABANDON_TIMEOUT], told, TEST_WAIT_SECONDS), told,
+		"the application was not told that its time ended, or it was told of another end"
+	);
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (http_cerver), 0,
+		"the relief ended a response of a thread of the application"
+	);
+
+	(void) close (fd);
+
+	deferred_server_stop (&server);
+
+	test_check_unsigned_eq (deferred_notices[HTTP_DEFERRED_ABANDON_TIMEOUT], told, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&deferred_deleted, __ATOMIC_SEQ_CST), 1, NULL);
+
+}
+
+static void deferred_tests_renew_ends (const CerverHandlerType type) {
+
+	const double timeout = deferred_renew_seconds (DEFERRED_RENEW_TIMEOUT);
+	const double max = deferred_renew_seconds (DEFERRED_RENEW_MAX);
+
+	const DeferredRenewEnd no_reader = {
+		0, 0, DEFERRED_RENEW_DEFERRED_TIMEOUT, 0.9 * timeout, 1.8 * timeout, false
+	};
+	deferred_test_renew_ends (
+		type, &no_reader, "the deferred response of a client that does not read was given its send timeout again"
+	);
+
+	const DeferredRenewEnd all_its_time = {
+		DEFERRED_RENEW_PIECE, DEFERRED_RENEW_MAX, DEFERRED_RENEW_DEFERRED_TIMEOUT,
+		2.0 * timeout, max + (0.8 * timeout), false
+	};
+	deferred_test_renew_ends (type, &all_its_time, "a deferred response did not end with all its time");
+
+	// all the time of its sends is the default, ten minutes: what ends it is the time to complete it
+	const DeferredRenewEnd not_completed = {
+		DEFERRED_RENEW_PIECE, 0, DEFERRED_RENEW_MAX, 2.0 * timeout, max + (0.8 * timeout), true
+	};
+	deferred_test_renew_ends (
+		type, &not_completed, "a deferred response went on after the time that the application had to complete it"
+	);
+
+}
+
+// a deferred response that a thread of the pool sends, the one of the handler of another request, is one that the
+// relief watches: with the default times, and a client that does not read it, it ends when another request waits for
+// that thread, long before its send timeout. Without event loops the thread of the request that was deferred waits for
+// it, so the pool has one more
+#define DEFERRED_RELAY_SOON					8.0
+
+static void deferred_test_relay (const CerverHandlerType type) {
+
+	const unsigned int threads = deferred_threads;
+	deferred_threads = (type == CERVER_HANDLER_TYPE_EVENTS) ? 1 : 2;
+
+	DeferredServer server;
+	HttpCerver *http_cerver = deferred_server_prepare (&server, type, DEFERRED_RENEW_DEFERRED_TIMEOUT);
+	deferred_threads = threads;
+
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
+
+	deferred_server_run (&server);
+
+	deferred_large_reset ();
+	__atomic_store_n (&deferred_relayed, 0, __ATOMIC_SEQ_CST);
+
+	// it never reads
+	const int client = deferred_renew_connect (server.port, false);
+	deferred_send (client, "deferred/kept", 1, 1);
+	test_check_unsigned_eq (test_wait_counter (&deferred_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const int relay = deferred_connect (server.port);
+	deferred_send (relay, "deferred/relay", 2, 1);
+	test_check_unsigned_eq (test_wait_counter (&deferred_relayed, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const double start = test_wait_now ();
+
+	const int waiting = deferred_connect (server.port);
+	deferred_send (waiting, "open", 3, 1);
+	deferred_check_answer (waiting, 3);
+
+	test_check (
+		(test_wait_now () - start) < (DEFERRED_RELAY_SOON * (double) test_time_scale ()),
+		"a request waited for the client of a deferred response that a thread of the pool sends"
+	);
+
+	test_check_unsigned_eq (
+		(unsigned int) http_cerver_get_send_pressure_cuts (http_cerver), 1,
+		"the relief did not end the deferred response that a thread of the pool sends"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&deferred_large_failed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&deferred_large_sent, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// the handler that sent it goes on
+	deferred_check_answer (relay, 2);
+
+	(void) close (waiting);
+	(void) close (relay);
+	(void) close (client);
+
+	deferred_server_stop (&server);
+
+}
+
 static void deferred_tests_model (const CerverHandlerType type) {
 
 	(void) printf ("\t\trace\n");
@@ -1747,6 +2129,13 @@ static void deferred_tests_model (const CerverHandlerType type) {
 	deferred_test_client (type);
 	deferred_test_half_close (type, true);
 	deferred_test_half_close (type, false);
+
+	(void) printf ("\t\trenew\n");
+	deferred_test_renew (type);
+	deferred_tests_renew_ends (type);
+
+	(void) printf ("\t\trelay\n");
+	deferred_test_relay (type);
 
 	(void) printf ("\t\tedge\n");
 	deferred_test_edge (type);

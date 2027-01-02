@@ -110,7 +110,10 @@ static void *queue_test_consumer (void *args_ptr) {
 	unsigned int last[QUEUE_TEST_PRODUCERS];
 	bool has_last[QUEUE_TEST_PRODUCERS] = { false };
 
+	const double limit = test_wait_limit ();
 	while (!queue_test_done (args)) {
+		test_wait_check (limit, "the data of the producers");
+
 		Data *data = (Data *) queue_pop (args->queue);
 		if (data) {
 			if (has_last[data->idx]) {

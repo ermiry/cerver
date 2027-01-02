@@ -1202,7 +1202,10 @@ static void test_receive_loop_piece (
 	size_t written = 0;
 	bool closed = false;
 
+	const double limit = test_wait_limit ();
 	while ((written < piece_len) && !closed && event_loop_connections (receive_loop)) {
+		test_wait_check (limit, "the loop to read the piece");
+
 		const ssize_t sent = send (client_fd, piece + written, piece_len - written, MSG_NOSIGNAL);
 
 		if (sent > 0) written += (size_t) sent;

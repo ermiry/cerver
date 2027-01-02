@@ -8,6 +8,8 @@
 #ifndef _CERVER_NETWORK_INTERNAL_H_
 #define _CERVER_NETWORK_INTERNAL_H_
 
+#include <pthread.h>
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
@@ -108,6 +110,12 @@ typedef struct SocketWaitWatch {
 	/** @brief Called once when a wait that was asked about ends, however it ended. */
 	void (*leave) (struct SocketWaitWatch *watch);
 
+	/** @brief The bytes that the sends with that deadline gave to the kernel, or to the TLS of the connection. */
+	u64 written;
+
+	/** @brief The bytes that the TLS of the connection kept in its last wait: the kernel did not take them. */
+	u64 kept;
+
 } SocketWaitWatch;
 
 /**
@@ -117,6 +125,61 @@ typedef struct SocketWaitWatch {
  * @param[in] watch the watch, that must outlive the waits of the thread; it is never released here
  */
 CERVER_HIDDEN void socket_wait_watch_set (SocketWaitWatch *watch);
+
+/**
+ * @internal
+ * @brief Counts bytes that the thread that calls sent with a deadline, for its watch: nothing without one.
+ *
+ * @param[in] deadline the deadline of the send
+ * @param[in] written the bytes
+ */
+CERVER_HIDDEN void socket_wait_watch_written (const struct timespec *deadline, const size_t written);
+
+/**
+ * @internal
+ * @brief Says what the TLS of a connection keeps before a wait of the thread that calls, for its watch.
+ *
+ * @param[in] deadline the deadline of the wait
+ * @param[in] kept the bytes
+ */
+CERVER_HIDDEN void socket_wait_watch_kept (const struct timespec *deadline, const size_t kept);
+
+/**
+ * @internal
+ * @brief How a thread renews one deadline of its sends when it passes: socket_deadline_remaining () asks it.
+ */
+typedef struct SocketDeadlineRenew {
+
+	/** @brief The deadline that can be renewed: any other one is never asked about. */
+	const struct timespec *deadline;
+
+	/**
+	 * @brief Called each time that what is left of #deadline is asked, with whether it passed. True means that it was
+	 * written again and has time left. It can be called while a mutex is held: it must not log or take another one.
+	 */
+	bool (*renew) (struct SocketDeadlineRenew *renew, const bool passed);
+
+} SocketDeadlineRenew;
+
+/**
+ * @internal
+ * @brief Sets how the thread that calls renews one deadline of its sends, NULL for none.
+ *
+ * @param[in] renew it must outlive the waits of the thread; it is never released here
+ */
+CERVER_HIDDEN void socket_deadline_renew_set (SocketDeadlineRenew *renew);
+
+/**
+ * @internal
+ * @brief Waits for the write mutex of a socket a moment, and takes it as soon as another thread leaves it. A system
+ * that can not wait like that does not wait.
+ *
+ * @param[in] mutex the write mutex
+ * @param[in] milliseconds the most time that it waits
+ * @return true with the mutex locked
+ * @since 2.5
+ */
+CERVER_HIDDEN bool socket_send_lock_moment (pthread_mutex_t *mutex, const unsigned int milliseconds);
 
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {

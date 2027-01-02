@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
 #include "cerver/events/internal.h"
+#include "cerver/http/core/connection.h"
+#include "cerver/http/core/internal.h"
 #include <cerver/network/network.h>
 
 #include <cerver/http/core/handler.h>
@@ -108,6 +111,10 @@
 // the idle connections of the test of a busy pool: the one that waited and the one that had the thread
 #define KEEPALIVE_BUSY_IDLE					2
 
+// the idle connections whose next request arrived when their cerver stops, and the kinds of those requests
+#define KEEPALIVE_ARRIVED					8
+#define KEEPALIVE_ARRIVED_REQUESTS			3
+
 #define KEEPALIVE_ALARM						256
 
 #define KEEPALIVE_NANOSECONDS_PER_MILLISECOND	1000000L
@@ -148,7 +155,6 @@ static CerverHandlerType keepalive_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 // keeps the /keepalive/block requests working until it is opened
 static pthread_mutex_t keepalive_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t keepalive_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool keepalive_gate_is_open = false;
 static unsigned int keepalive_gate_waiting = 0;
 
@@ -165,7 +171,6 @@ static void keepalive_gate_open (void) {
 
 	(void) pthread_mutex_lock (&keepalive_gate_mutex);
 	keepalive_gate_is_open = true;
-	(void) pthread_cond_broadcast (&keepalive_gate_cond);
 	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 }
@@ -193,10 +198,7 @@ static void keepalive_sleep (const long milliseconds) {
 // waits until the /keepalive/block requests are working
 static void keepalive_gate_wait_for (const unsigned int waiting) {
 
-	while (keepalive_gate_count () < waiting) {
-		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
-		(void) nanosleep (&interval, NULL);
-	}
+	test_wait_until (keepalive_gate_count () >= waiting);
 
 }
 
@@ -335,10 +337,26 @@ static void keepalive_block_handler (
 
 	(void) pthread_mutex_lock (&keepalive_gate_mutex);
 	keepalive_gate_waiting += 1;
-	while (!keepalive_gate_is_open) (void) pthread_cond_wait (&keepalive_gate_cond, &keepalive_gate_mutex);
+	test_wait_until_with (keepalive_gate_is_open, test_wait_pause_unlocked (&keepalive_gate_mutex));
 	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// GET /keepalive/late, answers right away and keeps working until the gate is opened
+static void keepalive_late_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+	(void) pthread_mutex_lock (&keepalive_gate_mutex);
+	keepalive_gate_waiting += 1;
+	test_wait_until_with (keepalive_gate_is_open, test_wait_pause_unlocked (&keepalive_gate_mutex));
+	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 }
 
@@ -400,6 +418,7 @@ static void keepalive_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (group, "keeping", keepalive_keeping_handler));
 	test_check_ptr (http_group_get (group, "stream/:status", keepalive_stream_handler));
 	test_check_ptr (http_group_get (group, "block", keepalive_block_handler));
+	test_check_ptr (http_group_get (group, "late", keepalive_late_handler));
 
 	HttpEndpoint *private_endpoint = http_group_post (group, "private", keepalive_state_handler);
 	test_check_ptr (private_endpoint);
@@ -450,6 +469,9 @@ typedef struct KeepAliveOptions {
 	// the event loop reads every request, the threads of the pool do not read the next one of an idle connection
 	bool loop_reads;
 
+	// the queue of its pool has the least place, and a request without a place does not wait for one
+	bool full;
+
 } KeepAliveOptions;
 
 typedef struct KeepAliveServer {
@@ -464,7 +486,7 @@ typedef struct KeepAliveServer {
 
 static KeepAliveOptions keepalive_options_default (void) {
 
-	KeepAliveOptions options = { keepalive_handler_type, KEEPALIVE_CONFIGURE_DEFAULT, 0, 0, 0, 0, 0, false };
+	KeepAliveOptions options = { keepalive_handler_type, KEEPALIVE_CONFIGURE_DEFAULT, 0, 0, 0, 0, 0, false, false };
 
 	return options;
 
@@ -545,6 +567,11 @@ static KeepAliveServer *keepalive_server_start (const KeepAliveOptions *options)
 	cerver_set_thpool_queue_size (cerver, KEEPALIVE_QUEUE_SIZE);
 	cerver_set_drain_timeout (cerver, KEEPALIVE_DRAIN_TIMEOUT);
 
+	if (options->full) {
+		cerver_set_thpool_queue_size (cerver, 1);
+		cerver_set_overload_policy (cerver, CERVER_OVERLOAD_POLICY_REJECT);
+	}
+
 	if (options->max_connections) cerver_set_max_connections (cerver, options->max_connections);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
@@ -589,6 +616,14 @@ static void keepalive_server_end (KeepAliveServer *server) {
 
 }
 
+static void *keepalive_teardown_thread (void *cerver_ptr) {
+
+	test_check_unsigned_eq (cerver_teardown ((Cerver *) cerver_ptr), 0, NULL);
+
+	return NULL;
+
+}
+
 static void keepalive_server_stop (KeepAliveServer *server) {
 
 	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
@@ -630,6 +665,21 @@ static void keepalive_server_wait_idle (const KeepAliveServer *server, const uns
 	}
 
 	test_check_unsigned_eq (event_loop_group_idle (server->cerver), expected, NULL);
+
+}
+
+// waits until the thpool of a cerver that is being torn down does not take more work, while one of its threads works
+static void keepalive_server_wait_refusing (const KeepAliveServer *server) {
+
+	Thpool *thpool = server->cerver->thpool;
+
+	const double deadline = test_wait_now () + (double) (KEEPALIVE_STOP_TIMEOUT * test_time_scale ());
+	while (thpool_is_accepting (thpool) && (test_wait_now () < deadline)) {
+		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_bool_eq (thpool_is_accepting (thpool), false, NULL);
 
 }
 
@@ -1658,6 +1708,315 @@ static void test_keepalive_drain_partial (void) {
 
 }
 
+// idle connections of a cerver whose threads all work for other clients: nobody waits for their next requests
+// with threads there is one for each idle connection, one that waits for a thread would not be kept
+static KeepAliveServer *keepalive_arrived_start (KeepAliveClient *clients, KeepAliveClient *busy) {
+
+	keepalive_gate_reset ();
+
+	KeepAliveOptions options = keepalive_options_default ();
+	options.threads = KEEPALIVE_ARRIVED;
+
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_start (&clients[idx], server);
+		keepalive_client_send (&clients[idx], keepalive_ok_request);
+		keepalive_client_expect_kept (&clients[idx], "HTTP/1.1 200", NULL);
+	}
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_start (&busy[idx], server);
+		keepalive_client_send (&busy[idx], "GET /keepalive/block HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	}
+
+	keepalive_gate_wait_for (KEEPALIVE_ARRIVED);
+
+	return server;
+
+}
+
+// the cerver stops with what its clients just sent in their sockets
+static void keepalive_arrived_stop (const KeepAliveServer *server, KeepAliveClient *busy) {
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+
+	keepalive_gate_open ();
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_expect_close (&busy[idx], "HTTP/1.1 200", NULL);
+		keepalive_client_expect_closed (&busy[idx]);
+		keepalive_client_end (&busy[idx]);
+	}
+
+}
+
+// the requests that are complete in the sockets of the idle connections when the cerver stops are answered, also the
+// ones with a body, and their responses say that their connections are closed
+static void test_keepalive_drain_arrived (void) {
+
+	static const char *requests[KEEPALIVE_ARRIVED_REQUESTS] = {
+		"GET /keepalive/ok HTTP/1.1\r\nHost: localhost\r\n\r\n",
+		"POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+		"POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+	};
+	static const char *bodies[KEEPALIVE_ARRIVED_REQUESTS] = { NULL, "body|none", "body|none" };
+
+	KeepAliveClient clients[KEEPALIVE_ARRIVED];
+	KeepAliveClient busy[KEEPALIVE_ARRIVED];
+	KeepAliveServer *server = keepalive_arrived_start (clients, busy);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_send (&clients[idx], requests[idx % KEEPALIVE_ARRIVED_REQUESTS]);
+	}
+
+	keepalive_arrived_stop (server, busy);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_expect_close (&clients[idx], "HTTP/1.1 200", bodies[idx % KEEPALIVE_ARRIVED_REQUESTS]);
+		keepalive_client_expect_closed (&clients[idx]);
+		keepalive_client_end (&clients[idx]);
+	}
+
+	keepalive_server_join (server);
+
+	keepalive_server_end (server);
+
+}
+
+// the next request of a connection arrives while the handler of the last one still works, and that handler ends when the
+// thpool of the cerver does not take more work: the connection is closed without an answer, never with 503
+static void test_keepalive_drain_late (void) {
+
+	keepalive_gate_reset ();
+
+	KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+	keepalive_client_send (&client, "GET /keepalive/late HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+	keepalive_gate_wait_for (1);
+
+	keepalive_client_send (&client, keepalive_ok_request);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	keepalive_server_join (server);
+
+	pthread_t teardown;
+	test_check_int_eq (pthread_create (&teardown, NULL, keepalive_teardown_thread, server->cerver), 0, NULL);
+	keepalive_server_wait_refusing (server);
+
+	keepalive_gate_open ();
+
+	keepalive_client_expect_closed (&client);
+
+	keepalive_client_end (&client);
+
+	test_check_int_eq (pthread_join (teardown, NULL), 0, NULL);
+
+	free (server);
+
+}
+
+// keeps the event loops of a cerver in a handler of a signal until it is told to continue
+static unsigned int keepalive_paused = 0;
+static bool keepalive_pause_ended = false;
+
+static void keepalive_pause (void) {
+
+	const int error = errno;
+
+	(void) __atomic_add_fetch (&keepalive_paused, 1, __ATOMIC_ACQ_REL);
+
+	while (!__atomic_load_n (&keepalive_pause_ended, __ATOMIC_ACQUIRE)) {
+		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
+		(void) nanosleep (&interval, NULL);
+	}
+
+	errno = error;
+
+}
+
+static void keepalive_pause_handler (int signal_number) {
+
+	(void) signal_number;
+
+	keepalive_pause ();
+
+}
+
+static void keepalive_loops_wait_paused (const EventLoopGroup *group) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&keepalive_paused, group->n_loops, TEST_WAIT_SECONDS), group->n_loops, NULL
+	);
+
+}
+
+static void keepalive_loops_pause (const KeepAliveServer *server) {
+
+	const EventLoopGroup *group = server->cerver->event_loops;
+
+	__atomic_store_n (&keepalive_paused, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&keepalive_pause_ended, false, __ATOMIC_RELEASE);
+
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		test_check_int_eq (pthread_kill (group->loops[idx]->thread, SIGUSR1), 0, NULL);
+	}
+
+	keepalive_loops_wait_paused (group);
+
+}
+
+static __thread EventLoop *keepalive_paused_loop = NULL;
+
+// the first time that a loop asks its clock after its tasks is before its next wait
+static u64 keepalive_pause_clock (void) {
+
+	keepalive_paused_loop->clock = event_clock_milliseconds;
+
+	keepalive_pause ();
+
+	return event_clock_milliseconds ();
+
+}
+
+static void keepalive_pause_run (EventTask *task) {
+
+	keepalive_paused_loop = (EventLoop *) task->owner;
+	keepalive_paused_loop->clock = keepalive_pause_clock;
+
+}
+
+// keeps the event loops of a cerver between the check of their stop and their next wait: they find what arrives
+// meanwhile before they look at their stop again
+// returns their tasks, that are released when the cerver ended
+static EventTask *keepalive_loops_pause_late (const KeepAliveServer *server) {
+
+	const EventLoopGroup *group = server->cerver->event_loops;
+
+	__atomic_store_n (&keepalive_paused, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&keepalive_pause_ended, false, __ATOMIC_RELEASE);
+
+	EventTask *tasks = (EventTask *) calloc (group->n_loops, sizeof (EventTask));
+	test_check_ptr (tasks);
+
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		tasks[idx].owner = group->loops[idx];
+		tasks[idx].run = keepalive_pause_run;
+
+		event_loop_task_push (group->loops[idx], &tasks[idx]);
+	}
+
+	keepalive_loops_wait_paused (group);
+
+	return tasks;
+
+}
+
+// the requests that are complete when their loops stop and that have no place in the thpool are not answered with 503:
+// their connections are closed without an answer, as if they had not been read
+static void keepalive_events_stop_full (const bool late) {
+
+	static const char *requests[KEEPALIVE_ARRIVED_REQUESTS] = {
+		"GET /keepalive/ok HTTP/1.1\r\nHost: localhost\r\n\r\n",
+		"POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+		"POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+	};
+
+	keepalive_handler_type = CERVER_HANDLER_TYPE_EVENTS;
+
+	struct sigaction action, previous;
+	(void) memset (&action, 0, sizeof (struct sigaction));
+	action.sa_handler = keepalive_pause_handler;
+	test_check_int_eq (sigaction (SIGUSR1, &action, &previous), 0, NULL);
+
+	keepalive_gate_reset ();
+
+	KeepAliveOptions options = keepalive_options_default ();
+	options.threads = 1;
+	options.loop_reads = true;
+	options.full = true;
+
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient clients[KEEPALIVE_ARRIVED];
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_start (&clients[idx], server);
+		keepalive_client_send (&clients[idx], keepalive_ok_request);
+		keepalive_client_expect_kept (&clients[idx], "HTTP/1.1 200", NULL);
+	}
+
+	KeepAliveClient busy;
+	keepalive_client_start (&busy, server);
+	keepalive_client_send (&busy, "GET /keepalive/block HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	keepalive_gate_wait_for (1);
+	keepalive_server_wait_idle (server, KEEPALIVE_ARRIVED);
+
+	// the loops find the requests and the stop at once
+	EventTask *tasks = NULL;
+	if (late) tasks = keepalive_loops_pause_late (server);
+	else keepalive_loops_pause (server);
+
+	struct pollfd descriptors[KEEPALIVE_ARRIVED];
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_send (&clients[idx], requests[idx % KEEPALIVE_ARRIVED_REQUESTS]);
+
+		descriptors[idx] = (struct pollfd) { clients[idx].fd, POLLIN, 0 };
+	}
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	__atomic_store_n (&keepalive_pause_ended, true, __ATOMIC_RELEASE);
+
+	// the first ones that end have no place: the only thread still works
+	test_check_int_gt (poll (descriptors, KEEPALIVE_ARRIVED, (int) test_milliseconds (KEEPALIVE_CLOSED_TIMEOUT)), 0);
+
+	keepalive_gate_open ();
+	keepalive_client_expect_close (&busy, "HTTP/1.1 200", NULL);
+	keepalive_client_end (&busy);
+
+	unsigned int n_closed = 0;
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		char response[KEEPALIVE_RESPONSE_SIZE];
+		if (keepalive_client_response (&clients[idx], response)) {
+			test_check (keepalive_starts_with (response, "HTTP/1.1 200"), "a request without a place was answered");
+		}
+
+		// the end of its connection, not a reset
+		else {
+			test_check_bool_eq (clients[idx].closed, true, NULL);
+
+			n_closed += 1;
+		}
+
+		keepalive_client_expect_closed (&clients[idx]);
+		keepalive_client_end (&clients[idx]);
+	}
+
+	test_check_unsigned_gt (n_closed, 0);
+
+	// the pool counts the ones that it answered with 503
+	test_check_unsigned_eq (
+		(unsigned int) __atomic_load_n (&server->http_cerver->pools[0]->n_unavailable, __ATOMIC_ACQUIRE), 0, NULL
+	);
+
+	keepalive_server_join (server);
+
+	keepalive_server_end (server);
+
+	free (tasks);
+
+	test_check_int_eq (sigaction (SIGUSR1, &previous, NULL), 0, NULL);
+
+}
+
+static void test_keepalive_events_stop_full (void) { keepalive_events_stop_full (false); }
+
+// the loops find the requests before they look at their stop, in the same step
+static void test_keepalive_events_stop_full_late (void) { keepalive_events_stop_full (true); }
+
 // a cerver with threads only keeps its connections when it is asked to:
 // without it, each connection is closed after its response
 static void test_keepalive_threads_default (void) {
@@ -1775,6 +2134,39 @@ static void test_keepalive_threads_needed (void) {
 	keepalive_client_end (&waiting);
 
 	keepalive_server_stop (server);
+
+}
+
+// a cerver with threads does not wait for the requests that are not complete in the sockets of its idle connections
+// when it stops: their connections are closed without an answer, in less time than such a request has
+static void test_keepalive_threads_stop_partial (void) {
+
+	static const char *requests[KEEPALIVE_ARRIVED_REQUESTS] = {
+		"G",
+		"GET /keepalive/ok HTTP/1.1\r\nHost: localhost\r\n",
+		"POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbod"
+	};
+
+	keepalive_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+	KeepAliveClient clients[KEEPALIVE_ARRIVED];
+	KeepAliveClient busy[KEEPALIVE_ARRIVED];
+	KeepAliveServer *server = keepalive_arrived_start (clients, busy);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_send (&clients[idx], requests[idx % KEEPALIVE_ARRIVED_REQUESTS]);
+	}
+
+	keepalive_arrived_stop (server, busy);
+
+	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
+		keepalive_client_expect_closed (&clients[idx]);
+		keepalive_client_end (&clients[idx]);
+	}
+
+	keepalive_server_join (server);
+
+	keepalive_server_end (server);
 
 }
 
@@ -1984,6 +2376,81 @@ static void keepalive_server_wait_queued (const KeepAliveServer *server, const u
 	test_check_unsigned_eq (thpool_get_queued (thpool), expected, NULL);
 
 }
+
+#ifdef CERVER_TEST_HOOKS
+
+// keeps the thread that took an idle connection until the loop of the connection stops
+static unsigned int keepalive_read_reached = 0;
+
+static void keepalive_read_wait (const HttpConnection *connection) {
+
+	(void) __atomic_add_fetch (&keepalive_read_reached, 1, __ATOMIC_ACQ_REL);
+
+	test_wait_until (__atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE));
+
+}
+
+// a request that a thread reads when its loop already stops, and that has no place in the thpool, has no 503 either
+static void test_keepalive_events_stop_full_thread (void) {
+
+	keepalive_handler_type = CERVER_HANDLER_TYPE_EVENTS;
+
+	KeepAliveOptions options = keepalive_options_default ();
+	options.threads = 1;
+	options.full = true;
+
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+	keepalive_client_send (&client, keepalive_ok_request);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	// the only thread waits for the socket of the idle connection
+	keepalive_server_wait_idle (server, 1);
+	keepalive_server_wait_waiting (server, 1);
+
+	__atomic_store_n (&keepalive_read_reached, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&http_connection_read_hook, &keepalive_read_wait, __ATOMIC_SEQ_CST);
+
+	keepalive_client_send (
+		&client, "POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+	);
+	test_check_unsigned_eq (test_wait_counter (&keepalive_read_reached, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// it takes the only place of the queue
+	KeepAliveClient queued;
+	keepalive_client_start (&queued, server);
+	keepalive_client_send (&queued, keepalive_ok_request);
+
+	keepalive_server_wait_queued (server, 1);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+
+	// the end of its connection, not a reset
+	char response[KEEPALIVE_RESPONSE_SIZE];
+	test_check (!keepalive_client_response (&client, response), "a request without a place was answered");
+	test_check_bool_eq (client.closed, true, NULL);
+
+	keepalive_client_expect_closed (&client);
+	keepalive_client_end (&client);
+
+	keepalive_client_expect_close (&queued, "HTTP/1.1 200", NULL);
+	keepalive_client_end (&queued);
+
+	test_check_unsigned_eq (
+		(unsigned int) __atomic_load_n (&server->http_cerver->pools[0]->n_unavailable, __ATOMIC_ACQUIRE), 0, NULL
+	);
+
+	keepalive_server_join (server);
+
+	__atomic_store_n (&http_connection_read_hook, NULL, __ATOMIC_SEQ_CST);
+
+	keepalive_server_end (server);
+
+}
+
+#endif
 
 // with every thread of the pool busy no thread waits for the idle connections: the loop takes the one whose next
 // request arrived in its idle check and reads it, so the request waits in the queue of the pool like any other
@@ -2259,6 +2726,8 @@ static void keepalive_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_keepalive_drain_idle);
 	test_run (test_keepalive_drain_request);
 	test_run (test_keepalive_drain_partial);
+	test_run (test_keepalive_drain_arrived);
+	test_run (test_keepalive_drain_late);
 
 	(void) alarm (0);
 
@@ -2275,6 +2744,12 @@ void http_tests_keepalive (void) {
 	test_run (test_keepalive_setters);
 	test_run (test_keepalive_threads_default);
 	test_run (test_keepalive_threads_needed);
+	test_run (test_keepalive_threads_stop_partial);
+	test_run (test_keepalive_events_stop_full);
+	test_run (test_keepalive_events_stop_full_late);
+	#ifdef CERVER_TEST_HOOKS
+	test_run (test_keepalive_events_stop_full_thread);
+	#endif
 	test_run (test_keepalive_events_default);
 	test_run (test_keepalive_events_pool_read);
 	test_run (test_keepalive_events_pool_busy);

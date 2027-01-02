@@ -1592,7 +1592,10 @@ static void queue_admin_fill (const QueueCerver *queue) {
 
 	// the kernel can move bytes to the other side for a while
 	unsigned int full = 0;
+	const double limit = test_wait_limit ();
 	while (full < QUEUE_FULL_LOOKS) {
+		test_wait_check (limit, "a full socket");
+
 		if (send (fd, bytes, 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1) {
 			full = 0;
 			while (send (fd, bytes, QUEUE_BUFFER_SIZE, MSG_DONTWAIT | MSG_NOSIGNAL) > 0);
@@ -2034,7 +2037,10 @@ static void test_references_broadcast_threads (void) {
 
 	// each one is taken out of the admins while a broadcast can be sending to it
 	unsigned int left = 0;
+	const double limit = test_wait_limit ();
 	do {
+		test_wait_check (limit, "the end of the broadcasts");
+
 		const int other = queue_connect (&queue);
 		queue_send_credentials (other, AUTH_PACKET_TYPE_ADMIN_AUTH);
 		left += 1;

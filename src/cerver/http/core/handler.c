@@ -291,6 +291,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->send_deadline.tv_sec = 0;
 	http_receive->send_deadline.tv_nsec = 0;
 	http_receive->send_deadline_set = false;
+	(void) memset (&http_receive->send_progress, 0, sizeof (http_receive->send_progress));
 
 	http_receive->web_socket = NULL;
 
@@ -538,6 +539,16 @@ static void http_receive_settings_init (llhttp_settings_t *settings) {
 
 }
 
+static void http_receive_parser_set_lenient (llhttp_t *parser, const HttpCerver *http_cerver) {
+
+	if (http_cerver) llhttp_set_lenient_flags (parser, (uint16_t) http_cerver->parser_lenient);
+
+	// the parser takes any version, the receive decides the ones that are served
+	// (http_receive_handle_version_complete ()): every HTTP/1.x, that the parser alone rejects above 1.1
+	llhttp_set_lenient_version (parser, true);
+
+}
+
 // the parser is embedded in the receive and it uses the receive's settings,
 // so its on_body can change for each request
 static void http_receive_parser_init (HttpReceive *http_receive) {
@@ -550,13 +561,7 @@ static void http_receive_parser_init (HttpReceive *http_receive) {
 	llhttp_init (parser, HTTP_REQUEST, settings);
 	parser->data = http_receive;
 
-	if (http_receive->http_cerver) {
-		llhttp_set_lenient_flags (parser, (uint16_t) http_receive->http_cerver->parser_lenient);
-	}
-
-	// the parser takes any version, the receive decides the ones that are served
-	// (http_receive_handle_version_complete ()): every HTTP/1.x, that the parser alone rejects above 1.1
-	llhttp_set_lenient_version (parser, true);
+	http_receive_parser_set_lenient (parser, http_receive->http_cerver);
 
 }
 
@@ -3369,6 +3374,51 @@ u8 http_receive_drain_available (const int sock_fd) {
 	}
 
 	return retval;
+
+}
+
+// the message ended with the bytes that were looked at
+static int http_receive_whole_message_completed (llhttp_t *parser) {
+
+	bool *whole = (bool *) parser->data;
+	*whole = true;
+
+	return HPE_PAUSED;
+
+}
+
+// the parser of the cerver, without the receive, finds the end of a request: an upgrade is not one that ends
+static bool http_receive_bytes_are_whole (const HttpCerver *http_cerver, const char *data, const size_t size) {
+
+	bool whole = false;
+
+	llhttp_settings_t settings;
+	llhttp_settings_init (&settings);
+	settings.on_message_complete = http_receive_whole_message_completed;
+
+	llhttp_t parser;
+	llhttp_init (&parser, HTTP_REQUEST, &settings);
+	parser.data = &whole;
+
+	http_receive_parser_set_lenient (&parser, http_cerver);
+
+	(void) llhttp_execute (&parser, data, size);
+
+	return whole && !parser.upgrade;
+
+}
+
+bool http_receive_next_is_whole (const HttpReceive *http_receive, char *buffer, const size_t size) {
+
+	const Socket *socket = http_receive->cr->socket;
+
+	// with TLS the socket has records, and what they have is not known without taking them out of it
+	const bool looks = !socket->tls && (socket->sock_fd > -1)
+		&& !__atomic_load_n (&http_receive->cr->cerver->drain_expired, __ATOMIC_ACQUIRE);
+
+	const ssize_t peeked = looks ? recv (socket->sock_fd, buffer, size, MSG_PEEK | MSG_DONTWAIT) : 0;
+
+	return (peeked > 0) && http_receive_bytes_are_whole (http_receive->http_cerver, buffer, (size_t) peeked);
 
 }
 

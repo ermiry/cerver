@@ -220,6 +220,8 @@ typedef struct LogTestLines {
 	unsigned int n_completed;
 	unsigned int n_unhandled;
 	unsigned int n_rejected;
+	unsigned int n_debug_requests;
+	unsigned int n_debug_rejected;
 
 } LogTestLines;
 
@@ -257,6 +259,42 @@ static void log_test_check_access (const json_t *line, LogTestLines *lines) {
 
 }
 
+// the path that the stream of a line asked for, from the id that its request sent
+static const char *log_test_line_path (const json_t *line) {
+
+	const char *path = "/nothing";
+
+	unsigned int stream_id = 0;
+	if (sscanf (log_test_value (line, "request_id"), "stream-%u", &stream_id) == 1) {
+		path = (((stream_id - LOG_TEST_FIRST_STREAM) / LOG_TEST_STREAM_STEP) % 2) ? "/private" : "/items/42";
+	}
+
+	return path;
+
+}
+
+// with HTTP_DEBUG, the cerver writes the method & the path of each request
+static bool log_test_is_debug_request (const json_t *line) {
+
+	char message[LOG_TEST_ID_SIZE] = { 0 };
+	(void) snprintf (message, LOG_TEST_ID_SIZE, "GET %s", log_test_line_path (line));
+
+	return !strcmp (log_test_value (line, "level"), "debug")
+		&& !strcmp (log_test_value (line, "source"), "http")
+		&& !strcmp (log_test_value (line, "message"), message)
+		&& strcmp (log_test_value (line, "request_id"), "");
+
+}
+
+// with it, the cerver also writes each authentication that failed
+static bool log_test_is_debug_rejected (const json_t *line) {
+
+	return !strcmp (log_test_value (line, "level"), "error")
+		&& !strcmp (log_test_value (line, "message"), "Failed authentication with custom method!")
+		&& !strcmp (log_test_line_path (line), "/private");
+
+}
+
 static void test_log_streams (const CerverHandlerType handler_type) {
 
 	char *contents = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
@@ -266,7 +304,7 @@ static void test_log_streams (const CerverHandlerType handler_type) {
 
 	test_check_null_ptr (strstr (contents, "secret"));
 
-	LogTestLines lines = { 0, 0, 0, 0 };
+	LogTestLines lines = { 0, 0, 0, 0, 0, 0 };
 
 	char *save = NULL;
 	for (char *text = strtok_r (contents, "\n", &save); text; text = strtok_r (NULL, "\n", &save)) {
@@ -282,6 +320,10 @@ static void test_log_streams (const CerverHandlerType handler_type) {
 
 		else if (!strcmp (log_test_value (line, "type"), "access")) log_test_check_access (line, &lines);
 
+		else if (log_test_is_debug_request (line)) lines.n_debug_requests += 1;
+
+		else if (log_test_is_debug_rejected (line)) lines.n_debug_rejected += 1;
+
 		// what the cerver says by itself is not of a request
 		else test_check_str_eq (log_test_value (line, "request_id"), "", text);
 
@@ -293,6 +335,12 @@ static void test_log_streams (const CerverHandlerType handler_type) {
 	test_check_unsigned_eq (lines.n_completed, LOG_TEST_HANDLED, NULL);
 	test_check_unsigned_eq (lines.n_rejected, LOG_TEST_HANDLED, NULL);
 	test_check_unsigned_eq (lines.n_unhandled, 1, NULL);
+
+	// one of each request, and one of each authentication, or none
+	if (lines.n_debug_requests || lines.n_debug_rejected) {
+		test_check_unsigned_eq (lines.n_debug_requests, LOG_TEST_STREAMS + 1, NULL);
+		test_check_unsigned_eq (lines.n_debug_rejected, LOG_TEST_HANDLED, NULL);
+	}
 
 	free (contents);
 

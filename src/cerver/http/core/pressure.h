@@ -67,6 +67,34 @@ extern "C" {
 /** @internal @brief The milliseconds of each of the two windows where what a client confirmed lately is counted. */
 #define HTTP_PRESSURE_WINDOW						2000
 
+/**
+ * @internal
+ * @brief The bytes that a client takes to pay for one second of silence after them, at least.
+ *
+ * A client that takes its response faster than this, on the average, is not ended for being silent, however large the
+ * steps are in which it says what it took. It is never less than #HTTP_PRESSURE_PAID_TIMES the least speed of its
+ * cerver: to be silent is never the cheapest way to keep a thread.
+ */
+#define HTTP_PRESSURE_PAID_RATE						65536
+
+/** @internal @brief The times that a second of silence costs what the least speed asks for in one. */
+#define HTTP_PRESSURE_PAID_TIMES					8
+
+/**
+ * @internal
+ * @brief The most milliseconds of silence that a client can have paid for: the deadline of its sends ends it before
+ * with the send timeout of the default. The largest window of a client that is known, of 10 MiB, takes 80 seconds at
+ * 128 KiB per second.
+ */
+#define HTTP_PRESSURE_PAID_MOST						120000
+
+/** @internal @brief The bytes of the responses of a connection of HTTP/2 whose time is taken at once, as they leave. */
+#define HTTP_PRESSURE_SENT_LEAST					16384
+
+/** @internal @brief The places that are kept of a stream, and the bytes of it between two of them, at least. */
+#define HTTP_PRESSURE_PLACES						32
+#define HTTP_PRESSURE_PLACES_EACH					131072
+
 /** @internal @brief The milliseconds of a part of a wait: a response is looked at once in each one, after the first. */
 #define HTTP_PRESSURE_PART							250
 
@@ -112,6 +140,22 @@ CERVER_HIDDEN void http_pressure_watch (
 
 /**
  * @internal
+ * @brief The places of the last bytes of a stream between the ones of its connection: how much had left all the
+ * streams, and how much of it was of this one, after some of its sends.
+ *
+ * The bytes leave a connection in the order in which they were sent, so what arrived of a stream is known from what
+ * arrived of its connection, whatever the others sent between its bytes or after them.
+ */
+typedef struct HttpPressurePlaces {
+
+	u64 all[HTTP_PRESSURE_PLACES];
+	u64 own[HTTP_PRESSURE_PLACES];
+	unsigned int last;
+
+} HttpPressurePlaces;
+
+/**
+ * @internal
  * @brief Before each part of a wait of the thread of a stream for something that is not its socket: the window of
  * its client, its turn, or room in what its event loop sends.
  *
@@ -124,10 +168,27 @@ CERVER_HIDDEN void http_pressure_watch (
  * @param[in] own the window of the stream has no room: its client is what it waits for
  * @param[in] closed the window of the stream or the one of its connection has no room
  * @param[in] sent the bytes of the response that left the stream so far
+ * @param[in] kept the bytes that left the streams of its connection and that its socket did not take yet
+ * @param[in] places the ones of the stream, as #http_pressure_sent left them
  * @return true to end the wait as one whose deadline passed
  */
 CERVER_HIDDEN bool http_pressure_stream_wait (
-	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent
+	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent, const u64 kept,
+	const HttpPressurePlaces *places
+);
+
+struct Http2Connection;
+
+/**
+ * @internal
+ * @brief Some bytes of the body of a response of a connection of HTTP/2 left its stream.
+ *
+ * @param[in] places the ones of the stream, only used by what sends it
+ * @param[in] own the bytes of the response that left the stream so far, with these ones
+ */
+CERVER_HIDDEN void http_pressure_sent (
+	const HttpCerver *http_cerver, struct Http2Connection *connection, HttpPressurePlaces *places,
+	const u64 own, const u64 bytes
 );
 
 /** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */
@@ -145,12 +206,36 @@ CERVER_HIDDEN void http_pressure_blocked (const HttpReceive *http_receive, const
 
 /**
  * @internal
+ * @brief Asks the kernel what the peer of a socket confirmed since it was connected.
+ *
+ * @param[in] sock_fd the socket
+ * @param[out] acked the bytes that its peer confirmed, of everything that the connection sent; only set when known
+ * @param[out] closed its peer says now that it has no room for a segment more; false in a kernel that does not tell it
+ * @return false when the kernel does not tell the bytes that were confirmed
+ */
+CERVER_HIDDEN bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed);
+
+/**
+ * @internal
  * @brief Whether the response of a request is the one that its thread ended to relieve its pool.
  *
  * @param[in] http_receive the request
  * @return true when its response ended for it
  */
 CERVER_HIDDEN bool http_pressure_was_cut (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Whether the thread that calls is one of the pool of a request, and another request waits for a thread of
+ * that pool: ending the response that this thread sends gives it one.
+ *
+ * The pool is the one that the relief counts for the request, that can be the one of its endpoint, and the requests
+ * that wait are counted as the relief does. It takes the mutex of the pool, and never the one of the relief.
+ *
+ * @param[in] http_receive the request
+ * @return false in a thread that is not of that pool, and when no request waits there
+ */
+CERVER_HIDDEN bool http_pressure_needs_thread (const HttpReceive *http_receive);
 
 /**
  * @internal

@@ -934,7 +934,10 @@ static int faults_http_delay_run (FaultsHttpDelay *start, const char *request) {
 	// it is stopped when it listens: its last steps are after it, so one of them can still fail
 	int status = 0;
 	bool listens = false;
+	const double limit = test_wait_limit ();
 	while (!listens && !__atomic_load_n (&start->ended, __ATOMIC_ACQUIRE)) {
+		test_wait_check (limit, "the cerver neither listened nor ended its start");
+
 		const int fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT);
 		listens = (fd >= 0);
 		if (listens) {
@@ -1037,7 +1040,7 @@ static void faults_http_delay_poll (void) {
 	test_check_int_eq (pthread_create (&thread, NULL, faults_http_delay_poll_start, cerver), 0, NULL);
 
 	int fd = -1;
-	while ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) < 0) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	test_wait_until ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) >= 0);
 	(void) close (fd);
 
 	for (
@@ -1098,7 +1101,7 @@ static void faults_http_stop_request (const HttpReceive *receive, const HttpRequ
 
 	__atomic_store_n (&faults_http_stop_handled, true, __ATOMIC_SEQ_CST);
 
-	while (!__atomic_load_n (&faults_http_stop_returns, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	test_wait_until (__atomic_load_n (&faults_http_stop_returns, __ATOMIC_SEQ_CST));
 
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "stopped");
 
@@ -1133,11 +1136,11 @@ static void faults_http_stop_many (void) {
 	test_check_int_eq (pthread_create (&starter, NULL, faults_http_stop_start, cerver), 0, NULL);
 
 	int fd = -1;
-	while ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) < 0) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	test_wait_until ((fd = raw_connect_try (FAULTS_HTTP_DELAY_PORT)) >= 0);
 
 	const char *request = "GET /stop/wait HTTP/1.1\r\nHost: faults\r\nConnection: close\r\n\r\n";
 	test_check_true (send (fd, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request));
-	while (!__atomic_load_n (&faults_http_stop_handled, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_HTTP_DELAY_INTERVAL);
+	test_wait_until (__atomic_load_n (&faults_http_stop_handled, __ATOMIC_SEQ_CST));
 
 	__atomic_store_n (&faults_http_stop_repeats, true, __ATOMIC_SEQ_CST);
 	for (unsigned int idx = 0; idx < FAULTS_HTTP_STOP_THREADS; idx++) {

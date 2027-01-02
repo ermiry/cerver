@@ -17,4 +17,6 @@ extern void utils_tests_log (void);
 
 extern void utils_tests_histogram (void);
 
+extern void utils_tests_wait (void);
+
 #endif

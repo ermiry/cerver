@@ -104,6 +104,11 @@ CERVER_EXPORT u8 http_response_stream_begin (
  * ending: a handler that waits for something to send can use it to know if it has to return. The pieces of a response
  * to a HEAD request, or whose status does not have a body, are not sent either.
  *
+ * Each piece has the send timeout of its cerver to leave. In a cerver with the relief of its pools on, that is off by
+ * default (http_cerver_set_send_pressure_relief ()), it is given that time again while its client takes it over the
+ * least rate, see http_cerver_set_send_progress (): a large piece does not need a larger timeout there for a client
+ * that is slow and still takes it (since 2.5).
+ *
  * @param[in] http_receive the receive of the request
  * @param[in] data the piece
  * @param[in] length the length of the piece

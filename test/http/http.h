@@ -80,6 +80,8 @@ extern void http_tests_pools (void);
 
 extern void http_tests_pressure (void);
 
+extern void http_tests_progress (void);
+
 extern void http_tests_remote (void);
 
 extern void http_tests_limiter (void);

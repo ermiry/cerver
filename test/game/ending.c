@@ -177,7 +177,7 @@ static void *ending_game_end (void *lobby_ptr) {
 	(void) lobby_ptr;
 
 	test_counter_add (&ending_ends_entered);
-	while (__atomic_load_n (&ending_end_waits, __ATOMIC_SEQ_CST)) ending_pause ();
+	test_wait_until (!__atomic_load_n (&ending_end_waits, __ATOMIC_SEQ_CST));
 
 	if (__atomic_exchange_n (&ending_end_acts, false, __ATOMIC_SEQ_CST)) ending_end_action (NULL);
 
@@ -208,7 +208,7 @@ static void ending_update_pair (void *cerver_lobby_ptr) {
 
 	const CerverLobby *cerver_lobby = (const CerverLobby *) cerver_lobby_ptr;
 
-	while (!__atomic_load_n (&ending_pair_ready, __ATOMIC_SEQ_CST)) ending_pause ();
+	test_wait_until (__atomic_load_n (&ending_pair_ready, __ATOMIC_SEQ_CST));
 
 	Lobby *other = (cerver_lobby->lobby == ending_pair[0]) ? ending_pair[1] : ending_pair[0];
 
@@ -228,7 +228,7 @@ static void ending_handler (void *cerver_lobby_ptr) {
 	const Lobby *lobby = ((const CerverLobby *) cerver_lobby_ptr)->lobby;
 
 	test_counter_add (&ending_handlers);
-	while (lobby_is_running (lobby)) ending_pause ();
+	test_wait_until (!lobby_is_running (lobby));
 
 }
 
@@ -439,7 +439,10 @@ static void ending_locked_alone (const bool handler) {
 		// its thread is not of the lobby anymore
 		GameCerver *game = (GameCerver *) ending.cerver->cerver_data;
 		bool alive = true;
+		const double limit = test_wait_limit ();
 		while (alive) {
+			test_wait_check (limit, "the end of the threads of the lobbies");
+
 			ending_pause ();
 			(void) pthread_mutex_lock (&game->lobby_threads_mutex);
 			alive = (game->lobby_threads > 0);
@@ -634,7 +637,7 @@ static void test_ending_cerver_waits (void) {
 static void ending_update_held (void *cerver_lobby_ptr) {
 
 	ending_update (cerver_lobby_ptr);
-	while (__atomic_load_n (&ending_update_waits, __ATOMIC_SEQ_CST)) ending_pause ();
+	test_wait_until (!__atomic_load_n (&ending_update_waits, __ATOMIC_SEQ_CST));
 
 }
 
@@ -796,7 +799,7 @@ static void *ending_late_event_thread (void *event_data_ptr) {
 	Lobby *lobby = lobby_reference (event_data->lobby);
 
 	test_counter_add (&ending_events_entered);
-	while (__atomic_load_n (&ending_event_waits, __ATOMIC_SEQ_CST)) ending_pause ();
+	test_wait_until (!__atomic_load_n (&ending_event_waits, __ATOMIC_SEQ_CST));
 
 	(void) lobby_teardown (NULL, lobby);
 	lobby_release (lobby);

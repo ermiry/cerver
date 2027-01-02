@@ -44,7 +44,9 @@ static u64 test_late_clock (void) {
 
 		if (test_late_reads == TEST_LATE_READ) {
 			__atomic_store_n (&test_late_state, TEST_LATE_STATE_STOPPED, __ATOMIC_SEQ_CST);
-			while (__atomic_load_n (&test_late_state, __ATOMIC_SEQ_CST) != TEST_LATE_STATE_SENT) (void) sched_yield ();
+			test_wait_until_with (
+				__atomic_load_n (&test_late_state, __ATOMIC_SEQ_CST) == TEST_LATE_STATE_SENT, (void) sched_yield ()
+			);
 
 			(void) usleep ((useconds_t) (__atomic_load_n (&test_late_time, __ATOMIC_SEQ_CST) * TEST_LATE_MICROSECONDS));
 
@@ -68,7 +70,7 @@ static void test_late_run (EventTask *task) {
 static void test_late_begin (EventLoop *loop) {
 
 	// the loop already went on after the last time
-	while (__atomic_load_n (&test_late_state, __ATOMIC_SEQ_CST) != TEST_LATE_STATE_NONE) (void) sched_yield ();
+	test_wait_until_with (__atomic_load_n (&test_late_state, __ATOMIC_SEQ_CST) == TEST_LATE_STATE_NONE, (void) sched_yield ());
 
 	(void) memset (&test_late_task, 0, sizeof (EventTask));
 	test_late_task.owner = loop;

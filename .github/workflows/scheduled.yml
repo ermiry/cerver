@@ -192,29 +192,45 @@ jobs:
           retention-days: 7
 
   repeat-web:
-    name: Cerver flaky hunter of HTTP & WebSocket
+    name: Cerver flaky hunter of HTTP
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # the longest suite, a run of it takes more than the default of repeat.sh
+      # the longest suite: a run takes about 26 minutes with 2 processors. All the runs, also if each one takes its
+      # whole limit, fit in the 6 hours of a job
       - name: HTTP
         env:
-          RUN_SECONDS: 480
-        run: bash test/repeat.sh test/bin/http 50
-
-      - name: WebSocket
-        env:
-          BUILD: 0
-        run: bash test/repeat.sh test/bin/websockets 200
+          RUN_SECONDS: 2700
+        run: bash test/repeat.sh test/bin/http 7
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: repeat-web-artifacts
+          path: ./repeat-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  repeat-websocket:
+    name: Cerver flaky hunter of WebSocket
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: WebSocket
+        run: bash test/repeat.sh test/bin/websockets 200
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat-websocket-artifacts
           path: ./repeat-artifacts/
           if-no-files-found: ignore
           retention-days: 7

@@ -125,6 +125,14 @@
 #define SERVER_UNREAD_FILE					"/tmp/cerver-tls-unread-XXXXXX"
 #define SERVER_UNREAD_REQUEST				"GET /unread/%s HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
+// a client that takes a response in as many parts, one each time, for more than four of its send timeouts; its receive
+// buffer is small, so what it did not take waits in the cerver
+#define SERVER_RENEW_TIMEOUT				(1 << 10)
+#define SERVER_RENEW_PARTS					90
+#define SERVER_RENEW_PAUSE					50
+#define SERVER_RENEW_RECEIVE_BUFFER			(1 << 18)
+#define SERVER_RENEW_REQUEST				"GET /unread/%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
 // a full cerver: one thread for a handshake and one place in its queue, and the pause between its connections
 #define SERVER_FULL_THREADS					1
 #define SERVER_FULL_QUEUE					1
@@ -372,7 +380,7 @@ static void server_held_handler (const HttpReceive *receive, const HttpRequest *
 
 	__atomic_store_n (&server_held_socket, receive->cr->connection->socket, __ATOMIC_SEQ_CST);
 
-	while (!__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST)) (void) usleep (1 << 10);
+	test_wait_until (__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST));
 
 	__atomic_store_n (&server_held_socket, NULL, __ATOMIC_SEQ_CST);
 
@@ -2822,7 +2830,7 @@ static void test_server_flush_mark (const TestCertificates *certificates) {
 	test_check_int_eq (SSL_write_ex (raw->ssl, server_tracked_request, strlen (server_tracked_request), &written), 1, NULL);
 
 	TlsConnection *tls = NULL;
-	while (!(tls = __atomic_load_n (&server_tracked_tls, __ATOMIC_SEQ_CST))) (void) usleep (1 << 10);
+	test_wait_until ((tls = __atomic_load_n (&server_tracked_tls, __ATOMIC_SEQ_CST)));
 
 	size_t most = 0;
 	for (unsigned int sample = 0; sample < SERVER_MARK_SAMPLES; sample++) {
@@ -4038,6 +4046,104 @@ static void test_server_unread_timeout (const TestCertificates *certificates, co
 
 }
 
+// the bytes of the body of a response that a client takes in parts, with a pause after each one, until it ends
+static size_t server_renew_read (RawTls *raw) {
+
+	const size_t part = (server_unread_size / SERVER_RENEW_PARTS) + 1;
+	char *buffer = (char *) malloc (part + 1);
+	test_check_ptr (buffer);
+
+	size_t total = 0;
+	size_t headers = 0;
+	size_t read = 0;
+	bool ended = false;
+	while (!ended) {
+		size_t taken = 0;
+		while (!ended && (taken < part)) {
+			ended = (SSL_read_ex (raw->ssl, buffer, part - taken, &read) != 1);
+			if (!ended) {
+				if (!total) {
+					buffer[read] = '\0';
+					const char *body = strstr (buffer, "\r\n\r\n");
+					test_check_ptr (body);
+					headers = (size_t) (body - buffer) + 4;
+				}
+
+				taken += read;
+				total += read;
+			}
+		}
+
+		if (!ended) server_sleep (SERVER_RENEW_PAUSE);
+	}
+
+	free (buffer);
+
+	return total - headers;
+
+}
+
+// a client of TLS that takes its response for longer than its send timeout has all of it, and with the renewal of the
+// deadline off it does not
+static void test_server_renew (
+	const TestCertificates *certificates, const char *path, const bool ktls, const bool progress
+) {
+
+	TlsSettings *settings = server_settings (certificates);
+	tls_settings_set_ktls (settings, ktls);
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+
+	// only a send timeout that nobody chose is renewed, and a test can not wait for the 32 seconds of the default: a
+	// short one is written in its field, that does not count as chosen
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver->send_timeout = test_milliseconds (SERVER_RENEW_TIMEOUT);
+	http_cerver_set_send_progress (http_cerver, progress);
+	// no deadline is renewed without the relief of the pools, that is off by default
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
+
+	server_run (server);
+
+	RawTlsOptions options = server_options (certificates);
+	options.receive_buffer = SERVER_RENEW_RECEIVE_BUFFER;
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+
+	char request[SERVER_BODY_SIZE];
+	(void) snprintf (request, sizeof (request), SERVER_RENEW_REQUEST, path);
+
+	const double start = test_wait_now ();
+	server_records_data (raw, request);
+
+	const size_t received = server_renew_read (raw);
+	const double seconds = test_wait_now () - start;
+
+	test_check_true ((server_stats (server).ktls_send > 0) == ktls);
+
+	if (progress) {
+		test_check (received == server_unread_size, "a client of TLS that took its response was not sent all of it");
+		test_check (
+			seconds > ((2.0 * (double) test_milliseconds (SERVER_RENEW_TIMEOUT)) / SERVER_MILLISECONDS_PER_SECOND),
+			"the response did not take more than two send timeouts: the test did not need its deadline to be renewed"
+		);
+	}
+
+	// under valgrind the sockets can have the whole response, that is smaller
+	else if (!tls_test_under_valgrind ()) {
+		test_check (received < server_unread_size, "the response was sent after its send timeout with the renewal off");
+	}
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
 static void test_server_drain_unread_types (const TestCertificates *certificates) {
 
 	server_unread_create ();
@@ -4050,8 +4156,14 @@ static void test_server_drain_unread_types (const TestCertificates *certificates
 
 	test_server_unread_timeout (certificates, false);
 
+	test_server_renew (certificates, "body", false, true);
+	test_server_renew (certificates, "file", false, true);
+	test_server_renew (certificates, "body", false, false);
+
 	if (test_ktls_check ("a client that does not read")) {
 		test_server_unread_timeout (certificates, true);
+		test_server_renew (certificates, "body", true, true);
+		test_server_renew (certificates, "file", true, true);
 		test_server_drain_unread (certificates, "body", true, false);
 		test_server_drain_unread (certificates, "file", true, false);
 		test_server_drain_unread (certificates, "stream", true, false);

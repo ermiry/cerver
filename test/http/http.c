@@ -835,6 +835,9 @@ static void http_tests_main (void) {
 // the relief of the pools whose clients do not read runs alone to be repeated
 #define PRESSURE_ONLY_VARIABLE				"PRESSURE_ONLY"
 
+// the send deadline that is renewed, with the 32 seconds of the default: its tests take minutes and only run alone
+#define PROGRESS_ONLY_VARIABLE				"PROGRESS_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -857,6 +860,11 @@ int main (void) {
 
 	if (getenv (PRESSURE_ONLY_VARIABLE)) {
 		http_tests_pressure ();
+		return 0;
+	}
+
+	if (getenv (PROGRESS_ONLY_VARIABLE)) {
+		http_tests_progress ();
 		return 0;
 	}
 

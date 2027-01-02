@@ -241,7 +241,6 @@ static CerverHandlerType pools_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 // keeps the block requests working until it is opened
 static pthread_mutex_t pools_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t pools_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool pools_gate_is_open = false;
 static unsigned int pools_gate_waiting = 0;
 
@@ -258,7 +257,6 @@ static void pools_gate_open (void) {
 
 	(void) pthread_mutex_lock (&pools_gate_mutex);
 	pools_gate_is_open = true;
-	(void) pthread_cond_broadcast (&pools_gate_cond);
 	(void) pthread_mutex_unlock (&pools_gate_mutex);
 
 }
@@ -373,7 +371,7 @@ static void pools_block_handler (
 
 	(void) pthread_mutex_lock (&pools_gate_mutex);
 	pools_gate_waiting += 1;
-	while (!pools_gate_is_open) (void) pthread_cond_wait (&pools_gate_cond, &pools_gate_mutex);
+	test_wait_until_with (pools_gate_is_open, test_wait_pause_unlocked (&pools_gate_mutex));
 	(void) pthread_mutex_unlock (&pools_gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);

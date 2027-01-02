@@ -231,6 +231,103 @@ CERVER_HIDDEN u32 http_response_send_timeout (const struct _HttpReceive *http_re
 
 /**
  * @internal
+ * @brief Tells the renewal of the send deadline of a response what left a stream of HTTP/2 that is about to wait for
+ * its window or its turn, see http_cerver_set_send_progress (): it starts the counts of the response if they did not.
+ *
+ * Called with the mutex of the connection of the stream, before the wait.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @param[in] own the stream is about to wait with its window closed: only what leaves it counts
+ * @param[in] sent what left the stream so far
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream (
+	const struct _HttpReceive *http_receive, const bool own, const u64 sent
+);
+
+/**
+ * @internal
+ * @brief The seconds since the first send of a response whose send deadline is renewed.
+ *
+ * @param[in] http_receive the receive of the response
+ * @return 0 for one that sent nothing with a deadline that is renewed
+ * @since 2.5
+ */
+CERVER_HIDDEN double http_response_renew_elapsed (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Starts the counts of the renewal of the send deadline of a response of HTTP/2, if they had not started:
+ * when it waits for the socket that another response of its connection writes, more than the moment that
+ * http_response_renew_can_wait () lets it wait without them.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_blocked (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Whether the counts of the renewal of the send deadline of a response did not start and can start a moment
+ * later: more than half of its send timeout is left. They ask its kernel for what its client confirmed.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @return false also when its deadline is not renewed
+ * @since 2.5
+ */
+CERVER_HIDDEN bool http_response_renew_can_wait (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Whether the end of a response of HTTP/2, that is sent when its handler is done, is the last piece of a stream
+ * whose pieces are given their send timeout again.
+ *
+ * @param[in] http_receive the request
+ * @return false when its end has a send timeout of its own
+ */
+CERVER_HIDDEN bool http_response_end_is_renewed (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Starts the deadline of that end, the send_deadline of its request, in the thread that has the socket.
+ *
+ * @param[in] http_receive the request
+ */
+CERVER_HIDDEN void http_response_end_begin (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The end was sent, or it failed: the thread keeps nothing of its deadline.
+ */
+CERVER_HIDDEN void http_response_end_done (void);
+
+/**
+ * @internal
+ * @brief Tells the renewal of the send deadline of a response that a stream of HTTP/2 does not wait with its window
+ * closed anymore: after each of its waits.
+ *
+ * Called with the mutex of the connection of the stream.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream_left (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Tells the renewal of the send deadline of a response what left a stream of HTTP/2: each time that it takes
+ * of its window.
+ *
+ * Called with the mutex of the connection of the stream. It only keeps it.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @param[in] sent what left the stream so far
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream_sent (const struct _HttpReceive *http_receive, const u64 sent);
+
+/**
+ * @internal
  * @brief Returns whether the response of a request is sent without its body, the one of a HEAD.
  *
  * @param[in] http_receive the receive

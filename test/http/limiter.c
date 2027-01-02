@@ -314,7 +314,6 @@ static void test_limiter_threads (void) {
 #pragma region cerver
 
 static pthread_mutex_t limiter_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t limiter_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool limiter_gate_open = false;
 static unsigned int limiter_gate_waiting = 0;
 
@@ -323,7 +322,6 @@ static void limiter_gate_set (const bool open) {
 	(void) pthread_mutex_lock (&limiter_gate_mutex);
 	limiter_gate_open = open;
 	if (!open) limiter_gate_waiting = 0;
-	(void) pthread_cond_broadcast (&limiter_gate_cond);
 	(void) pthread_mutex_unlock (&limiter_gate_mutex);
 
 }
@@ -347,7 +345,10 @@ static void limiter_test_wait_count (const size_t *count, const size_t expected)
 static void limiter_gate_wait_for (const unsigned int expected) {
 
 	unsigned int waiting = 0;
+	const double limit = test_wait_limit ();
 	while (waiting < expected) {
+		test_wait_check (limit, "the requests that the gate holds");
+
 		(void) pthread_mutex_lock (&limiter_gate_mutex);
 		waiting = limiter_gate_waiting;
 		(void) pthread_mutex_unlock (&limiter_gate_mutex);
@@ -371,7 +372,7 @@ static void limiter_test_block_handler (const HttpReceive *http_receive, const H
 
 	(void) pthread_mutex_lock (&limiter_gate_mutex);
 	limiter_gate_waiting += 1;
-	while (!limiter_gate_open) (void) pthread_cond_wait (&limiter_gate_cond, &limiter_gate_mutex);
+	test_wait_until_with (limiter_gate_open, test_wait_pause_unlocked (&limiter_gate_mutex));
 	(void) pthread_mutex_unlock (&limiter_gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
@@ -993,7 +994,7 @@ static void test_limiter_concurrent (void) {
 
 	// a client that leaves in the middle of its body
 	const int gone = limiter_test_send (&test, "POST /images/upload", "10.0.0.3", "Content-Length: 6\r\n\r\nab");
-	while (!__atomic_load_n (&heavy->n_concurrent, __ATOMIC_SEQ_CST)) limiter_test_sleep ();
+	test_wait_until (__atomic_load_n (&heavy->n_concurrent, __ATOMIC_SEQ_CST));
 	(void) close (gone);
 	limiter_test_wait_empty (heavy);
 	limiter_test_wait_empty (all);
