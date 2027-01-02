@@ -5186,6 +5186,12 @@ bool http_connection_drain_expired (const HttpConnection *connection) {
 
 void http_connection_output_cut (HttpConnection *connection, const bool all) {
 
+	// one of HTTP/3 has no socket: its session knows what its client does not take
+	if (connection->http3) {
+		http3_session_cut (connection->http3, all);
+		return;
+	}
+
 	const bool multiplexed = connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED;
 
 	// also while its handler still runs: what it writes from now on fails

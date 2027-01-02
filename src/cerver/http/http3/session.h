@@ -154,6 +154,8 @@ typedef struct Http3Session {
 	/** @internal @brief It takes no more requests, and ends with the last one that it has. */
 	bool draining;
 	bool settling;
+	/** @internal @brief Its cerver stops, and its client does not take what it asked for: its connection ends. */
+	bool cut;
 	/** @internal @brief The bytes that its requests sent. */
 	u64 sent;
 	/** @internal @brief The memory of the bodies of its requests. */
@@ -206,6 +208,9 @@ CERVER_HIDDEN bool http3_session_has_requests (const Http3Session *session);
 /** @internal @brief Whether it already takes no more requests. */
 CERVER_HIDDEN bool http3_session_is_draining (const Http3Session *session);
 
+/** @internal @brief Whether one of its requests, that is not a WebSocket, still has a response to send. */
+CERVER_HIDDEN bool http3_session_answers (const Http3Session *session);
+
 /** @internal @brief Whether its client did not confirm all that it was sent, or its close is still to be sent. */
 CERVER_HIDDEN bool http3_session_lingers (const Http3Session *session);
 
@@ -214,6 +219,14 @@ CERVER_HIDDEN void http3_session_each (Http3Session *session, void (*method) (st
 
 /** @internal @brief It takes no more requests, and ends with the last one; http3_session_settle () has to follow. */
 CERVER_HIDDEN void http3_session_shutdown (Http3Session *session);
+
+/**
+ * @internal
+ * @brief The time that its cerver has to stop is ending: it ends when a response waits for its client.
+ *
+ * @param[in] all also when its client still takes it
+ */
+CERVER_HIDDEN void http3_session_cut (Http3Session *session, const bool all);
 
 /** @internal @brief The timer of its carrier expired: its client loses what it does not end, or does not take. */
 CERVER_HIDDEN void http3_session_expired (Http3Session *session);

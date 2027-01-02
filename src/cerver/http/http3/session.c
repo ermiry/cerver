@@ -643,7 +643,9 @@ void http3_session_settle (Http3Session *session) {
 		http3_session_clean (session);
 
 		if (session->quic) {
-			const Http3Error error = session->abuses ? HTTP3_ERROR_EXCESSIVE_LOAD : session->http3->error;
+			Http3Error error = session->abuses ? HTTP3_ERROR_EXCESSIVE_LOAD : session->http3->error;
+			if (session->cut && (error == HTTP3_ERROR_NONE)) error = HTTP3_ERROR_INTERNAL_ERROR;
+
 			if (error != HTTP3_ERROR_NONE) {
 				CERVER_STATS_ADD (session->server->stats.n_connection_errors, 1);
 				quic_connection_close (session->quic, error);
@@ -678,7 +680,7 @@ bool http3_session_is_draining (const Http3Session *session) {
 
 }
 
-bool http3_session_lingers (const Http3Session *session) {
+bool http3_session_answers (const Http3Session *session) {
 
 	const bool open = session->quic && quic_connection_is_open (session->quic);
 
@@ -688,7 +690,41 @@ bool http3_session_lingers (const Http3Session *session) {
 		answers = request->stream && !request->tunnels;
 	}
 
-	return open && (!session->requests || answers || !quic_streams_are_received (&session->quic->streams));
+	return answers;
+
+}
+
+bool http3_session_lingers (const Http3Session *session) {
+
+	const bool open = session->quic && quic_connection_is_open (session->quic);
+
+	return open && (
+		!session->requests || http3_session_answers (session) || !quic_streams_are_received (&session->quic->streams)
+	);
+
+}
+
+// the window of its client, or the one of its connection, does not let its stream send all that it has
+static bool http3_request_is_blocked (const Http3Request *request) {
+
+	const QuicStream *quic = request->stream->quic;
+
+	return (quic->output.end > quic->send_limit) || (quic->streams->sent >= quic->streams->send_limit);
+
+}
+
+void http3_session_cut (Http3Session *session, const bool all) {
+
+	bool waits = false;
+	for (const Http3Request *request = session->requests; session->quic && !waits && request; request = request->next) {
+		waits = request->ready && request->stream && !request->left && (all || http3_request_is_blocked (request));
+	}
+
+	if (waits && !session->cut) {
+		session->cut = true;
+
+		event_loop_settle_add (session->carrier->loop, session->carrier);
+	}
 
 }
 

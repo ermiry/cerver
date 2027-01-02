@@ -1753,19 +1753,27 @@ static void event_loop_cut_connections (EventLoop *loop) {
 }
 
 // a socket of TCP goes on alone with what was written in it, but nobody would send the bytes of QUIC again once its
-// source ends: the clients that did not confirm the last ones have a while to do it
+// source ends: the clients that did not confirm the last ones have a while to do it. It counts from the last response
+// that was still being sent: those have the time of the drain, as the ones of TCP, until the loop cuts them all
 static bool event_loop_lingers (EventLoop *loop) {
 
-	if (!loop->linger_end) loop->linger_end = loop->now + EVENT_LOOP_LINGER_TIME;
+	bool lingers = false;
+	bool answers = false;
 
-	loop->lingers = false;
-
-	const HttpConnection *connection = (loop->now < loop->linger_end) ? loop->active : NULL;
-	while (connection && !loop->lingers) {
-		loop->lingers = connection->http3 && http3_session_lingers (connection->http3);
-
-		connection = connection->active_next;
+	for (const HttpConnection *connection = loop->active; connection && !answers; connection = connection->active_next) {
+		if (connection->http3) {
+			answers = http3_session_answers (connection->http3);
+			lingers = lingers || answers || http3_session_lingers (connection->http3);
+		}
 	}
+
+	if (!loop->linger_end || answers) loop->linger_end = loop->now + EVENT_LOOP_LINGER_TIME;
+
+	// the ones that are cut only have to be told
+	const u64 last = loop->cut_all_at + EVENT_LOOP_CUT_WAIT;
+	if (loop->cut_all_at && (loop->linger_end > last)) loop->linger_end = last;
+
+	loop->lingers = lingers && (loop->now < loop->linger_end);
 
 	return loop->lingers;
 
