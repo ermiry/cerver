@@ -14126,11 +14126,20 @@ typedef struct ServerTestRenewScan {
 	u8 first[8];
 	size_t kept;
 
+	// the control frames that answer the ones of the client
+	unsigned int pings;
+	unsigned int settings;
+	unsigned int windows;
+
 	ServerTestRenewDownload downloads[SERVER_TEST_RENEW_DOWNLOADS_MOST];
 
 } ServerTestRenewScan;
 
 static void server_test_renew_scan_frame (ServerTestRenewScan *scan, const double now) {
+
+	if ((scan->type == HTTP2_FRAME_TYPE_PING) && (scan->flags & HTTP2_FRAME_FLAG_ACK)) scan->pings += 1;
+	if ((scan->type == HTTP2_FRAME_TYPE_SETTINGS) && (scan->flags & HTTP2_FRAME_FLAG_ACK)) scan->settings += 1;
+	if ((scan->type == HTTP2_FRAME_TYPE_WINDOW_UPDATE) && scan->stream_id) scan->windows += 1;
 
 	const unsigned int index = scan->stream_id / 2;
 	if (!(scan->stream_id & 1) || (index >= SERVER_TEST_RENEW_DOWNLOADS_MOST)) return;
@@ -14550,9 +14559,15 @@ static size_t server_test_parted_filled = 0;
 
 // a full socket still takes a few bytes when they fit after the last ones that wait in it: this frame, of a type that
 // nobody knows, is the last one that does. Returns whether what comes next does not go with it
-static bool server_test_parted_seal (const int sock_fd) {
+static bool server_test_parted_seal (const HttpReceive *http_receive) {
 
 	static const u8 frame[HTTP2_FRAME_HEADER_SIZE] = { 0, 0, 0, SERVER_TEST_PARTED_UNKNOWN, 0, 0, 0, 0, 0 };
+
+	const int sock_fd = http_receive_get_sock_fd (http_receive);
+
+	// the thread of the connection can write its own frames, that are not mixed with this one
+	pthread_mutex_t *mutex = http_receive->cr->socket->write_mutex;
+	test_check_int_eq (pthread_mutex_lock (mutex), 0, NULL);
 
 	size_t sent = 0;
 	bool full = false;
@@ -14571,6 +14586,8 @@ static bool server_test_parted_seal (const int sock_fd) {
 
 		else (void) usleep (SERVER_TEST_MICROSECONDS);
 	}
+
+	test_check_int_eq (pthread_mutex_unlock (mutex), 0, NULL);
 
 	return !failed;
 
@@ -14599,7 +14616,7 @@ static u8 server_test_parted_fill (const HttpReceive *http_receive) {
 		}
 	} while (left && !result);
 
-	if (!result && !server_test_parted_seal (http_receive_get_sock_fd (http_receive))) result = 1;
+	if (!result && !server_test_parted_seal (http_receive)) result = 1;
 
 	return result;
 
@@ -15131,6 +15148,448 @@ static void server_test_parted_check_socket (
 	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
 
 	server_test_stop (server);
+
+}
+
+// how long the socket is taken, in send timeouts, the most that it takes to leave it full after that, and the frames
+// that fill it, of a type that nobody knows
+#define SERVER_TEST_CONTROL_HOLD				1.5
+#define SERVER_TEST_CONTROL_SEAL				1.0
+#define SERVER_TEST_CONTROL_FRAME				1024
+#define SERVER_TEST_CONTROL_THREADS				8
+
+// the window of the streams, and the data of a request that takes more than half of it, but less than half of the one of
+// its connection: the server only gives the first one again
+#define SERVER_TEST_CONTROL_WINDOW				16384
+#define SERVER_TEST_CONTROL_BODY				10000
+
+// most time that a request waits to be completed, less than what the socket is taken for
+#define SERVER_TEST_CONTROL_DEFERRED			100
+
+// the stream that is asked for while the socket is taken, the one that takes it, and the one that comes after all
+#define SERVER_TEST_CONTROL_STREAM				1
+#define SERVER_TEST_CONTROL_HOLDER				3
+#define SERVER_TEST_CONTROL_LAST				5
+
+static const char server_test_control_text[] = { "control" };
+
+static unsigned int server_test_control_held = 0;
+static unsigned int server_test_control_full = 0;
+
+// the request that nobody completed in time
+static const HttpReceive *server_test_control_deferred = NULL;
+
+// what is sent while another response has the socket: what its client does before that and then, and whether the
+// answer arrived
+typedef struct ServerTestControl {
+
+	void (*open) (Http2TestClient *client);
+	void (*ask) (Http2TestClient *client);
+	bool (*answered) (const ServerTestRenewScan *scan);
+
+	// its client does not read anything after that, and whether its cerver stops then
+	bool unread;
+	bool stops;
+
+	// the seconds of the drain of its cerver, 0 for the ones of the default, with a send timeout that is longer than all
+	// of its stop: they are as long as what the socket is taken for
+	u32 drain;
+
+} ServerTestControl;
+
+// most time that the connection of a client that does not read lasts: what the socket is taken for, the send timeout of
+// what waited for it, and another one of margin
+#define SERVER_TEST_CONTROL_MOST				(SERVER_TEST_CONTROL_HOLD + 2)
+
+// the send timeout of the test of the drain, in the ones of the others
+#define SERVER_TEST_CONTROL_LONG				5
+
+// GET /control-hold: has the socket of its connection, as a response that its client takes slowly has it, keeps it full
+// for more than a send timeout, and leaves it full, between two frames: what comes next has to wait for its client
+static void server_test_control_hold_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	static const u8 header[HTTP2_FRAME_HEADER_SIZE] = {
+		0, (SERVER_TEST_CONTROL_FRAME - HTTP2_FRAME_HEADER_SIZE) >> 8,
+		(SERVER_TEST_CONTROL_FRAME - HTTP2_FRAME_HEADER_SIZE) & 0xff, SERVER_TEST_PARTED_UNKNOWN, 0, 0, 0, 0, 0
+	};
+
+	u8 frame[SERVER_TEST_CONTROL_FRAME] = { 0 };
+	(void) memcpy (frame, header, sizeof (header));
+
+	const int sock_fd = http_receive_get_sock_fd (http_receive);
+	const int size = SERVER_TEST_PARTED_BUFFER;
+	test_check_int_eq (setsockopt (sock_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int)), 0, NULL);
+
+	pthread_mutex_t *mutex = http_receive->cr->socket->write_mutex;
+	test_check_int_eq (pthread_mutex_lock (mutex), 0, NULL);
+
+	const double timeout = server_test_renew_timeout ();
+	const double start = test_wait_now ();
+
+	size_t sent = 0;
+	bool full = false;
+	bool done = false;
+	while (!done) {
+		const ssize_t written = send (sock_fd, frame + sent, sizeof (frame) - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+
+		if (written > 0) sent = (sent + (size_t) written) % sizeof (frame);
+
+		else {
+			test_check ((written < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK)), "the socket that was taken failed");
+
+			__atomic_store_n (&server_test_control_held, 1, __ATOMIC_SEQ_CST);
+
+			const double elapsed = (test_wait_now () - start) / timeout;
+			full = !sent && (elapsed >= SERVER_TEST_CONTROL_HOLD);
+			done = full || (elapsed >= (SERVER_TEST_CONTROL_HOLD + SERVER_TEST_CONTROL_SEAL));
+
+			if (!done) (void) usleep (SERVER_TEST_MICROSECONDS);
+		}
+	}
+
+	__atomic_store_n (&server_test_control_full, full ? 1 : 0, __ATOMIC_SEQ_CST);
+
+	test_check_int_eq (pthread_mutex_unlock (mutex), 0, NULL);
+
+	server_test_json_handler (http_receive, request);
+
+}
+
+static void server_test_control_defer_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+	__atomic_store_n (&server_test_control_deferred, http_receive, __ATOMIC_SEQ_CST);
+
+}
+
+static void server_test_control_ask_ping (Http2TestClient *client) {
+
+	static const u8 payload[HTTP2_FRAME_PING_SIZE] = { 0 };
+	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PING, 0, 0, payload, sizeof (payload));
+
+}
+
+static bool server_test_control_answered_ping (const ServerTestRenewScan *scan) {
+
+	return (scan->pings == 1);
+
+}
+
+static void server_test_control_ask_settings (Http2TestClient *client) {
+
+	http2_client_send_settings (client, NULL, NULL, 0);
+
+}
+
+static bool server_test_control_answered_settings (const ServerTestRenewScan *scan) {
+
+	return (scan->settings == 1);
+
+}
+
+// a request that does not end, whose data takes more than half of its window
+static void server_test_control_ask_windows (Http2TestClient *client) {
+
+	u8 *body = server_test_body (SERVER_TEST_CONTROL_BODY);
+	http2_client_request (client, SERVER_TEST_CONTROL_LAST, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (client, SERVER_TEST_CONTROL_LAST, body, SERVER_TEST_CONTROL_BODY, false);
+	free (body);
+
+}
+
+static bool server_test_control_answered_windows (const ServerTestRenewScan *scan) {
+
+	return (scan->windows > 0);
+
+}
+
+// a request that the connection answers by itself, its list of fields is over the limit
+static void server_test_control_ask_status (Http2TestClient *client) {
+
+	char large[SERVER_TEST_LARGE_FIELD + 1];
+	(void) memset (large, 'v', SERVER_TEST_LARGE_FIELD);
+	large[SERVER_TEST_LARGE_FIELD] = '\0';
+
+	const Http2TestField field = { "x-large", large };
+	http2_client_request (client, SERVER_TEST_CONTROL_LAST, "GET", "/json", &field, 1, true);
+
+}
+
+static bool server_test_control_answered_last (const ServerTestRenewScan *scan) {
+
+	return (scan->downloads[SERVER_TEST_CONTROL_LAST / 2].ended > 0);
+
+}
+
+static void server_test_control_ask_deferred (Http2TestClient *client) {
+
+	http2_client_request (client, SERVER_TEST_CONTROL_LAST, "GET", "/control-defer", NULL, 0, true);
+
+}
+
+static void server_test_control_open_tunnel (Http2TestClient *client) {
+
+	server_tunnel_counters_reset ();
+	server_tunnel_open (client, SERVER_TEST_CONTROL_STREAM);
+
+}
+
+static void server_test_control_ask_tunnel (Http2TestClient *client) {
+
+	server_tunnel_send (
+		client, SERVER_TEST_CONTROL_STREAM, HTTP_WEB_SOCKET_OPCODE_TEXT,
+		server_test_control_text, strlen (server_test_control_text)
+	);
+
+}
+
+// the message comes back in a frame with the two bytes of its head
+static bool server_test_control_answered_tunnel (const ServerTestRenewScan *scan) {
+
+	return (scan->downloads[SERVER_TEST_CONTROL_STREAM / 2].data == (strlen (server_test_control_text) + 2));
+
+}
+
+// the client ends the stream of its WebSocket without a close: only the end of the side of the server is sent
+static void server_test_control_ask_tunnel_end (Http2TestClient *client) {
+
+	http2_client_send_data (client, SERVER_TEST_CONTROL_STREAM, server_test_control_text, 0, true);
+
+}
+
+static bool server_test_control_answered_tunnel_end (const ServerTestRenewScan *scan) {
+
+	return (scan->downloads[SERVER_TEST_CONTROL_STREAM / 2].ended > 0);
+
+}
+
+// what a connection sends that is not a response waits for the socket that one of its responses has for more than a
+// send timeout, and then for its client: its own send timeout starts when it has the socket, so it arrives, and
+// the connection goes on with the response that waited behind it
+static void server_test_control_check (const ServerTestControl *control) {
+
+	// with an event loop nothing waits for the socket of a connection, only its loop writes it
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
+
+	ServerTest *server = server_test_parted_create (true, 0, SERVER_TEST_CONTROL_THREADS);
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_header_list_size = SERVER_TEST_MAX_LIST;
+	settings.initial_window_size = SERVER_TEST_CONTROL_WINDOW;
+	test_check_unsigned_eq (http_cerver_set_http2_settings (server->http_cerver, &settings), 0, NULL);
+
+	http_cerver_set_deferred_timeout (server->http_cerver, test_milliseconds (SERVER_TEST_CONTROL_DEFERRED));
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "control-hold", server_test_control_hold_handler)
+	);
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "control-defer", server_test_control_defer_handler)
+	);
+
+	if (control->drain) {
+		cerver_set_drain_timeout (server->cerver, control->drain * (u32) test_time_scale ());
+		server->http_cerver->send_timeout = SERVER_TEST_CONTROL_LONG * test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
+	}
+
+	__atomic_store_n (&server_test_control_held, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_control_full, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_control_deferred, NULL, __ATOMIC_SEQ_CST);
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+	http2_client_start (&client, NULL, NULL, 0);
+
+	if (control->open) control->open (&client);
+
+	(void) memset (&server_test_renew_scanned, 0, sizeof (ServerTestRenewScan));
+	const ServerTestRenewScan *scan = &server_test_renew_scanned;
+
+	http2_client_request (&client, SERVER_TEST_CONTROL_HOLDER, "GET", "/control-hold", NULL, 0, true);
+	test_check_unsigned_eq (test_wait_counter (&server_test_control_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	control->ask (&client);
+
+	const double timeout = server_test_renew_timeout ();
+	const double start = test_wait_now ();
+	const double patience = SERVER_TEST_RENEW_PATIENCE * test_time_scale ();
+
+	if (control->unread) {
+		if (control->stops) server_test_end (server);
+		else test_wait_until_with (!server_test_wait_active (server, 0), (void) sched_yield ());
+
+		const double took = (test_wait_now () - start) / timeout;
+		const unsigned int full = __atomic_load_n (&server_test_control_full, __ATOMIC_SEQ_CST);
+		(void) printf (
+			"control of a client that does not read, in send timeouts: %s in %.2f, left full %u\n",
+			control->stops ? "stopped" : "ended", took, full
+		);
+
+		test_check_unsigned_eq (full, 1, "the socket was not full for what waited for it");
+		// the drain ends the wait before its send timeout does, and in the grace of the stop: a cerver that stops without
+		// that leaves the connection open, with its thread
+		const double most = control->drain ? SERVER_TEST_CONTROL_LONG : SERVER_TEST_CONTROL_MOST;
+		test_check (took < most, "a client that does not read had its connection for too long");
+
+		http2_client_close (&client);
+		if (control->stops) server_test_check_fds (server);
+		else server_test_stop (server);
+
+		return;
+	}
+
+	static char bytes[SERVER_TEST_PARTED_SLOW];
+
+	double answered = 0;
+	double ended = 0;
+	bool closed = false;
+	while (!closed && ((answered <= 0) || (ended <= 0)) && ((test_wait_now () - start) < patience)) {
+		const ssize_t got = recv (client.fd, bytes, sizeof (bytes), MSG_DONTWAIT);
+		const double now = test_wait_now () - start;
+
+		if (got > 0) server_test_renew_scan (&server_test_renew_scanned, (const u8 *) bytes, (size_t) got, now);
+		else if (!got || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) closed = true;
+
+		if ((answered <= 0) && control->answered (scan)) answered = now / timeout;
+		if ((ended <= 0) && (scan->downloads[SERVER_TEST_CONTROL_HOLDER / 2].ended > 0)) ended = now / timeout;
+
+		(void) usleep ((useconds_t) (SERVER_TEST_RENEW_SLOW_TURN * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+	}
+
+	const unsigned int full = __atomic_load_n (&server_test_control_full, __ATOMIC_SEQ_CST);
+	(void) printf (
+		"control, in send timeouts: answered %.2f, the response that had the socket ended %.2f; closed %d, "
+		"left full %u\n",
+		answered, ended, closed, full
+	);
+
+	// its response is late, but it is of the application until it completes it
+	const HttpReceive *deferred = __atomic_load_n (&server_test_control_deferred, __ATOMIC_SEQ_CST);
+	if (deferred) test_check_unsigned_eq (http_receive_complete (deferred), 1, NULL);
+
+	// with a place in the socket nothing would wait for its client, and the test would say nothing
+	test_check_unsigned_eq (full, 1, "the socket was not full for what waited for it");
+	test_check (answered > SERVER_TEST_CONTROL_HOLD, "what waited for the socket of a slow response was lost");
+	test_check (ended > 0, "the connection did not go on after what waited for its socket");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static void test_server_renew_control_ping (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_ping, server_test_control_answered_ping,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_settings (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_settings, server_test_control_answered_settings,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_windows (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_windows, server_test_control_answered_windows,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_status (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_status, server_test_control_answered_last,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_deferred (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_deferred, server_test_control_answered_last,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_tunnel (void) {
+
+	static const ServerTestControl control = {
+		server_test_control_open_tunnel, server_test_control_ask_tunnel, server_test_control_answered_tunnel,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_tunnel_end (void) {
+
+	static const ServerTestControl control = {
+		server_test_control_open_tunnel, server_test_control_ask_tunnel_end, server_test_control_answered_tunnel_end,
+		false, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_unread (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_ping, server_test_control_answered_ping,
+		true, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_unread_tunnel (void) {
+
+	static const ServerTestControl control = {
+		server_test_control_open_tunnel, server_test_control_ask_tunnel, server_test_control_answered_tunnel,
+		true, false, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_unread_stop (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_ping, server_test_control_answered_ping,
+		true, true, 0
+	};
+	server_test_control_check (&control);
+
+}
+
+static void test_server_renew_control_unread_drain (void) {
+
+	static const ServerTestControl control = {
+		NULL, server_test_control_ask_ping, server_test_control_answered_ping,
+		true, true, 3
+	};
+	server_test_control_check (&control);
 
 }
 
@@ -15756,6 +16215,17 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_pieces_two);
 	server_test_renew_run (test_server_renew_pieces_stop);
 	server_test_renew_run (test_server_renew_pieces_tail);
+	server_test_renew_run (test_server_renew_control_ping);
+	server_test_renew_run (test_server_renew_control_settings);
+	server_test_renew_run (test_server_renew_control_windows);
+	server_test_renew_run (test_server_renew_control_status);
+	server_test_renew_run (test_server_renew_control_deferred);
+	server_test_renew_run (test_server_renew_control_tunnel);
+	server_test_renew_run (test_server_renew_control_tunnel_end);
+	server_test_renew_run (test_server_renew_control_unread);
+	server_test_renew_run (test_server_renew_control_unread_tunnel);
+	server_test_renew_run (test_server_renew_control_unread_stop);
+	server_test_renew_run (test_server_renew_control_unread_drain);
 
 	// the guard of their group starts again for the tests that follow them
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
