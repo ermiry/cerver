@@ -1175,7 +1175,6 @@ static void test_network_forged (void) {
 
 }
 
-// the marks of ECN: a network that has a congestion says it without losses, and one that takes them away is found
 // a client that moves while another one copies its packets
 static void test_network_moves_forged (void) {
 
@@ -1196,6 +1195,7 @@ static void test_network_moves_forged (void) {
 
 }
 
+// the marks of ECN: a network that has a congestion says it without losses, and one that takes them away is found
 static void test_network_ecn (void) {
 
 	NetworkOptions options;

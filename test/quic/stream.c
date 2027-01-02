@@ -437,7 +437,6 @@ static void test_stream_blocked (void) {
 
 }
 
-// after a RESET_STREAM nothing else of the stream is sent, and what was lost does not come back
 // an end that has no bytes with it and is lost is said again
 static void test_stream_end_lost (void) {
 
@@ -469,6 +468,7 @@ static void test_stream_end_lost (void) {
 
 }
 
+// after a RESET_STREAM nothing else of the stream is sent, and what was lost does not come back
 static void test_stream_reset (void) {
 
 	for (unsigned int asked = 0; asked < 2; asked++) {
