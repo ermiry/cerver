@@ -296,6 +296,8 @@ struct Http2Stream {
 	double send_first;
 	u64 send_acked;
 	bool send_known;
+	// its handler gave it by pieces, so the most time of all its sends does not end what is left of it
+	bool send_pieces;
 
 	// the WebSocket of the stream, that its loop has: what its client sent and it did not read, a write that waits
 	// for a place in the queue, and an abort of the WebSocket that resets the stream

@@ -1592,9 +1592,6 @@ static void http_response_renew_set (
 		receive->send_progress.timeout = timeout;
 	}
 
-	// the pieces of a stream of HTTP/2 are not renewed yet: each one has its own deadline
-	if (receive->http2 && http_response_renew_by_pieces (receive)) receive->send_progress.armed = false;
-
 	if (receive->send_progress.armed && !receive->send_progress.ended) {
 		http_response_renew_of_thread.base.deadline = &receive->send_deadline;
 		http_response_renew_of_thread.base.renew = http_response_renew;

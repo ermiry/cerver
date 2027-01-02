@@ -4279,6 +4279,9 @@ static void http2_stream_handled (Http2Stream *stream, const bool opened, const 
 	const double elapsed = http_response_renew_elapsed (http_receive);
 	if (elapsed > 0) stream->send_first = http2_time () - elapsed;
 
+	// what is left of a stream by pieces has no such time; live events have a clock of their own
+	stream->send_pieces = !stream->events && (http_receive->stream.state != HTTP_STREAM_STATE_NONE);
+
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection
 	stream->receive = NULL;

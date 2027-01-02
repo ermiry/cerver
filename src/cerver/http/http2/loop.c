@@ -3101,7 +3101,9 @@ static void http2_loop_expire_waiting (Http2Connection *connection, const double
 
 // what is left of a response whose handler ended, of a client that takes it: with the send timeout that nobody
 // chose and its connection open, what left the stream since its time was set is what the least rate asks for, and
-// something, and the response did not pass the most time of all its sends
+// something, and the response did not pass the most time of all its sends. A stream by pieces has no such time here:
+// its handler ended, so no thread waits for it to end, and what is left is at the most what a stream and its
+// connection keep to send, that ends by itself at the least rate
 // called with the mutex of the connection
 static bool http2_loop_response_taken (const Http2Connection *connection, const Http2Stream *stream, const double now) {
 
@@ -3133,7 +3135,8 @@ static bool http2_loop_response_taken (const Http2Connection *connection, const 
 			* (now - stream->send_since);
 		const double most = http2_loop_seconds (connection->http_cerver->send_max);
 
-		taken = took && ((double) took >= least) && ((now - stream->send_first) < most);
+		taken = took && ((double) took >= least)
+			&& (stream->send_pieces || ((now - stream->send_first) < most));
 	}
 
 	return taken;
