@@ -356,6 +356,17 @@ CERVER_PRIVATE unsigned int thpool_set_waiter (Thpool *thpool, const ThpoolWaite
 CERVER_PRIVATE unsigned int thpool_get_num_threads_waiting (const Thpool *thpool);
 
 /**
+ * @brief Returns whether the thread that calls is one of the threads of the thpool.
+ *
+ * @param[in] thpool the thpool
+ * @return false for a NULL thpool, and in any thread that the thpool did not create
+ * @threadsafety Safe from any thread, it reads a value of the thread.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-52
+ */
+CERVER_PRIVATE bool thpool_is_of_thread (const Thpool *thpool);
+
+/**
  * @brief Returns how many jobs can wait in the queue.
  *
  * @param[in] thpool the thpool

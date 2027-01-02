@@ -18,6 +18,9 @@
 
 static void *thread_do (void *thread_ptr);
 
+// the thpool of this thread, NULL in any thread that is not one of a thpool
+static __thread const Thpool *thpool_of_thread = NULL;
+
 #pragma region thread
 
 struct _PoolThread {
@@ -453,6 +456,8 @@ static void *thread_do (void *thread_ptr) {
 	PoolThread *thread = (PoolThread *) thread_ptr;
 	Thpool *thpool = thread->thpool;
 
+	thpool_of_thread = thpool;
+
 	if (thpool->namelen) {
 		(void) thread_set_name (
 			"thpool-%s-%d",
@@ -829,6 +834,12 @@ unsigned int thpool_set_waiter (Thpool *thpool, const ThpoolWaiter *waiter) {
 unsigned int thpool_get_num_threads_waiting (const Thpool *thpool) {
 
 	return thpool ? __atomic_load_n (&thpool->num_threads_waiting, __ATOMIC_ACQUIRE) : 0;
+
+}
+
+bool thpool_is_of_thread (const Thpool *thpool) {
+
+	return thpool && (thpool_of_thread == thpool);
 
 }
 
