@@ -250,6 +250,7 @@ HttpCerver *cerver_http_new (void) {
 
 		(void) memset (&http_cerver->pressure, 0, sizeof (HttpPressure));
 		http_cerver->pressure.relief = HTTP_PRESSURE_DEFAULT_RELIEF;
+		http_cerver->pressure.min_rate = HTTP_PRESSURE_MIN_RATE;
 
 		http_cerver->web_sockets = NULL;
 

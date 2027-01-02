@@ -943,6 +943,12 @@ struct HttpConnection {
 	size_t output_sent;
 	/**
 	 * @internal
+	 * @brief When its thread wrote the first part of its response that could wait for its client, see http_pressure_now (),
+	 * 0 before it. Atomic, as a response that is given to another thread is written by it.
+	 */
+	u64 output_began;
+	/**
+	 * @internal
 	 * @brief What its client had taken, or let its cerver send, when it was seen to move last, and the milliseconds of
 	 * the loop of that look: 0 while nothing waits for it. Only for a loop that cuts its connections.
 	 */

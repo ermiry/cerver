@@ -424,6 +424,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->output_waits = false;
 	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_began, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
 }
@@ -1346,27 +1347,32 @@ static bool http_connection_output_is_watched (const HttpConnection *connection)
 // waits for the turn of the other ones is not of a client that does not read
 static bool http_connection_output_wait_watched (HttpConnection *connection, const u64 timeout) {
 
-	const HttpConnection *carrier = connection->carrier;
+	const HttpConnection *carrier = connection->carrier ? connection->carrier : connection;
 
-	HttpPressureWait wait;
-	http_pressure_enter (
-		&wait, connection->receive.http_cerver, http_connection_output_pool (connection),
-		connection->peer ? connection->peer->ip : NULL, carrier ? &carrier->output_sent : &connection->output_sent
-	);
+	HttpPressureResponse response;
+	response.owner = connection;
+	response.began = __atomic_load_n (&connection->output_began, __ATOMIC_SEQ_CST);
+	response.http_cerver = (HttpCerver *) connection->receive.http_cerver;
+	response.thpool = http_connection_output_pool (connection);
+	response.sock_fd = carrier->http3 ? -1 : http_connection_fd (carrier);
+	response.taken = &carrier->output_sent;
+
+	http_pressure_enter (&response);
 
 	bool taken = false;
 	bool ends = false;
 	u64 left = timeout;
 	while (!taken && !ends && left && !http_connection_output_is_failed (connection)) {
-		const u64 part = (left < HTTP_PRESSURE_INTERVAL) ? left : HTTP_PRESSURE_INTERVAL;
+		const u64 part = (left < HTTP_PRESSURE_PART) ? left : HTTP_PRESSURE_PART;
 
 		taken = http_connection_output_wait_part (connection, part);
 		left -= part;
 
-		if (!taken) ends = http_pressure_ends (&wait);
+		// the last part can be shorter: the time of the send ends it
+		if (!taken && left) ends = http_pressure_ends ();
 	}
 
-	http_pressure_leave (&wait);
+	http_pressure_leave ();
 
 	if (ends) http_connection_output_refuse (connection, EAGAIN);
 
@@ -1443,6 +1449,17 @@ static bool http_connection_output_keeps_thread (
 
 }
 
+// the first part of a response that can wait for its client: the time that it went on before it waits is known then
+static void http_connection_output_begin (HttpConnection *connection) {
+
+	if (!__atomic_load_n (&connection->output_began, __ATOMIC_SEQ_CST)) {
+		if (connection->receive.http_cerver) http_pressure_log ((HttpCerver *) connection->receive.http_cerver);
+
+		__atomic_store_n (&connection->output_began, http_pressure_now (), __ATOMIC_SEQ_CST);
+	}
+
+}
+
 // a part of the output that a thread wrote for the loop to send: a thread of a pool gives it through the
 // queue of the loop, and can wait when its client has too much to read; the loop adds it to its output itself
 static void http_connection_output_give (HttpConnection *connection, HttpConnectionOutput *output, const size_t bytes) {
@@ -1458,6 +1475,8 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 	}
 
 	else {
+		if (keeps) http_connection_output_begin (connection);
+
 		event_loop_give (connection->loop, &output->node);
 
 		if (

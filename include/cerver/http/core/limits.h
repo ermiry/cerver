@@ -274,26 +274,33 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  *
  * A thread that sends a stream, or a response over the limit of cerver_http_set_max_output_memory (), waits for its
  * client until the send timeout. Clients that do not read keep those threads, and with as many of them as the pool has
- * threads no other request is handled until the timeout. With the relief, and only while requests wait for a thread:
+ * threads no other request is handled until the timeout. With the relief, while a request keeps waiting for a thread and
+ * all the threads of the pool but one wait for their clients, the response whose client takes the least ends as if its
+ * send timeout had passed, when that is less than 8 KiB per second (see cerver_http_set_send_pressure_min_rate ()). One
+ * response ends at a time, and never more of them than requests wait.
  *
- * - when all the threads of a pool but one wait for their clients, the responses whose clients take less than 8 KiB per
- * second end, as if their send timeout had passed;
- * - when every thread waits, one more ends, whatever its speed: the slowest of an address whose clients keep more than
- * half of the threads that wait, when there is one, and the slowest of all without it.
+ * A client that takes more than the minimum always keeps its thread: a pool with more downloads than threads serves them
+ * in turns, as without the relief. The address of a client is never looked at, as the clients behind a proxy, or behind
+ * the same operator, share one.
  *
- * The address of a client is never a reason to end its response, as the clients behind a proxy, or behind the same
- * operator, share one: it only chooses among responses when one of them has to end.
+ * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread was
+ * writing: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since then and
+ * of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither does a fast start. A
+ * response is looked at after a second of waiting, a quarter of a second with twice as many requests waiting as the pool
+ * has threads. One that went on for a while before it first waited has that long more, four seconds at most. A request has
+ * to wait through two looks in a row, a quarter of a second apart. A pool that is not under pressure changes nothing: a
+ * slow client has its whole send timeout.
  *
- * The speed of a client is the least of what it took since the thread started to wait for it and of what it took in the
- * last seconds: taking a few bytes once in a while does not raise it, and neither does a fast start. The one of a
- * stream of HTTP/2 is of its whole connection. A response is judged after a second of waiting, a quarter of a second
- * with twice as many requests waiting as the pool has threads. A pool that is not under pressure changes nothing: a slow
- * client has its whole send timeout.
+ * What the client of a stream of HTTP/2 or HTTP/3 takes is counted for its whole connection: a stream that waits behind the
+ * other ones of a client that reads them keeps its thread.
+ *
+ * The relief bounds what these clients cost, it does not remove it: each one keeps a thread for half a second at least
+ * before its response can end. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
- * @note In a pool with a single thread, any response that waits for its client for more than a second ends when another
- * request waits.
+ * @note In a pool with a single thread, a response whose client takes less than the minimum for more than a second ends
+ * when another request keeps waiting.
  * @since 3.0b-52
  */
 CERVER_EXPORT void cerver_http_set_send_pressure_relief (
@@ -309,6 +316,27 @@ CERVER_EXPORT void cerver_http_set_send_pressure_relief (
  * @since 3.0b-52
  */
 CERVER_EXPORT bool cerver_http_get_send_pressure_relief (const CerverHttp *http_cerver);
+
+/**
+ * @brief Sets the bytes per second that a client has to take to keep its thread in a pool that has none left for other
+ * requests, see cerver_http_set_send_pressure_relief ().
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] min_rate the bytes per second; the default is 8192, that 0 sets again
+ * @since 3.0b-52
+ */
+CERVER_EXPORT void cerver_http_set_send_pressure_min_rate (
+	CerverHttp *http_cerver, const u64 min_rate
+);
+
+/**
+ * @brief Returns the bytes per second that a client has to take to keep its thread in a pool under pressure.
+ *
+ * @param[in] http_cerver the CerverHttp
+ * @return the bytes per second; 0 for a NULL CerverHttp
+ * @since 3.0b-52
+ */
+CERVER_EXPORT u64 cerver_http_get_send_pressure_min_rate (const CerverHttp *http_cerver);
 
 /**
  * @brief Returns how many responses ended before their send timeout to free a thread of their pool.

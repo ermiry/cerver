@@ -37,89 +37,88 @@ struct _HttpCerver;
 /** @internal @brief The milliseconds of each of the two windows where what a client took lately is counted. */
 #define HTTP_PRESSURE_WINDOW						2000
 
-/** @internal @brief The milliseconds between two looks of a thread that waits at its pool. */
-#define HTTP_PRESSURE_INTERVAL						125
+/** @internal @brief The milliseconds of a part of a wait: a response is looked at once after each one. */
+#define HTTP_PRESSURE_PART							250
+
+/** @internal @brief The responses that ended a moment ago that are remembered, of all the pools. */
+#define HTTP_PRESSURE_RECENT						64
 
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
 #define HTTP_PRESSURE_LOG_INTERVAL					5000
 
-/** @internal @brief The relief of a cerver; all of it but its setting is used with the mutex of the ones that wait. */
+/** @internal @brief The relief of a cerver. */
 typedef struct HttpPressure {
 
 	/** @internal @brief The responses of the clients that do not read end when their pool has no threads; atomic. */
 	bool relief;
+	/** @internal @brief The bytes per second that a client takes, at least, to keep its thread; atomic. */
+	u64 min_rate;
 	/** @internal @brief The responses that ended; atomic, to be read without the mutex. */
 	u64 cuts;
-	/** @internal @brief When the last line of the log was written, 0 without one, and the cuts since it. */
-	u64 logged;
+	/** @internal @brief The cuts since the last line of the log; atomic, only written with the mutex. */
 	u64 unlogged;
+	/** @internal @brief When that line was written, 0 without one, and the pool of the last cut; with the mutex. */
+	u64 logged;
+	char pool[THPOOL_NAME_SIZE];
 
 } HttpPressure;
 
-/**
- * @internal
- * @brief A thread of a pool that waits for the client of its response, while it waits.
- *
- * It is of the thread that waits. The other ones of its pool read it to compare their clients, with a mutex; the thread
- * that waits is the only one that ends its response.
- */
-typedef struct HttpPressureWait {
+/** @internal @brief Whose response a thread of a pool waits for: it does not change while the response is sent. */
+typedef struct HttpPressureResponse {
 
-	/** @internal @brief The next one of the ones that wait, of every pool. */
-	struct HttpPressureWait *next;
+	/** @internal @brief The connection of its request, only to tell it from the next one of its thread. */
+	const void *owner;
+	/** @internal @brief When it started, in milliseconds, see http_pressure_now (). */
+	u64 began;
 
-	/** @internal @brief The cerver of its response, and the pool of its thread. */
+	/** @internal @brief Its cerver, and the pool of its thread. */
 	struct _HttpCerver *http_cerver;
 	Thpool *thpool;
 
-	/** @internal @brief The ip of its client, NULL without one: it is of the connection, that stays while it waits. */
-	const char *ip;
-
-	/** @internal @brief What its client took of its connection so far; atomic, its loop adds to it. */
+	/** @internal @brief The socket of its client, -1 without one: it stays open while the thread waits. */
+	int sock_fd;
+	/** @internal @brief What its client took of its connection, for the ones without a socket; atomic, its loop adds to it. */
 	const size_t *taken;
-	size_t last;
 
-	/** @internal @brief When it started, in milliseconds, and the bytes that its client took since then. */
-	u64 started;
-	u64 confirmed;
+} HttpPressureResponse;
 
-	/** @internal @brief The same in the last window of time, and the bytes of the one before it. */
-	u64 window_started;
-	u64 window_confirmed;
-	u64 previous_confirmed;
-	bool has_previous;
-
-} HttpPressureWait;
+/** @internal @brief The milliseconds of the clock of the pressure. */
+CERVER_PRIVATE u64 http_pressure_now (void);
 
 /**
  * @internal
- * @brief Counts a thread of a pool among the ones that wait, before it does.
+ * @brief Starts a wait of the thread that calls for the client of its response.
  *
- * @param[out] wait the wait, that stays until http_pressure_leave ()
- * @param[in,out] http_cerver the cerver of the response
- * @param[in,out] thpool the pool of the thread
- * @param[in] ip the ip of the client, NULL without one
- * @param[in] taken the bytes that the client took of its connection, that only grow
+ * The waits of the same response are one for its client: what it took since the first one counts, also while the thread
+ * wrote. What it takes is what its kernel confirmed of its whole connection, with all its streams; in HTTP/3, what all
+ * of them gave to theirs, that has room again when the client confirms.
+ *
+ * @param[in] response the response
  */
-CERVER_PRIVATE void http_pressure_enter (
-	HttpPressureWait *wait, struct _HttpCerver *http_cerver, Thpool *thpool, const char *ip, const size_t *taken
-);
+CERVER_PRIVATE void http_pressure_enter (const HttpPressureResponse *response);
 
 /**
  * @internal
- * @brief Tells whether the response of a thread that waits has to end now, so its pool has a thread.
+ * @brief Tells whether the response of the thread that calls has to end now, so its pool has a thread. It is called after
+ * each #HTTP_PRESSURE_PART of its wait.
  *
- * While all the threads of a pool but one wait for their clients and requests wait for a thread, the responses whose
- * clients take less than #HTTP_PRESSURE_MIN_RATE end; with every thread waiting one more does: the slowest of an address
- * whose clients keep more than half of the ones that wait, or the slowest of all.
+ * While all the threads of a pool but one wait for their clients and a request keeps waiting for a thread, one response
+ * at a time ends: the one whose client takes the least, when that is less than the minimum of its cerver. A client that
+ * takes more keeps its thread.
  *
- * @param[in,out] wait the wait of the thread that calls
  * @return true when it ends, and then it was counted
  */
-CERVER_PRIVATE bool http_pressure_ends (HttpPressureWait *wait);
+CERVER_PRIVATE bool http_pressure_ends (void);
 
-/** @internal @brief The thread does not wait anymore. */
-CERVER_PRIVATE void http_pressure_leave (HttpPressureWait *wait);
+/** @internal @brief Ends the wait of the thread that calls, before it goes on. */
+CERVER_PRIVATE void http_pressure_leave (void);
+
+/**
+ * @internal
+ * @brief Writes the line of the log about the responses of a cerver that ended, once in a while. The threads that wait do
+ * not: one that starts a response does, with nothing that the other ones need.
+ */
+CERVER_PRIVATE void http_pressure_log (struct _HttpCerver *http_cerver);
 
 #ifdef __cplusplus
 }
