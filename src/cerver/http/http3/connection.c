@@ -833,6 +833,12 @@ Http3Error http3_connection_receive (Http3Connection *connection) {
 		if (!stream->done) http3_stream_receive (stream);
 	}
 
+	// its client does not want the stream of control of the server, that has to stay (RFC 9114 section 6.2.1)
+	if (
+		(connection->error == HTTP3_ERROR_NONE)
+		&& (quic_stream_send_state (connection->control, NULL) == QUIC_STREAM_STATE_RESET)
+	) http3_connection_fail (connection, HTTP3_ERROR_CLOSED_CRITICAL_STREAM);
+
 	http3_connection_clean (connection);
 
 	return connection->error;

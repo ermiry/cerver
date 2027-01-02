@@ -1107,6 +1107,22 @@ static void test_connection_priority_response (void) {
 
 }
 
+// a client that asks its server to stop its stream of control ends the connection
+static void test_connection_control_stopped (void) {
+
+	ConnectionTest *test = connection_test_ready ();
+
+	QuicStream *control = quic_streams_accept (&test->client);
+	test_check_ptr (control);
+	test_check_false (control->sends);
+
+	quic_stream_stop (control, HTTP3_ERROR_NO_ERROR);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_CLOSED_CRITICAL_STREAM, NULL);
+
+	connection_test_delete (test);
+
+}
+
 void http3_tests_connection (void) {
 
 	(void) printf ("Testing HTTP/3 connection...\n");
@@ -1124,5 +1140,6 @@ void http3_tests_connection (void) {
 	test_run (test_connection_priority);
 	test_run (test_connection_priority_update);
 	test_run (test_connection_priority_response);
+	test_run (test_connection_control_stopped);
 
 }
