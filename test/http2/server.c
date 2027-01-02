@@ -14498,6 +14498,7 @@ static void test_server_renew_downloads_quit (void) {
 #define SERVER_TEST_PARTED_BUFFER				(1 << 16)
 #define SERVER_TEST_PARTED_MOST					3
 #define SERVER_TEST_PARTED_FILL					16384
+#define SERVER_TEST_PARTED_UNKNOWN				0x20
 // most time of all the sends of a response: two send timeouts and a half
 #define SERVER_TEST_PARTED_MAX					5000
 
@@ -14547,6 +14548,34 @@ static size_t server_test_parted_filled = 0;
 
 #ifdef SO_MEMINFO
 
+// a full socket still takes a few bytes when they fit after the last ones that wait in it: this frame, of a type that
+// nobody knows, is the last one that does. Returns whether what comes next does not go with it
+static bool server_test_parted_seal (const int sock_fd) {
+
+	static const u8 frame[HTTP2_FRAME_HEADER_SIZE] = { 0, 0, 0, SERVER_TEST_PARTED_UNKNOWN, 0, 0, 0, 0, 0 };
+
+	size_t sent = 0;
+	bool full = false;
+	bool failed = false;
+	while (!full && !failed && (sent < sizeof (frame))) {
+		const ssize_t written = send (
+			sock_fd, frame + sent, sizeof (frame) - sent, MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR
+		);
+
+		if (written > 0) sent += (size_t) written;
+
+		else if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) failed = true;
+
+		// without a place for its first byte the socket has none for what comes next; one that started is completed
+		else if (!sent) full = true;
+
+		else (void) usleep (SERVER_TEST_MICROSECONDS);
+	}
+
+	return !failed;
+
+}
+
 // small pieces that fit, each one, in what is left of the buffer to send, down to a byte: the end that comes after
 // them finds the socket full, and the kernel tells that it has a place again when a third of it is free
 static u8 server_test_parted_fill (const HttpReceive *http_receive) {
@@ -14569,6 +14598,8 @@ static u8 server_test_parted_fill (const HttpReceive *http_receive) {
 			if (!result) __atomic_add_fetch (&server_test_parted_filled, piece, __ATOMIC_SEQ_CST);
 		}
 	} while (left && !result);
+
+	if (!result && !server_test_parted_seal (http_receive_get_sock_fd (http_receive))) result = 1;
 
 	return result;
 
@@ -14692,6 +14723,11 @@ static ServerTest *server_test_parted_create (const bool renewed, const unsigned
 	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
 	if (threads) cerver_set_thpool_n_threads (server->cerver, threads);
 
+	// a client takes less each second when the times are scaled, so the least rate is scaled with them
+	http_cerver_set_send_pressure_min_rate (
+		server->http_cerver, http_cerver_get_send_pressure_min_rate (server->http_cerver) / test_time_scale ()
+	);
+
 	// the requests that wait for a thread that a stream has wait longer when the times are scaled
 	if (test_time_scale () > 1) {
 		cerver_set_overload_wait_timeout (server->cerver, CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT * test_time_scale ());
@@ -14721,6 +14757,9 @@ typedef struct ServerTestPartedTake {
 	// what it takes each 50 milliseconds, 0 for 320 KiB per second, and when it stops taking, 0 for never
 	size_t piece;
 	double quits;
+
+	// its buffer to receive, 0 for the one of the downloads
+	int buffer;
 
 	// it takes the largest frames: a stream writes eight of them, of 64 KiB, before it leaves the socket
 	bool frames;
@@ -14777,7 +14816,7 @@ static void server_test_parted_take (const u16 port, ServerTestPartedTake *take)
 	Http2TestClient client;
 	http2_client_open (&client, port);
 
-	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	const int size = take->buffer ? take->buffer : SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
 	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
 
 	const u16 ids[] = { HTTP2_SETTING_MAX_FRAME_SIZE };
@@ -15052,6 +15091,7 @@ static void test_server_renew_pieces_behind (void) {
 #define SERVER_TEST_PARTED_ASKS					4
 #define SERVER_TEST_PARTED_WIDE					(1 << 18)
 #define SERVER_TEST_PARTED_SLOWER				2048
+#define SERVER_TEST_PARTED_SLOWER_BUFFER		(1 << 15)
 
 // a stream sends a piece, and while its handler works another one of its connection takes the socket, whose frames
 // its client takes for more than two send timeouts. What the first stream sends then waits for the socket longer than
@@ -15210,7 +15250,10 @@ static void test_server_renew_pieces_end_chosen (void) {
 }
 
 // a buffer that is not small is full when the end of a stream comes, and its client, over the least rate, takes more
-// than a send timeout to read what it has: the stream arrives whole, with its end
+// than a send timeout to read the third of it that the end waits for: the end is renewed as the pieces are, and the
+// stream arrives whole. What the kernel of a client confirms comes in steps, that were of 64 KiB with the buffer of the
+// downloads: this client reads less than one of them in some send timeouts, and was taken for one under the least rate.
+// With this buffer they are of 32 KiB; with smaller ones a client that is slower waited more than a second for data
 static void test_server_renew_pieces_end_wide (void) {
 
 	// the frames of an event loop wait in its queue, and not in the buffer to send
@@ -15226,6 +15269,7 @@ static void test_server_renew_pieces_end_wide (void) {
 	ServerTestPartedTake take = server_test_parted_take_one ("/parted");
 	take.sizes[0] = server_test_parted_large.size;
 	take.piece = SERVER_TEST_PARTED_SLOWER;
+	take.buffer = SERVER_TEST_PARTED_SLOWER_BUFFER;
 	server_test_parted_take (server->port, &take);
 
 	test_check (take.whole > 0, "the end of a stream that waited for more than a send timeout was lost");
@@ -15608,10 +15652,6 @@ static void server_test_parted_check_tail (const char *path, const u32 opens, co
 	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_TAIL_MAX, 0);
 	server_test_parted_large.size = SERVER_TEST_TAIL_SIZE / 2;
 	server_test_parted_large.count = 2;
-	// the client opens its windows less often when the times are scaled: it is still over the least rate
-	http_cerver_set_send_pressure_min_rate (
-		server->http_cerver, http_cerver_get_send_pressure_min_rate (server->http_cerver) / (u32) test_time_scale ()
-	);
 	server_test_run (server);
 
 	Http2TestClient client;
