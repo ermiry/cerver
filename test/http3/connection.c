@@ -909,6 +909,204 @@ static void test_connection_leaves (void) {
 
 }
 
+#define PRIORITY_TEST_BODY				5000
+#define PRIORITY_TEST_ORDER				256
+
+// the requests whose bytes leave, one after the other: "0 4 0" when the one of 0 waited for a packet of 4
+static void priority_order (ConnectionTest *test, char *order) {
+
+	size_t length = 0;
+	u64 last = QUIC_VARINT_MAX;
+	order[0] = '\0';
+
+	while (quic_streams_wait (&test->server)) {
+		u8 bytes[CONNECTION_TEST_PACKET];
+		QuicSentPacket packet;
+		(void) memset (&packet, 0, sizeof (QuicSentPacket));
+		QuicWriter writer;
+		quic_writer_init (&writer, bytes, sizeof (bytes));
+		quic_streams_write (&test->server, &writer, &packet);
+		test_check_true (writer.length > 0);
+
+		for (unsigned int i = 0; i < packet.n_frames; i++) {
+			const QuicSentFrame *frame = &packet.frames[i];
+			if ((frame->type == QUIC_FRAME_TYPE_STREAM) && (frame->stream != last)) {
+				last = frame->stream;
+				length += (size_t) snprintf (
+					order + length, PRIORITY_TEST_ORDER - length, "%s%llu", length ? " " : "", (unsigned long long) last
+				);
+				test_check_true (length < PRIORITY_TEST_ORDER);
+			}
+			test_check_unsigned_eq (quic_streams_done (&test->server, frame, false), 0, NULL);
+		}
+	}
+
+}
+
+static Http3Stream *priority_stream (const ConnectionTest *test, const u64 id) {
+
+	Http3Stream *stream = test->http3->streams;
+	while (stream && (stream->quic->id != id)) stream = stream->next;
+	test_check_ptr (stream);
+
+	return stream;
+
+}
+
+// a request with the header, or without it
+static void priority_ask (ConnectionTest *test, const char *value) {
+
+	ConnectionBytes bytes;
+	connection_begin (&bytes);
+	if (value) connection_get (&bytes, "/", "priority", value, NULL);
+	else connection_get (&bytes, "/", NULL);
+	(void) connection_send (test, &bytes, true);
+
+}
+
+static void priority_answer (ConnectionTest *test, const u64 id) {
+
+	static u8 body[PRIORITY_TEST_BODY];
+	test_check_unsigned_eq (
+		http3_stream_data_send (priority_stream (test, id), body, PRIORITY_TEST_BODY, false), PRIORITY_TEST_BODY, NULL
+	);
+
+}
+
+static Http3Error priority_update (ConnectionTest *test, const u64 id, const char *value) {
+
+	u8 payload[CONNECTION_TEST_TARGET];
+	QuicWriter writer;
+	quic_writer_init (&writer, payload, sizeof (payload));
+	test_check_unsigned_eq (quic_varint_write (&writer, id), 0, NULL);
+	(void) memcpy (payload + writer.length, value, strlen (value));
+
+	ConnectionBytes bytes;
+	connection_begin (&bytes);
+	connection_frame (&bytes, HTTP3_FRAME_TYPE_PRIORITY_UPDATE, payload, writer.length + strlen (value));
+	connection_write (test->control, bytes.bytes, bytes.writer.length, false);
+
+	return connection_turn (test);
+
+}
+
+typedef struct PriorityCase {
+
+	const char *values[3];
+	const char *order;
+
+} PriorityCase;
+
+// the three are answered from the last one to the first one
+static void test_connection_priority (void) {
+
+	static const PriorityCase cases[] = {
+		// nobody said a priority: they take turns
+		{ { NULL, NULL, NULL }, "8 4 0 8 4 0 8 4 0 8 4 0 8 4 0" },
+		// one that did changes the others: each one goes whole, in the order of the requests
+		{ { "u=3", NULL, NULL }, "0 4 8" },
+		{ { "u=5", "u=1", NULL }, "4 8 0" },
+		{ { "u=7, i", "u=0, i", "u=0" }, "8 4 0" },
+		{ { "u=2, i", "u=2, i", "u=1" }, "8 4 0 4 0 4 0 4 0 4 0" },
+		// what is not valid is not a priority
+		{ { "u=\"", NULL, NULL }, "8 4 0 8 4 0 8 4 0 8 4 0 8 4 0" },
+		{ { "u=9", NULL, NULL }, "0 4 8" }
+	};
+
+	for (size_t n = 0; n < (sizeof (cases) / sizeof (cases[0])); n++) {
+		ConnectionTest *test = connection_test_ready ();
+		for (unsigned int i = 0; i < 3; i++) priority_ask (test, cases[n].values[i]);
+		test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+
+		for (unsigned int i = 3; i > 0; i--) priority_answer (test, (i - 1) * 4);
+		char order[PRIORITY_TEST_ORDER];
+		priority_order (test, order);
+		test_check_str_eq (order, cases[n].order, NULL);
+		connection_test_delete (test);
+	}
+
+}
+
+static void test_connection_priority_update (void) {
+
+	// before its request: it is used instead of the header, also when it is not the first one of its request
+	ConnectionTest *test = connection_test_ready ();
+	test_check_int_eq (priority_update (test, 4, "u=6"), HTTP3_ERROR_NONE, NULL);
+	test_check_int_eq (priority_update (test, 4, "u=1"), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (test->http3->n_updates, 1, NULL);
+	priority_ask (test, "u=2");
+	priority_ask (test, "u=7");
+	priority_ask (test, "u=4");
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (test->http3->n_updates, 0, NULL);
+	for (u64 id = 0; id < 12; id += 4) priority_answer (test, id);
+
+	char order[PRIORITY_TEST_ORDER];
+	priority_order (test, order);
+	test_check_str_eq (order, "4 0 8", NULL);
+
+	// while its response waits, and the members that it does not say are the default ones
+	for (u64 id = 0; id < 12; id += 4) priority_answer (test, id);
+	const QuicStream *quic = priority_stream (test, 8)->quic;
+	const Http2Priority first = { 0, false };
+	http3_stream_priority_route (priority_stream (test, 8), &first);
+	test_check_unsigned_eq (quic->urgency, 1, NULL);
+	priority_order (test, order);
+	test_check_str_eq (order, "8 4 0", NULL);
+
+	test_check_int_eq (priority_update (test, 4, "i"), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (priority_stream (test, 4)->quic->urgency, HTTP2_PRIORITY_DEFAULT_URGENCY + 1, NULL);
+	test_check_false (priority_stream (test, 4)->quic->whole);
+
+	// the application is the one that decides
+	test_check_int_eq (priority_update (test, 8, "u=7, i"), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (quic->urgency, 1, NULL);
+	test_check_true (quic->whole);
+
+	// a value that is not valid changes nothing
+	test_check_int_eq (priority_update (test, 4, "u=\""), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (priority_stream (test, 4)->quic->urgency, HTTP2_PRIORITY_DEFAULT_URGENCY + 1, NULL);
+
+	// a request that ended is not remembered
+	http3_stream_reset (priority_stream (test, 0), HTTP3_ERROR_INTERNAL_ERROR);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+	test_check_int_eq (priority_update (test, 0, "u=1"), HTTP3_ERROR_NONE, NULL);
+	test_check_unsigned_eq (test->http3->n_updates, 0, NULL);
+	connection_test_delete (test);
+
+	// only the last ones are remembered
+	test = connection_test_ready ();
+	test->server.peer[0].limit = HTTP3_PRIORITY_UPDATES + 2;
+	for (u64 i = 0; i < (HTTP3_PRIORITY_UPDATES + 2); i++) {
+		test_check_int_eq (priority_update (test, i * 4, "u=1"), HTTP3_ERROR_NONE, NULL);
+	}
+	test_check_unsigned_eq (test->http3->n_updates, HTTP3_PRIORITY_UPDATES, NULL);
+	test_check_unsigned_eq (test->http3->updates[0].id, 8, NULL);
+
+	// one that its client can not open yet
+	test_check_int_eq (priority_update (test, (HTTP3_PRIORITY_UPDATES + 2) * 4, "u=1"), HTTP3_ERROR_ID_ERROR, NULL);
+	connection_test_delete (test);
+
+}
+
+// what the header of a response says is used, only the members that it has
+static void test_connection_priority_response (void) {
+
+	ConnectionTest *test = connection_test_ready ();
+	priority_ask (test, "u=4, i");
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+
+	Http3Stream *stream = priority_stream (test, 0);
+	http3_stream_priority_response (stream, "u=2", 3);
+	test_check_unsigned_eq (stream->quic->urgency, 3, NULL);
+	test_check_false (stream->quic->whole);
+	http3_stream_priority_response (stream, "i=?0", 4);
+	test_check_unsigned_eq (stream->quic->urgency, 3, NULL);
+	test_check_true (stream->quic->whole);
+	connection_test_delete (test);
+
+}
+
 void http3_tests_connection (void) {
 
 	(void) printf ("Testing HTTP/3 connection...\n");
@@ -923,5 +1121,8 @@ void http3_tests_connection (void) {
 	test_run (test_connection_errors);
 	test_run (test_connection_control);
 	test_run (test_connection_leaves);
+	test_run (test_connection_priority);
+	test_run (test_connection_priority_update);
+	test_run (test_connection_priority_response);
 
 }

@@ -37,6 +37,8 @@
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
 
+#include "cerver/http/core/connection.h"
+#include "cerver/http/core/handler.h"
 #include "cerver/http/core/types.h"
 #include "cerver/http/http3/session.h"
 
@@ -131,6 +133,17 @@ static void served_tls_handler (CerverHttpContext *context) {
 
 }
 
+// the place that the endpoint gives to its response before the ones of the others
+static void served_priority_handler (CerverHttpContext *context) {
+
+	const QuicStream *stream = context->connection->http3_request->stream->quic;
+
+	char text[SERVED_TEXT_SIZE];
+	const int size = snprintf (text, sizeof (text), "%u %d", (unsigned int) stream->urgency, (int) stream->whole);
+	(void) cerver_http_response_send_text (context, text, (size_t) size);
+
+}
+
 // the requests that are in a gate, and the ones that can leave it; atomic
 static unsigned int served_waiting = 0;
 static bool served_open = false;
@@ -172,6 +185,10 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (group, "stream", served_stream_handler);
 	served_route (group, "tls", served_tls_handler);
 	served_route (group, "deferred", served_deferred_handler);
+	served_route (group, "default", served_priority_handler);
+	CerverHttpEndpoint *first = cerver_http_group_get (group, "first", served_priority_handler);
+	test_check_ptr (first);
+	cerver_http_endpoint_set_priority (first, 1, false);
 	test_check_ptr (cerver_http_group_post (group, "upload", served_upload_handler));
 
 	CerverHttpGroup *pool = cerver_http_group_create (http_cerver, "pool");
@@ -581,6 +598,24 @@ static void test_served_deferred (void) {
 		h3_client_wait (client);
 		if (!i) served_check_text (exchange, "later");
 	}
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
+// the priority of an endpoint is the one of its responses, the others have the default one and take turns
+static void test_served_priority (void) {
+
+	ServedTest test;
+	served_start (&test, NULL);
+
+	H3Client *client = h3_client_create (test.port);
+	const H3Exchange *none = served_get (client, "/h3/default");
+	const H3Exchange *first = served_get (client, "/h3/first");
+	h3_client_wait (client);
+	served_check_text (none, "4 0");
+	served_check_text (first, "2 1");
 
 	h3_client_delete (client);
 	served_stop (&test);
@@ -1043,6 +1078,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_buffered);
 	test_run (test_served_many);
 	test_run (test_served_deferred);
+	test_run (test_served_priority);
 	test_run (test_served_leaves);
 	test_run (test_served_certificate);
 	test_run (test_served_abuse);
