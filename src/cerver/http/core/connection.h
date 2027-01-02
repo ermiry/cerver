@@ -315,6 +315,14 @@ struct HttpConnection {
 	 * @since 2.1b-34
 	 */
 	bool unread;
+	/**
+	 * @internal
+	 * @brief Its request was taken from its socket when its loop stopped: without a place in its pool it has no 503, and
+	 * its connection is closed as if it had not been read, so its client can send it to another cerver.
+	 *
+	 * @since 2.5
+	 */
+	bool stopped;
 
 	/**
 	 * @internal
@@ -519,7 +527,7 @@ CERVER_HIDDEN unsigned int http_connection_unpark (HttpConnection *connection);
  * @internal
  * @brief Ends a connection that the loop owns because its cerver stops: one that has not been answered gets a 503
  * when it already sent bytes of a request, and one that waits idle for its next request is closed once its
- * client closes it too.
+ * client closes it too, unless that request is already complete in its socket: it is answered.
  *
  * @param[in,out] connection the connection
  */

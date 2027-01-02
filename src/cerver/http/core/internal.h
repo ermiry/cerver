@@ -1867,6 +1867,20 @@ CERVER_HIDDEN u32 http_receive_drain_timeout (const Cerver *cerver);
 
 /**
  * @internal
+ * @brief Looks, without waiting and without reading it, if the next request of a connection is complete in its socket:
+ * a cerver that stops only answers the ones that are, so it does not wait for what their clients did not send.
+ *
+ * One of a connection with TLS, one that does not fit in the buffer, and one that asks for an upgrade are not found.
+ *
+ * @param[in] http_receive the receive of the connection, that is between two requests
+ * @param[out] buffer where what the socket has is copied to look at it
+ * @param[in] size the size of the buffer
+ * @return true when the next read of the connection has its whole request
+ */
+CERVER_HIDDEN bool http_receive_next_is_whole (const HttpReceive *http_receive, char *buffer, const size_t size);
+
+/**
+ * @internal
  * @brief Ends a connection that is not kept alive: it shuts down its writes, reads what the client still sends and
  * ends the connection.
  *

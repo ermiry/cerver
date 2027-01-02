@@ -2838,7 +2838,10 @@ static double cerver_receive_http_idle_deadline (CerverReceive *cr, const HttpRe
 // of the thpool instead, after one short wait (so the threads never spin), and its thread takes the next one
 // a client that left is only closed; one that is still there when its time ends or when the cerver stops
 // can be sending its next request, so its end is waited for a moment and the close does not answer it with a reset
-static HandlerIdle cerver_receive_http_idle (CerverReceive *cr, HttpReceive *http_receive) {
+// a request that was already complete in the socket when the cerver stops is answered
+static HandlerIdle cerver_receive_http_idle (
+	CerverReceive *cr, HttpReceive *http_receive, char *buffer, const size_t buffer_size
+) {
 
 	const int sock_fd = cr->socket->sock_fd;
 
@@ -2859,7 +2862,13 @@ static HandlerIdle cerver_receive_http_idle (CerverReceive *cr, HttpReceive *htt
 
 	HandlerIdle idle = HANDLER_IDLE_YIELDED;
 
-	if ((ready > 0) && cerver_receive_http_idle_arrived (cr->socket)) {
+	const bool stops = !ready && !yield && cerver_is_stopping (cr->cerver);
+
+	const bool arrived = stops ?
+		http_receive_next_is_whole (http_receive, buffer, buffer_size) :
+		(ready > 0) && cerver_receive_http_idle_arrived (cr->socket);
+
+	if (arrived) {
 		cr->idle_deadline = 0;
 
 		http_receive_request_arrived (http_receive);
@@ -3019,10 +3028,12 @@ static HttpReceive *cerver_receive_http_create (
 
 // a connection that was kept waits for its next request
 // returns how its wait ended, HANDLER_IDLE_ARRIVED for a connection that does not wait
-static HandlerIdle cerver_receive_http_wait (CerverReceive *cr, HttpReceive *http_receive) {
+static HandlerIdle cerver_receive_http_wait (
+	CerverReceive *cr, HttpReceive *http_receive, char *buffer, const size_t buffer_size
+) {
 
 	return http_receive_is_between_requests (http_receive) ?
-		cerver_receive_http_idle (cr, http_receive) : HANDLER_IDLE_ARRIVED;
+		cerver_receive_http_idle (cr, http_receive, buffer, buffer_size) : HANDLER_IDLE_ARRIVED;
 
 }
 
@@ -3043,7 +3054,7 @@ static bool cerver_receive_http_requests (
 
 	// a request in progress is completed even if the cerver is being drained
 	while (cr->socket->sock_fd > -1) {
-		idle = cerver_receive_http_wait (cr, http_receive);
+		idle = cerver_receive_http_wait (cr, http_receive, buffer, buffer_size);
 		if (idle != HANDLER_IDLE_ARRIVED) break;
 
 		if (!cerver_receive_http_deadline_check (cr, http_receive, &timeouts)) {

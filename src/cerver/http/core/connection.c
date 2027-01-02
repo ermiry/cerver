@@ -522,6 +522,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 	connection->closing_deadline = 0;
 	connection->unread = false;
+	connection->stopped = false;
 
 	connection->preface_expected = false;
 	connection->preface_length = 0;
@@ -981,6 +982,7 @@ static unsigned int http_connection_dispatch (HttpConnection *connection) {
 
 // a request that the cerver can not run is counted and answered with 503,
 // a complete one that is not handled does not keep its files: its handler never got them
+// one that was taken when its loop stopped has no answer: a proxy sends it to another cerver, but not after a 503
 static void http_connection_answer_unavailable (HttpConnection *connection) {
 
 	HttpReceive *receive = &connection->receive;
@@ -989,7 +991,7 @@ static void http_connection_answer_unavailable (HttpConnection *connection) {
 
 	receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
 
-	if (!receive->responded) (void) http_response_send_unavailable (receive);
+	if (!receive->responded && !connection->stopped) (void) http_response_send_unavailable (receive);
 
 }
 
@@ -1048,7 +1050,10 @@ static bool http_connection_pool_is_full (const HttpConnection *connection) {
 }
 
 // a request that its pool had no place for: at once, or when its wait ended
+// what is counted are the ones that got a 503, one that was taken when its loop stopped does not get it
 static void http_connection_pool_refused (const HttpConnection *connection) {
+
+	if (connection->stopped) return;
 
 	const HttpEndpoint *endpoint = connection->receive.endpoint;
 
@@ -1336,8 +1341,11 @@ static void http_connection_parse (
 			http_connection_paused (connection, buffer + n_parsed, length - n_parsed);
 			break;
 
+		// one that was refused without an answer while its loop stops is not a bad request
 		default:
-			http_receive_parser_failed (receive, result, n_parsed, (ssize_t) length);
+			if (!connection->stopped || (receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
+				http_receive_parser_failed (receive, result, n_parsed, (ssize_t) length);
+			}
 
 			http_connection_rejected (connection);
 			break;
@@ -1605,6 +1613,21 @@ static void http_connection_idle (HttpConnection *connection) {
 static void http_connection_idle_close (HttpConnection *connection) {
 
 	http_connection_linger_for (connection, http_connection_drain_timeout (connection));
+
+}
+
+// ends an idle connection that its loop took out of its idle ones because it stops
+// a next request that is already complete is answered like the ones in progress, when its pool takes it;
+// a loop that rejects its requests has no answer for it
+static void http_connection_idle_stop (HttpConnection *connection) {
+
+	const EventLoop *loop = connection->loop;
+
+	connection->stopped = !__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)
+		&& http_receive_next_is_whole (&connection->receive, loop->buffer, loop->buffer_size);
+
+	if (connection->stopped) http_connection_read (connection);
+	else http_connection_idle_close (connection);
 
 }
 
@@ -2654,7 +2677,9 @@ static bool http_connection_work_expired (HttpConnection *connection) {
 			connection->pool, (peeked < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)
 		);
 
-		if (connection->receive.endpoint) http_route_stats_unavailable (connection->receive.endpoint->stats);
+		if (connection->receive.endpoint && !connection->stopped) {
+			http_route_stats_unavailable (connection->receive.endpoint->stats);
+		}
 	}
 
 	return expired;
@@ -2790,7 +2815,7 @@ static void http_connection_reported_read (HttpConnection *connection) {
 
 	event_loop_connection_attach (connection->loop, connection);
 
-	if (http_connection_loop_is_stopping (connection)) http_connection_idle_close (connection);
+	if (http_connection_loop_is_stopping (connection)) http_connection_idle_stop (connection);
 	else http_connection_read (connection);
 
 }
@@ -3659,9 +3684,9 @@ void http_connection_abort (HttpConnection *connection) {
 			http_connection_unavailable (connection);
 			break;
 
-		// a connection that waits for its next request has nothing to be answered
+		// a connection that waits for its next request has nothing to be answered, unless it just arrived
 		case HTTP_CONNECTION_STATE_IDLE:
-			http_connection_idle_close (connection);
+			http_connection_idle_stop (connection);
 			break;
 
 		// a client that is still in its handshake has sent no request
