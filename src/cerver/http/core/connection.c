@@ -1250,7 +1250,7 @@ static void http_connection_output_count (HttpConnection *connection, const size
 	(void) __atomic_add_fetch (&connection->output_sent, bytes, __ATOMIC_SEQ_CST);
 
 	// its client can take longer than the send timeout, while it takes something (http_connection_output_expired ())
-	if (connection->progress && !connection->stream) {
+	if (connection->progress && !http_connection_is_stream (connection)) {
 		connection->output_since = connection->loop->now;
 		connection->output_budget = connection->send_timeout;
 	}
@@ -2287,14 +2287,11 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 		connection->output_waits = true;
 		connection->output_since = connection->loop->now;
 
-		// its progress counts from when its wait starts
-		if (connection->stream) {
-			http2_output_deadline_armed (
-				connection->carrier->http2, connection->stream, connection->output_budget == connection->send_timeout
-			);
-		}
+		const bool whole = (connection->output_budget == connection->send_timeout);
 
-		else if (connection->http3_request) http3_request_deadline_armed (connection->http3_request);
+		// its progress counts from when its wait starts
+		if (connection->stream) http2_output_deadline_armed (connection->carrier->http2, connection->stream, whole);
+		else if (connection->http3_request) http3_request_deadline_armed (connection->http3_request, whole);
 	}
 
 	const u64 deadline = connection->output_since + connection->output_budget;
@@ -5530,7 +5527,7 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 	// the time of the one that waits for a client that takes it was moved without its timer
 	else if (
-		connection->progress && !connection->stream && connection->output_waits
+		connection->progress && !http_connection_is_stream (connection) && connection->output_waits
 		&& ((connection->output_since + connection->output_budget) > connection->loop->now)
 	) {
 		http_connection_output_deadline (connection);

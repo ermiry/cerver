@@ -1431,20 +1431,28 @@ static void served_gateway_routes (CerverHttp *http_cerver) {
 
 }
 
-// a gateway takes the bodies by pieces and is told when the output of its client has room: its clients of HTTP/3 get
-// what its servers of HTTP/1.1 say, also that a response was cut
-static void test_served_gateway (void) {
+static void served_origin_start (ServedTest *origin) {
 
 	ServedOptions options;
 	(void) memset (&options, 0, sizeof (ServedOptions));
 	options.clear = true;
 	options.without = true;
 	options.routes = served_origin_routes;
-	ServedTest origin;
-	served_start (&origin, &options);
-	served_until (cerver_is_running (origin.cerver), "the server of the gateway did not start");
-	served_origin_port = origin.port;
 
+	served_start (origin, &options);
+	served_until (cerver_is_running (origin->cerver), "the server of the gateway did not start");
+	served_origin_port = origin->port;
+
+}
+
+// a gateway takes the bodies by pieces and is told when the output of its client has room: its clients of HTTP/3 get
+// what its servers of HTTP/1.1 say, also that a response was cut
+static void test_served_gateway (void) {
+
+	ServedTest origin;
+	served_origin_start (&origin);
+
+	ServedOptions options;
 	(void) memset (&options, 0, sizeof (ServedOptions));
 	options.routes = served_gateway_routes;
 	ServedTest test;
@@ -1542,6 +1550,20 @@ static void test_served_failures (void) {
 
 }
 
+// takes a response slowly, without stopping, and it is whole
+static void served_slowly (H3Client *client, const char *path) {
+
+	H3Exchange *exchange = served_get (client, path);
+	while (!exchange->ended && !exchange->cancelled) {
+		client->stopped = true;
+		served_steps (client, SERVED_PACE_STEPS);
+		client->stopped = false;
+		h3_client_step (client);
+	}
+	served_check (exchange, 200, served_big, SERVED_BIG_SIZE);
+
+}
+
 // a client that takes a response slowly, but that never stops, is not cut
 static void test_served_slow (void) {
 
@@ -1552,17 +1574,76 @@ static void test_served_slow (void) {
 	ServedTest test;
 	served_start (&test, &options);
 	H3Client *client = h3_client_create (test.port);
-	H3Exchange *exchange = served_get (client, "/h3/big");
-	while (!exchange->ended) {
-		client->stopped = true;
-		served_steps (client, SERVED_PACE_STEPS);
-		client->stopped = false;
-		h3_client_step (client);
-	}
-	served_check (exchange, 200, served_big, SERVED_BIG_SIZE);
+	served_slowly (client, "/h3/big");
 
 	h3_client_delete (client);
 	served_stop (&test);
+
+}
+
+// the same with the response of a gateway, that its loop writes by pieces: they share its send timeout
+static void test_served_slow_gateway (void) {
+
+	ServedTest origin;
+	served_origin_start (&origin);
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = 300;
+	options.routes = served_gateway_routes;
+
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+	served_slowly (client, "/behind/big");
+
+	h3_client_delete (client);
+	served_stop (&test);
+	served_stop (&origin);
+
+}
+
+// a deadline is given again to a response whose client took enough of it since its whole send timeout started, also in
+// the waits before. A thread that waits never gets it by that, only once by the turns of the others
+static void test_served_deadlines (void) {
+
+	Http3Session session;
+	Http3Stream stream;
+	Http3Request request;
+	(void) memset (&session, 0, sizeof (Http3Session));
+	(void) memset (&stream, 0, sizeof (Http3Stream));
+	(void) memset (&request, 0, sizeof (Http3Request));
+	request.session = &session;
+	request.stream = &stream;
+
+	http3_request_deadline_armed (&request, true);
+	test_check_false (http3_request_deadline_rearms (&request, false));
+
+	request.sent += HTTP2_OUTPUT_PROGRESS_BYTES - 1;
+	session.sent = request.sent;
+	http3_request_deadline_armed (&request, false);
+	test_check_false (http3_request_deadline_rearms (&request, false));
+
+	request.sent += 1;
+	session.sent = request.sent;
+	test_check_true (http3_request_deadline_rearms (&request, false));
+	test_check_false (http3_request_deadline_rearms (&request, true));
+
+	// what it took does not count for the next one
+	http3_request_deadline_armed (&request, true);
+	test_check_false (http3_request_deadline_rearms (&request, false));
+
+	// the turns of the others, and not the bytes of its waits before
+	request.ready = true;
+	test_check_false (http3_request_deadline_rearms (&request, true));
+	session.sent += HTTP2_OUTPUT_PROGRESS_BYTES;
+	test_check_true (http3_request_deadline_rearms (&request, true));
+	test_check_false (http3_request_deadline_rearms (&request, true));
+
+	// one whose stream ended gets nothing
+	request.sent += HTTP2_OUTPUT_PROGRESS_BYTES;
+	request.stream = NULL;
+	test_check_false (http3_request_deadline_rearms (&request, false));
 
 }
 
@@ -2619,6 +2700,8 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_unknown_streams);
 	test_run (test_served_late);
 	test_run (test_served_slow);
+	test_run (test_served_slow_gateway);
+	test_run (test_served_deadlines);
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
 	test_run (test_served_readers_files);

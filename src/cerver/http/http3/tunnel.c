@@ -194,7 +194,7 @@ static void http3_tunnel_output_started (CerverHttpWebSocket *web_socket) {
 	Http3Request *request = http3_tunnel_request (web_socket);
 
 	request->yielded = 0;
-	http3_request_deadline_armed (request);
+	http3_request_deadline_armed (request, true);
 
 }
 
@@ -203,7 +203,7 @@ static bool http3_tunnel_output_waits (CerverHttpWebSocket *web_socket) {
 	Http3Request *request = http3_tunnel_request (web_socket);
 
 	const bool waits = !request->stream || http3_request_deadline_rearms (request, false);
-	if (waits) http3_request_deadline_armed (request);
+	if (waits) http3_request_deadline_armed (request, true);
 
 	return waits;
 

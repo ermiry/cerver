@@ -117,6 +117,8 @@ typedef struct Http3Request {
 	/** @internal @brief The bytes that its stream took, the ones when its deadline was armed, and the ones of its session then. */
 	u64 sent;
 	u64 sent_armed;
+	/** @internal @brief The ones when its whole send timeout started: its waits share it, and their progress. */
+	u64 sent_started;
 	u64 session_armed;
 	/** @internal @brief The deadlines in a row that it got because the others had the turns. */
 	unsigned int yielded;
@@ -249,8 +251,14 @@ CERVER_HIDDEN void http3_request_priority_route (Http3Request *request, const Ht
 /** @internal @brief The urgency of the response of a request, the default one after its stream ended. */
 CERVER_HIDDEN u8 http3_request_urgency (const Http3Request *request);
 
-/** @internal @brief The deadline of its output starts: what is sent counts from here. */
-CERVER_HIDDEN void http3_request_deadline_armed (Http3Request *request);
+/**
+ * @internal
+ * @brief The deadline of its output starts: the turns of the others count from here, and so does its own progress when it
+ * has its whole send timeout again.
+ *
+ * @param[in] whole it has its whole send timeout, and not what the waits before left of it
+ */
+CERVER_PRIVATE void http3_request_deadline_armed (Http3Request *request, const bool whole);
 
 /**
  * @internal
@@ -259,7 +267,7 @@ CERVER_HIDDEN void http3_request_deadline_armed (Http3Request *request);
  * @param[in] thread a thread waits for it, that is not the one of its loop
  * @return true when it gets its time again: its client takes it, or the other requests had the turns
  */
-CERVER_HIDDEN bool http3_request_deadline_rearms (Http3Request *request, const bool thread);
+CERVER_PRIVATE bool http3_request_deadline_rearms (Http3Request *request, const bool thread);
 
 /** @internal @brief The response of a request was not sent in its time. */
 CERVER_HIDDEN void http3_request_timed_out (Http3Request *request);

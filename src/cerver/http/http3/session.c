@@ -177,9 +177,10 @@ u8 http3_request_urgency (const Http3Request *request) {
 
 }
 
-void http3_request_deadline_armed (Http3Request *request) {
+void http3_request_deadline_armed (Http3Request *request, const bool whole) {
 
 	request->sent_armed = request->sent;
+	if (whole) request->sent_started = request->sent;
 	request->session_armed = request->session->sent;
 
 }
@@ -189,7 +190,7 @@ bool http3_request_deadline_rearms (Http3Request *request, const bool thread) {
 	const u64 own = request->sent - request->sent_armed;
 	const u64 others = (request->session->sent - request->session_armed) - own;
 
-	const bool moves = !thread && (own >= HTTP2_OUTPUT_PROGRESS_BYTES);
+	const bool moves = !thread && ((request->sent - request->sent_started) >= HTTP2_OUTPUT_PROGRESS_BYTES);
 	const bool yields = !moves && request->ready && (others >= HTTP2_OUTPUT_PROGRESS_BYTES)
 		&& (request->yielded < (thread ? HTTP2_OUTPUT_YIELDED_THREAD_LIMIT : HTTP2_OUTPUT_YIELDED_LIMIT));
 

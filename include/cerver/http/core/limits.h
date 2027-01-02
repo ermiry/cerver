@@ -232,12 +232,12 @@ CERVER_EXPORT void cerver_http_set_idle_timeout_milliseconds (
  * total and not in each send. Each piece of a stream has its own deadline in a cerver with a thread for each connection;
  * in one with event loops they share it.
  *
- * A response of HTTP/2 shares its connection with others, so once its handler returned it gets the whole time again
- * while its client takes it, at least 16 KB of its body each time. So does a deferred one that its event loop writes, as
- * the ones of a gateway and of cerver_http_response_stream_on_drained (), but not while a thread waits for its client.
- * While its handler runs the time is a total, as in HTTP/1.1. One that waited for its turn while the other ones of its
- * connection were sent gets it again too, at most four times in a row, and only once in the whole response while its
- * handler runs: a client keeps a thread that writes to it for two of these times at most.
+ * A response of HTTP/2 or HTTP/3 shares its connection with others, so once its handler returned it gets the whole time
+ * again while its client takes it, at least 16 KB of its body each time. So does a deferred one that its event loop
+ * writes, as the ones of a gateway and of cerver_http_response_stream_on_drained (), but not while a thread waits for its
+ * client. While its handler runs the time is a total, as in HTTP/1.1. One that waited for its turn while the other ones
+ * of its connection were sent gets it again too, at most four times in a row, and only once in the whole response while
+ * its handler runs: a client keeps a thread that writes to it for two of these times at most.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] send_timeout the milliseconds; the default is 0, that uses the send timeout of the cerver
