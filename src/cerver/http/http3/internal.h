@@ -444,6 +444,57 @@ CERVER_PRIVATE void http3_stream_finish (Http3Stream *stream);
 
 #pragma endregion
 
+#pragma region response
+
+/** @internal @brief How a part of a response was sent. */
+typedef enum Http3ResponseResult {
+
+	/** @internal @brief It was. */
+	HTTP3_RESPONSE_RESULT_SENT		= 0,
+	/** @internal @brief Its stream has no place for it until its client takes what it has. */
+	HTTP3_RESPONSE_RESULT_WAITS		= 1,
+	/** @internal @brief It can not be sent: the request has to be reset. */
+	HTTP3_RESPONSE_RESULT_FAILED	= 2
+
+} Http3ResponseResult;
+
+/** @internal @brief The response of a request; a zeroed one did not start. */
+typedef struct Http3Response {
+
+	/** @internal @brief Its head was sent, and not only an interim one. */
+	bool head_sent;
+	/** @internal @brief Its end was sent. */
+	bool end_sent;
+	/** @internal @brief The length that its head said. */
+	Http2ResponseLength length;
+
+} Http3Response;
+
+/**
+ * @internal
+ * @brief Sends the head of a response, as a stream of the server has it (#HTTP_CONNECTION_OUTPUT_KIND_HEAD).
+ *
+ * The fields of a connection of HTTP/1.1 are left out. In a tunnel, only its handshake answers with success.
+ */
+CERVER_PRIVATE Http3ResponseResult http3_response_head_send (
+	Http3Response *response, Http3Stream *stream, const char *head, const size_t size
+);
+
+/**
+ * @internal
+ * @brief Sends bytes of the body; the ones that complete the length that the head said end the stream.
+ *
+ * @param[out] sent how many of them, also when the others wait
+ */
+CERVER_PRIVATE Http3ResponseResult http3_response_body_send (
+	Http3Response *response, Http3Stream *stream, const u8 *bytes, const size_t length, size_t *sent
+);
+
+/** @internal @brief The response has nothing else. @return 0 on success, 1 when it is not whole: the request has to be reset */
+CERVER_PRIVATE u8 http3_response_end (Http3Response *response, Http3Stream *stream);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
