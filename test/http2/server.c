@@ -5005,6 +5005,9 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 		answered = http2_client_collect (&other, &response, 1, (int) (every / SERVER_TEST_THREADS) - SERVER_DRIP_TAKE);
 	}
 
+	// nobody opens a window from here, and the request can still wait: no client is judged for that
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+
 	const u64 cuts = cerver_http_get_send_pressure_cuts (server->http_cerver);
 	if (n_slow) {
 		test_check (answered, "a request waited for the clients that open their windows a little at a time");
