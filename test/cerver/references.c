@@ -1628,10 +1628,11 @@ static void *queue_start_teardown (void *event_data_ptr) {
 
 }
 
-static void queue_start_self (const CerverHandlerType type) {
+static void queue_start_self (const CerverHandlerType type, const u32 drain_timeout) {
 
 	QueueCerver queue;
 	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, type, false);
+	cerver_set_drain_timeout (queue.cerver, drain_timeout);
 	cerver_set_cerver_data (queue.cerver, &queue_late, queue_cerver_data_delete);
 	queue_event_register (queue.cerver, CERVER_EVENT_STARTED, queue_start_teardown);
 
@@ -1646,9 +1647,50 @@ static void queue_start_self (const CerverHandlerType type) {
 
 }
 
-static void test_references_start_self_poll (void) { queue_start_self (CERVER_HANDLER_TYPE_POLL); }
+static void test_references_start_self_poll (void) {
 
-static void test_references_start_self_threads (void) { queue_start_self (CERVER_HANDLER_TYPE_THREADS); }
+	queue_start_self (CERVER_HANDLER_TYPE_POLL, CERVER_DEFAULT_DRAIN_TIMEOUT);
+
+}
+
+static void test_references_start_self_threads (void) {
+
+	queue_start_self (CERVER_HANDLER_TYPE_THREADS, CERVER_DEFAULT_DRAIN_TIMEOUT);
+
+}
+
+static void test_references_start_self_forever (void) { queue_start_self (CERVER_HANDLER_TYPE_POLL, 0); }
+
+// a direct handler in the thread of its connection, that the drain waits for: without a drain timeout it also returns
+static void test_references_self_forever (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_THREADS, false);
+	Handler *handler = handler_create (queue_twice_direct_handler);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, true);
+	cerver_set_app_handlers (queue.cerver, handler, NULL);
+	cerver_set_drain_timeout (queue.cerver, 0);
+	queue_cerver_run (&queue);
+
+	const int client = queue_login (&queue, 1);
+	queue_send (client, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+	queue_cerver_shutdown (&queue);
+
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_BOTH_SECONDS * test_time_scale ()), 1,
+		"the cerver_teardown () of the handler waited for itself"
+	);
+
+	test_counter_add (&queue_twice_leaves);
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_deleted), 1, "the cerver was not released");
+
+	(void) close (client);
+
+}
 
 static void test_references_twice_handlers (void) { queue_twice_every (false); }
 
@@ -2339,6 +2381,8 @@ int main (void) {
 	test_run (test_references_start_forever);
 	test_run (test_references_start_self_poll);
 	test_run (test_references_start_self_threads);
+	test_run (test_references_start_self_forever);
+	test_run (test_references_self_forever);
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);

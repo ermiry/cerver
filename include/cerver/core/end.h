@@ -112,6 +112,15 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * seen: who created it waits until it did. The thread of cerver_start () can call it, from a signal handler or an
  * event: the cerver stops, and another call releases its memory and its port once cerver_start () returned.
  *
+ * When a thread that the drain waits for calls it (one of an event loop, of a thpool or of a connection, in one of their
+ * handlers), the drain can not finish. That call has a limit also when the drain timeout is 0: then it waits for
+ * #CERVER_DRAIN_GRACE_TIMEOUT seconds, and the grace. The port of a cerver with event loops stays open after it, and the
+ * next call closes it: nothing else does.
+ *
+ * A thread of the application is not known by the cerver: one that has a request without its response, taken with
+ * cerver_http_pool_take () or deferred, completes it before this call, or sets a drain timeout. With a drain timeout of
+ * 0 the drain waits for that response without a limit, also when another thread is already tearing down the cerver.
+ *
  * An event with its own thread can not call it in any cerver, because it waits for that thread.
  *
  * @param[in] cerver the cerver, nobody uses it after the call when it returns 0, except the handler that called it, until

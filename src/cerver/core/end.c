@@ -552,6 +552,41 @@ static inline bool cerver_drain_needed (const Cerver *cerver, const bool connect
 
 }
 
+static __thread const Cerver *cerver_thread_current = NULL;
+
+const Cerver *cerver_thread_enter (const Cerver *cerver) {
+
+	const Cerver *previous = cerver_thread_current;
+	cerver_thread_current = cerver;
+
+	return previous;
+
+}
+
+static bool cerver_start_runs (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->start_running, __ATOMIC_SEQ_CST);
+
+}
+
+static bool cerver_start_is_current (const Cerver *cerver) {
+
+	return cerver_start_runs (cerver) && pthread_equal (cerver->start_thread_id, pthread_self ());
+
+}
+
+// the drain waits for this thread: one of an event loop, of a thpool or of a connection of the cerver. The ones of
+// cerver_start () and of a handler with a queue end after it. The ones of the admins, of an update and of the TLS
+// handshakes also count, although the drain does not wait for them: a call of theirs can not release the cerver either
+static bool cerver_drain_is_current (const Cerver *cerver) {
+
+	return thread_group_is_current (&cerver->connection_threads) || (
+		(cerver_thread_current == cerver) && !cerver_start_is_current (cerver)
+		&& (handler_direct_is_current (cerver) || !cerver_handlers_is_current (cerver))
+	);
+
+}
+
 static void cerver_drain (Cerver *cerver) {
 
 	cerver->drained = true;
@@ -581,7 +616,11 @@ static void cerver_drain (Cerver *cerver) {
 			cerver_http_web_sockets_go_away (cerver);
 		}
 
-		cerver->drained = cerver_drain_wait (cerver, (time_t) cerver->drain_timeout, false);
+		// without a limit it would wait for itself
+		const u32 timeout = (!cerver->drain_timeout && cerver_drain_is_current (cerver)) ?
+			CERVER_DRAIN_GRACE_TIMEOUT : cerver->drain_timeout;
+
+		cerver->drained = cerver_drain_wait (cerver, (time_t) timeout, false);
 
 		if (!cerver->drained) {
 			cerver_log_warning (
@@ -704,12 +743,6 @@ static void cerver_clean_thpool (Cerver *cerver) {
 
 static void cerver_clean_data (Cerver *cerver);
 
-static bool cerver_start_runs (const Cerver *cerver) {
-
-	return __atomic_load_n (&cerver->start_running, __ATOMIC_SEQ_CST);
-
-}
-
 // the direct handlers of the main poll and the events of the start run in the thread of cerver_start (), that also uses
 // the cerver after them
 // returns false when that thread did not end in the time of the drain and its grace, that have no limit without a drain
@@ -722,7 +755,7 @@ static bool cerver_start_wait (const Cerver *cerver) {
 		((u64) cerver->drain_timeout + CERVER_DRAIN_GRACE_TIMEOUT) * CERVER_DRAIN_MILLISECONDS_PER_SECOND
 	);
 
-	if (cerver_start_runs (cerver) && !pthread_equal (cerver->start_thread_id, pthread_self ())) {
+	if (!cerver_start_is_current (cerver)) {
 		while (cerver_start_runs (cerver) && (!cerver->drain_timeout || (event_clock_milliseconds () < deadline))) {
 			(void) nanosleep (&interval, NULL);
 		}
@@ -916,17 +949,6 @@ typedef enum CerverTeardownEntry {
 static pthread_mutex_t cerver_teardowns_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cerver_teardowns_changed = PTHREAD_COND_INITIALIZER;
 static CerverTeardown *cerver_teardowns = NULL;
-
-static __thread const Cerver *cerver_thread_current = NULL;
-
-const Cerver *cerver_thread_enter (const Cerver *cerver) {
-
-	const Cerver *previous = cerver_thread_current;
-	cerver_thread_current = cerver;
-
-	return previous;
-
-}
 
 // a teardown waits for this thread. The cerver can be released meanwhile: it is only compared
 static bool cerver_thread_is_of (const Cerver *cerver) {

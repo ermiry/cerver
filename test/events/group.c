@@ -792,12 +792,12 @@ static const EventSourceMethods group_source_teardown_methods = {
 
 // a loop tears its own cerver down while cerver_start () returns: it can not wait for itself, so nothing is released
 // until the next teardown, that waits for the loop
-static void test_group_teardown_loop (void) {
+static void group_test_teardown_loop (const u32 drain_timeout) {
 
 	GroupTest test;
 
 	Cerver *cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
-	cerver_set_drain_timeout (cerver, GROUP_TEST_DRAIN_TIMEOUT);
+	cerver_set_drain_timeout (cerver, drain_timeout);
 
 	group_test_start (&test, cerver);
 	group_test_torn_reset (cerver);
@@ -815,7 +815,7 @@ static void test_group_teardown_loop (void) {
 	test_check_unsigned_eq (test.start_result, 0, NULL);
 
 	test_check_unsigned_eq (
-		test_wait_counter (&group_test_torn_ended, 1, GROUP_TEST_DRAIN_MOST * test_time_scale ()), 1,
+		test_wait_counter (&group_test_torn_ended, 1, GROUP_TEST_JOIN_SECONDS * test_time_scale ()), 1,
 		"the cerver_teardown () of the loop did not return"
 	);
 	test_check_unsigned_eq (group_test_torn_result, 0, NULL);
@@ -825,8 +825,9 @@ static void test_group_teardown_loop (void) {
 	event_loop_hold_leave (hold);
 
 	// the loop still has the number of its socket
-	test_check_int_gt (cerver->sock, -1);
-	test_check_int_gt (fcntl (cerver->sock, F_GETFD), -1);
+	const i32 sock = cerver->sock;
+	test_check_int_gt (sock, -1);
+	test_check_int_gt (fcntl (sock, F_GETFD), -1);
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
@@ -835,7 +836,15 @@ static void test_group_teardown_loop (void) {
 
 	event_loop_hold_delete (hold);
 
+	// and its port is free
+	test_check_int_eq (fcntl (sock, F_GETFD), -1, "the socket was not closed");
+
 }
+
+static void test_group_teardown_loop (void) { group_test_teardown_loop (GROUP_TEST_DRAIN_TIMEOUT); }
+
+// it does not wait for itself without a limit
+static void test_group_teardown_loop_forever (void) { group_test_teardown_loop (0); }
 
 // holds the loop that ends, and the teardown that waits for it
 static void group_source_held_stopped (EventSource *source) {
@@ -951,13 +960,33 @@ static void *group_test_started_teardown (void *event_data_ptr) {
 
 }
 
-static void test_group_teardown_start_self (void) {
+static unsigned int group_test_released = 0;
+
+// the arguments of an event that never happens, that are released with its cerver
+static void group_test_args_delete (void *args_ptr) {
+
+	(void) args_ptr;
+
+	test_counter_add (&group_test_released);
+
+}
+
+static void group_test_teardown_start_self (const CerverType type, const u32 drain_timeout) {
 
 	GroupTest test;
 	(void) memset (&test, 0, sizeof (GroupTest));
 
-	test.cerver = group_test_cerver (CERVER_TYPE_CUSTOM);
+	test.cerver = group_test_cerver (type);
+	cerver_set_drain_timeout (test.cerver, drain_timeout);
 	group_test_torn_reset (test.cerver);
+
+	group_test_released = 0;
+	test_check_unsigned_eq (
+		cerver_event_register (
+			test.cerver, CERVER_EVENT_CLIENT_CONNECTED,
+			group_test_started_teardown, &group_test_released, group_test_args_delete, false, false
+		), 0, NULL
+	);
 
 	test_check_unsigned_eq (
 		cerver_event_register (
@@ -969,11 +998,34 @@ static void test_group_teardown_start_self (void) {
 	test_check_int_eq (pthread_join (test.thread, NULL), 0, NULL);
 	test_check_unsigned_eq (group_test_torn_result, 0, NULL);
 
-	// it was kept for its cerver_start (), and the next one releases it
+	// it was kept for its cerver_start (), and the next one releases it at once: nothing is left to wait for
 	test_check_false (test.cerver->drained);
+	test_check_unsigned_eq (group_test_released, 0, NULL);
+
+	const double start = test_wait_now ();
 	test_check_unsigned_eq (cerver_teardown (test.cerver), 0, NULL);
+	const double took = test_wait_now () - start;
+
+	test_check_unsigned_eq (group_test_released, 1, "the cerver was not released");
+	test_check (took < (double) (GROUP_TEST_PROMPT * test_time_scale ()), "the next teardown waited for its loops");
 
 }
+
+static void test_group_teardown_start_self (void) {
+
+	group_test_teardown_start_self (CERVER_TYPE_CUSTOM, CERVER_DEFAULT_DRAIN_TIMEOUT);
+
+}
+
+static void test_group_teardown_start_self_forever (void) { group_test_teardown_start_self (CERVER_TYPE_CUSTOM, 0); }
+
+static void test_group_teardown_start_self_web (void) {
+
+	group_test_teardown_start_self (CERVER_TYPE_WEB, CERVER_DEFAULT_DRAIN_TIMEOUT);
+
+}
+
+static void test_group_teardown_start_self_web_forever (void) { group_test_teardown_start_self (CERVER_TYPE_WEB, 0); }
 
 // a web cerver keeps its own connections, and it still needs its thpool
 static void test_group_web (void) {
@@ -1003,9 +1055,13 @@ void events_tests_group (void) {
 	test_run (test_group_drain_timeout);
 	test_run (test_group_senders);
 	test_run (test_group_teardown_loop);
+	test_run (test_group_teardown_loop_forever);
 	test_run (test_group_teardown_twice);
 	test_run (test_group_teardown_start);
 	test_run (test_group_teardown_start_self);
+	test_run (test_group_teardown_start_self_forever);
+	test_run (test_group_teardown_start_self_web);
+	test_run (test_group_teardown_start_self_web_forever);
 
 	(void) printf ("Done!\n");
 

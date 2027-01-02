@@ -35,6 +35,9 @@ extern "C" {
  * called it, or when a wait ended before a client, a handler or balancer_start () did. That call is made by another
  * thread, or after balancer_start () returned, see cerver_teardown (), that also tells how long the waits are.
  *
+ * balancer_start () connects with the services before it starts the cerver, and this call does not wait for it then, nor
+ * sees it: a balancer that is starting is torn down after its start event, or after balancer_start () returned.
+ *
  * The cerver of a balancer is not torn down with cerver_teardown (): its reconnect threads are only stopped here.
  * Only one thread calls it at a time, unlike cerver_teardown ().
  *
