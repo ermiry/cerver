@@ -8,6 +8,8 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **By default the send timeout of a response is the one of the 2.4:** the relief of the pools is still off, and what
   the next entries call "with the relief on" is only for a cerver that turns it on, with
   `http_cerver_set_send_pressure_relief (http_cerver, true)`. One that already did in the 2.4 has all of it.
+- **`Cerver`, `HttpReceive`, `HttpCerver` and `Thpool` have new fields:** everything that reads them has to be built
+  again.
 - **With the relief on, the send deadline of a response is renewed while its client takes it,** when nobody chose a send
   timeout, with `http_cerver_set_send_timeout_milliseconds ()` or `cerver_set_send_timeout ()`. Before, the send timeout
   (32 seconds by default) was all the time that the sends of a response had together, and a healthy client that needed
