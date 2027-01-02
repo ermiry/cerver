@@ -151,8 +151,9 @@ static void quic_server_work (QuicServerLoop *own, const u64 now) {
 
 	__atomic_store_n (&own->hellos_dropped, own->endpoint->hellos_dropped, __ATOMIC_RELAXED);
 
-	// the hellos & what is left to send go in the next step, after the other sockets
-	quic_server_arm (own, (more || own->endpoint->hellos_count) ? now : quic_endpoint_deadline (own->endpoint));
+	// the hellos & what is left to send go in the next step, after the other sockets. The hellos that wait for the answers
+	// go on when the socket can be written
+	quic_server_arm (own, (more || quic_endpoint_can_greet (own->endpoint)) ? now : quic_endpoint_deadline (own->endpoint));
 
 }
 

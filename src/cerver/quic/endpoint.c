@@ -1035,12 +1035,18 @@ QuicEndpointResult quic_endpoint_receive (QuicEndpoint *endpoint, Datagram *data
 
 }
 
+// a hello can end in an answer: without a place for it, it waits until they are sent
+bool quic_endpoint_can_greet (const QuicEndpoint *endpoint) {
+
+	return endpoint->hellos_count && (endpoint->answers_count < QUIC_ENDPOINT_ANSWERS_MAX);
+
+}
+
 bool quic_endpoint_greet (QuicEndpoint *endpoint, const u64 now) {
 
 	if (now > endpoint->now) endpoint->now = now;
 
-	// a hello can end in an answer: without a place for it, it waits until they are sent
-	QuicHello *hello = (endpoint->answers_count < QUIC_ENDPOINT_ANSWERS_MAX) ? quic_hello_take (endpoint) : NULL;
+	QuicHello *hello = quic_endpoint_can_greet (endpoint) ? quic_hello_take (endpoint) : NULL;
 	const bool found = (hello != NULL);
 	if (found) {
 		(void) quic_endpoint_take (endpoint, &hello->datagram, false);

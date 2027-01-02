@@ -2830,6 +2830,9 @@ CERVER_PRIVATE void quic_endpoint_delete (void *endpoint_ptr);
 /** @internal @brief Gives a datagram to its connection, or answers it. @param[in,out] datagram it is opened in its place */
 CERVER_PRIVATE QuicEndpointResult quic_endpoint_receive (QuicEndpoint *endpoint, Datagram *datagram, const u64 now);
 
+/** @internal @brief Whether quic_endpoint_greet () would take a hello now: with all the answers in use it waits for them. */
+CERVER_PRIVATE bool quic_endpoint_can_greet (const QuicEndpoint *endpoint);
+
 /** @internal @brief Takes the first hello that waits. @return false without one, or when the answers have to be sent first */
 CERVER_PRIVATE bool quic_endpoint_greet (QuicEndpoint *endpoint, const u64 now);
 
