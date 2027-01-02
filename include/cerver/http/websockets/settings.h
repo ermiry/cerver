@@ -477,8 +477,8 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_close_timeout_milliseconds 
  * other connections, so a loop that is late makes it longer. With a loop that is always busy, a peer that takes
  * nothing ends in a little more than two times this, and one that takes some bytes from time to time has no limit
  * of time until its frame ends. After a handler that held the loop, a peer that takes nothing has this time again.
- * @note Over HTTP/2 the time that a handler holds the loop is counted: no handler of a loop should take that long.
- * The turns of the other connections of its loop do not end the frame.
+ * @note Over HTTP/2 and HTTP/3 the time that a handler holds the loop is counted: no handler of a loop should take
+ * that long. The turns of the other connections of its loop do not end the frame.
  * @since 3.0b-21 (it was the time of each send, that waited for its peer)
  */
 CERVER_EXPORT u8 cerver_http_web_socket_settings_set_send_timeout_milliseconds (

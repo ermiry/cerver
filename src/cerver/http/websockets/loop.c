@@ -257,7 +257,7 @@ static void cerver_http_web_socket_loop_output_expired (CerverHttpWebSocket *web
 
 	const CerverHttpWebSocketTransport *transport = web_socket->transport;
 
-	// a stream of HTTP/2 waits for the turn of its connection, that says it by itself
+	// a stream of HTTP/2 or HTTP/3 waits for the turn of its connection, that says it by itself
 	if (transport->output_waits) {
 		if (transport->output_waits (web_socket)) cerver_http_web_socket_loop_output_until (web_socket);
 		else cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
