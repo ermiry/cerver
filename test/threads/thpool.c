@@ -113,7 +113,6 @@ static void thpool_test_counter_add (void *counter_ptr) {
 typedef struct ThpoolTestGate {
 
 	pthread_mutex_t mutex;
-	pthread_cond_t cond;
 	bool open;
 
 	unsigned int ran;
@@ -124,7 +123,6 @@ typedef struct ThpoolTestGate {
 static void thpool_test_gate_init (ThpoolTestGate *gate) {
 
 	(void) pthread_mutex_init (&gate->mutex, NULL);
-	(void) pthread_cond_init (&gate->cond, NULL);
 	gate->open = false;
 
 	gate->ran = 0;
@@ -136,7 +134,6 @@ static void thpool_test_gate_open (ThpoolTestGate *gate) {
 
 	(void) pthread_mutex_lock (&gate->mutex);
 	gate->open = true;
-	(void) pthread_cond_broadcast (&gate->cond);
 	(void) pthread_mutex_unlock (&gate->mutex);
 
 }
@@ -144,7 +141,6 @@ static void thpool_test_gate_open (ThpoolTestGate *gate) {
 static void thpool_test_gate_end (ThpoolTestGate *gate) {
 
 	(void) pthread_mutex_destroy (&gate->mutex);
-	(void) pthread_cond_destroy (&gate->cond);
 
 }
 
@@ -153,7 +149,7 @@ static void thpool_test_gate_work (void *gate_ptr) {
 	ThpoolTestGate *gate = (ThpoolTestGate *) gate_ptr;
 
 	(void) pthread_mutex_lock (&gate->mutex);
-	while (!gate->open) (void) pthread_cond_wait (&gate->cond, &gate->mutex);
+	test_wait_until_with (gate->open, test_wait_pause_unlocked (&gate->mutex));
 	(void) pthread_mutex_unlock (&gate->mutex);
 
 	thpool_test_counter_add (&gate->ran);
@@ -169,9 +165,7 @@ static void thpool_test_gate_reject (void *gate_ptr) {
 // waits until the threads are working in the blocked jobs
 static void thpool_test_wait_working (Thpool *thpool, const unsigned int working) {
 
-	while (thpool_get_num_threads_working (thpool) != working) {
-		thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
-	}
+	test_wait_until (thpool_get_num_threads_working (thpool) == working);
 
 }
 
@@ -1015,7 +1009,7 @@ static void test_thpool_destroy_full (void) {
 	pthread_t thread_id;
 	test_check_int_eq (pthread_create (&thread_id, NULL, thpool_test_destroy_thread, thpool), 0, NULL);
 
-	while (thpool_get_queued (thpool)) thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
+	test_wait_until (!thpool_get_queued (thpool));
 
 	thpool_test_gate_open (&gate);
 	(void) pthread_join (thread_id, NULL);
@@ -1141,7 +1135,6 @@ static void test_thpool_init_failure (void) {
 typedef struct ThpoolTestWorks {
 
 	pthread_mutex_t mutex;
-	pthread_cond_t cond;
 
 	unsigned int works;
 	unsigned int wakes;
@@ -1153,7 +1146,6 @@ typedef struct ThpoolTestWorks {
 static void thpool_test_works_init (ThpoolTestWorks *waiter) {
 
 	(void) pthread_mutex_init (&waiter->mutex, NULL);
-	(void) pthread_cond_init (&waiter->cond, NULL);
 
 	waiter->works = 0;
 	waiter->wakes = 0;
@@ -1164,7 +1156,6 @@ static void thpool_test_works_init (ThpoolTestWorks *waiter) {
 static void thpool_test_works_end (ThpoolTestWorks *waiter) {
 
 	(void) pthread_mutex_destroy (&waiter->mutex);
-	(void) pthread_cond_destroy (&waiter->cond);
 
 }
 
@@ -1174,7 +1165,7 @@ static ThpoolWaited thpool_test_works_wait (void *waiter_ptr, ThpoolJob *job) {
 
 	(void) pthread_mutex_lock (&waiter->mutex);
 
-	while (!waiter->works && !waiter->wakes) (void) pthread_cond_wait (&waiter->cond, &waiter->mutex);
+	test_wait_until_with (waiter->works || waiter->wakes, test_wait_pause_unlocked (&waiter->mutex));
 
 	ThpoolWaited waited = THPOOL_WAITED_WOKEN;
 	if (waiter->works) {
@@ -1203,7 +1194,6 @@ static void thpool_test_works_wake (void *waiter_ptr, const unsigned int count) 
 
 	(void) pthread_mutex_lock (&waiter->mutex);
 	waiter->wakes += count;
-	(void) pthread_cond_broadcast (&waiter->cond);
 	(void) pthread_mutex_unlock (&waiter->mutex);
 
 }
@@ -1212,24 +1202,19 @@ static void thpool_test_works_give (ThpoolTestWorks *waiter, const unsigned int 
 
 	(void) pthread_mutex_lock (&waiter->mutex);
 	waiter->works += count;
-	(void) pthread_cond_broadcast (&waiter->cond);
 	(void) pthread_mutex_unlock (&waiter->mutex);
 
 }
 
 static void thpool_test_wait_waiting (const Thpool *thpool, const unsigned int waiting) {
 
-	while (thpool_get_num_threads_waiting (thpool) != waiting) {
-		thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
-	}
+	test_wait_until (thpool_get_num_threads_waiting (thpool) == waiting);
 
 }
 
 static void thpool_test_wait_counter (unsigned int *counter, const unsigned int count) {
 
-	while (thpool_test_counter_get (counter) != count) {
-		thpool_test_sleep (THPOOL_TEST_SHORT_SLEEP);
-	}
+	test_wait_until (thpool_test_counter_get (counter) == count);
 
 }
 
@@ -1346,7 +1331,6 @@ static void test_thpool_waiter_invalid (void) {
 typedef struct ThpoolTestHold {
 
 	pthread_mutex_t mutex;
-	pthread_cond_t cond;
 
 	bool armed;
 	bool held;
@@ -1363,7 +1347,6 @@ static ThpoolTestHold *thpool_test_notice_hold = NULL;
 static void thpool_test_hold_init (ThpoolTestHold *hold) {
 
 	(void) pthread_mutex_init (&hold->mutex, NULL);
-	(void) pthread_cond_init (&hold->cond, NULL);
 
 	hold->armed = true;
 	hold->held = false;
@@ -1376,7 +1359,6 @@ static void thpool_test_hold_init (ThpoolTestHold *hold) {
 static void thpool_test_hold_end (ThpoolTestHold *hold) {
 
 	(void) pthread_mutex_destroy (&hold->mutex);
-	(void) pthread_cond_destroy (&hold->cond);
 
 }
 
@@ -1389,9 +1371,8 @@ static void thpool_test_hold_enter (ThpoolTestHold *hold, const int locked) {
 		hold->armed = false;
 		hold->held = true;
 		hold->locked = locked;
-		(void) pthread_cond_broadcast (&hold->cond);
 
-		while (!hold->released) (void) pthread_cond_wait (&hold->cond, &hold->mutex);
+		test_wait_until_with (hold->released, test_wait_pause_unlocked (&hold->mutex));
 	}
 
 	(void) pthread_mutex_unlock (&hold->mutex);
@@ -1401,7 +1382,7 @@ static void thpool_test_hold_enter (ThpoolTestHold *hold, const int locked) {
 static void thpool_test_hold_wait_held (ThpoolTestHold *hold) {
 
 	(void) pthread_mutex_lock (&hold->mutex);
-	while (!hold->held) (void) pthread_cond_wait (&hold->cond, &hold->mutex);
+	test_wait_until_with (hold->held, test_wait_pause_unlocked (&hold->mutex));
 	(void) pthread_mutex_unlock (&hold->mutex);
 
 }
@@ -1410,7 +1391,6 @@ static void thpool_test_hold_release (ThpoolTestHold *hold) {
 
 	(void) pthread_mutex_lock (&hold->mutex);
 	hold->released = true;
-	(void) pthread_cond_broadcast (&hold->cond);
 	(void) pthread_mutex_unlock (&hold->mutex);
 
 }
