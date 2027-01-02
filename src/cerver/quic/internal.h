@@ -2014,6 +2014,76 @@ CERVER_PRIVATE bool quic_path_marks (const QuicPath *path);
 
 #pragma endregion
 
+#pragma region tokens
+
+/** @internal @brief The bytes of each secret of a server. */
+#define QUIC_SECRETS_SIZE						32
+/** @internal @brief The largest token of a Retry of cerver. */
+#define QUIC_TOKEN_SIZE_MAX						128
+
+/** @internal @brief The secrets that all the threads of a server share: they are new each time that it starts. */
+typedef struct QuicSecrets {
+
+	/** @internal @brief The one of the reset tokens. */
+	u8 reset[QUIC_SECRETS_SIZE];
+	/** @internal @brief The one of the tokens of a Retry. */
+	u8 token[QUIC_SECRETS_SIZE];
+	/** @internal @brief The one of the ids that the clients choose: they can not choose their place in a table. */
+	u8 table[QUIC_SECRETS_SIZE];
+
+} QuicSecrets;
+
+/** @internal @brief What a token says. */
+typedef enum QuicTokenResult {
+
+	/** @internal @brief It is not of this server, as if there was none. */
+	QUIC_TOKEN_RESULT_NONE					= 0,
+	/** @internal @brief The client proved its address. */
+	QUIC_TOKEN_RESULT_VALID					= 1,
+	/** @internal @brief It is of this server, but old, of another address or of another id. */
+	QUIC_TOKEN_RESULT_INVALID				= 2
+
+} QuicTokenResult;
+
+/** @internal @brief Makes the secrets. @return 0 on success, 1 on error */
+CERVER_PRIVATE u8 quic_secrets_init (QuicSecrets *secrets);
+
+/** @internal @brief Cleans the secrets. */
+CERVER_PRIVATE void quic_secrets_end (QuicSecrets *secrets);
+
+/** @internal @brief The stateless reset token of an id (RFC 9000 section 10.3.2). @return 0 on success, 1 on error */
+CERVER_PRIVATE u8 quic_secrets_reset (
+	const QuicSecrets *secrets, const QuicConnectionId *id, u8 token[QUIC_RESET_TOKEN_SIZE]
+);
+
+/** @internal @brief The hash of an id that a client chose, with its address. @return 0 on success, 1 on error */
+CERVER_PRIVATE u8 quic_secrets_hash (
+	const QuicSecrets *secrets, const QuicConnectionId *id, const struct sockaddr_storage *peer, u64 *hash
+);
+
+/**
+ * @internal
+ * @brief Writes the token of a Retry, that nobody else can read or change.
+ *
+ * @param[in] original the first id that the client chose
+ * @param[in] retry the id that the Retry gives
+ * @param[out] length the bytes of the token
+ * @return 0 on success, 1 on error
+ */
+CERVER_PRIVATE u8 quic_token_write (
+	const QuicSecrets *secrets, const struct sockaddr_storage *peer,
+	const QuicConnectionId *original, const QuicConnectionId *retry, const u64 now,
+	u8 token[QUIC_TOKEN_SIZE_MAX], size_t *length
+);
+
+/** @internal @brief Reads a token. @param[in] destination the id of its packet @param[out] original only of a valid one */
+CERVER_PRIVATE QuicTokenResult quic_token_read (
+	const QuicSecrets *secrets, const u8 *token, const size_t length, const struct sockaddr_storage *peer,
+	const QuicConnectionId *destination, const u64 now, QuicConnectionId *original
+);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
