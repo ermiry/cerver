@@ -821,6 +821,130 @@ CERVER_PRIVATE void quic_ranges_forget (QuicRanges *ranges, const u64 number);
 
 #pragma endregion
 
+#pragma region parameters
+
+/** @internal @brief The most that a max_udp_payload_size says, and its default. */
+#define QUIC_UDP_PAYLOAD_SIZE_DEFAULT			65527
+/** @internal @brief The largest payload that this side reads: the one of its sockets. */
+#define QUIC_UDP_PAYLOAD_SIZE_OWN				2048
+/** @internal @brief The default of ack_delay_exponent. */
+#define QUIC_ACK_DELAY_EXPONENT_DEFAULT			3
+/** @internal @brief The largest ack_delay_exponent. */
+#define QUIC_ACK_DELAY_EXPONENT_MAX				20
+/** @internal @brief The default of max_ack_delay, in milliseconds. */
+#define QUIC_ACK_DELAY_DEFAULT					25
+/** @internal @brief A max_ack_delay is less than this: 2^14. */
+#define QUIC_ACK_DELAY_LIMIT					16384
+/** @internal @brief The default and the smallest active_connection_id_limit. */
+#define QUIC_ACTIVE_IDS_DEFAULT					2
+
+/** @internal @brief The transport parameters (RFC 9000 section 18.2). */
+typedef enum QuicParameter {
+
+	QUIC_PARAMETER_ORIGINAL_ID				= 0x00,
+	QUIC_PARAMETER_IDLE_TIMEOUT				= 0x01,
+	QUIC_PARAMETER_RESET_TOKEN				= 0x02,
+	QUIC_PARAMETER_UDP_PAYLOAD_SIZE			= 0x03,
+	QUIC_PARAMETER_DATA						= 0x04,
+	QUIC_PARAMETER_STREAM_DATA_BIDI_LOCAL	= 0x05,
+	QUIC_PARAMETER_STREAM_DATA_BIDI_REMOTE	= 0x06,
+	QUIC_PARAMETER_STREAM_DATA_UNI			= 0x07,
+	QUIC_PARAMETER_STREAMS_BIDI				= 0x08,
+	QUIC_PARAMETER_STREAMS_UNI				= 0x09,
+	QUIC_PARAMETER_ACK_DELAY_EXPONENT		= 0x0a,
+	QUIC_PARAMETER_ACK_DELAY				= 0x0b,
+	QUIC_PARAMETER_NO_MIGRATION				= 0x0c,
+	QUIC_PARAMETER_PREFERRED_ADDRESS		= 0x0d,
+	QUIC_PARAMETER_ACTIVE_IDS				= 0x0e,
+	QUIC_PARAMETER_INITIAL_ID				= 0x0f,
+	QUIC_PARAMETER_RETRY_ID					= 0x10,
+
+	/** @internal @brief The known ones are below this. */
+	QUIC_PARAMETER_COUNT					= 0x11
+
+} QuicParameter;
+
+/** @internal @brief The bytes of the two addresses of a preferred_address, with their ports. */
+#define QUIC_PREFERRED_ADDRESSES_SIZE			24
+
+/**
+ * @internal
+ * @brief The transport parameters of a side.
+ */
+typedef struct QuicParameters {
+
+	/** @internal @brief The ones that are there, a bit for each #QuicParameter. */
+	u32 present;
+
+	/** @internal @brief The first id that the client chose for its server; only of a server. */
+	QuicConnectionId original_id;
+	/** @internal @brief The source of the first Initial of the side. */
+	QuicConnectionId initial_id;
+	/** @internal @brief The source of the Retry; only of a server. */
+	QuicConnectionId retry_id;
+
+	/** @internal @brief The stateless reset token; only of a server. */
+	u8 reset_token[QUIC_RESET_TOKEN_SIZE];
+
+	/** @internal @brief In milliseconds, 0 without a timeout. */
+	u64 idle_timeout;
+	/** @internal @brief The largest payload that the side takes. */
+	u64 udp_payload_size;
+
+	/** @internal @brief The bytes of all the streams. */
+	u64 data;
+	/** @internal @brief The bytes of each stream that the side opens in both ways. */
+	u64 stream_data_bidi_local;
+	/** @internal @brief The bytes of each stream that the peer opens in both ways. */
+	u64 stream_data_bidi_remote;
+	/** @internal @brief The bytes of each stream that the peer opens in one way. */
+	u64 stream_data_uni;
+	/** @internal @brief The streams in both ways that the peer can open. */
+	u64 streams_bidi;
+	/** @internal @brief The streams in one way that the peer can open. */
+	u64 streams_uni;
+
+	/** @internal @brief The exponent of the delays of an ACK. */
+	u64 ack_delay_exponent;
+	/** @internal @brief The most that the side waits to acknowledge, in milliseconds. */
+	u64 ack_delay;
+	/** @internal @brief The ids that the side keeps. */
+	u64 active_ids;
+
+	/** @internal @brief The addresses of the preferred_address, as they came; only of a server. */
+	u8 preferred_addresses[QUIC_PREFERRED_ADDRESSES_SIZE];
+	/** @internal @brief Its id. */
+	QuicConnectionId preferred_id;
+	/** @internal @brief The reset token of its id. */
+	u8 preferred_token[QUIC_RESET_TOKEN_SIZE];
+
+} QuicParameters;
+
+/** @internal @brief Sets the default values: none is there. */
+CERVER_PRIVATE void quic_parameters_init (QuicParameters *parameters);
+
+/** @internal @brief Whether a parameter is there. */
+CERVER_PRIVATE bool quic_parameters_has (const QuicParameters *parameters, const QuicParameter parameter);
+
+/** @internal @brief Marks a parameter, so it is written. */
+CERVER_PRIVATE void quic_parameters_mark (QuicParameters *parameters, const QuicParameter parameter);
+
+/**
+ * @internal
+ * @brief Reads the parameters of a peer; the ones that are not known are ignored.
+ *
+ * @param[in] server they are the ones of a server
+ * @return #QUIC_ERROR_NONE, or #QUIC_ERROR_TRANSPORT_PARAMETER
+ */
+CERVER_PRIVATE QuicError quic_parameters_read (
+	QuicParameters *parameters, const u8 *data, const size_t length, const bool server
+);
+
+/** @internal @brief Writes the parameters that are there. @return 0 on success, 1 without room */
+CERVER_PRIVATE u8 quic_parameters_write (const QuicParameters *parameters, QuicWriter *writer);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
