@@ -66,6 +66,10 @@
 #include "cerver/tls/internal.h"
 #include <cerver/tls/tls.h>
 
+// what this program asks the kernel for is counted, and can be hidden
+static bool server_test_tcp_before (const int level, const int name);
+#define TEST_FAR_BEFORE						server_test_tcp_before
+
 #include "../far.h"
 #include "../late.h"
 #include "../test.h"
@@ -13940,6 +13944,91 @@ static void test_server_renew_tail_max (void) {
 
 }
 
+// the times that this program asked the kernel for the state of a TCP connection
+static unsigned int server_test_tcp_asked = 0;
+
+// before the kernel answers (test/far.h): false hides what it says
+static bool server_test_tcp_before (const int level, const int name) {
+
+	if ((level == IPPROTO_TCP) && (name == TCP_INFO)) {
+		(void) __atomic_add_fetch (&server_test_tcp_asked, 1, __ATOMIC_SEQ_CST);
+	}
+
+	return true;
+
+}
+
+// the streams that the client of the next test asks for together, and the times that it does
+#define SERVER_TEST_RENEW_ASKED_STREAMS			8
+#define SERVER_TEST_RENEW_ASKED_TURNS			100
+
+// the responses that leave whole at once do not cost a call to the kernel each one to know what their client
+// confirmed; and one that has to wait for its client does ask for it, so the count of the test is not of nothing
+static void test_server_renew_asked (void) {
+
+	ServerTest *server = server_test_renew_start (true, 0);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	const unsigned int before = __atomic_load_n (&server_test_tcp_asked, __ATOMIC_SEQ_CST);
+
+	u32 stream_id = 1;
+	unsigned int whole = 0;
+	for (unsigned int turn = 0; turn < SERVER_TEST_RENEW_ASKED_TURNS; turn++) {
+		Http2TestResponse responses[SERVER_TEST_RENEW_ASKED_STREAMS];
+
+		for (unsigned int index = 0; index < SERVER_TEST_RENEW_ASKED_STREAMS; index++) {
+			http2_client_request (&client, stream_id, "GET", "/json", NULL, 0, true);
+			http2_client_response_init (&responses[index], stream_id);
+			stream_id += 2;
+		}
+
+		(void) http2_client_collect (&client, responses, SERVER_TEST_RENEW_ASKED_STREAMS, HTTP2_TEST_CLIENT_TIMEOUT);
+
+		for (unsigned int index = 0; index < SERVER_TEST_RENEW_ASKED_STREAMS; index++) {
+			if (responses[index].ended && (responses[index].status == 200)) whole += 1;
+			http2_client_response_end (&responses[index]);
+		}
+	}
+
+	const unsigned int asked = __atomic_load_n (&server_test_tcp_asked, __ATOMIC_SEQ_CST) - before;
+
+	(void) printf ("%u whole responses asked the kernel %u times for what their client confirmed\n", whole, asked);
+
+	test_check_unsigned_eq (whole, SERVER_TEST_RENEW_ASKED_STREAMS * SERVER_TEST_RENEW_ASKED_TURNS, NULL);
+
+	// with a thread for each connection, one that waits for the socket that another one writes starts its count there
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		test_check_unsigned_eq (asked, 0, "responses that left whole asked the kernel for what their client confirmed");
+	}
+
+	else test_check (asked <= whole, "the responses asked the kernel more times than they were");
+
+	http2_client_close (&client);
+
+	Http2TestResponse response;
+	server_events_open_closed (&client, server->port);
+
+	ServerTestRenewStreams streams = {
+		1, { SERVER_TEST_RENEW_TAIL_FAST, 0, 0 }, SERVER_TEST_RENEW_TAIL_FAST, NULL, 0, 0, 0
+	};
+	server_test_renew_take_streams (&client, &response, "/tail", &streams);
+
+	test_check (response.ended && !response.reset, "the response that waited for its client was lost");
+	test_check (
+		(__atomic_load_n (&server_test_tcp_asked, __ATOMIC_SEQ_CST) - before) > asked,
+		"a response that waited for its client did not ask for what it confirmed"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // what a client opens of its connection each time when its streams wait for it, 256 KiB per second
 #define SERVER_TEST_RENEW_SHARED				65536
 
@@ -16313,6 +16402,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_stop_endless);
 	server_test_renew_run (test_server_renew_tail);
 	server_test_renew_run (test_server_renew_tail_max);
+	server_test_renew_run (test_server_renew_asked);
 	server_test_renew_run (test_server_renew_part_late);
 	server_test_renew_run (test_server_renew_downloads);
 	server_test_renew_run (test_server_renew_downloads_three);

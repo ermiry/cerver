@@ -1,6 +1,7 @@
 #ifndef _CERVER_TESTS_FAR_H_
 #define _CERVER_TESTS_FAR_H_
 
+#include <errno.h>
 #include <stdbool.h>
 #include <unistd.h>
 
@@ -25,6 +26,11 @@
 #define TEST_FAR_NO_THROW
 #endif
 
+// a file that looks at what its program asks the kernel for defines it before it includes this one: false hides it
+#ifndef TEST_FAR_BEFORE
+#define TEST_FAR_BEFORE(level, name)			true
+#endif
+
 // the round trip in microseconds, whether it is known before something is confirmed, and until when nothing is
 static bool test_far_on = false;
 static unsigned int test_far_round_trip = 0;
@@ -35,6 +41,11 @@ static double test_far_until = 0;
 TEST_FAR_LINKAGE int getsockopt (
 	int fd, int level, int name, void *__restrict value, socklen_t *__restrict length
 ) TEST_FAR_NO_THROW {
+
+	if (!TEST_FAR_BEFORE (level, name)) {
+		errno = ENOPROTOOPT;
+		return -1;
+	}
 
 	const int result = (int) syscall (SYS_getsockopt, fd, level, name, value, length);
 
