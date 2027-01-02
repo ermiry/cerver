@@ -5755,9 +5755,8 @@ static void server_test_files_fill (ServerTestFiles *files) {
 
 }
 
-// a client that does not read and that asks for its files a byte at a time: all the frames of files that its
-// connection takes wait in its output, and its streams still have more
-static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams) {
+// a client that does not read, with its streams closed until it opens them
+static ServerTest *server_test_files_start (ServerTestFiles *files) {
 
 	server_test_file_create (SERVER_TEST_LARGE_SIZE);
 
@@ -5791,6 +5790,16 @@ static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams)
 
 	// all of them stay open, also the ones that fill the sockets
 	__atomic_store_n (&server->http_cerver->output.max_carrier_files, SERVER_TEST_FILES_STREAMS * 2, __ATOMIC_SEQ_CST);
+
+	return server;
+
+}
+
+// a client that does not read and that asks for its files a byte at a time: all the frames of files that its
+// connection takes wait in its output, and its streams still have more
+static ServerTest *server_test_files_hold (ServerTestFiles *files, u32 *streams) {
+
+	ServerTest *server = server_test_files_start (files);
 
 	for (unsigned int index = 0; index < SERVER_TEST_FILES_STREAMS; index++) {
 		streams[index] = server_test_files_open (files);
@@ -5919,6 +5928,68 @@ static void test_server_files_unread (void) {
 	server_test_stop (server);
 
 	(void) remove (server_test_file_name);
+
+}
+
+// asks for a path with all the threads of a pool, that wait for a client that does not read
+static u32 server_test_files_threads (ServerTestFiles *files, const char *path) {
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	const u32 first = files->next_id;
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_request (&files->client, files->next_id, "GET", path, NULL, 0, true);
+		files->next_id += 2;
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	return first;
+
+}
+
+// the relief ends one of those streams for a request that waits
+static void server_test_files_relieved (const ServerTest *server, Http2TestClient *other) {
+
+	Http2TestResponse response;
+	http2_client_get (other, 1, "/http2/pool", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+}
+
+static void server_test_files_leave (ServerTest *server, ServerTestFiles *files, Http2TestClient *other) {
+
+	http2_client_close (&files->client);
+	test_check (server_test_descriptors_wait (0, false) == 0, "the descriptors of a client that left are open");
+	test_check_unsigned_eq (__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), 0, NULL);
+
+	http2_client_close (other);
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// a stream of a client ends for a request that waits: the frames of its files, that wait in the connection, keep their
+// descriptors until it leaves
+static void test_server_files_relief (void) {
+
+	Http2TestClient other;
+	ServerTestFiles files;
+	u32 streams[SERVER_TEST_FILES_STREAMS];
+	ServerTest *server = server_test_files_hold (&files, streams);
+	http2_client_connect (&other, server->port);
+
+	(void) server_test_files_threads (&files, "/member/stream");
+	server_test_files_relieved (server, &other);
+
+	server_test_files_handled (&files);
+	test_check_true (server_test_descriptors () == files.descriptors);
+
+	server_test_files_leave (server, &files, &other);
 
 }
 
@@ -9973,6 +10044,7 @@ void http2_tests_server (void) {
 	test_run (test_server_pressure_own);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
+	test_run (test_server_files_relief);
 	test_run (test_server_files_canceled);
 	test_run (test_server_files_waiting);
 
