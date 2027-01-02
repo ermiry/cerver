@@ -64,6 +64,7 @@ typedef struct QuicServerLoop {
 	u64 clocks_failed;
 	// what the endpoint counted, that ends before the server
 	u64 hellos_dropped;
+	u64 hellos_unopened;
 
 } QuicServerLoop;
 
@@ -150,6 +151,7 @@ static void quic_server_work (QuicServerLoop *own, const u64 now) {
 	own->working = false;
 
 	__atomic_store_n (&own->hellos_dropped, own->endpoint->hellos_dropped, __ATOMIC_RELAXED);
+	__atomic_store_n (&own->hellos_unopened, own->endpoint->hellos_unopened, __ATOMIC_RELAXED);
 
 	// the hellos & what is left to send go in the next step, after the other sockets. The hellos that wait for the answers
 	// go on when the socket can be written
@@ -446,6 +448,7 @@ void quic_server_stats (const QuicServer *server, const unsigned int loop, QuicS
 		datagram_socket_stats (datagram_group_socket (server->group, loop), &stats->socket);
 		stats->clocks_failed = __atomic_load_n (&own->clocks_failed, __ATOMIC_RELAXED);
 		stats->hellos_dropped = __atomic_load_n (&own->hellos_dropped, __ATOMIC_RELAXED);
+		stats->hellos_unopened = __atomic_load_n (&own->hellos_unopened, __ATOMIC_RELAXED);
 	}
 
 }

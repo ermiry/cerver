@@ -1011,7 +1011,10 @@ static bool quic_endpoint_accept (
 
 	bool started = false;
 
-	QuicEntry *entry = quic_endpoint_opens (datagram, packet) ? (QuicEntry *) calloc (1, sizeof (QuicEntry)) : NULL;
+	const bool opens = quic_endpoint_opens (datagram, packet);
+	if (!opens) endpoint->hellos_unopened += 1;
+
+	QuicEntry *entry = opens ? (QuicEntry *) calloc (1, sizeof (QuicEntry)) : NULL;
 	if (entry) {
 		entry->endpoint = endpoint;
 		entry->peer = datagram->peer;

@@ -748,9 +748,11 @@ static void test_endpoint_failed (void) {
 	test_check_false (endpoint_take (&test));
 	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
 	test_check_unsigned_eq (test.endpoint->failed.count, 0, "what does not open had the cost of a handshake");
+	test_check_true (test.endpoint->hellos_unopened == (2 * QUIC_ENDPOINT_FAILED_RETRY));
 	test_check_unsigned_eq (test.failed, 0, NULL);
 
 	// what opens is one, also when it fails at once: no Initial has this frame
+	const u64 unopened = test.endpoint->hellos_unopened;
 	const u8 done[] = { QUIC_FRAME_TYPE_HANDSHAKE_DONE };
 	for (u32 i = 0; i < QUIC_ENDPOINT_FAILED_RETRY; i++) {
 		endpoint_initial (&test, &copier, 1 + i, false, done, sizeof (done), bytes);
@@ -760,6 +762,7 @@ static void test_endpoint_failed (void) {
 	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
 	test_check_unsigned_eq (test.failed, QUIC_ENDPOINT_FAILED_RETRY, NULL);
 	test_check_unsigned_eq (test.late, 0, NULL);
+	test_check_true (test.endpoint->hellos_unopened == unopened);
 
 	(void) endpoint_give (&test, &client.address, first, length);
 	test_check_true (endpoint_take (&test));

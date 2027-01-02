@@ -2859,6 +2859,8 @@ typedef struct QuicEndpoint {
 	size_t hellos_count;
 	/** @internal @brief The ones that had no place. */
 	u64 hellos_dropped;
+	/** @internal @brief The first packets that did not open, of clients that have no connection. */
+	u64 hellos_unopened;
 	/** @internal @brief The handshakes that failed in this second. */
 	QuicAnswerLimit failed;
 	/** @internal @brief The limits of the version negotiations. */
@@ -2943,6 +2945,8 @@ typedef struct QuicServerStats {
 	DatagramStats socket;
 	/** @internal @brief The hellos that had no place. */
 	u64 hellos_dropped;
+	/** @internal @brief The first packets that did not open. */
+	u64 hellos_unopened;
 	/** @internal @brief The times that its precise clock could not be armed: the one of its source was. */
 	u64 clocks_failed;
 
