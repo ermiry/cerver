@@ -936,7 +936,6 @@ static void disconnect_gzip_handler (
 
 // GET /block waits in the gate until the test opens it
 static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gate_cond = PTHREAD_COND_INITIALIZER;
 static bool gate_open = true;
 static unsigned int gate_waiting = 0;
 
@@ -950,7 +949,7 @@ static void disconnect_block_handler (
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_waiting += 1;
-	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	test_wait_until_with (gate_open, test_wait_pause_unlocked (&gate_mutex));
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
@@ -970,7 +969,6 @@ static void disconnect_gate_open (void) {
 
 	(void) pthread_mutex_lock (&gate_mutex);
 	gate_open = true;
-	(void) pthread_cond_broadcast (&gate_cond);
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 }
