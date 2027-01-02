@@ -9,6 +9,8 @@
 
 #include <cerver/types/types.h>
 
+#include <cerver/core/cerver.h>
+
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/routes.h>
@@ -40,6 +42,9 @@
 #define H3_BODY_SERVED_SIZE				3000017
 // more than the drain and the time to confirm the last bytes, and less than the grace
 #define H3_BODY_SLOW_SECONDS			3
+// the cut of the ones that do not read starts in the last second of a drain of one and its grace, and one that starts
+// to read this long after it did not stop
+#define H3_BODY_LATE_SECONDS			((double) CERVER_DRAIN_GRACE_TIMEOUT + 0.128)
 #define H3_BODY_STREAMS					4
 // the milliseconds that a paused body is looked at
 #define H3_BODY_REST					300
@@ -585,6 +590,39 @@ static void test_h3_body_stop_slow (void) {
 
 }
 
+// a client that reads again a little after the cerver started to cut the ones that do not read gets all its response: its
+// windows were used when the loop looked at them, and it opens them in time
+static void test_h3_body_stop_late (void) {
+
+	ServedOptions options = h3_body_options ();
+	options.drain = 1;
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	const H3Exchange *exchange = h3_client_ask (client, "GET", "/pool/big", NULL, 0, -1);
+	while (!exchange->length) h3_client_step (client);
+	client->stopped = true;
+	test_check_true (!exchange->ended);
+
+	const double started = test_wait_now ();
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, h3_body_stop_thread, &test), 0, NULL);
+	while ((test_wait_now () - started) < H3_BODY_LATE_SECONDS) h3_client_step (client);
+
+	client->stopped = false;
+	h3_client_wait (client);
+	test_check_int_eq (exchange->status, 200, NULL);
+	test_check_unsigned_eq (exchange->length, H3_BODY_SERVED_SIZE, NULL);
+
+	h3_client_wait_end (client);
+	test_check_unsigned_eq (client->connection->error, HTTP3_ERROR_NO_ERROR, NULL);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	h3_client_delete (client);
+
+}
+
 void http3_tests_body (void) {
 
 	(void) printf ("Testing HTTP/3 bodies by pieces...\n");
@@ -601,5 +639,6 @@ void http3_tests_body (void) {
 	test_run (test_h3_body_stop);
 	test_run (test_h3_body_stop_unread);
 	test_run (test_h3_body_stop_slow);
+	test_run (test_h3_body_stop_late);
 
 }

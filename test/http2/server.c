@@ -125,6 +125,11 @@
 // are cut then
 #define SERVER_TEST_STOP_PAUSE				(1 << 7)
 
+// the times that a client that reads slowly opens its window in that second, and the size of a file that the sockets
+// do not take whole
+#define SERVER_TEST_STOP_WINDOWS			4
+#define SERVER_TEST_STOP_SLOW_SIZE			(1 << 23)
+
 // the milliseconds between the pieces of a response that never ends: its client reads each one before the next
 #define SERVER_TEST_ENDLESS_PAUSE			(1 << 3)
 // 2^29 ns between the ones of a slow one
@@ -5748,6 +5753,90 @@ static void test_server_stop_file (void) {
 
 }
 
+// the milliseconds of a pause of a client that reads slowly
+static void server_test_stop_pause (const unsigned int seconds) {
+
+	const struct timespec pause = { (time_t) seconds, (long) SERVER_TEST_STOP_PAUSE * 1000000L };
+	(void) nanosleep (&pause, NULL);
+
+}
+
+// a client whose window is used each time that the loop looks at it, but that opens it again a little later, gets its
+// whole response in the last second of the drain
+static void test_server_stop_slow_window (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_window_take (&client, 1, "/http2/large");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+
+	const size_t left = SERVER_TEST_LARGE_SIZE - HTTP2_WINDOW_DEFAULT_SIZE;
+	const u32 part = (u32) ((left / SERVER_TEST_STOP_WINDOWS) + 1);
+	for (unsigned int index = 0; index < SERVER_TEST_STOP_WINDOWS; index++) {
+		server_test_stop_pause (index ? 0 : (SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1));
+
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, part);
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, part);
+	}
+
+	size_t received = 0;
+	bool ended = false;
+
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if ((frame.header.stream_id == 1) && (frame.header.type == HTTP2_FRAME_TYPE_DATA)) {
+			received += frame.header.length;
+			ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_true (ended);
+	test_check_unsigned_eq (received, left, NULL);
+
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+}
+
+// and one of HTTP/1.1 whose socket is full when the loop looks at it, that reads a little later
+static void test_server_stop_slow_socket (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+	server_test_file_create (SERVER_TEST_STOP_SLOW_SIZE);
+
+	ServerTest *server = server_test_start (NULL);
+
+	static const char request[] = { "GET /http2/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	const int fd = server_test_stop_connect (server->port);
+	const ssize_t sent = send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
+	test_check (sent == (ssize_t) (sizeof (request) - 1), "send () failed");
+	server_test_stop_pause (0);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+	server_test_stop_pause (SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1);
+
+	test_check_true (server_test_stop_read (fd) > SERVER_TEST_STOP_SLOW_SIZE);
+
+	(void) close (fd);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
 static void *server_test_stop_reader (void *fd_ptr) {
 
 	(void) server_test_stop_read (*(const int *) fd_ptr);
@@ -9193,6 +9282,8 @@ void http2_tests_server (void) {
 	test_run (test_server_stop_unread);
 	test_run (test_server_stop_waits);
 	test_run (test_server_stop_file);
+	test_run (test_server_stop_slow_window);
+	test_run (test_server_stop_slow_socket);
 	test_run (test_server_stop_endless);
 	test_run (test_server_stop_endless_slow);
 	test_run (test_server_stop_endless_head);
