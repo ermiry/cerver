@@ -11575,6 +11575,134 @@ static void test_server_pressure (void) {
 
 }
 
+// the window of each stream of a client that keeps its connection, and the seconds that a request waits for it: less
+// than what its response would pay for if it was taken
+#define SERVER_TEST_PRESSURE_KEPT_WINDOW		((1 << 20) - 1)
+#define SERVER_TEST_PRESSURE_KEPT_SOON			8.0
+#define SERVER_TEST_PRESSURE_SPENT_STREAMS		(1 << 28)
+
+// a least speed whose silence costs twice as much, the microseconds in which what a whole response pays passes, and the
+// milliseconds that a connection without requests is kept, that are more
+#define SERVER_TEST_PRESSURE_KEPT_RATE			16384
+#define SERVER_TEST_PRESSURE_KEPT_PASSED		9000000L
+#define SERVER_TEST_PRESSURE_KEPT_IDLE			60000
+
+#define SERVER_TEST_PRESSURE_KEPT_SPENT			200000
+#define SERVER_TEST_PRESSURE_KEPT_BUFFER		(1 << 16)
+
+// clients that took a whole response, that ask for another one in the same connection and that do not read it: what
+// left the stream is still in this machine, whatever the connection took before. They pay for nothing, and one of
+// them ends as soon as one of a new connection
+static void server_test_pressure_kept (const bool open, const bool socket) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	server_test_relieve (server);
+	if (open) {
+		http_cerver_set_send_pressure_min_rate (server->http_cerver, SERVER_TEST_PRESSURE_KEPT_RATE);
+
+		http_cerver_set_idle_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_KEPT_IDLE);
+		http_cerver_set_keep_alive_timeout_milliseconds (server->http_cerver, SERVER_TEST_PRESSURE_KEPT_IDLE);
+	}
+
+	server_test_run (server);
+	server_counters_reset ();
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 window[] = { (u32) (open ? SERVER_TEST_PRESSURE_SPENT_STREAMS : SERVER_TEST_PRESSURE_KEPT_WINDOW) };
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+
+		// a small buffer: what it does not read stays in this machine
+		const int size = SERVER_TEST_PRESSURE_KEPT_BUFFER;
+		(void) setsockopt (clients[index].fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+		http2_client_start (&clients[index], ids, window, 1);
+		http2_client_send_word (
+			&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0,
+			(open && !socket) ? SERVER_TEST_WHOLE_SIZE : SERVER_TEST_STUCK_WINDOW
+		);
+
+		http2_client_request (&clients[index], 1, "GET", "/whole", NULL, 0, true);
+		http2_client_send_word (&clients[index], HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_OPEN_WINDOW);
+
+		Http2TestResponse whole;
+		http2_client_response_init (&whole, 1);
+		test_check (http2_client_collect (&clients[index], &whole, 1, HTTP2_TEST_CLIENT_TIMEOUT), "no whole response");
+		test_check_unsigned_eq (whole.body_size, SERVER_TEST_WHOLE_SIZE, NULL);
+		http2_client_response_end (&whole);
+	}
+
+	server_counters_reset ();
+
+	// with its window open, what it took of its connection pays from when it took it
+	if (open) (void) usleep (SERVER_TEST_PRESSURE_KEPT_PASSED);
+
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_request (&clients[index], 3, "GET", "/huge", NULL, 0, true);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_large_started, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL
+	);
+
+	// each one spent its window: what is left of its response waits for it
+	(void) usleep (SERVER_TEST_PRESSURE_KEPT_SPENT);
+
+	// with a thread for each connection, it is the new one that waits
+	const double start = test_wait_now ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "a request was not answered");
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	const double took = test_wait_now () - start;
+	(void) fprintf (stderr, "KEPT a stream ended in %.2f s\n", took);
+
+	test_check (
+		took < (SERVER_TEST_PRESSURE_KEPT_SOON * test_time_scale ()), "a client paid with what it did not take"
+	);
+	test_check (http_cerver_get_send_pressure_cuts (server->http_cerver) >= 1, "no response ended to free a thread");
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_pressure_kept (void) {
+
+	server_test_pressure_kept (false, false);
+
+}
+
+// with the windows of the new streams open and the one of the connection spent, when the time that it paid with the
+// whole response passed
+static void test_server_pressure_kept_open (void) {
+
+	server_test_pressure_kept (true, false);
+
+}
+
+// with every window open: what waits in the socket did not leave this machine, and pays for nothing
+static void test_server_pressure_kept_socket (void) {
+
+	server_test_pressure_kept (true, true);
+
+}
+
+
 // a round trip that no client has, in microseconds; the secs of the test, that are more than it takes; and the ones in
 // which a stream ends: the most that a distance counts, and what its client can be watched after it
 #define SERVER_TEST_PRESSURE_FAR				10000000
@@ -17477,6 +17605,9 @@ static void server_tests_pressure_model (const CerverHandlerType handler_type, c
 	}
 
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_kept);
+	test_run (test_server_pressure_kept_open);
+	test_run (test_server_pressure_kept_socket);
 	test_run (test_server_pressure_far);
 	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
@@ -17602,6 +17733,9 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_response_flow);
 	test_run (test_server_window_negative);
 	test_run (test_server_pressure);
+	test_run (test_server_pressure_kept);
+	test_run (test_server_pressure_kept_open);
+	test_run (test_server_pressure_kept_socket);
 	test_run (test_server_pressure_far);
 	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
