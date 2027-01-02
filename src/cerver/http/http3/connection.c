@@ -751,7 +751,6 @@ static bool http3_stream_step (Http3Stream *stream) {
 
 }
 
-// what the client sends ended, or was cancelled
 // its owner counts the ones that it knows; one without its head costs as much as a frame of control
 static void http3_stream_cancelled (Http3Stream *stream) {
 
@@ -761,6 +760,7 @@ static void http3_stream_cancelled (Http3Stream *stream) {
 
 }
 
+// what the client sends ended, or was cancelled
 static void http3_stream_check_end (Http3Stream *stream, const QuicStreamState state) {
 
 	Http3Connection *connection = stream->connection;

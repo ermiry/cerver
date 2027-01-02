@@ -126,8 +126,8 @@ typedef struct Http3Settings {
 	unsigned int max_resets;
 
 	/**
-	 * @brief The frames of its control stream, like PRIORITY_UPDATE, and the streams of a type that is not known, that a
-	 * client can send in #abuse_window; 0 without a limit.
+	 * @brief The frames of its control stream, like PRIORITY_UPDATE, the streams of a type that is not known and the requests
+	 * that are canceled before their head, that a client can send in #abuse_window; 0 without a limit.
 	 */
 	unsigned int max_control_frames;
 
