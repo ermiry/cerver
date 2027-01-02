@@ -221,7 +221,9 @@ bool http3_request_response_is_whole (const Http3Request *request) {
 #pragma region output
 
 // the next bytes of a file. Returns the result of the response
-static Http3ResponseResult http3_request_file_send (Http3Request *request, const HttpConnectionOutput *output, size_t *sent) {
+static Http3ResponseResult http3_request_file_send (
+	Http3Request *request, const HttpConnectionOutput *output, HttpFileTaken *taken, size_t *sent
+) {
 
 	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_WAITS;
 
@@ -233,9 +235,12 @@ static Http3ResponseResult http3_request_file_send (Http3Request *request, const
 		if (length > (room - HTTP3_FRAME_HEADER_MAX)) length = room - HTTP3_FRAME_HEADER_MAX;
 
 		u8 bytes[HTTP3_SESSION_FILE_CHUNK];
-		ssize_t count = 0;
-		do count = pread (output->file, bytes, length, output->file_offset);
-		while ((count < 0) && (errno == EINTR));
+		const int file = http_connection_output_file_take (output, taken);
+		ssize_t count = -1;
+		if (file > -1) {
+			do count = pread (file, bytes, length, output->file_offset);
+			while ((count < 0) && (errno == EINTR));
+		}
 
 		// a file that ends before its length can not complete its response
 		if (count > 0) result = http3_response_body_send (&request->response, request->stream, bytes, (size_t) count, sent);
@@ -247,7 +252,9 @@ static Http3ResponseResult http3_request_file_send (Http3Request *request, const
 }
 
 // gives the first part of the output to the stream. Returns the result of the response
-static Http3ResponseResult http3_request_part_send (Http3Request *request, HttpConnectionOutput *output) {
+static Http3ResponseResult http3_request_part_send (
+	Http3Request *request, HttpConnectionOutput *output, HttpFileTaken *file
+) {
 
 	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_SENT;
 
@@ -262,7 +269,7 @@ static Http3ResponseResult http3_request_part_send (Http3Request *request, HttpC
 
 	else if (left) result = http3_response_body_send (&request->response, request->stream, (const u8 *) bytes, left, &taken);
 
-	else if (output->file_length) result = http3_request_file_send (request, output, &taken);
+	else if (output->file_length) result = http3_request_file_send (request, output, file, &taken);
 
 	// also a part without bytes is taken
 	if (taken || (result == HTTP3_RESPONSE_RESULT_SENT)) {
@@ -295,11 +302,16 @@ static void http3_request_output_run (Http3Request *request) {
 
 	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_SENT;
 
+	HttpFileTaken file;
+	file.descriptor = HTTP_FILE_CLOSED;
+
 	HttpConnectionOutput *output = NULL;
 	while (
 		request->stream && (result == HTTP3_RESPONSE_RESULT_SENT)
 		&& ((output = http_connection_stream_output (request->connection)) != NULL)
-	) result = http3_request_part_send (request, output);
+	) result = http3_request_part_send (request, output, &file);
+
+	http_file_leave (&file);
 
 	if (result == HTTP3_RESPONSE_RESULT_FAILED) {
 		http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);

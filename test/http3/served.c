@@ -1660,6 +1660,77 @@ static void test_served_readers_connection (void) {
 
 }
 
+// the files that one connection keeps open have a limit of their own: over it they are opened each time that some of
+// them is sent, and no thread waits
+static void test_served_readers_files (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	H3Client *client = h3_client_create (test.port);
+	for (size_t i = 0; i < (HTTP_CONNECTION_OUTPUT_CARRIER_FILES + SERVED_READERS); i++) {
+		(void) served_unread (&test, client, "/pool/file");
+	}
+	test_check_unsigned_eq (
+		__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), HTTP_CONNECTION_OUTPUT_CARRIER_FILES, NULL
+	);
+
+	// it leaves without them, and no file stays open
+	h3_client_delete (client);
+	served_until (!__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), "the files of the responses are open");
+
+	served_stop (&test);
+
+}
+
+// a file that does not stay open is whole while it is the same one; when another one takes its name its stream ends, and
+// its connection goes on
+static void test_served_files_closed (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	__atomic_store_n (&test.http_cerver->output.max_files, 0, __ATOMIC_SEQ_CST);
+
+	H3Client *client = h3_client_create (test.port);
+	const H3Exchange *whole = served_get (client, "/h3/file");
+	const H3Exchange *pool = served_get (client, "/pool/file");
+	h3_client_wait (client);
+	served_check (whole, 200, served_big, SERVED_BIG_SIZE);
+	served_check (pool, 200, served_big, SERVED_BIG_SIZE);
+
+	const H3Exchange *replaced = served_unread (&test, client, "/pool/file");
+	test_check_unsigned_eq (__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// the same bytes: only the file is another one
+	char other[] = "/tmp/cerver-http3-other-XXXXXX";
+	const int fd = mkstemp (other);
+	test_check_true (fd > -1);
+	test_check_true (write (fd, served_big, SERVED_BIG_SIZE) == SERVED_BIG_SIZE);
+	(void) close (fd);
+	test_check_int_eq (rename (other, served_file), 0, NULL);
+
+	client->stopped = false;
+	h3_client_wait (client);
+	test_check_true (replaced->cancelled);
+	test_check_true (replaced->length < SERVED_BIG_SIZE);
+
+	const H3Exchange *text = served_get (client, "/h3/text");
+	h3_client_wait (client);
+	served_check_text (text, "hello from cerver");
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
 // a client that reads keeps all its streams in a pool without threads, also the one that has no turn: it is judged by
 // what it takes of all of them
 static void test_served_pressure_priority (void) {
@@ -2542,6 +2613,8 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_slow);
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
+	test_run (test_served_readers_files);
+	test_run (test_served_files_closed);
 	test_run (test_served_pressure_priority);
 	test_run (test_served_pressure_silent);
 	test_run (test_served_pressure_healthy);
