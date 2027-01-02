@@ -1179,6 +1179,11 @@ static unsigned int pause_failed = 0;
 #define SERVER_TEST_PAUSE_FIRST					((size_t) 1 << 15)
 #define SERVER_TEST_PAUSE_BUFFER				(1 << 13)
 
+// a first piece that fits in the buffers of its socket, so no thread waits for it, and that is more than a client
+// with a small buffer takes of it: the piece after the pause waits for a client that confirms nothing
+#define SERVER_TEST_PAUSE_FITS					((size_t) 12288)
+static bool pause_fits = false;
+
 // GET /pause, a stream: a first piece, nothing until the test lets it go on, as a handler that works on what comes
 // next, and a big piece
 static void server_test_pause_handler (
@@ -1193,11 +1198,19 @@ static void server_test_pause_handler (
 	u8 result = http_response_stream_begin (http_receive, response);
 	http_response_delete (response);
 
-	// its thread waits for its client in its first piece, with few bytes: the time of the pause is what is tested
-	const int size = SERVER_TEST_PAUSE_BUFFER;
-	(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+	const bool fits = __atomic_load_n (&pause_fits, __ATOMIC_SEQ_CST);
 
-	if (!result) result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PAUSE_FIRST);
+	// its thread waits for its client in its first piece, with few bytes: the time of the pause is what is tested
+	if (!fits) {
+		const int size = SERVER_TEST_PAUSE_BUFFER;
+		(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+	}
+
+	if (!result) {
+		result = http_response_stream_write (
+			http_receive, big_response, fits ? SERVER_TEST_PAUSE_FITS : SERVER_TEST_PAUSE_FIRST
+		);
+	}
 
 	(void) __atomic_add_fetch (&pause_ready, 1, __ATOMIC_SEQ_CST);
 
@@ -4600,6 +4613,108 @@ static void test_server_pressure_full_reader (void) {
 
 		(void) close (readers[idx].fd);
 	}
+
+	server_test_pressure_stop (server);
+
+}
+
+// the seconds that the kernels have to settle what a handler wrote before its pause, and the ones after which its
+// client reads, by the clock, since the handlers went on: half a second after the time that the pause of the
+// handler gives its response, a second, and half a second before the end of the two that it is watched for since
+// it settled. It reads without rest then, as its small buffer gives it little each time; and the seconds of the
+// whole look
+#define SERVER_TEST_PRESSURE_PAUSED_SETTLE		1
+#define SERVER_TEST_PRESSURE_PAUSED_READS		2.0
+#define SERVER_TEST_PRESSURE_PAUSED_SECONDS		3.5
+
+// every thread of a pool sent a first piece that fitted in the buffers of its socket, more than its client took of
+// it, and stopped for a second: the kernel of the client confirmed all that it could before any wait. Then each
+// handler writes the rest and waits for the first time for a client whose buffer is full, that confirms nothing
+// until it starts to read, without rest, when the time that the pause gave its response is over. With twice as
+// many requests waiting as the pool has threads, it is watched for its two seconds all the same since it settled,
+// half a second after that wait: no response ends
+static void test_server_pressure_paused_reader (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	__atomic_store_n (&pause_ready, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_go, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_ended, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_fits, true, __ATOMIC_SEQ_CST);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		readers[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
+		readers[idx].piece = SERVER_TEST_PRESSURE_FULL_PIECE;
+		readers[idx].eager = true;
+		readers[idx].fd = server_test_pressure_connect (
+			server->port, addresses[idx], pause_request, SERVER_TEST_PRESSURE_BUFFER
+		);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&pause_ready, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	(void) sleep (SERVER_TEST_PRESSURE_PAUSED_SETTLE);
+
+	int waiting[SERVER_TEST_PRESSURE_FULL_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) {
+		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
+	}
+
+	__atomic_store_n (&pause_go, true, __ATOMIC_SEQ_CST);
+
+	// by the clock, and not by the sleeps that a loaded machine makes longer
+	const double went = test_wait_now ();
+	while ((test_wait_now () - went) < SERVER_TEST_PRESSURE_PAUSED_READS) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const double reads = test_wait_now () - went;
+
+	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
+	}
+
+	while ((test_wait_now () - went) < SERVER_TEST_PRESSURE_PAUSED_SECONDS) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const u64 cuts = server_test_pressure_cuts (server);
+	const unsigned int failed = __atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST);
+
+	(void) fprintf (
+		stderr, "PAUSED %u cuts, %u pieces failed; its clients read %.2f s after the handlers went on\n",
+		(unsigned int) cuts, failed, reads
+	);
+
+	test_check_unsigned_eq (cuts, 0, "the response of a client that reads over the minimum ended");
+	test_check_unsigned_eq (failed, 0, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) (void) close (waiting[idx]);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+
+		// the little that is left of it does not fit in the small buffer of its socket: its client takes it too
+		(void) server_test_drain (readers[idx].fd);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&pause_ended, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+	test_check_unsigned_eq (__atomic_load_n (&pause_failed, __ATOMIC_SEQ_CST), 0, "a stream was cut");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (readers[idx].fd);
+
+	__atomic_store_n (&pause_fits, false, __ATOMIC_SEQ_CST);
 
 	server_test_pressure_stop (server);
 
@@ -9340,6 +9455,7 @@ void http_tests_pressure (void) {
 			test_run (test_server_pressure_buffered_reader);
 			test_run (test_server_pressure_held);
 			test_run (test_server_pressure_full_reader);
+			test_run (test_server_pressure_paused_reader);
 			test_run (test_server_pressure_watched);
 			test_run (test_server_pressure_watched_queued);
 		}
