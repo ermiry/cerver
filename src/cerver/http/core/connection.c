@@ -1499,9 +1499,18 @@ static void http_connection_read_failed (HttpConnection *connection, const int e
 
 // the first bytes of the next request of a connection that waited idle arrived:
 // the clock and the deadlines of the request start now, the time that it waited idle is not part of it
+// a loop can find them in the same step as its stop, before it ends its idle connections: they are taken as it stops too
 static void http_connection_idle_leave (HttpConnection *connection) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
+
+	// it is only set: the one that its loop took to end it already has it
+	if (
+		http_connection_loop_is_stopping (connection)
+		&& !__atomic_load_n (&connection->loop->rejecting, __ATOMIC_ACQUIRE)
+	) {
+		connection->stopped = true;
+	}
 
 	http_receive_request_arrived (&connection->receive);
 

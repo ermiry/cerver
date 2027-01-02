@@ -8,12 +8,13 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **A cerver that stops answers the next request of an idle connection of HTTP/1.x when it is already complete in its
   socket,** and its response says `Connection: close`. Before, its connection was closed without an answer. One that is
   not complete is closed as before, and it is not waited for, unless the cerver was already reading it when it stopped:
-  that one is in progress, and it has its usual timeouts, as before.
+  that one is in progress, and it has its usual timeouts, as before. With event loops, one that started to arrive when
+  its cerver was already stopping has no 503 either.
 - **Some of them are still closed without an answer:** the ones of a connection with TLS, the ones that do not fit in
   one read of the cerver, the ones that ask for an upgrade, and the ones that arrived before the handler of the last
   request of their connection ended. With event loops, also the ones that have no place in their pool: they do not get
   a 503. With `CERVER_DRAIN_POLICY_REJECT`, also all the ones of the event loops, and with threads the ones whose
-  connection waits in the queue of the pool.
+  connection waits in the queue of the pool; one that a loop was reading when it stopped can still have a 503.
 
 ## 2.4.1 (from 2.4)
 
