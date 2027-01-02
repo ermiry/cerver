@@ -1879,6 +1879,9 @@ static HttpCerver *deferred_renew_prepare (
 	http_cerver->send_timeout = test_milliseconds (DEFERRED_RENEW_TIMEOUT);
 	http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	// no deadline is renewed without the relief of the pools, that is off by default
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
 	http_cerver_set_send_pressure_min_rate (http_cerver, DEFERRED_RENEW_MIN_RATE);
 
 	deferred_large_reset ();
@@ -2051,8 +2054,13 @@ static void deferred_test_relay (const CerverHandlerType type) {
 	deferred_threads = (type == CERVER_HANDLER_TYPE_EVENTS) ? 1 : 2;
 
 	DeferredServer server;
-	const HttpCerver *http_cerver = deferred_server_start (&server, type, DEFERRED_RENEW_DEFERRED_TIMEOUT);
+	HttpCerver *http_cerver = deferred_server_prepare (&server, type, DEFERRED_RENEW_DEFERRED_TIMEOUT);
 	deferred_threads = threads;
+
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
+
+	deferred_server_run (&server);
 
 	deferred_large_reset ();
 	__atomic_store_n (&deferred_relayed, 0, __ATOMIC_SEQ_CST);

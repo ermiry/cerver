@@ -4103,6 +4103,9 @@ static void test_server_renew (
 	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
 	http_cerver->send_timeout = test_milliseconds (SERVER_RENEW_TIMEOUT);
 	http_cerver_set_send_progress (http_cerver, progress);
+	// no deadline is renewed without the relief of the pools, that is off by default
+	http_cerver_set_send_pressure_relief (http_cerver, true);
+	test_check_true (http_cerver_get_send_pressure_relief (http_cerver));
 
 	server_run (server);
 

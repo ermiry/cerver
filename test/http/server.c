@@ -6698,6 +6698,8 @@ static ServerTestOptions server_test_renew_options (void) {
 	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
 	options.renewed_send_timeout = SERVER_TEST_RENEW_TIMEOUT;
 	options.send_min_rate = SERVER_TEST_RENEW_MIN_RATE;
+	// no deadline is renewed without the relief of the pools, that is off by default
+	options.send_relief = true;
 
 	return options;
 
@@ -6713,7 +6715,12 @@ static ServerTest *server_test_renew_start (const ServerTestOptions *options) {
 	__atomic_store_n (&big_started, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&big_sent, 0, __ATOMIC_SEQ_CST);
 
-	return server_test_start (options);
+	ServerTest *server = server_test_start (options);
+	test_check_bool_eq (
+		http_cerver_get_send_pressure_relief ((const HttpCerver *) server->cerver->cerver_data), options->send_relief, NULL
+	);
+
+	return server;
 
 }
 
@@ -7720,6 +7727,7 @@ static void server_test_renew_chosen (const bool http) {
 	options.threads = SERVER_TEST_PRESSURE_THREADS;
 	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
 	options.send_min_rate = SERVER_TEST_RENEW_MIN_RATE;
+	options.send_relief = true;
 	// only the one of the two that is tested was chosen: any of them alone ends the renewal
 	if (http) {
 		options.response_send_timeout = SERVER_TEST_RENEW_CHOSEN_SECONDS * 1000;
@@ -7984,6 +7992,7 @@ static ServerTest *server_test_progress_start (void) {
 	options.threads = SERVER_TEST_PRESSURE_THREADS;
 	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
 	options.send_timeout_unchosen = true;
+	options.send_relief = true;
 
 	return server_test_renew_start (&options);
 

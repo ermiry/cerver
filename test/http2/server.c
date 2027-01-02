@@ -13904,6 +13904,7 @@ static ServerTest *server_test_renew_start (const bool renewed, const unsigned i
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	server_test_relieve (server);
 
 	if (!renewed) http_cerver_set_send_progress (server->http_cerver, false);
 	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
@@ -14355,7 +14356,7 @@ static void test_server_renew_part (void) {
 
 	test_check (renew.failed > 0, "the response of a client that does not open its window again did not end");
 	test_check (
-		renew.failed > server_test_renew_timeout (), "the deadline of the response was not renewed in its socket"
+		renew.failed > (1.5 * server_test_renew_timeout ()), "the deadline of the response was not renewed in its socket"
 	);
 	test_check (
 		(renew.failed - renew.last) < (2.3 * server_test_renew_timeout ()),
@@ -14453,6 +14454,7 @@ static void test_server_renew_opened_slow_chosen (void) {
 
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_send_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_RENEW_TIMEOUT));
+	server_test_relieve (server);
 	server_test_run (server);
 	server_counters_reset ();
 
@@ -15647,6 +15649,7 @@ static bool server_test_renew_short_check (void) {
 	server->http_cerver->send_timeout = SERVER_TEST_RENEW_SHORT_TIMEOUT;
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	server_test_relieve (server);
 	http_cerver_route_register (
 		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "short-waits", server_test_renew_short_handler)
 	);
@@ -15773,6 +15776,7 @@ static void test_server_renew_files (void) {
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	server_test_relieve (server);
 	http_cerver_route_register (
 		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "files", server_test_renew_files_handler)
 	);
@@ -15917,6 +15921,7 @@ static void test_server_renew_relief (void) {
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_RELIEF_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	server_test_relieve (server);
 
 	server_test_run (server);
 	server_counters_reset ();
@@ -16635,6 +16640,7 @@ static ServerTest *server_test_parted_create (const bool renewed, const unsigned
 	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
 	server->http_cerver->send_timeout_set = false;
 	server->cerver->send_timeout_set = false;
+	server_test_relieve (server);
 
 	if (!renewed) http_cerver_set_send_progress (server->http_cerver, false);
 	if (max) http_cerver_set_send_max_milliseconds (server->http_cerver, test_milliseconds (max));
