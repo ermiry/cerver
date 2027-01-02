@@ -2084,6 +2084,383 @@ CERVER_PRIVATE QuicTokenResult quic_token_read (
 
 #pragma endregion
 
+#pragma region connection
+
+/** @internal @brief Where a connection is. */
+typedef enum QuicConnectionState {
+
+	/** @internal @brief The handshake goes on. */
+	QUIC_CONNECTION_STATE_HANDSHAKE		= 0,
+	/** @internal @brief TLS ended its handshake. */
+	QUIC_CONNECTION_STATE_COMPLETE		= 1,
+	/** @internal @brief The peer also ended it: the keys can change (RFC 9001 section 4.1.2). */
+	QUIC_CONNECTION_STATE_CONFIRMED		= 2,
+	/** @internal @brief This side ended it: it says it again to the packets that still come (RFC 9000 section 10.2.1). */
+	QUIC_CONNECTION_STATE_CLOSING		= 3,
+	/** @internal @brief The peer ended it: nothing else is sent. */
+	QUIC_CONNECTION_STATE_DRAINING		= 4,
+	/** @internal @brief It can be deleted. */
+	QUIC_CONNECTION_STATE_CLOSED		= 5
+
+} QuicConnectionState;
+
+/** @internal @brief The packets with only an ACK that are remembered. */
+#define QUIC_ACKS_MAX							16
+/** @internal @brief The packets that ask for an acknowledgement before it is sent (RFC 9000 section 13.2.2). */
+#define QUIC_ACK_PACKETS						2
+/** @internal @brief The packets of a probe (RFC 9002 section 6.2.4). */
+#define QUIC_PROBE_PACKETS						2
+/** @internal @brief The longest time without packets, also when no side has a limit: 10 minutes. */
+#define QUIC_IDLE_TIME_MAX						600000000
+/** @internal @brief The longest time without packets of a handshake: 30 seconds. */
+#define QUIC_IDLE_TIME_HANDSHAKE				30000000
+/** @internal @brief The most that a connection that ended, or its old keys, stay: 30 seconds. */
+#define QUIC_END_TIME_MAX						30000000
+
+/** @internal @brief A packet with only an ACK. */
+typedef struct QuicAckSent {
+
+	/** @internal @brief The number of the packet. */
+	u64 number;
+	/** @internal @brief The number after the largest one that it acknowledged, 0 when the place is free. */
+	u64 acknowledged;
+
+} QuicAckSent;
+
+/** @internal @brief A level of a connection. */
+typedef struct QuicSpace {
+
+	/** @internal @brief The keys that open the packets of the peer. */
+	QuicKeys read;
+	/** @internal @brief The keys that protect the ones of this side. */
+	QuicKeys write;
+	/** @internal @brief The bytes of the handshake. */
+	QuicCrypto crypto;
+
+	/** @internal @brief The numbers that were received. */
+	QuicRanges received;
+	/** @internal @brief The number after the largest one that was received, also when it was forgotten. */
+	u64 expected;
+	/** @internal @brief When the largest one was received. */
+	u64 largest_time;
+	/** @internal @brief An ACK must be sent now. */
+	bool ack_due;
+	/** @internal @brief When it must be sent, #QUIC_TIME_NEVER when nothing waits for it. */
+	u64 ack_time;
+	/** @internal @brief The packets that wait for it. */
+	unsigned int ack_packets;
+	/** @internal @brief The packets that came with ECT(0), with ECT(1) and with CE. */
+	u64 ecn_received[QUIC_ECN_COUNTS];
+	/** @internal @brief The ones that the peer says that came to it. */
+	u64 ecn_acknowledged[QUIC_ECN_COUNTS];
+	/** @internal @brief The packets that were sent with ECT(0). */
+	u64 ecn_sent;
+
+	/** @internal @brief The number of the next packet. */
+	u64 next_number;
+	/** @internal @brief The packets that were sent. */
+	QuicSent sent;
+	/** @internal @brief The last ones with only an ACK. */
+	QuicAckSent acks[QUIC_ACKS_MAX];
+	/** @internal @brief The place of the next one. */
+	size_t next_ack;
+	/** @internal @brief The packets of a probe that must be sent. */
+	unsigned int probes_due;
+
+	/** @internal @brief Its keys were discarded: its packets are dropped. */
+	bool discarded;
+
+} QuicSpace;
+
+/**
+ * @internal
+ * @brief A connection.
+ */
+typedef struct QuicConnection {
+
+	/** @internal @brief True in a server. */
+	bool server;
+	/** @internal @brief Where it is. */
+	QuicConnectionState state;
+
+	/** @internal @brief The TLS: its records are never used, only its session. */
+	TlsConnection *tls;
+	/** @internal @brief The level of the bytes that TLS writes. */
+	QuicLevel write_level;
+	/** @internal @brief The level of the bytes that TLS reads. */
+	QuicLevel read_level;
+
+	/** @internal @brief The levels. */
+	QuicSpace spaces[QUIC_LEVEL_COUNT];
+	/** @internal @brief What was lost, and how much can be sent. */
+	QuicRecovery recovery;
+	/** @internal @brief The streams. */
+	QuicStreams streams;
+	/** @internal @brief The addresses. */
+	QuicPath paths[QUIC_PATHS_MAX];
+	/** @internal @brief The one in use. */
+	QuicPath *path;
+	/** @internal @brief The last one in use that was proved, NULL without one. */
+	QuicPath *proved;
+	/** @internal @brief The one of the datagram that is read; it has no place while nothing of it was opened. */
+	QuicPath *from;
+	/** @internal @brief The bits of ECN of the datagram that is read. */
+	u8 from_ecn;
+	/** @internal @brief The address that the window and the round trip are of. */
+	struct sockaddr_storage measured;
+	/** @internal @brief Before this time a new address does not take the place of another one. */
+	u64 path_time;
+	/** @internal @brief The datagram that is written has a mark of ECN. */
+	bool marks;
+	/** @internal @brief When the rhythm lets something out, #QUIC_TIME_NEVER when nothing waits for it. */
+	u64 pace_time;
+	/** @internal @brief The ids of the two sides. */
+	QuicIds ids;
+	/** @internal @brief The number of #peer_id. */
+	u64 peer_sequence;
+	/** @internal @brief The number of the id of the packet that is read. */
+	u64 own_sequence;
+	/** @internal @brief The packets that were opened. */
+	u64 opened;
+	/** @internal @brief The peer forgot the connection. */
+	bool reset;
+	/** @internal @brief Something came for the streams; the owner cleans it. */
+	bool streams_news;
+	/** @internal @brief The streams can have more room; the owner cleans it. */
+	bool streams_room;
+
+	/** @internal @brief The caller gave a time. */
+	bool started;
+	/** @internal @brief The last time that the caller gave. */
+	u64 now;
+	/** @internal @brief When the last packet came, or the first one was sent after it. */
+	u64 idle_start;
+	/** @internal @brief A packet that asks for an acknowledgement was sent after the last one that came. */
+	bool idle_sent;
+	/** @internal @brief The longest time without packets of this side, 0 without a limit. */
+	u64 idle_time;
+	/** @internal @brief The most that this side waits to acknowledge 1-RTT. */
+	u64 ack_delay;
+	/** @internal @brief The exponent of the delays of its ACKs. */
+	u64 ack_exponent;
+	/** @internal @brief When the keys of the last phase are forgotten, #QUIC_TIME_NEVER without them. */
+	u64 forget_time;
+	/** @internal @brief When a client without packets in flight probes, so its server can send. */
+	u64 probe_start;
+	/** @internal @brief The server acknowledged a packet of the handshake: it knows the address of its client. */
+	bool validated;
+
+	/** @internal @brief The next number of 1-RTT that is not sent, to find a peer that lies. */
+	u64 skip_number;
+	/** @internal @brief The state of #skip_number in the tests, 0 for the numbers of the kernel. */
+	u32 skip_seed;
+	/** @internal @brief The packets that did not open, with any key. */
+	u64 failed;
+
+	/** @internal @brief The id of this side. */
+	QuicConnectionId own_id;
+	/** @internal @brief The id of the peer. */
+	QuicConnectionId peer_id;
+	/** @internal @brief The first id that the client chose for its server. */
+	QuicConnectionId original_id;
+	/** @internal @brief The source of the Retry. */
+	QuicConnectionId retry_id;
+	/** @internal @brief A packet of the peer was opened. */
+	bool heard;
+	/** @internal @brief There was a Retry. */
+	bool retried;
+	/** @internal @brief The token of the Retry. */
+	u8 *token;
+	/** @internal @brief The bytes of #token. */
+	size_t token_length;
+
+	/** @internal @brief The parameters of this side, written: TLS does not copy them. */
+	u8 parameters[QUIC_PARAMETERS_SIZE_MAX];
+	/** @internal @brief The bytes of #parameters. */
+	size_t parameters_length;
+	/** @internal @brief The ones of the peer: they can be trusted once the handshake is complete. */
+	QuicParameters peer_parameters;
+	/** @internal @brief They came. */
+	bool peer_parameters_read;
+
+	/** @internal @brief A server must send its HANDSHAKE_DONE. */
+	bool done_due;
+	/** @internal @brief It was acknowledged. */
+	bool done_acknowledged;
+	/** @internal @brief A PING must be sent. */
+	bool ping_due;
+	/** @internal @brief The first number that the key in use of 1-RTT protected. */
+	u64 phase_number;
+
+	/** @internal @brief Why the connection ended, of this side or of the peer: a #QuicError or an alert of TLS. */
+	u64 error;
+	/** @internal @brief The type of the frame that caused it, 0 when it is not known. */
+	u64 error_frame;
+	/** @internal @brief The error is of the application. */
+	bool error_application;
+	/** @internal @brief The peer closed the connection. */
+	bool closed_by_peer;
+	/** @internal @brief The close must be sent. */
+	bool close_due;
+	/** @internal @brief The datagrams that came after the close. */
+	u64 close_datagrams;
+	/** @internal @brief When the connection stops to answer. */
+	u64 close_time;
+
+} QuicConnection;
+
+/** @internal @brief What a connection is made of. */
+typedef struct QuicConnectionOptions {
+
+	/** @internal @brief The context of TLS, the connection takes a reference; its ALPN is required. */
+	CryptoTlsContext *context;
+	/** @internal @brief True for a server. */
+	bool server;
+	/** @internal @brief The name that a client asks for and verifies, NULL in a server. */
+	const char *server_name;
+	/** @internal @brief The destination of a client for its sessions, NULL without them. */
+	const char *destination;
+
+	/** @internal @brief The id of this side. */
+	QuicConnectionId own_id;
+	/** @internal @brief The first id that the client chose for its server: a client makes it at random. */
+	QuicConnectionId original_id;
+	/** @internal @brief The source of the first Initial of the client; only in a server. */
+	QuicConnectionId peer_id;
+
+	/** @internal @brief The address of the peer. */
+	struct sockaddr_storage peer;
+	/** @internal @brief The address of this side. */
+	struct sockaddr_storage local;
+	/** @internal @brief The client already proved its address, with the token of a Retry; only in a server. */
+	bool proved;
+
+	/** @internal @brief The client comes from a Retry: #original_id is the one before it; only in a server. */
+	bool retried;
+	/** @internal @brief The id that the Retry gave. */
+	QuicConnectionId retry_id;
+
+	/** @internal @brief Who makes the other ids, NULL to have only #own_id; it is copied. */
+	const QuicIdsOwner *ids;
+	/** @internal @brief The reset token of #own_id, NULL without it; only in a server. */
+	const u8 *reset_token;
+
+	/** @internal @brief The parameters of this side, the connection adds its ids. */
+	const QuicParameters *parameters;
+
+	/** @internal @brief Only for the tests: the numbers that are skipped are always the same ones, 0 for random ones. */
+	u32 skip_seed;
+
+} QuicConnectionOptions;
+
+/**
+ * @internal
+ * @brief Makes a connection.
+ *
+ * @return the connection, NULL without memory, without QUIC in the provider or with options that are not valid
+ */
+CERVER_PRIVATE QuicConnection *quic_connection_create (const QuicConnectionOptions *options);
+
+/** @internal @brief The id that the first packets of a client go to: the one that it chose, or the one of the Retry. */
+CERVER_PRIVATE const QuicConnectionId *quic_connection_first_id (const QuicConnection *connection);
+
+/** @internal @brief Deletes a connection, it can be NULL. */
+CERVER_PRIVATE void quic_connection_delete (void *connection_ptr);
+
+/**
+ * @internal
+ * @brief Gives a connection a datagram of its peer.
+ *
+ * @param[in,out] datagram the datagram, its packets are opened in their place
+ * @param[in] now the time, it never goes back
+ */
+CERVER_PRIVATE void quic_connection_receive (
+	QuicConnection *connection, Datagram *datagram, const u64 now
+);
+
+/**
+ * @internal
+ * @brief Writes the next datagram of a connection.
+ *
+ * @param[in,out] datagram has the memory of its bytes, and gets its length and its addresses
+ * @param[in] size the room of its bytes, at least #QUIC_DATAGRAM_SIZE_MIN: no more is written
+ * @param[in] now the time, it never goes back
+ * @return true with a datagram, false when there is nothing to send, or when it must wait
+ */
+CERVER_PRIVATE bool quic_connection_send (
+	QuicConnection *connection, Datagram *datagram, const size_t size, const u64 now
+);
+
+/** @internal @brief When quic_connection_expire () must be called if nothing comes before, #QUIC_TIME_NEVER without a reason. */
+CERVER_PRIVATE u64 quic_connection_deadline (const QuicConnection *connection);
+
+/** @internal @brief Does what its time came; quic_connection_send () can have something after it. */
+CERVER_PRIVATE void quic_connection_expire (QuicConnection *connection, const u64 now);
+
+/** @internal @brief Ends a connection with an error of the application. */
+CERVER_PRIVATE void quic_connection_close (QuicConnection *connection, const u64 error);
+
+/**
+ * @internal
+ * @brief Ends a connection with an error: the first one stays.
+ *
+ * @param[in] error a #QuicError, or #QUIC_ERROR_CRYPTO plus an alert
+ * @param[in] frame the type of the frame that caused it, 0 when it is not known
+ */
+CERVER_PRIVATE void quic_connection_fail (QuicConnection *connection, const u64 error, const u64 frame);
+
+/**
+ * @internal
+ * @brief Changes the keys of 1-RTT (RFC 9001 section 6.1).
+ *
+ * @return 0 on success, 1 before the handshake is confirmed, or before the peer acknowledged a packet of this phase
+ */
+CERVER_PRIVATE u8 quic_connection_update_keys (QuicConnection *connection);
+
+/** @internal @brief Sends a PING, that the peer acknowledges. @return 0 on success, 1 before 1-RTT */
+CERVER_PRIVATE u8 quic_connection_ping (QuicConnection *connection);
+
+/**
+ * @internal
+ * @brief TLS has the secret of a direction of a level.
+ *
+ * @return 0 on success, 1 on error: the connection failed
+ */
+CERVER_PRIVATE u8 quic_connection_secret (
+	QuicConnection *connection, const QuicLevel level, const bool write, const QuicCipher cipher, const u8 *secret
+);
+
+/**
+ * @internal
+ * @brief TLS has the parameters of the peer.
+ *
+ * @return 0 on success, 1 when they are not valid: the connection failed
+ */
+CERVER_PRIVATE u8 quic_connection_parameters (QuicConnection *connection, const u8 *data, const size_t length);
+
+/** @internal @brief Whether the connection did not end. */
+CERVER_PRIVATE bool quic_connection_is_open (const QuicConnection *connection);
+
+/** @internal @brief The keys of the Initial packets, again after a Retry. @return 0 on success, 1 on error */
+CERVER_HIDDEN u8 quic_connection_initial_keys (QuicConnection *connection, const QuicConnectionId *id);
+
+/** @internal @brief Releases a level that is not used anymore (RFC 9001 section 4.9). */
+CERVER_PRIVATE void quic_connection_discard (QuicConnection *connection, const QuicLevel level);
+
+/** @internal @brief Gives the peer the ids that it lacks, once the handshake is confirmed. */
+CERVER_HIDDEN void quic_connection_give_ids (QuicConnection *connection);
+
+/** @internal @brief Both sides ended the handshake. */
+CERVER_HIDDEN void quic_connection_confirm (QuicConnection *connection);
+
+/** @internal @brief Gives TLS the bytes that came: the handshake, or what a server sends after it. */
+CERVER_HIDDEN void quic_connection_advance (QuicConnection *connection);
+
+/** @internal @brief Starts the levels, the clocks and the streams. */
+CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const QuicConnectionOptions *options);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
