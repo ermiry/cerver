@@ -2008,6 +2008,15 @@ CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const u64 dea
 
 /**
  * @internal
+ * @brief Whether no thread runs a loop of the group, so nothing uses the sockets where they accept.
+ *
+ * @param[in] group the group, NULL when the cerver has no loops
+ * @return false while the thread of a loop did not end
+ */
+CERVER_HIDDEN bool event_loop_group_is_over (const EventLoopGroup *group);
+
+/**
+ * @internal
  * @brief The time of the drain is ending: the loops end the connections that still have something to send.
  *
  * It does not wait for them.

@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -822,6 +823,10 @@ static void test_group_teardown_loop (void) {
 	test_check_false (cerver->drained);
 	test_check_true (event_loop_hold_enter (hold));
 	event_loop_hold_leave (hold);
+
+	// the loop still has the number of its socket
+	test_check_int_gt (cerver->sock, -1);
+	test_check_int_gt (fcntl (cerver->sock, F_GETFD), -1);
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 

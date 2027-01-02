@@ -712,7 +712,8 @@ static bool cerver_start_runs (const Cerver *cerver) {
 
 // the direct handlers of the main poll and the events of the start run in the thread of cerver_start (), that also uses
 // the cerver after them
-// returns false when that thread did not end in the time of the drain and its grace, or when it is the one that waits
+// returns false when that thread did not end in the time of the drain and its grace, that have no limit without a drain
+// timeout, or when it is the one that waits
 static bool cerver_start_wait (const Cerver *cerver) {
 
 	const struct timespec interval = { 0, CERVER_START_WAIT_INTERVAL };
@@ -722,7 +723,7 @@ static bool cerver_start_wait (const Cerver *cerver) {
 	);
 
 	if (cerver_start_runs (cerver) && !pthread_equal (cerver->start_thread_id, pthread_self ())) {
-		while (cerver_start_runs (cerver) && (event_clock_milliseconds () < deadline)) {
+		while (cerver_start_runs (cerver) && (!cerver->drain_timeout || (event_clock_milliseconds () < deadline))) {
 			(void) nanosleep (&interval, NULL);
 		}
 	}
@@ -799,8 +800,8 @@ static bool cerver_clean (Cerver *cerver) {
 			cerver_clean_data (cerver);
 		}
 
-		// cerver_start () still uses the fds, that another socket would have after a close
-		if (start_ended) cerver_close_socket (cerver);
+		// cerver_start () and the loops still use the fds, that another socket would have after a close
+		if (start_ended && event_loop_group_is_over (cerver->event_loops)) cerver_close_socket (cerver);
 	}
 
 	return admins_ended;

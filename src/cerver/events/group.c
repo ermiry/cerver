@@ -817,6 +817,12 @@ static bool event_loop_group_has_ended (const EventLoopGroup *group) {
 
 }
 
+bool event_loop_group_is_over (const EventLoopGroup *group) {
+
+	return !group || event_loop_group_has_ended (group);
+
+}
+
 static void event_loop_group_sleep (void) {
 
 	struct timespec interval = { 0, EVENT_LOOP_GROUP_POLL * EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND };

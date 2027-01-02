@@ -539,38 +539,6 @@ static bool admin_cerver_threads_join (AdminCerver *admin_cerver, const struct t
 
 }
 
-static void admin_cerver_thread_detach (pthread_t *thread_id) {
-
-	if (*thread_id) {
-		(void) pthread_detach (*thread_id);
-		*thread_id = 0;
-	}
-
-}
-
-static void admin_cerver_handler_detach (Handler *handler) {
-
-	if (handler && handler->joinable) {
-		(void) pthread_detach (handler->thread_id);
-		handler->joinable = false;
-	}
-
-}
-
-void admin_cerver_threads_detach (AdminCerver *admin_cerver) {
-
-	if (admin_cerver) {
-		admin_cerver_thread_detach (&admin_cerver->cerver->admin_thread_id);
-		admin_cerver_thread_detach (&admin_cerver->update_thread_id);
-		admin_cerver_thread_detach (&admin_cerver->update_interval_thread_id);
-
-		admin_cerver_handler_detach (admin_cerver->app_packet_handler);
-		admin_cerver_handler_detach (admin_cerver->app_error_packet_handler);
-		admin_cerver_handler_detach (admin_cerver->custom_packet_handler);
-	}
-
-}
-
 bool admin_cerver_threads_wait (AdminCerver *admin_cerver) {
 
 	bool ended = true;
