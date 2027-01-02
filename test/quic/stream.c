@@ -205,6 +205,41 @@ static void test_stream_order (void) {
 
 }
 
+// one that stops taking turns goes before the ones of its urgency at once, and gives its turn back too
+static void test_stream_whole (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, true);
+	QuicStream *opened[3];
+	for (size_t i = 0; i < 3; i++) {
+		test_check_int_eq (stream_give (&streams, i * 4, 0, 1, true), QUIC_ERROR_NONE, NULL);
+		opened[i] = quic_streams_accept (&streams);
+		test_check_ptr (opened[i]);
+		test_check_true (quic_stream_write (opened[i], (const u8 *) "a", 1, false) == 1);
+	}
+
+	const u8 urgency = opened[2]->urgency;
+	test_check_ptr_eq (streams.waiting[urgency].first, opened[0]);
+	quic_stream_prioritize (opened[2], urgency, true);
+	test_check_ptr_eq (streams.waiting[urgency].first, opened[2]);
+	quic_stream_prioritize (opened[2], urgency, false);
+	test_check_ptr_eq (streams.waiting[urgency].first, opened[0]);
+	test_check_ptr_eq (streams.waiting[urgency].last, opened[2]);
+
+	// the ones that go whole keep the order in which they were opened
+	for (size_t i = 3; i > 0; i--) quic_stream_prioritize (opened[i - 1], urgency, true);
+	test_check_ptr_eq (streams.waiting[urgency].first, opened[0]);
+	test_check_ptr_eq (opened[0]->list_next, opened[1]);
+	test_check_ptr_eq (opened[1]->list_next, opened[2]);
+	for (size_t i = 0; i < 3; i++) quic_stream_prioritize (opened[i], urgency, false);
+	for (size_t i = 0; i < 3; i++) quic_stream_prioritize (opened[i], urgency, true);
+	test_check_ptr_eq (streams.waiting[urgency].first, opened[0]);
+	test_check_ptr_eq (streams.waiting[urgency].last, opened[2]);
+
+	quic_streams_end (&streams);
+
+}
+
 // the limits of a stream and of the connection, to the byte
 static void test_stream_limits (void) {
 
@@ -647,6 +682,7 @@ void quic_tests_stream (void) {
 
 	test_run (test_stream_direction);
 	test_run (test_stream_order);
+	test_run (test_stream_whole);
 	test_run (test_stream_limits);
 	test_run (test_stream_size);
 	test_run (test_stream_credit);
