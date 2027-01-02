@@ -843,6 +843,11 @@ static __thread unsigned int server_held_skipped = 0;
 static bool server_held_reached = false;
 static bool server_held_released = false;
 
+// the mutex that this thread gives to another one each time that it unlocks it, and whether that one has to take it,
+// with __atomic
+static __thread pthread_mutex_t *server_given_mutex = NULL;
+static bool server_given = false;
+
 #ifndef SERVER_HELD_SANITIZED
 
 // the definition matches the declaration of glibc, that does not throw in C++
@@ -866,6 +871,16 @@ static void server_held_wait (void) {
 	while (!__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
 		(void) nanosleep (&step, NULL);
 	}
+
+}
+
+// until the other thread took it
+static void server_given_wait (void) {
+
+	__atomic_store_n (&server_given, true, __ATOMIC_SEQ_CST);
+
+	const double deadline = test_wait_now () + (double) test_time_scale ();
+	while (__atomic_load_n (&server_given, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) (void) sched_yield ();
 
 }
 
@@ -898,6 +913,7 @@ SERVER_HELD_LINKAGE int pthread_mutex_unlock (pthread_mutex_t *mutex) SERVER_HEL
 	const int result = next ? next (mutex) : EINVAL;
 
 	if (held) server_held_wait ();
+	if (server_given_mutex && (mutex == server_given_mutex)) server_given_wait ();
 
 	return result;
 
@@ -13982,6 +13998,16 @@ static bool server_test_tcp_before (const int level, const int name) {
 #define SERVER_TEST_RENEW_ASKED_STREAMS			8
 #define SERVER_TEST_RENEW_ASKED_TURNS			100
 
+// with threads, the part of these responses that can wait for their socket long enough to ask: one of each 10
+#define SERVER_TEST_RENEW_ASKED_PART			10
+
+// where a thread can not wait for a mutex until a time, a response that has to wait for its socket asks at once
+#ifdef __GLIBC_PREREQ
+	#if __GLIBC_PREREQ (2, 30)
+		#define SERVER_TEST_CLOCK_LOCK
+	#endif
+#endif
+
 // the responses that leave whole at once do not cost a call to the kernel each one to know what their client
 // confirmed; and one that has to wait for its client does ask for it, so the count of the test is not of nothing
 static void test_server_renew_asked (void) {
@@ -14019,12 +14045,23 @@ static void test_server_renew_asked (void) {
 
 	test_check_unsigned_eq (whole, SERVER_TEST_RENEW_ASKED_STREAMS * SERVER_TEST_RENEW_ASKED_TURNS, NULL);
 
-	// with a thread for each connection, one that waits for the socket that another one writes starts its count there
+	// with a thread for each connection, one that waits for the socket more than a moment starts its count there
 	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
 		test_check_unsigned_eq (asked, 0, "responses that left whole asked the kernel for what their client confirmed");
 	}
 
-	else test_check (asked <= whole, "the responses asked the kernel more times than they were");
+	else {
+		#ifdef SERVER_TEST_CLOCK_LOCK
+		const unsigned int most = whole / SERVER_TEST_RENEW_ASKED_PART;
+		#else
+		const unsigned int most = whole;
+		#endif
+
+		test_check (
+			asked <= most,
+			"responses that waited a moment for the socket asked the kernel for what their client confirmed"
+		);
+	}
 
 	http2_client_close (&client);
 
@@ -14191,6 +14228,275 @@ static void test_server_renew_uncounted (void) {
 
 // what a client opens of its connection each time when its streams wait for it, 256 KiB per second
 #define SERVER_TEST_RENEW_SHARED				65536
+
+// a file of 24 MiB leaves the socket between two of its pieces, of 64 KiB: its send timeout, and how long another thread
+// has the socket each time, less than what a response waits before it asks the kernel
+#define SERVER_TEST_RENEW_SHORT_FILE			((size_t) 3 << 23)
+#define SERVER_TEST_RENEW_SHORT_TIMEOUT			500
+#define SERVER_TEST_RENEW_SHORT_HOLD			2000
+
+// the least times that the other thread has the socket while the response is sent, and the times that all of it is tried
+#define SERVER_TEST_RENEW_SHORT_LEAST			100
+#define SERVER_TEST_RENEW_SHORT_TURNS			5
+
+// the seconds that the other thread can have the socket, at the most, for a wait that is never one that asks
+#define SERVER_TEST_RENEW_SHORT_LONGEST			0.003
+
+// what its client opens of its windows: all the response fits
+#define SERVER_TEST_RENEW_SHORT_WINDOW			(1 << 30)
+
+// the send timeouts after which the socket of the response has almost no buffer: its deadline passed, and the next piece
+// finds it full
+#define SERVER_TEST_RENEW_SHORT_FULL			1.1
+
+static pthread_mutex_t *server_test_renew_short_mutex = NULL;
+static int server_test_renew_short_fd = -1;
+static bool server_test_renew_short_ended = false;
+
+// the seconds that its response took, the times that it had to wait, and when it asked the kernel
+static double server_test_renew_short_took = 0;
+static unsigned int server_test_renew_short_holds = 0;
+static double server_test_renew_short_asked = 0;
+
+// the longest time that the other thread had the socket before that
+static double server_test_renew_short_longest = 0;
+
+static void *server_test_renew_short_hold (void *none) {
+
+	const double start = test_wait_now ();
+	const double full = SERVER_TEST_RENEW_SHORT_FULL * SERVER_TEST_RENEW_SHORT_TIMEOUT / SERVER_TEST_MILLISECONDS_PER_SECOND;
+	const unsigned int before = __atomic_load_n (&server_test_tcp_asked, __ATOMIC_SEQ_CST);
+
+	bool filled = false;
+	while (!__atomic_load_n (&server_test_renew_short_ended, __ATOMIC_SEQ_CST)) {
+		if (__atomic_load_n (&server_given, __ATOMIC_SEQ_CST)) {
+			const double took = test_wait_now ();
+
+			(void) pthread_mutex_lock (server_test_renew_short_mutex);
+			__atomic_store_n (&server_given, false, __ATOMIC_SEQ_CST);
+
+			if (!filled && ((test_wait_now () - start) > full)) {
+				const int size = SERVER_TEST_PAUSE_BUFFER;
+				test_check_int_eq (
+					setsockopt (server_test_renew_short_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int)), 0, NULL
+				);
+				filled = true;
+			}
+
+			(void) usleep (SERVER_TEST_RENEW_SHORT_HOLD);
+			(void) pthread_mutex_unlock (server_test_renew_short_mutex);
+
+			const double had = test_wait_now () - took;
+			if ((server_test_renew_short_asked <= 0) && (had > server_test_renew_short_longest)) {
+				server_test_renew_short_longest = had;
+			}
+
+			server_test_renew_short_holds += 1;
+		}
+
+		if (
+			(server_test_renew_short_asked <= 0)
+			&& (__atomic_load_n (&server_test_tcp_asked, __ATOMIC_SEQ_CST) != before)
+		) {
+			server_test_renew_short_asked = test_wait_now () - start;
+		}
+
+		(void) sched_yield ();
+	}
+
+	return none;
+
+}
+
+// GET /short-waits: another thread takes the socket each time that the one of its file leaves it
+static void server_test_renew_short_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	server_test_renew_short_mutex = http_receive->cr->socket->write_mutex;
+	server_test_renew_short_fd = http_receive_get_sock_fd (http_receive);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_renew_short_hold, NULL), 0, NULL);
+
+	server_given_mutex = server_test_renew_short_mutex;
+
+	const double start = test_wait_now ();
+	if (http_response_send_file (http_receive, HTTP_STATUS_OK, server_test_file)) {
+		test_counter_add (&server_large_failed);
+	}
+
+	server_test_renew_short_took = test_wait_now () - start;
+
+	server_given_mutex = NULL;
+
+	__atomic_store_n (&server_test_renew_short_ended, true, __ATOMIC_SEQ_CST);
+	(void) pthread_join (thread, NULL);
+
+	test_counter_add (&server_large_ended);
+
+}
+
+// a client that reads takes a large file whose thread waits for the socket again and again, each time less than what it
+// waits before it asks the kernel: with half of its send timeout gone it asks at once, so when that time passes and the
+// socket is full, it is known that its client takes it, and it arrives whole. Returns whether it was so: in a busy
+// machine one of those waits can last longer, and then it has to ask before
+static bool server_test_renew_short_check (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	server->http_cerver->send_timeout = SERVER_TEST_RENEW_SHORT_TIMEOUT;
+	server->http_cerver->send_timeout_set = false;
+	server->cerver->send_timeout_set = false;
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "short-waits", server_test_renew_short_handler)
+	);
+
+	__atomic_store_n (&server_given, false, __ATOMIC_SEQ_CST);
+	server_test_renew_short_ended = false;
+	server_test_renew_short_took = 0;
+	server_test_renew_short_holds = 0;
+	server_test_renew_short_asked = 0;
+	server_test_renew_short_longest = 0;
+
+	server_test_run (server);
+	server_counters_reset ();
+
+	// the stream never waits for a window: that wait would start the counts of its response
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { SERVER_TEST_RENEW_SHORT_WINDOW };
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_SHORT_WINDOW);
+	http2_client_request (&client, 1, "GET", "/short-waits", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	(void) http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT * test_time_scale ());
+
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const double timeout = (double) SERVER_TEST_RENEW_SHORT_TIMEOUT / SERVER_TEST_MILLISECONDS_PER_SECOND;
+	(void) printf (
+		"a response that waited %u times for its socket took %.2f send timeouts, and asked the kernel at %.2f; the "
+		"longest wait before that was of %.1f ms\n",
+		server_test_renew_short_holds, server_test_renew_short_took / timeout, server_test_renew_short_asked / timeout,
+		server_test_renew_short_longest * SERVER_TEST_MILLISECONDS_PER_SECOND
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, "a client that reads was given up");
+	test_check (response.ended && !response.reset, "the response of a client that reads did not arrive whole");
+	test_check_unsigned_eq (response.body_size, SERVER_TEST_RENEW_SHORT_FILE, NULL);
+	test_check (server_test_renew_short_took > timeout, "the response did not take more than its send timeout");
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	const bool waited = (server_test_renew_short_holds > SERVER_TEST_RENEW_SHORT_LEAST)
+		&& (server_test_renew_short_longest < SERVER_TEST_RENEW_SHORT_LONGEST);
+
+	test_check (
+		!waited || (server_test_renew_short_asked > (timeout / 2)),
+		"a response that waited only for moments asked the kernel before half of its send timeout"
+	);
+
+	return waited;
+
+}
+
+static void test_server_renew_short_waits (void) {
+
+	// a loop has its connection for itself: no response of it waits for the socket that another thread has
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
+
+	#ifndef SERVER_TEST_CLOCK_LOCK
+	(void) printf ("Skipped: a response that waits for its socket asks at once here\n");
+	return;
+	#endif
+
+	#ifdef SERVER_HELD_SANITIZED
+	(void) printf ("Skipped: the sanitizers have the unlock of a mutex, that gives the socket to the other thread\n");
+	return;
+	#endif
+
+	server_test_file_create (SERVER_TEST_RENEW_SHORT_FILE);
+
+	bool waited = false;
+	for (unsigned int turn = 0; !waited && (turn < SERVER_TEST_RENEW_SHORT_TURNS); turn++) {
+		waited = server_test_renew_short_check ();
+	}
+
+	(void) unlink (server_test_file);
+
+	test_check (waited, "no response waited only for moments until half of its send timeout");
+
+}
+
+// what each one of the two files of the next test has
+#define SERVER_TEST_RENEW_FILES_SIZE			((size_t) 1 << 23)
+
+// GET /files
+static void server_test_renew_files_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	if (http_response_send_file (http_receive, HTTP_STATUS_OK, server_test_file)) {
+		test_counter_add (&server_large_failed);
+	}
+
+	test_counter_add (&server_large_ended);
+
+}
+
+// two files of one connection leave the socket to the other one between their pieces, and the two arrive whole
+static void test_server_renew_files (void) {
+
+	server_test_file_create (SERVER_TEST_RENEW_FILES_SIZE);
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	server->http_cerver->send_timeout = test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
+	server->http_cerver->send_timeout_set = false;
+	server->cerver->send_timeout_set = false;
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "files", server_test_renew_files_handler)
+	);
+
+	server_test_run (server);
+	server_counters_reset ();
+
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { SERVER_TEST_RENEW_SHORT_WINDOW };
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_SHORT_WINDOW);
+
+	Http2TestResponse responses[2];
+	for (unsigned int index = 0; index < 2; index++) {
+		http2_client_response_init (&responses[index], 1 + (index * 2));
+		http2_client_request (&client, 1 + (index * 2), "GET", "/files", NULL, 0, true);
+	}
+
+	(void) http2_client_collect (&client, responses, 2, HTTP2_TEST_CLIENT_TIMEOUT * test_time_scale ());
+
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 2, TEST_WAIT_SECONDS), 2, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	for (unsigned int index = 0; index < 2; index++) {
+		test_check (responses[index].ended && !responses[index].reset, "a file of a client that reads did not arrive");
+		test_check_unsigned_eq (responses[index].body_size, SERVER_TEST_RENEW_FILES_SIZE, NULL);
+		http2_client_response_end (&responses[index]);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
 
 // the windows of three streams are open from the start and the one of their connection is not: the client opens it
 // well over the least rate and reads, and each stream waits behind the other ones for a window that is of the three.
@@ -16677,6 +16983,8 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_tail);
 	server_test_renew_run (test_server_renew_tail_max);
 	server_test_renew_run (test_server_renew_asked);
+	server_test_renew_run (test_server_renew_short_waits);
+	server_test_renew_run (test_server_renew_files);
 	server_test_renew_run (test_server_renew_counted);
 	server_test_renew_run (test_server_renew_uncounted);
 	server_test_renew_run (test_server_renew_part_late);
