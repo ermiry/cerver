@@ -490,7 +490,7 @@ CERVER_EXPORT unsigned int http_cerver_get_send_max_milliseconds (const HttpCerv
  * three seconds or more when it took nothing of it yet, or too little to pay for that time, however fast it reads the
  * rest: until it reads again, it looks like one that never will; and in HTTP/2 one that only tells what it read every
  * few megabytes, also at some hundreds of KiB per second. In a machine without CPU left it can be one that reads near
- * the minimum too.
+ * the minimum too. It was not measured there with clients that read faster.
  *
  * A limiter of the whole cerver with fewer places than the threads of its pool, http_limiter_set_max_concurrent (),
  * keeps a thread free from the clients that do not read, with the relief or without it: the requests over its places
