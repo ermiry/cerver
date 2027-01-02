@@ -1749,6 +1749,15 @@ CERVER_PRIVATE bool quic_streams_are_received (const QuicStreams *streams);
 
 /**
  * @internal
+ * @brief Whether a stream that was released still has bytes that never left: its application gave them all, and its peer
+ * did not let them yet, or its network did not take them.
+ *
+ * @param[in] blocked true for only the ones whose peer used all of a window, its own or the one of the connection
+ */
+CERVER_PRIVATE bool quic_streams_released_send (const QuicStreams *streams, const bool blocked);
+
+/**
+ * @internal
  * @brief The bytes of a stream that wait to be read stop using the window of their connection, so they hold back only
  * their own stream: the others go on. What a stream keeps still has its own window as its limit.
  */

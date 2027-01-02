@@ -684,8 +684,10 @@ bool http3_session_answers (const Http3Session *session) {
 
 	const bool open = session->quic && quic_connection_is_open (session->quic);
 
+	// the end of a response stays in its stream after its request ended: its client has the same time to take it
+	bool answers = open && quic_streams_released_send (&session->quic->streams, false);
+
 	// a WebSocket was already asked to end, and its client could never do it
-	bool answers = false;
 	for (const Http3Request *request = session->requests; open && !answers && request; request = request->next) {
 		answers = request->stream && !request->tunnels;
 	}
@@ -716,7 +718,9 @@ static bool http3_request_is_blocked (const Http3Request *request) {
 // a response of it is still being sent, or only one that its client keeps waiting
 static bool http3_session_sends (const Http3Session *session, const bool blocked) {
 
-	bool sends = false;
+	const bool open = session->quic && quic_connection_is_open (session->quic);
+
+	bool sends = open && quic_streams_released_send (&session->quic->streams, blocked);
 	for (const Http3Request *request = session->requests; session->quic && !sends && request; request = request->next) {
 		sends = request->ready && request->stream && !request->left && (!blocked || http3_request_is_blocked (request));
 	}

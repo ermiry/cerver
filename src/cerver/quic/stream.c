@@ -941,6 +941,20 @@ bool quic_streams_are_received (const QuicStreams *streams) {
 
 }
 
+bool quic_streams_released_send (const QuicStreams *streams, const bool blocked) {
+
+	bool sends = false;
+	for (size_t i = 0; !sends && (i < streams->size); i++) {
+		for (const QuicStream *stream = streams->table[i]; !sends && stream; stream = stream->next) {
+			sends = stream->released && !stream->reset && (stream->output.sent < stream->output.end)
+				&& (!blocked || (stream->output.sent >= stream->send_limit) || (streams->sent >= streams->send_limit));
+		}
+	}
+
+	return sends;
+
+}
+
 static void quic_stream_late_start (QuicStream *stream, const u64 now) {
 
 	stream->late_since = now;
