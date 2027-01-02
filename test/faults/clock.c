@@ -47,7 +47,7 @@ static void *clock_blocked (void *data) {
 
 	(void) data;
 
-	while (!__atomic_load_n (&clock_released, __ATOMIC_ACQUIRE)) clock_step ();
+	test_wait_until (__atomic_load_n (&clock_released, __ATOMIC_ACQUIRE));
 
 	return NULL;
 
