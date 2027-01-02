@@ -89,7 +89,8 @@ static bool quic_parameters_integer_is_valid (const QuicParameter parameter, con
 // the integer takes the whole value
 static u8 quic_parameters_read_integer (QuicReader *reader, const QuicParameter parameter, u64 *value) {
 
-	return quic_varint_read (reader, value)
+	return !value
+		|| quic_varint_read (reader, value)
 		|| quic_reader_left (reader)
 		|| !quic_parameters_integer_is_valid (parameter, *value);
 
@@ -223,11 +224,12 @@ static u8 quic_parameters_write_preferred (const QuicParameters *parameters, Qui
 
 }
 
-static u8 quic_parameters_write_integer (QuicWriter *writer, const QuicParameter parameter, const u64 value) {
+static u8 quic_parameters_write_integer (QuicWriter *writer, const QuicParameter parameter, const u64 *value) {
 
-	return quic_varint_write (writer, parameter)
-		|| quic_varint_write (writer, quic_varint_size (value))
-		|| quic_varint_write (writer, value);
+	return !value
+		|| quic_varint_write (writer, parameter)
+		|| quic_varint_write (writer, quic_varint_size (*value))
+		|| quic_varint_write (writer, *value);
 
 }
 
@@ -252,7 +254,7 @@ static u8 quic_parameters_write_one (
 		case QUIC_PARAMETER_NO_MIGRATION: retval = quic_parameters_write_bytes (writer, parameter, NULL, 0); break;
 
 		default:
-			retval = quic_parameters_write_integer (writer, parameter, *quic_parameters_integer (parameters, parameter));
+			retval = quic_parameters_write_integer (writer, parameter, quic_parameters_integer (parameters, parameter));
 			break;
 	}
 
