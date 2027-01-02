@@ -50,6 +50,7 @@
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http3/session.h"
 #include "cerver/http/parser/body.h"
 #include "cerver/http/parser/head.h"
 #include "cerver/http/parser/internal.h"
@@ -2184,10 +2185,14 @@ static int http_receive_authorize_stopped (HttpReceive *http_receive) {
 
 }
 
-// the limit of a cerver for the memory of the bodies of the requests of a connection of HTTP/2, 0 without one
+// the limit of a cerver for the memory of the bodies of the requests of a connection that carries many, 0 without one
 static size_t http_receive_buffered_limit (const HttpReceive *http_receive) {
 
 	const Http2Server *http2 = http_receive->http_cerver->http2;
+
+	if (http_receive->connection && http_receive->connection->http3_request) {
+		return http_receive->http_cerver->http3->settings.max_buffered_size;
+	}
 
 	return http2 ? http2->settings.max_buffered_size : 0;
 
