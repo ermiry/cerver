@@ -874,18 +874,19 @@ static QuicEntry *quic_endpoint_oldest (const QuicEndpoint *endpoint) {
 
 }
 
-// whether a client that proved its address has a place, also the one of a handshake that did not end in its time
-static bool quic_endpoint_has_place (QuicEndpoint *endpoint, const struct sockaddr_storage *peer, const bool full) {
+// whether a client that proved its address has a place, also the one of a handshake that did not end in its time: then
+// that one leaves when the new one starts
+static bool quic_endpoint_has_place (
+	const QuicEndpoint *endpoint, const struct sockaddr_storage *peer, const bool full, QuicEntry **leaves
+) {
 
 	const bool crowded = quic_endpoint_address_is_full (endpoint, peer);
 
-	QuicEntry *leaves = NULL;
-	if (crowded) leaves = quic_endpoint_oldest_of (endpoint, peer);
-	else if (full) leaves = quic_endpoint_oldest (endpoint);
+	*leaves = NULL;
+	if (crowded) *leaves = quic_endpoint_oldest_of (endpoint, peer);
+	else if (full) *leaves = quic_endpoint_oldest (endpoint);
 
-	if (leaves) quic_entry_delete (leaves);
-
-	return leaves || (!crowded && !full);
+	return *leaves || (!crowded && !full);
 
 }
 
@@ -957,9 +958,12 @@ static u8 quic_entry_start (
 }
 
 // the first packet of a client: nothing stays of the ones that do not open
-static void quic_endpoint_accept (
+// returns whether its handshake started
+static bool quic_endpoint_accept (
 	QuicEndpoint *endpoint, Datagram *datagram, const QuicPacket *packet, const QuicConnectionId *original
 ) {
+
+	bool started = false;
 
 	QuicEntry *entry = (QuicEntry *) calloc (1, sizeof (QuicEntry));
 	if (entry) {
@@ -973,7 +977,7 @@ static void quic_endpoint_accept (
 		quic_group_add (&endpoint->half, entry);
 		if (entry->proved) endpoint->half_proved += 1;
 
-		bool started = !quic_entry_start (entry, datagram, packet, original);
+		started = !quic_entry_start (entry, datagram, packet, original);
 		if (started) {
 			quic_connection_receive (entry->connection, datagram, endpoint->now);
 			started = (entry->connection->opened > 0);
@@ -982,6 +986,8 @@ static void quic_endpoint_accept (
 		if (started) quic_entry_work (entry);
 		else quic_entry_delete (entry);
 	}
+
+	return started;
 
 }
 
@@ -994,10 +1000,14 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 	const bool full = (endpoint->half.count >= QUIC_ENDPOINT_HALF_MAX)
 		|| (endpoint->settings.connections_max && (count >= endpoint->settings.connections_max));
 
-	// one that is full has a place only when a handshake can leave its own
-	if (possible && (endpoint->closing || (full && !quic_endpoint_oldest (endpoint)))) quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
+	// one that is full has a place only when a handshake can leave its own. The first one is the oldest: which one leaves
+	// is looked for later, only for a client that proved its address
+	const bool changes = endpoint->half.first && quic_entry_is_old (endpoint->half.first);
+
+	if (possible && (endpoint->closing || (full && !changes))) quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
 
 	else if (possible) {
+		QuicEntry *leaves = NULL;
 		QuicConnectionId original;
 		const QuicTokenResult result = quic_token_read (
 			endpoint->settings.secrets, packet->token, packet->token_length, &datagram->peer,
@@ -1010,12 +1020,12 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 				break;
 
 			case QUIC_TOKEN_RESULT_VALID:
-				// its place is looked for in its turn
-				if (later) quic_hello_add (endpoint, datagram, true);
-				else if (quic_endpoint_has_place (endpoint, &datagram->peer, full)) {
-					quic_endpoint_accept (endpoint, datagram, packet, &original);
+				// one without a place does not wait for its turn: it would leave out the ones of other addresses
+				if (!quic_endpoint_has_place (endpoint, &datagram->peer, full, &leaves)) {
+					quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
 				}
-				else quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
+				else if (later) quic_hello_add (endpoint, datagram, true);
+				else if (quic_endpoint_accept (endpoint, datagram, packet, &original) && leaves) quic_entry_delete (leaves);
 				break;
 
 			default:
@@ -1026,7 +1036,7 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 					quic_endpoint_retry (endpoint, datagram, packet);
 				}
 				else if (later) quic_hello_add (endpoint, datagram, false);
-				else quic_endpoint_accept (endpoint, datagram, packet, NULL);
+				else (void) quic_endpoint_accept (endpoint, datagram, packet, NULL);
 				break;
 		}
 	}

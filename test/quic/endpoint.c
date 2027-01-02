@@ -1297,6 +1297,48 @@ static void test_endpoint_site (void) {
 
 }
 
+// an address that has all its places does not take the ones of the hellos that wait for their turn, and a packet that does
+// not open does not make a handshake leave
+static void test_endpoint_site_waits (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+
+	for (u16 i = 0; i < QUIC_ENDPOINT_HALF_ADDRESS; i++) endpoint_ping (&test, ENDPOINT_TEST_HOST, (u16) (4000 + i), 1 + (u32) i);
+	test_check_unsigned_eq (test.endpoint->half.count, QUIC_ENDPOINT_HALF_ADDRESS, NULL);
+
+	test.endpoint->settings.greets = true;
+	u32 number = 1 + QUIC_ENDPOINT_HALF_ADDRESS;
+	for (u16 i = 0; i < QUIC_ENDPOINT_HELLOS_MAX; i++) {
+		endpoint_ping (&test, ENDPOINT_TEST_HOST, (u16) (6000 + i), number);
+		number += 1;
+	}
+	test_check_unsigned_eq (test.endpoint->hellos_count, 0, "an address without places waits for one");
+
+	const struct sockaddr_storage other = endpoint_address (ENDPOINT_TEST_HOST + 1, 4000);
+	endpoint_ping (&test, ENDPOINT_TEST_HOST + 1, 4000, number);
+	test_check_unsigned_eq (test.endpoint->hellos_count, 1, NULL);
+	test_check_true (!test.endpoint->hellos_dropped);
+	test_check_true (quic_endpoint_greet (test.endpoint, test.now));
+	while (endpoint_take (&test));
+	test_check_true (endpoint_waits (&test, &other));
+	test.endpoint->settings.greets = false;
+
+	// its token is good and the rest is not
+	test.now += QUIC_ENDPOINT_HALF_AGE;
+	const struct sockaddr_storage first = endpoint_address (ENDPOINT_TEST_HOST, 4000);
+	const struct sockaddr_storage last = endpoint_address (ENDPOINT_TEST_HOST, 3000);
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	endpoint_proved_ping (&test, &last, number + 1, bytes);
+	bytes[sizeof (bytes) - 1] ^= 1;
+	(void) endpoint_give (&test, &last, bytes, sizeof (bytes));
+	test_check_false (endpoint_waits (&test, &last));
+	test_check (endpoint_waits (&test, &first), "a handshake left for a packet that does not open");
+
+	endpoint_delete (&test);
+
+}
+
 // a piece far from the start of a hello does not make the server keep the room of all that is before it
 static void test_endpoint_hello_room (void) {
 
@@ -1332,12 +1374,11 @@ static void test_endpoint_hello_room (void) {
 
 	(void) endpoint_give (&test, &client.address, bytes, sizeof (bytes));
 
-	const QuicEntry *entry = test.endpoint->half.first;
-	test_check (
-		!entry || !entry->connection
-		|| (entry->connection->spaces[QUIC_LEVEL_INITIAL].crypto.size <= QUIC_CRYPTO_INITIAL_MAX_SIZE),
-		"one datagram of an address that nobody proved made the server hold 64 KiB"
-	);
+	// it knows why
+	test_check_true (endpoint_take (&test));
+	endpoint_client_give (&client, 1, &test);
+	test_check_true (client.connection->closed_by_peer);
+	test_check_true (client.connection->error == QUIC_ERROR_CRYPTO_BUFFER_EXCEEDED);
 
 	endpoint_client_delete (&client);
 	endpoint_delete (&test);
@@ -1477,6 +1518,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_places);
 		test_run (test_endpoint_sites);
 		test_run (test_endpoint_site);
+		test_run (test_endpoint_site_waits);
 		test_run (test_endpoint_hello_room);
 		test_run (test_endpoint_closed);
 		test_run (test_endpoint_moves);
