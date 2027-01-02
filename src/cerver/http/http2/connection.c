@@ -50,6 +50,7 @@
 #include "cerver/http/http2/request.h"
 #include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
+#include "cerver/http/responses/internal.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 
@@ -261,6 +262,9 @@ static void http2_stream_output_lock (const Http2Stream *stream) {
 
 		if (pthread_mutex_trylock (write_mutex)) {
 			http_pressure_blocked (stream->receive, true);
+
+			// what its client takes of the response that has the socket counts for its send deadline
+			http_response_renew_blocked (stream->receive);
 
 			(void) pthread_mutex_lock (write_mutex);
 
@@ -2920,12 +2924,18 @@ static int http2_stream_turn_wait (Http2Stream *stream) {
 
 	connection->turn_waits = &wait;
 
+	// what its client took so far, for a send deadline that is renewed while it takes the response
+	http_response_renew_stream (stream->receive, stream->send_window <= 0, stream->response_sent);
+
 	// a pool that needs the thread ends the wait, as the time of the send does
 	const int error = http_pressure_stream_wait (
 		stream->receive, stream->send_window <= 0,
 		(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_sent
 	) ?
 		ETIMEDOUT : http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
+
+	// its wait with its window closed is over, whatever its window is now
+	http_response_renew_stream_left (stream->receive);
 
 	Http2TurnWait **link = &connection->turn_waits;
 	while (*link != &wait) link = &(*link)->next;
@@ -3072,6 +3082,9 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 			output->error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 		}
 	}
+
+	// what left the stream so far, for the wait for the socket of the frame that takes this: it can not read it
+	if (taken) http_response_renew_stream_sent (stream->receive, stream->response_sent);
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 

@@ -231,6 +231,57 @@ CERVER_HIDDEN u32 http_response_send_timeout (const struct _HttpReceive *http_re
 
 /**
  * @internal
+ * @brief Tells the renewal of the send deadline of a response what left a stream of HTTP/2 that is about to wait for
+ * its window or its turn, see http_cerver_set_send_progress (): it starts the counts of the response if they did not.
+ *
+ * Called with the mutex of the connection of the stream, before the wait.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @param[in] own the stream is about to wait with its window closed: only what leaves it counts
+ * @param[in] sent what left the stream so far
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream (
+	const struct _HttpReceive *http_receive, const bool own, const u64 sent
+);
+
+/**
+ * @internal
+ * @brief Starts the counts of the renewal of the send deadline of a response of HTTP/2, if they had not started:
+ * before it waits for the socket that another response of its connection writes.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_blocked (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Tells the renewal of the send deadline of a response that a stream of HTTP/2 does not wait with its window
+ * closed anymore: after each of its waits.
+ *
+ * Called with the mutex of the connection of the stream.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream_left (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Tells the renewal of the send deadline of a response what left a stream of HTTP/2: each time that it takes
+ * of its window.
+ *
+ * Called with the mutex of the connection of the stream. It only keeps it.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @param[in] sent what left the stream so far
+ * @since 2.5
+ */
+CERVER_HIDDEN void http_response_renew_stream_sent (const struct _HttpReceive *http_receive, const u64 sent);
+
+/**
+ * @internal
  * @brief Returns whether the response of a request is sent without its body, the one of a HEAD.
  *
  * @param[in] http_receive the receive

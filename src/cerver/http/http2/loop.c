@@ -703,12 +703,18 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 
 			connection->n_senders += 1;
 
+			// what its client took so far, for a send deadline that is renewed while it takes the response
+			http_response_renew_stream (stream->receive, stream->send_window <= 0, stream->response_framed);
+
 			// a pool that needs the thread ends the wait, as the time of the send does
 			const int waited = http_pressure_stream_wait (
 				stream->receive, stream->send_window <= 0,
 				(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_framed
 			) ?
 				ETIMEDOUT : http2_connection_wait_part (connection, &connection->condition, stream->send_until);
+
+			// its wait with its window closed is over, whatever its window is now
+			http_response_renew_stream_left (stream->receive);
 
 			stream->send_error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 

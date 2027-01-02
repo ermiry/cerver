@@ -267,8 +267,18 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * that one is still all the time that the sends of a response have together. A 0 is the default again: the deadline is
  * renewed when the two of them have a 0 or were never called. It does not apply either when
  * http_cerver_set_send_pressure_relief () is off, that is the one that protects the threads of a pool from the clients
- * that take long, nor to the pieces of a stream, that already have a deadline each one. A response of HTTP/2 is not
- * renewed yet.
+ * that take long, nor to the pieces of a stream, that already have a deadline each one.
+ *
+ * In HTTP/2 a stream that waits with its window closed only has what left it, because its client can not take more
+ * of it whatever it takes of its other streams. In any other moment what counts is what the client confirmed of the
+ * whole connection since the send timeout started, so a stream that waits for its turn behind the others of a
+ * client that reads them is not ended; and so a client that reads its other streams and opens the window of this
+ * one only a little can be given the send timeout again, always within http_cerver_set_send_max_milliseconds ().
+ * What fits in the window that a client starts with counts as taken: if it is more than the least of a send timeout,
+ * 256 KiB with the defaults, a client that never opens it is given one more.
+ * What a handler left in the queue of its stream when it returned, with an event loop, still has one send timeout to
+ * leave: it is the 256 KiB of the max_stream_output of its Http2Settings at the most, that the least rate takes in
+ * that time, so it only matters to a cerver that raised it.
  *
  * So a client that stops reading ends after 32 seconds, or after 64 if its system had room to keep much of the
  * response: what is measured is what the kernel of the peer confirmed, that is not what its client read, and it counts

@@ -619,6 +619,12 @@ struct _HttpReceive {
 		u32 timeout;
 		/** @brief The most milliseconds that all its sends take. */
 		u32 max;
+		/** @brief In HTTP/2, its stream waits now with its window closed: only what left the stream counts. */
+		bool own;
+		/** @brief In HTTP/2, what left its stream when it waited last, before or after the wait. */
+		u64 sent;
+		/** @brief In HTTP/2, what had left its stream when #base was taken. */
+		u64 base_sent;
 	} send_progress;
 
 };
