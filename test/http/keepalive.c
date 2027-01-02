@@ -20,6 +20,7 @@
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
 #include "cerver/events/internal.h"
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
 #include <cerver/network/network.h>
 
@@ -2381,6 +2382,84 @@ static void keepalive_server_wait_queued (const KeepAliveServer *server, const u
 
 }
 
+#ifdef CERVER_TEST_HOOKS
+
+// keeps the thread that took an idle connection until the loop of the connection stops
+static unsigned int keepalive_read_reached = 0;
+
+static void keepalive_read_wait (const HttpConnection *connection) {
+
+	(void) __atomic_add_fetch (&keepalive_read_reached, 1, __ATOMIC_ACQ_REL);
+
+	while (!__atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE)) {
+		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
+		(void) nanosleep (&interval, NULL);
+	}
+
+}
+
+// a request that a thread reads when its loop already stops, and that has no place in the thpool, has no 503 either
+static void test_keepalive_events_stop_full_thread (void) {
+
+	keepalive_handler_type = CERVER_HANDLER_TYPE_EVENTS;
+
+	KeepAliveOptions options = keepalive_options_default ();
+	options.threads = 1;
+	options.full = true;
+
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient client;
+	keepalive_client_start (&client, server);
+	keepalive_client_send (&client, keepalive_ok_request);
+	keepalive_client_expect_kept (&client, "HTTP/1.1 200", NULL);
+
+	// the only thread waits for the socket of the idle connection
+	keepalive_server_wait_idle (server, 1);
+	keepalive_server_wait_waiting (server, 1);
+
+	__atomic_store_n (&keepalive_read_reached, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&http_connection_read_hook, &keepalive_read_wait, __ATOMIC_SEQ_CST);
+
+	keepalive_client_send (
+		&client, "POST /keepalive/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+	);
+	test_check_unsigned_eq (test_wait_counter (&keepalive_read_reached, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// it takes the only place of the queue
+	KeepAliveClient queued;
+	keepalive_client_start (&queued, server);
+	keepalive_client_send (&queued, keepalive_ok_request);
+
+	keepalive_server_wait_queued (server, 1);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+
+	// the end of its connection, not a reset
+	char response[KEEPALIVE_RESPONSE_SIZE];
+	test_check (!keepalive_client_response (&client, response), "a request without a place was answered");
+	test_check_bool_eq (client.closed, true, NULL);
+
+	keepalive_client_expect_closed (&client);
+	keepalive_client_end (&client);
+
+	keepalive_client_expect_close (&queued, "HTTP/1.1 200", NULL);
+	keepalive_client_end (&queued);
+
+	test_check_unsigned_eq (
+		(unsigned int) __atomic_load_n (&server->http_cerver->pools[0]->n_unavailable, __ATOMIC_ACQUIRE), 0, NULL
+	);
+
+	keepalive_server_join (server);
+
+	__atomic_store_n (&http_connection_read_hook, NULL, __ATOMIC_SEQ_CST);
+
+	keepalive_server_end (server);
+
+}
+
+#endif
+
 // with every thread of the pool busy no thread waits for the idle connections: the loop takes the one whose next
 // request arrived in its idle check and reads it, so the request waits in the queue of the pool like any other
 // instead of in its socket; once the thread is free again, it reads the idle connections by itself
@@ -2676,6 +2755,9 @@ void http_tests_keepalive (void) {
 	test_run (test_keepalive_threads_stop_partial);
 	test_run (test_keepalive_events_stop_full);
 	test_run (test_keepalive_events_stop_full_late);
+	#ifdef CERVER_TEST_HOOKS
+	test_run (test_keepalive_events_stop_full_thread);
+	#endif
 	test_run (test_keepalive_events_default);
 	test_run (test_keepalive_events_pool_read);
 	test_run (test_keepalive_events_pool_busy);
