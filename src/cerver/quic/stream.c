@@ -954,7 +954,8 @@ bool quic_streams_are_received (const QuicStreams *streams) {
 	bool received = true;
 	for (size_t i = 0; received && (i < streams->size); i++) {
 		for (const QuicStream *stream = streams->table[i]; received && stream; stream = stream->next) {
-			received = quic_stream_send_is_done (stream)
+			// one that was reset has nothing to lose once its peer was told
+			received = quic_stream_send_is_done (stream) || (stream->reset && !stream->reset_due)
 				|| (!stream->end && !stream->reset && (stream->output.base == stream->output.end));
 		}
 	}

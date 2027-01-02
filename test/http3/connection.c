@@ -1123,6 +1123,46 @@ static void test_connection_control_stopped (void) {
 
 }
 
+// a request that was rejected after the GOAWAY does not hold the close, also when its client confirms nothing
+static void test_connection_drain_reset (void) {
+
+	ConnectionTest *test = connection_test_ready ();
+
+	test_check_unsigned_eq (http3_connection_goaway (test->http3, true), 0, NULL);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+	test_check_true (quic_streams_are_received (&test->server));
+
+	ConnectionBytes bytes;
+	connection_begin (&bytes);
+	connection_get (&bytes, "/late", NULL);
+	QuicStream *late = connection_send (test, &bytes, true);
+	connection_move (&test->client, &test->server);
+	test_check_int_eq (http3_connection_receive (test->http3), HTTP3_ERROR_NONE, NULL);
+	connection_said (test, "");
+
+	// what the server says leaves, and nothing of it is confirmed
+	bool reset = false;
+	while (quic_streams_wait (&test->server)) {
+		u8 packet_bytes[CONNECTION_TEST_PACKET];
+		QuicSentPacket packet;
+		(void) memset (&packet, 0, sizeof (QuicSentPacket));
+		QuicWriter writer;
+		quic_writer_init (&writer, packet_bytes, sizeof (packet_bytes));
+		quic_streams_write (&test->server, &writer, &packet);
+		test_check_true (writer.length > 0);
+
+		for (unsigned int i = 0; i < packet.n_frames; i++) {
+			reset = reset || ((packet.frames[i].type == QUIC_FRAME_TYPE_RESET_STREAM) && (packet.frames[i].stream == late->id));
+		}
+	}
+
+	test_check_true (reset);
+	test_check_true (quic_streams_are_received (&test->server));
+
+	connection_test_delete (test);
+
+}
+
 void http3_tests_connection (void) {
 
 	(void) printf ("Testing HTTP/3 connection...\n");
@@ -1141,5 +1181,6 @@ void http3_tests_connection (void) {
 	test_run (test_connection_priority_update);
 	test_run (test_connection_priority_response);
 	test_run (test_connection_control_stopped);
+	test_run (test_connection_drain_reset);
 
 }
