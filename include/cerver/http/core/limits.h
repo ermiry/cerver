@@ -274,55 +274,80 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  *
  * A thread that sends a stream, or a response over the limit of cerver_http_set_max_output_memory (), waits for its
  * client until the send timeout. Clients that do not read keep those threads, and with as many of them as the pool has
- * threads no other request is handled until the timeout. With the relief, while a request keeps waiting for a thread
- * and all the threads of the pool but one wait for their clients, the response whose client takes the least ends as if
- * its send timeout had passed, when that is less than 8 KiB per second (see cerver_http_set_send_pressure_min_rate ()).
- * One response ends at a time, and never more of them than requests wait. In HTTP/1.x its connection is reset, so the
- * system keeps nothing of what its client did not read, the responses before it included; in HTTP/2 and HTTP/3 only its
- * stream ends.
+ * threads no other request is handled until the timeout: this is what happens by default. With the relief, that is off
+ * until it is turned on here, while a request keeps waiting for a thread and all the threads of the pool but one wait
+ * for their clients, the response whose client takes the least ends as if its send timeout had passed, when that is
+ * less than 8 KiB per second (see cerver_http_set_send_pressure_min_rate ()). One response ends at a time, and never
+ * more of them than requests wait. In HTTP/1.x its connection is reset, so the system keeps nothing of what its client
+ * did not read, the responses before it included; in HTTP/2 and HTTP/3 only its stream ends.
  *
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
  * at any moment, so one that takes its response in bursts needs around twice as much, and when it took some of its
- * response in the first second that it waited for it, half a second with twice as many requests waiting as the pool
- * has threads: a pool with more downloads than threads serves them in turns, as without the relief. The address of a
- * client is never looked at, as the clients behind a proxy, or behind the same operator, share one.
+ * response in the first second that it waited for it, half a second with twice as many requests waiting as the pool has
+ * threads, or longer when it is far away (see below): a pool with more downloads than threads serves them in turns, as
+ * without the relief. The address of a client is never looked at, as the clients behind a proxy, or behind the same
+ * operator, share one.
  *
  * What a client takes is what its kernel confirmed since the response first waited for it, also while the thread was
- * writing: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since
- * then and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither does a
- * fast start. The time that a handler takes to write more, once all that it wrote left the cerver, is not of its
- * client. A response is looked at after a second of waiting, a quarter of a second with twice as many requests
- * waiting as the pool has threads; one that went on for a while before it first waited has that long more, four
- * seconds at most. A request has to wait through two looks in a row, a quarter of a second apart. A pool that is not
- * under pressure changes nothing: a slow client has its whole send timeout.
+ * writing: a client that reads fast and stops for a moment is a fast one. Its speed is the least of the one since then
+ * and of the one of the last seconds: taking a few bytes once in a while does not raise it, and neither does a fast
+ * start. The time that a handler takes to write more, once all that it wrote left the cerver, is not of its client. A
+ * response is looked at after a second of waiting, a quarter of a second with twice as many requests waiting as the
+ * pool has threads; one that went on for a while before it first waited has that long more, four seconds at most. A
+ * request has to wait through two looks in a row, a quarter of a second apart. A pool that is not under pressure
+ * changes nothing: a slow client has its whole send timeout.
  *
- * What the kernel of a client takes by itself is not what the client reads: the start of the response of a client
- * that never reads is confirmed, as much as its buffer holds, and then its kernel says that it has no room. A
- * response whose client has no room half a second after it first waited is counted from there, and it is watched for
- * two seconds more before it can end, however many requests wait. The window that a stream of HTTP/2 or HTTP/3 starts
- * with is the same: its client gave it without reading.
+ * What a client took of its response pays for the time that it is silent after it: a second for each 64 KiB, or for
+ * each eight times the minimum when that is more, and two minutes at most. Its response does not end by the relief
+ * before that time passed, so a client that takes a large part at once and then reads it slowly, as the ones that limit
+ * their own speed do, keeps its thread. Only what left this machine pays, and in HTTP/3 only what the client confirmed
+ * of the stream. In HTTP/2 and HTTP/3, a response whose stream has its window open waits for what its client does with
+ * the whole connection, so it also has the time that was paid with the other responses of it. One whose own window was
+ * closed by its client only has its own time, and the ones of a connection that wait at once share what it costs, eight
+ * of them at most: each one has as many times the time of its bytes, up to the two minutes. What the kernel of a
+ * client, or its library in HTTP/3, keeps without the client reading it can not be told from what it reads, so it pays
+ * too: a client that took a large part and stops keeps its thread for two minutes more at most, or until its send
+ * timeout when that is before. A larger minimum makes that time shorter.
+ *
+ * What the kernel of a client takes by itself is not what the client reads: the start of the response of a client that
+ * never reads is confirmed, as much as its buffer holds, and then its kernel says that it has no room. A response whose
+ * client has no room half a second after it first waited is counted from there, and it is watched for two seconds more
+ * before it can end, or for what it paid when that is longer, however many requests wait. The window that a stream of
+ * HTTP/2 or HTTP/3 starts with is the same: its client gave it without reading.
  *
  * A client that reads slowly from a buffer that is full is seen only when its kernel has room again, that with the
  * buffers of Linux by default is after it read around 100 KiB: under pressure, one that reads less than that in two
  * seconds, around 50 KiB per second, can be taken for one that does not read. A client that its network keeps slow is
- * seen as it takes, and so is one whose buffer is small.
+ * seen as it takes, and so is one whose buffer is small; but a stream whose own window is closed is seen only when its
+ * client opens it again.
  *
- * What the client of a stream of HTTP/2 or HTTP/3 takes is counted for its whole connection: a stream that waits
- * behind the other ones of a client that reads them keeps its thread. A stream whose own window was closed by its
- * client is counted by itself: the other streams of its connection do not speak for it.
+ * What a client that is far away takes is not known before it is confirmed: the first second, or half a second, of its
+ * response, and the half a second after which it has no room, are at least as long as two round trips to it and a
+ * quarter of a second more, two seconds and a half at most. A client that still has room by then has that most of them:
+ * what it did not confirm can be on its way through a network that is slow. With a round trip of more than around 1.1
+ * seconds, a client that reads can still end as one that does not.
  *
- * A response that was deferred (cerver_http_context_defer ()) and that another thread sends is not one of them: a thread
- * of the application, or of another pool, is not one that the pool of its connection gets back, so its wait is not
- * counted and its response is never ended by the relief. A client that does not read it has the whole send timeout, and
- * keeps that thread for it.
+ * What the client of a stream of HTTP/2 or HTTP/3 takes is counted for its whole connection: a stream that waits behind
+ * the other ones of a client that reads them keeps its thread. A stream whose own window was closed by its client is
+ * counted by itself: the other streams of its connection do not speak for it.
  *
- * The relief bounds what these clients cost, it does not remove it: one that never reads keeps a thread for around
- * two and a half seconds, half of one to settle and two more watched. A request waits that long for each group of
- * them, as many as the pool has threads, that is before it in the queue: with 4 threads and 64 of them, around 40
- * seconds. And a client that takes just over the minimum keeps its thread: the minimum can be raised.
+ * A response that was deferred (cerver_http_context_defer ()) and that another thread sends is not one of them: a
+ * thread of the application, or of another pool, is not one that the pool of its connection gets back, so its wait is
+ * not counted and its response is never ended by the relief. A client that does not read it has the whole send timeout,
+ * and keeps that thread for it.
+ *
+ * The relief bounds what these clients cost, it does not remove it: one that took almost nothing keeps a thread for
+ * around two and a half seconds, half of one to settle and two more watched, and longer when it paid for it. A request
+ * waits that long for each group of them, as many as the pool has threads, that is before it in the queue: with 4
+ * threads and 64 of them, around 40 seconds. And a client that takes just over the minimum keeps its thread: the
+ * minimum can be raised.
+ *
+ * The relief is off by default because it can also end the response of a client that does read, while the pool is under
+ * pressure: one that takes its response slowly, or one that stops for around three seconds or more when it took too
+ * little to pay for that time.
  *
  * @param[in,out] http_cerver the CerverHttp
- * @param[in] relief true to end them, the default; false for responses that always wait until their send timeout
+ * @param[in] relief true to end them; false, the default, for responses that always wait until their send timeout
  * @note In a pool with a single thread, a response whose client takes less than the minimum for more than a second ends
  * when another request keeps waiting.
  * @note A proxy that keeps the responses for its clients (the default of nginx, up to 1 GiB of each one) never waits: the
@@ -340,7 +365,7 @@ CERVER_EXPORT void cerver_http_set_send_pressure_relief (
  * see cerver_http_set_send_pressure_relief ().
  *
  * @param[in] http_cerver the CerverHttp
- * @return true when they do; false for a NULL CerverHttp
+ * @return true when they do; false when they do not, the default, and for a NULL CerverHttp
  * @since 3.0b-52
  */
 CERVER_EXPORT bool cerver_http_get_send_pressure_relief (const CerverHttp *http_cerver);

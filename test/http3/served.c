@@ -1915,6 +1915,7 @@ static void test_served_pressure_priority (void) {
 
 	ServedTest test;
 	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
 	__atomic_store_n (&served_open, false, __ATOMIC_SEQ_CST);
 
 	// a thread is in a gate, the other ones wait for the reader, and a request waits for one: the pool is under pressure
@@ -1979,6 +1980,7 @@ static void served_pressure_check (const bool reads) {
 
 	ServedTest test;
 	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
 
 	H3Client *client = h3_client_create (test.port);
 	for (unsigned int i = 0; i < SERVED_THREADS; i++) (void) served_get (client, "/pool/endless");
@@ -2116,6 +2118,7 @@ static void served_pressure_drip (const unsigned int n_slow) {
 
 	ServedTest test;
 	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
 
 	H3Client *other = h3_client_create (test.port);
 	const H3Exchange *text = NULL;
@@ -2289,6 +2292,7 @@ static void test_served_pressure_late (void) {
 
 	ServedTest test;
 	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
 	__atomic_store_n (&served_late_resumed, 0, __ATOMIC_SEQ_CST);
 
 	// a connection has only a part of a pool for its streams, so each request that waits has its own

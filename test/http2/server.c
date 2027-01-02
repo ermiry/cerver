@@ -4925,6 +4925,7 @@ static ServerTest *server_pressure_start_with (
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	const HttpPool *pool = cerver_http_pool_get_with_name (server->http_cerver, pool_name);
 	test_check_ptr (pool);
@@ -5072,6 +5073,7 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	// its connection is there before the threads are taken
 	Http2TestClient other;
@@ -5218,6 +5220,7 @@ static void test_server_pressure_pause (void) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 	cerver_http_set_send_pressure_min_rate (server->http_cerver, SERVER_PAUSE_MIN_RATE);
 
 	Http2TestClient other;
@@ -5288,6 +5291,7 @@ static void test_server_pressure_buffered (void) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = 1 << 24;
@@ -5361,6 +5365,7 @@ static void test_server_pressure_window (void) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	Http2TestClient waiting[SERVER_WINDOW_WAITING];
 	server_pressure_wait_open (waiting, server);
@@ -5427,6 +5432,7 @@ static void test_server_pressure_late (void) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	Http2TestClient waiting[SERVER_WINDOW_WAITING];
 	server_pressure_wait_open (waiting, server);
@@ -5469,6 +5475,7 @@ static void test_server_pressure_own (void) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
 
@@ -6315,6 +6322,7 @@ static void test_server_files_relief (void) {
 	ServerTestFiles files;
 	u32 streams[SERVER_TEST_FILES_STREAMS];
 	ServerTest *server = server_test_files_hold (&files, streams);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 	http2_client_connect (&other, server->port);
 
 	(void) server_test_files_threads (&files, "/member/stream");

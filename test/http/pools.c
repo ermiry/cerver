@@ -2735,8 +2735,8 @@ static PoolsServer *pools_pressure_start (const unsigned int send_timeout, const
 	options.send_timeout = send_timeout;
 	PoolsServer *server = pools_server_start (&options);
 
-	// it is the default
-	test_check_true (cerver_http_get_send_pressure_relief (server->http_cerver));
+	// it is off until it is told
+	test_check_false (cerver_http_get_send_pressure_relief (server->http_cerver));
 	cerver_http_set_send_pressure_relief (server->http_cerver, relief);
 	test_check_bool_eq (cerver_http_get_send_pressure_relief (server->http_cerver), relief, NULL);
 
@@ -2860,6 +2860,7 @@ static void pools_pressure_reset (const char *request, const bool keeps) {
 	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
 	options.max_output_memory = 1;
 	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	int first = -1;
 	if (!keeps) {
@@ -2912,6 +2913,7 @@ static void test_pools_pressure_late (void) {
 	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
 	options.slow_queue_size = POOLS_LATE_WAITING;
 	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 	__atomic_store_n (&pools_late_resumed, 0, __ATOMIC_SEQ_CST);
 
 	int fds[POOLS_SLOW_THREADS];
@@ -3062,6 +3064,7 @@ static void test_pools_pressure_held (void) {
 	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
 	options.max_output_memory = 1;
 	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 
 	// a whole response only keeps its thread over the limit, that this one takes
 	const int first = pools_large_ask (server, pools_large_request);
@@ -3259,6 +3262,7 @@ static void pools_pressure_kept (const bool reads) {
 	PoolsOptions options = pools_options_default ();
 	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
 	PoolsServer *server = pools_server_start (&options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
 	cerver_http_set_send_pressure_min_rate (server->http_cerver, POOLS_KEPT_MIN_RATE);
 
 	const int busy = pools_send (server, pools_slow_block_request);
