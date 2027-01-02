@@ -192,6 +192,22 @@ static __thread u64 http_pressure_waited_until = 0;
 // all of the response of the thread left the cerver after that wait, and the handler wrote more later
 static __thread bool http_pressure_is_drained = false;
 
+u64 http_pressure_least (const HttpCerver *http_cerver, const u64 milliseconds) {
+
+	const u64 min_rate = cerver_http_get_send_pressure_min_rate (http_cerver);
+
+	return (!milliseconds || (min_rate <= (UINT64_MAX / milliseconds))) ?
+		((min_rate * milliseconds) / HTTP_PRESSURE_MILLISECONDS_PER_SECOND) : UINT64_MAX;
+
+}
+
+// a request is in the queue for an instant also when a thread is free
+bool http_pressure_needs_thread (Thpool *thpool) {
+
+	return thpool && (thpool_get_queued (thpool) > 0) && (thpool_get_num_threads_working (thpool) >= thpool->n_threads);
+
+}
+
 u64 http_pressure_now (void) {
 
 	struct timespec now = CERVER_ZERO_INITIALIZER;
@@ -236,7 +252,7 @@ static unsigned int http_pressure_marks_count (
 // the bytes that the peer of a socket confirmed so far, and whether it says now that it has no room for a segment
 // more. The ones that the socket took are not the same, as it takes the next ones only when it has much room, long
 // after its client read them. A kernel that does not tell the window is as one whose client always has room
-static bool http_pressure_acked (const int sock_fd, u64 *acked, bool *full, u64 *round_trip) {
+bool http_pressure_acked (const int sock_fd, u64 *acked, bool *full, u64 *round_trip) {
 
 	struct tcp_info info;
 	(void) memset (&info, 0, sizeof (struct tcp_info));

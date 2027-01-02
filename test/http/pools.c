@@ -26,7 +26,9 @@
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/context.h>
 #include <cerver/http/core/http.h>
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pressure.h"
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/metrics.h>
 #include <cerver/http/core/pool.h>
@@ -81,7 +83,7 @@
 // secs that the test waits for a state of its cerver
 #define POOLS_WAIT_TIMEOUT					(1 << 4)
 
-#define POOLS_ALARM							256
+#define POOLS_ALARM							512
 
 // the threads and the queue of the thpool of the cervers of the tests
 #define POOLS_THREADS						4
@@ -563,6 +565,10 @@ static void pools_block_handler (CerverHttpContext *context) {
 static CerverHttpContext *pools_held_contexts[POOLS_SLOW_THREADS] = { NULL };
 static unsigned int pools_held_started = 0;
 static unsigned int pools_held_failed = 0;
+// the bytes of each piece of its stream
+static size_t pools_held_piece = POOLS_LARGE_PIECE;
+// when its stream failed
+static double pools_held_end = 0;
 
 static void pools_held_handler (CerverHttpContext *context) {
 
@@ -689,11 +695,15 @@ static void pools_piece_handler (CerverHttpContext *context) {
 	char *large = pools_large_create ();
 
 	u8 failed = 0;
-	for (size_t sent = 0; !failed && (sent < POOLS_LARGE_SIZE); sent += POOLS_LARGE_PIECE) {
-		failed = cerver_http_response_stream_write (held, large + sent, POOLS_LARGE_PIECE);
+	const size_t piece = __atomic_load_n (&pools_held_piece, __ATOMIC_SEQ_CST);
+	for (size_t sent = 0; !failed && (sent < POOLS_LARGE_SIZE); sent += piece) {
+		failed = cerver_http_response_stream_write (held, large + sent, piece);
 	}
 
-	if (failed) test_counter_add (&pools_held_failed);
+	if (failed) {
+		pools_held_end = test_wait_now ();
+		test_counter_add (&pools_held_failed);
+	}
 
 	free (large);
 
@@ -847,6 +857,15 @@ typedef struct PoolsOptions {
 	// the bytes of the responses that are not read, 0 keeps the default ones
 	size_t max_output_memory;
 
+	// the secs of the send timeout that nobody chose, 0 keeps the default ones
+	u32 default_send_timeout;
+
+	// the secs of the send timeout that is chosen for the cerver, 0 does not choose one
+	u32 chosen_send_timeout;
+
+	// the milliseconds that the requests have, 0 keeps the default ones
+	unsigned int request_timeout;
+
 } PoolsOptions;
 
 typedef struct PoolsServer {
@@ -867,7 +886,7 @@ static PoolsOptions pools_options_default (void) {
 		0, 0, CERVER_OVERLOAD_POLICY_NONE, POOLS_WAIT_NOT_SET,
 		CERVER_DRAIN_POLICY_NONE,
 		0,
-		0, 0
+		0, 0, 0, 0, 0
 	};
 
 	return options;
@@ -896,6 +915,9 @@ static Cerver *pools_cerver_create (const PoolsOptions *options) {
 	cerver_set_thpool_n_threads (cerver, (u16) (options->threads ? options->threads : POOLS_THREADS));
 	cerver_set_thpool_queue_size (cerver, options->queue_size ? options->queue_size : POOLS_QUEUE_SIZE);
 	cerver_set_drain_timeout (cerver, POOLS_DRAIN_TIMEOUT);
+
+	// without its setter: nobody chose it
+	if (options->default_send_timeout) cerver->send_timeout = options->default_send_timeout;
 
 	if (options->policy != CERVER_OVERLOAD_POLICY_NONE) cerver_set_overload_policy (cerver, options->policy);
 
@@ -969,6 +991,16 @@ static PoolsServer *pools_server_start (const PoolsOptions *options) {
 
 	if (options->send_timeout) {
 		cerver_http_set_send_timeout_milliseconds (http_cerver, options->send_timeout * (unsigned int) test_time_scale ());
+	}
+
+	if (options->chosen_send_timeout) {
+		cerver_set_send_timeout (cerver, options->chosen_send_timeout * (u32) test_time_scale ());
+	}
+
+	if (options->request_timeout) {
+		cerver_http_set_request_timeout_milliseconds (
+			http_cerver, options->request_timeout * (unsigned int) test_time_scale ()
+		);
 	}
 
 	if (options->max_output_memory) cerver_http_set_max_output_memory (http_cerver, options->max_output_memory);
@@ -3508,6 +3540,472 @@ static void test_pools_pressure_paid_behind (void) {
 
 }
 
+// the send timeouts that the client of a large response takes to read it, the ones that it reads for when it is slow or it
+// stops, and the most of them that a response takes
+#define POOLS_RENEW_TIMES					5
+#define POOLS_RENEW_MOST					2
+#define POOLS_RENEW_PACE					10
+// in send timeouts: when a request starts to wait and when it leaves, around the first look, and until when it is seen
+#define POOLS_RENEW_PASSES_ASKS				0.5
+#define POOLS_RENEW_PASSES_LEAVES			(1 + ((HTTP_CONNECTION_RENEW_LOOK / 2000.0) / test_time_scale ()))
+#define POOLS_RENEW_PASSES					4.5
+// and for how long a client reads before it stops, and the most that its response goes on then
+#define POOLS_RENEW_STOPS					1.5
+#define POOLS_RENEW_STOPS_LEFT				2.5
+// the time of the request of a deferred response, between two send timeouts, and the one that its end is over by
+#define POOLS_RENEW_DEFERRED				1250
+#define POOLS_RENEW_DEFERRED_END			1.75
+
+// who chose the send timeout of the cerver
+typedef enum PoolsRenew {
+
+	POOLS_RENEW_NOBODY			= 0,
+	POOLS_RENEW_CERVER			= 1,
+	POOLS_RENEW_HTTP			= 2
+
+} PoolsRenew;
+
+static void test_pools_renew_settings (void) {
+
+	PoolsOptions options = pools_options_default ();
+	PoolsServer *server = pools_server_start (&options);
+
+	test_check_true (cerver_http_get_send_progress (server->http_cerver));
+	cerver_http_set_send_progress (server->http_cerver, false);
+	test_check_false (cerver_http_get_send_progress (server->http_cerver));
+
+	test_check_unsigned_eq (
+		cerver_http_get_send_max_milliseconds (server->http_cerver), CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS, NULL
+	);
+	cerver_http_set_send_max_milliseconds (server->http_cerver, 1000);
+	test_check_unsigned_eq (cerver_http_get_send_max_milliseconds (server->http_cerver), 1000, NULL);
+	cerver_http_set_send_max_milliseconds (server->http_cerver, 0);
+	test_check_unsigned_eq (
+		cerver_http_get_send_max_milliseconds (server->http_cerver), CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS, NULL
+	);
+
+	cerver_http_set_send_progress (NULL, true);
+	test_check_false (cerver_http_get_send_progress (NULL));
+	cerver_http_set_send_max_milliseconds (NULL, 1);
+	test_check_unsigned_eq (cerver_http_get_send_max_milliseconds (NULL), 0, NULL);
+
+	pools_server_stop (server);
+
+}
+
+// with a send timeout of a second
+static PoolsServer *pools_renew_start_options (PoolsOptions *options, const bool relief, const unsigned int most) {
+
+	options->default_send_timeout = (u32) test_time_scale ();
+
+	PoolsServer *server = pools_server_start (options);
+	cerver_http_set_send_pressure_relief (server->http_cerver, relief);
+	if (most) cerver_http_set_send_max_milliseconds (server->http_cerver, most * 1000 * test_time_scale ());
+
+	return server;
+
+}
+
+static PoolsServer *pools_renew_start (const bool relief, const unsigned int most) {
+
+	PoolsOptions options = pools_options_default ();
+
+	return pools_renew_start_options (&options, relief, most);
+
+}
+
+// a client reads the body of a response at some bytes per send timeout, until it ends or some of them pass
+// returns what it read
+static size_t pools_renew_read (const int fd, const size_t speed, const double times, double *took) {
+
+	pools_large_header (fd, pools_status_ok);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t read = 0;
+	bool open = true;
+	while (open && (read < POOLS_LARGE_SIZE) && ((test_wait_now () - start) < (times * scale))) {
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * (double) speed);
+
+		if (due > read) {
+			const size_t left = due - read;
+			const ssize_t bytes = recv (fd, piece, (left < POOLS_LARGE_PIECE) ? left : POOLS_LARGE_PIECE, MSG_DONTWAIT);
+
+			open = (bytes > 0) || ((bytes < 0) && (errno == EAGAIN));
+			if (bytes > 0) read += (size_t) bytes;
+			else (void) usleep (POOLS_RENEW_PACE * 1000);
+		}
+
+		else (void) usleep (POOLS_RENEW_PACE * 1000);
+	}
+
+	*took = (test_wait_now () - start) / scale;
+
+	free (piece);
+
+	return read;
+
+}
+
+// a client takes a large response for several send timeouts, much over the least that is asked
+static void pools_renew (const char *request, const bool relief, const PoolsRenew chosen, const unsigned int most, const bool whole) {
+
+	// chosen before the cerver starts: its loops read them
+	PoolsOptions options = pools_options_default ();
+	if (chosen == POOLS_RENEW_CERVER) options.chosen_send_timeout = 1;
+	else if (chosen == POOLS_RENEW_HTTP) options.send_timeout = 1000;
+
+	PoolsServer *server = pools_renew_start_options (&options, relief, most);
+
+	const int fd = pools_large_ask (server, request);
+
+	double took = 0;
+	const size_t read = pools_renew_read (fd, POOLS_LARGE_SIZE / POOLS_RENEW_TIMES, 2 * POOLS_RENEW_TIMES, &took);
+
+	// the pieces of a stream have bytes of their own too
+	test_check_bool_eq (read >= POOLS_LARGE_SIZE, whole, "the response was whole");
+	if (whole) test_check (took > (POOLS_RENEW_TIMES - 1), "the client did not take its time");
+
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+static void test_pools_renew (void) { pools_renew (pools_large_request, true, POOLS_RENEW_NOBODY, 0, true); }
+
+// a file is sent by its loop too
+static void test_pools_renew_file (void) {
+
+	pools_large_file_create ();
+
+	pools_renew (pools_large_file_request, true, POOLS_RENEW_NOBODY, 0, true);
+
+	(void) remove (pools_large_name);
+
+}
+
+static void test_pools_renew_stream (void) { pools_renew (pools_large_stream_request, true, POOLS_RENEW_NOBODY, 0, true); }
+
+// a client that takes its response, in less than the least that is asked
+static void test_pools_renew_least (void) {
+
+	PoolsServer *server = pools_renew_start (true, 0);
+	cerver_http_set_send_pressure_min_rate (server->http_cerver, 4 * (POOLS_LARGE_SIZE / POOLS_RENEW_TIMES));
+
+	const int fd = pools_large_ask (server, pools_large_request);
+
+	double took = 0;
+	const size_t read = pools_renew_read (fd, POOLS_LARGE_SIZE / POOLS_RENEW_TIMES, 2 * POOLS_RENEW_TIMES, &took);
+	test_check (read < POOLS_LARGE_SIZE, "less than the least was enough");
+
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+// without the relief the send timeout is all the time of the response
+static void test_pools_renew_off (void) { pools_renew (pools_large_request, false, POOLS_RENEW_NOBODY, 0, false); }
+
+// and also when somebody chose it
+static void test_pools_renew_chosen (void) {
+
+	pools_renew (pools_large_request, true, POOLS_RENEW_CERVER, 0, false);
+	pools_renew (pools_large_stream_request, true, POOLS_RENEW_HTTP, 0, false);
+
+}
+
+// a response that is not by pieces has a most time, and a stream does not while no request waits
+static void test_pools_renew_most (void) {
+
+	pools_renew (pools_large_request, true, POOLS_RENEW_NOBODY, POOLS_RENEW_MOST, false);
+
+}
+
+static void test_pools_renew_most_stream (void) {
+
+	pools_renew (pools_large_stream_request, true, POOLS_RENEW_NOBODY, 1, true);
+
+}
+
+// a client that reads nothing has its time once more at the most, for what its kernel took
+static void test_pools_renew_slow (void) {
+
+	PoolsServer *server = pools_renew_start (true, 0);
+
+	const int fd = pools_large_ask (server, pools_large_stream_request);
+	pools_server_wait (server, pools_slow_working, 1);
+
+	const double start = test_wait_now ();
+	pools_server_wait (server, pools_slow_working, 0);
+	const double took = (test_wait_now () - start) / test_time_scale ();
+	test_check (took < 3.5, "a client that does not read had its time again and again");
+
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+// another thread sends a response that was deferred, for longer than its request has: it ends then, although its client
+// takes it
+static void test_pools_renew_deferred (void) {
+
+	__atomic_store_n (&pools_held_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pools_held_contexts[0], NULL, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pools_held_failed, 0, __ATOMIC_SEQ_CST);
+
+	PoolsOptions options = pools_options_default ();
+	options.request_timeout = POOLS_RENEW_DEFERRED;
+
+	PoolsServer *server = pools_renew_start_options (&options, true, 0);
+
+	const double start = test_wait_now ();
+	const int fd = pools_large_ask (server, pools_held_request);
+	(void) test_wait_counter (&pools_held_started, 1, TEST_WAIT_SECONDS);
+
+	// its stream starts before the other thread writes in it
+	CerverHttpContext *held = NULL;
+	while (!(held = __atomic_load_n (&pools_held_contexts[0], __ATOMIC_SEQ_CST))) (void) usleep (1000);
+	test_check_unsigned_eq (cerver_http_response_stream_begin (held), 0, NULL);
+
+	// one piece that is as long as the response: its send has its time again more than once. The other thread reads it
+	// before it writes, so it sees all of what this one did
+	__atomic_store_n (&pools_held_piece, POOLS_LARGE_SIZE, __ATOMIC_SEQ_CST);
+	const int piece = pools_send (server, pools_piece_request);
+
+	double took = 0;
+	const size_t read = pools_renew_read (fd, POOLS_LARGE_SIZE / POOLS_RENEW_TIMES, 2 * POOLS_RENEW_TIMES, &took);
+	test_check (read < POOLS_LARGE_SIZE, "a deferred response was longer than its request");
+
+	// its last time was not the one of a send
+	(void) test_wait_counter (&pools_held_failed, 1, TEST_WAIT_SECONDS);
+	test_check_unsigned_eq (__atomic_load_n (&pools_held_failed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check (
+		(pools_held_end - start) < (POOLS_RENEW_DEFERRED_END * (double) test_time_scale ()),
+		"a deferred response went on after the time of its request"
+	);
+
+	__atomic_store_n (&pools_held_piece, POOLS_LARGE_PIECE, __ATOMIC_SEQ_CST);
+
+	(void) close (piece);
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+static void *pools_renew_stop_thread (void *cerver_ptr) {
+
+	(void) cerver_shutdown ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+// a cerver that stops does not give its time again to a response, also when its client takes it
+static void pools_renew_stop (const char *request) {
+
+	PoolsServer *server = pools_renew_start (true, 0);
+	cerver_set_drain_timeout (server->cerver, POOLS_STOP_TIMEOUT * (u32) test_time_scale ());
+
+	const int fd = pools_large_ask (server, request);
+
+	// one that was not taken yet has no response
+	char first = 0;
+	test_check (recv (fd, &first, 1, MSG_PEEK) == 1, "the response did not start");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, pools_renew_stop_thread, server->cerver), 0, NULL);
+
+	double took = 0;
+	const size_t read = pools_renew_read (fd, POOLS_LARGE_SIZE / (2 * POOLS_RENEW_TIMES), 3 * POOLS_RENEW_TIMES, &took);
+	test_check (read < POOLS_LARGE_SIZE, "a response had its time again in a cerver that stops");
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	(void) close (fd);
+
+	pools_server_join (server);
+	pools_server_end (server);
+
+}
+
+static void test_pools_renew_stop (void) {
+
+	pools_renew_stop (pools_large_request);
+	// the thread that waits for its client ends too
+	pools_renew_stop (pools_large_stream_request);
+
+}
+
+// once the most time of the streams passed, one of them ends for the request that waits for its thread, and no client was
+// under the least
+static void test_pools_renew_most_waits (void) {
+
+	PoolsServer *server = pools_renew_start (true, 1);
+	// a request waits for as long as it has to
+	cerver_http_pool_set_wait_timeout (server->slow, POOLS_READERS_NO_TIMEOUT);
+
+	int fds[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		fds[idx] = pools_large_ask (server, pools_large_stream_request);
+		pools_server_wait (server, pools_slow_working, idx + 1);
+	}
+
+	const int fd = pools_connect (server->port);
+	test_check_true (send (fd, pools_slow_ok_request, strlen (pools_slow_ok_request), MSG_NOSIGNAL) > 0);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t read = 0;
+	bool answered = false;
+	while (!answered && ((test_wait_now () - start) < (POOLS_RENEW_TIMES * scale))) {
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * (POOLS_LARGE_SIZE / (4 * POOLS_RENEW_TIMES))) - read;
+		const size_t bytes = (due < POOLS_LARGE_PIECE) ? due : POOLS_LARGE_PIECE;
+
+		for (unsigned int idx = 0; bytes && (idx < POOLS_SLOW_THREADS); idx++) (void) recv (fds[idx], piece, bytes, MSG_DONTWAIT);
+		read += bytes;
+
+		struct pollfd waits = { fd, POLLIN, 0 };
+		answered = poll (&waits, 1, POOLS_RENEW_PACE) > 0;
+	}
+
+	test_check (answered, "no stream ended for the request that waits");
+	test_check_unsigned_eq (pools_cuts (server), 0, NULL);
+
+	free (piece);
+	(void) close (fd);
+
+	pools_pressure_stop (server, fds);
+
+}
+
+static bool pools_renew_needs_held = false;
+
+static void pools_renew_needs_work (void *started_ptr) {
+
+	test_counter_add ((unsigned int *) started_ptr);
+
+	while (__atomic_load_n (&pools_renew_needs_held, __ATOMIC_SEQ_CST)) (void) usleep (1000);
+
+}
+
+// a request that is in the queue waits for a thread only when none of them is free
+static void test_pools_renew_needs (void) {
+
+	Thpool *thpool = thpool_create (POOLS_SLOW_THREADS);
+	test_check_ptr (thpool);
+
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+	test_check_false (http_pressure_needs_thread (thpool));
+
+	unsigned int started = 0;
+	__atomic_store_n (&pools_renew_needs_held, true, __ATOMIC_SEQ_CST);
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		test_check_int_eq (thpool_add_work (thpool, pools_renew_needs_work, &started), 0, NULL);
+	}
+	test_check_unsigned_eq (test_wait_counter (&started, POOLS_SLOW_THREADS, TEST_WAIT_SECONDS), POOLS_SLOW_THREADS, NULL);
+	test_check_false (http_pressure_needs_thread (thpool));
+
+	test_check_int_eq (thpool_add_work (thpool, pools_renew_needs_work, &started), 0, NULL);
+	test_check_true (http_pressure_needs_thread (thpool));
+
+	// with one thread more, that is free and did not take it yet
+	thpool->n_threads += 1;
+	test_check_false (http_pressure_needs_thread (thpool));
+	thpool->n_threads -= 1;
+
+	__atomic_store_n (&pools_renew_needs_held, false, __ATOMIC_SEQ_CST);
+	(void) test_wait_counter (&started, POOLS_SLOW_THREADS + 1, TEST_WAIT_SECONDS);
+	thpool_destroy (thpool);
+
+}
+
+// a stream passed its most time while another job has the last thread and one more waits, only until the first look was
+// done: it does not end for it
+static void test_pools_renew_most_passes (void) {
+
+	PoolsServer *server = pools_renew_start (true, 1);
+
+	const int fd = pools_large_ask (server, pools_large_stream_request);
+	pools_server_wait (server, pools_slow_working, 1);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	unsigned int started = 0;
+	size_t read = 0;
+	bool asked = false;
+	bool left = false;
+	double now = 0;
+	while ((now = ((test_wait_now () - start) / scale)) < POOLS_RENEW_PASSES) {
+		const size_t due = (size_t) (now * (POOLS_LARGE_SIZE / (2 * POOLS_RENEW_TIMES)));
+		if (due > read) {
+			const ssize_t bytes = recv (fd, piece, ((due - read) < POOLS_LARGE_PIECE) ? (due - read) : POOLS_LARGE_PIECE, MSG_DONTWAIT);
+			if (bytes > 0) read += (size_t) bytes;
+		}
+
+		if (!asked && (now > POOLS_RENEW_PASSES_ASKS)) {
+			__atomic_store_n (&pools_renew_needs_held, true, __ATOMIC_SEQ_CST);
+			for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+				test_check_int_eq (thpool_add_work (server->slow->thpool, pools_renew_needs_work, &started), 0, NULL);
+			}
+			asked = true;
+		}
+
+		else if (!left && (now > POOLS_RENEW_PASSES_LEAVES)) {
+			test_check_unsigned_eq (pools_slow_queued (server), 1, "nobody waited at the first look");
+			__atomic_store_n (&pools_renew_needs_held, false, __ATOMIC_SEQ_CST);
+			left = true;
+		}
+
+		(void) usleep (POOLS_RENEW_PACE * 1000);
+	}
+
+	test_check_unsigned_eq (pools_slow_working (server), 1, "a stream ended for a request that waited for a while");
+
+	free (piece);
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
+// a client that took a part of its response in time and then stops has one more send timeout at the most
+static void test_pools_renew_stops_reading (void) {
+
+	PoolsServer *server = pools_renew_start (true, 0);
+
+	const int fd = pools_large_ask (server, pools_large_stream_request);
+	pools_server_wait (server, pools_slow_working, 1);
+
+	double took = 0;
+	const size_t read = pools_renew_read (fd, POOLS_LARGE_SIZE / POOLS_RENEW_TIMES, POOLS_RENEW_STOPS, &took);
+	test_check (read < POOLS_LARGE_SIZE, "the response ended before its client stopped");
+
+	const double start = test_wait_now ();
+	pools_server_wait (server, pools_slow_working, 0);
+	const double left = (test_wait_now () - start) / test_time_scale ();
+	test_check (left < POOLS_RENEW_STOPS_LEFT, "a client that stopped had its time again and again");
+
+	(void) close (fd);
+
+	pools_server_stop (server);
+
+}
+
 static unsigned int pools_descriptors (void) {
 
 	unsigned int count = 0;
@@ -3603,6 +4101,23 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_paid_dear);
 	test_run (test_pools_pressure_paid_before);
 	test_run (test_pools_pressure_paid_behind);
+
+	test_run (test_pools_renew_settings);
+	test_run (test_pools_renew);
+	test_run (test_pools_renew_stream);
+	test_run (test_pools_renew_least);
+	test_run (test_pools_renew_off);
+	test_run (test_pools_renew_chosen);
+	test_run (test_pools_renew_slow);
+	test_run (test_pools_renew_most);
+	test_run (test_pools_renew_most_stream);
+	test_run (test_pools_renew_most_waits);
+	test_run (test_pools_renew_deferred);
+	test_run (test_pools_renew_stop);
+	test_run (test_pools_renew_file);
+	test_run (test_pools_renew_needs);
+	test_run (test_pools_renew_most_passes);
+	test_run (test_pools_renew_stops_reading);
 
 	(void) alarm (0);
 

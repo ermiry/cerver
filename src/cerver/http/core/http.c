@@ -241,6 +241,8 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->idle_timeout = CERVER_HTTP_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 		http_cerver->send_timeout = 0;
+		http_cerver->send_progress = true;
+		http_cerver->send_max = CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS;
 
 		http_cerver->output.max_memory = CERVER_HTTP_DEFAULT_MAX_OUTPUT_MEMORY;
 		http_cerver->output.memory = 0;

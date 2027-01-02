@@ -82,6 +82,9 @@ struct _TlsConnection;
  */
 #define HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS		3
 
+/** @internal @brief The milliseconds between the two looks at who waits for the thread of a response that had its most time. */
+#define HTTP_CONNECTION_RENEW_LOOK					1000
+
 /**
  * @internal
  * @brief The requests of a pipeline that a loop handles in a row, with their responses sent together, before it
@@ -687,6 +690,36 @@ typedef struct HttpConnectionWatch {
 
 /**
  * @internal
+ * @brief What a client took of a response since its send timeout started, to give it again, see
+ * cerver_http_set_send_progress ().
+ * Of the loop of its connection, but for #applies, that its thread reads too.
+ */
+typedef struct HttpConnectionRenew {
+
+	/** @internal @brief Nobody chose the send timeout of the response, and the cerver gives it again. */
+	bool applies;
+	/** @internal @brief The count started: #taken, #left and #given are known. */
+	bool counts;
+
+	/** @internal @brief The milliseconds of the loop of its first wait, 0 before it. */
+	u64 started;
+	/** @internal @brief What the client had confirmed of its whole connection when the count started, and what had left the stream. */
+	u64 taken;
+	u64 left;
+	/** @internal @brief The milliseconds of waiting that the count is for. */
+	u64 given;
+	/** @internal @brief Its most time passed and a request waited for its thread: it is looked at again before it ends. */
+	bool waited;
+
+	/** @internal @brief Of a connection: what its client confirmed, when its loop asked, so each step asks once. */
+	u64 asked;
+	u64 confirmed;
+	bool known;
+
+} HttpConnectionRenew;
+
+/**
+ * @internal
  * @brief A connection of an event loop with the request that it is receiving.
  *
  * Its loop owns the connection and its socket: only the loop reads, sends and closes. The thread of a pool that
@@ -939,6 +972,13 @@ struct HttpConnection {
 	u64 output_since;
 	/** @internal @brief Its output waits for its client: that time is taken from #output_budget when it is sent. */
 	bool output_waits;
+	/** @internal @brief What gives the response its send timeout again. */
+	HttpConnectionRenew output_renew;
+	/** @internal @brief Its response is sent by pieces, and the thread that waits is one of its pool. Atomic, its thread writes them. */
+	bool output_pieces;
+	bool output_pooled;
+	/** @internal @brief The times that its loop gave its response more time: the thread that waits counts its own again. Atomic. */
+	u32 output_renewed;
 	/** @internal @brief A thread waits for its client to take what it wrote (http_connection_output_wait ()). Atomic. */
 	bool output_thread;
 	/**

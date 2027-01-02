@@ -106,6 +106,7 @@ static void http_connection_multiplexed_settle (HttpConnection *connection);
 static int http_connection_output_error (const HttpConnection *connection);
 static void http_connection_output_rested (HttpConnection *connection);
 static u64 http_connection_send_timeout (const HttpConnection *connection);
+static void http_connection_renew_start (HttpConnection *connection);
 static const HttpConnectionTransport *http_connection_transport_socket (void);
 static bool http_connection_stream_incoming_take (HttpConnection *connection);
 static bool http_connection_stream_output_rearm (HttpConnection *connection);
@@ -424,6 +425,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->send_timeout = http_connection_send_timeout (connection);
 	connection->output_budget = connection->send_timeout;
 	connection->output_waits = false;
+	http_connection_renew_start (connection);
 	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
 	connection->output_before = __atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST);
@@ -488,6 +490,7 @@ void http_connection_endpoint_settings (
 	if (resolved->send_timeout) {
 		connection->send_timeout = resolved->send_timeout;
 		connection->output_budget = resolved->send_timeout;
+		connection->output_renew.applies = false;
 	}
 
 	if ((resolved->set & HTTP_ROUTE_SETTING_PRIORITY) && connection->stream) {
@@ -1365,6 +1368,8 @@ static bool http_connection_output_is_watched (const HttpConnection *connection)
 // waits for the turn of the other ones is not of a client that does not read, or by itself when its own window is closed
 static bool http_connection_output_wait_watched (HttpConnection *connection, const u64 timeout) {
 
+	u32 renewed = __atomic_load_n (&connection->output_renewed, __ATOMIC_SEQ_CST);
+
 	const HttpConnection *carrier = connection->carrier ? connection->carrier : connection;
 
 	HttpPressureResponse response;
@@ -1393,6 +1398,12 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 		taken = http_connection_output_wait_part (connection, part);
 		left -= part;
 
+		const u32 last = __atomic_load_n (&connection->output_renewed, __ATOMIC_SEQ_CST);
+		if (last != renewed) {
+			renewed = last;
+			left = timeout;
+		}
+
 		// the last part can be shorter: the time of the send ends it
 		if (!taken && left) ends = http_pressure_ends ();
 	}
@@ -1409,18 +1420,39 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 
 }
 
+// the same wait for a thread that the pressure of a pool does not look at
+static bool http_connection_output_wait_whole (HttpConnection *connection, const u64 timeout) {
+
+	bool taken = false;
+
+	u32 renewed = 0;
+	u32 last = __atomic_load_n (&connection->output_renewed, __ATOMIC_SEQ_CST);
+	do {
+		renewed = last;
+		taken = http_connection_output_wait_part (connection, timeout);
+		last = __atomic_load_n (&connection->output_renewed, __ATOMIC_SEQ_CST);
+	} while (!taken && (last != renewed) && !http_connection_output_is_failed (connection));
+
+	return taken;
+
+}
+
 // a thread waits for the client of its response to read. The loop decides when the one of a stream did not in time,
 // and wakes the thread up; the time of the thread itself is longer, and after it nothing else is written
 static void http_connection_output_wait (HttpConnection *connection) {
 
-	const u64 timeout = http_connection_is_stream (connection) ?
+	// the loop also decides for one that can have its time again, and the thread counts its own again each time
+	const u64 timeout = (http_connection_is_stream (connection) || connection->output_renew.applies) ?
 		(connection->send_timeout * HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS) : http_connection_send_timeout (connection);
 
+	__atomic_store_n (
+		&connection->output_pooled, thpool_is_of_thread (http_connection_output_pool (connection)), __ATOMIC_SEQ_CST
+	);
 	__atomic_store_n (&connection->output_thread, true, __ATOMIC_SEQ_CST);
 
 	const bool taken = http_connection_output_is_watched (connection) ?
 		http_connection_output_wait_watched (connection, timeout)
-		: http_connection_output_wait_part (connection, timeout);
+		: http_connection_output_wait_whole (connection, timeout);
 
 	if (!taken && http_connection_is_stream (connection) && !http_connection_output_is_failed (connection)) {
 		http_connection_output_refuse (connection, EAGAIN);
@@ -1504,6 +1536,10 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 	}
 
 	else {
+		if (connection->receive.stream.state == HTTP_STREAM_STATE_STARTED) {
+			__atomic_store_n (&connection->output_pieces, true, __ATOMIC_SEQ_CST);
+		}
+
 		if (keeps) http_connection_output_begin (connection);
 		if (keeps && (queued == bytes)) http_pressure_drained ();
 
@@ -2296,6 +2332,149 @@ static bool http_connection_output_is_busy (const HttpConnection *connection) {
 
 }
 
+// a client that takes its responses slowly is not one that left: with the relief of the pools on, the send timeout that
+// nobody chose is the time that it has to take a part of them
+static bool http_connection_renews (const HttpConnection *connection) {
+
+	const HttpCerver *http_cerver = connection->receive.http_cerver;
+
+	return http_cerver && !http_cerver->send_timeout && !connection->loop->cerver->send_timeout_set
+		&& cerver_http_get_send_progress (http_cerver) && cerver_http_get_send_pressure_relief (http_cerver);
+
+}
+
+static void http_connection_renew_start (HttpConnection *connection) {
+
+	(void) memset (&connection->output_renew, 0, sizeof (HttpConnectionRenew));
+
+	connection->output_renew.applies = http_connection_renews (connection);
+
+	__atomic_store_n (&connection->output_pieces, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_pooled, false, __ATOMIC_SEQ_CST);
+
+}
+
+// what the client of a connection confirmed so far: many responses can start in one step, and it is a call to the kernel
+// returns false when it is not known
+static bool http_connection_confirmed (HttpConnection *connection, u64 *confirmed) {
+
+	HttpConnection *carrier = connection->carrier ? connection->carrier : connection;
+	HttpConnectionRenew *renew = &carrier->output_renew;
+
+	if (carrier->http3) {
+		renew->confirmed = __atomic_load_n (&carrier->output_pressure.arrived, __ATOMIC_RELAXED);
+		renew->known = true;
+	}
+
+	else if (!renew->asked || (renew->asked != carrier->loop->now)) {
+		bool full = false;
+		u64 round_trip = 0;
+
+		renew->known = http_pressure_acked (http_connection_fd (carrier), &renew->confirmed, &full, &round_trip);
+		renew->asked = carrier->loop->now;
+	}
+
+	*confirmed = renew->confirmed;
+
+	return renew->known;
+
+}
+
+// the count of what a client takes in the time that its response has now
+static void http_connection_renew_count (HttpConnection *connection, const u64 given) {
+
+	HttpConnectionRenew *renew = &connection->output_renew;
+
+	if (!renew->started) renew->started = connection->loop->now;
+
+	if (!renew->counts) {
+		renew->counts = http_connection_confirmed (connection, &renew->taken);
+		renew->left = (u64) __atomic_load_n (&connection->output_sent, __ATOMIC_SEQ_CST);
+		renew->given = given;
+	}
+
+}
+
+// a thread of its pool sends a response, and another request waits for one
+static bool http_connection_output_needs_thread (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->output_thread, __ATOMIC_SEQ_CST)
+		&& __atomic_load_n (&connection->output_pooled, __ATOMIC_SEQ_CST)
+		&& http_pressure_needs_thread (http_connection_output_pool (connection));
+
+}
+
+// a response by pieces goes on after its most time, until a request waits for its thread in two looks in a row: the
+// first one only gives it the time until the other
+static u64 http_connection_renew_pieces (HttpConnection *connection, const bool passed) {
+
+	HttpConnectionRenew *renew = &connection->output_renew;
+
+	const bool waits = passed && http_connection_output_needs_thread (connection);
+
+	u64 time = connection->send_timeout;
+	if (waits) {
+		const u64 look = (time < HTTP_CONNECTION_RENEW_LOOK) ? time : HTTP_CONNECTION_RENEW_LOOK;
+
+		time = renew->waited ? 0 : look;
+	}
+
+	renew->waited = waits && !renew->waited;
+
+	return time;
+
+}
+
+// the time of a response ended: what its client took while it waited, with the least that it has to take. A stream whose
+// own window is closed only has what left it, as its client can not take more of it
+// returns the milliseconds that it has now, 0 when it is not given more
+static u64 http_connection_renew_time (HttpConnection *connection) {
+
+	HttpConnectionRenew *renew = &connection->output_renew;
+	const HttpCerver *http_cerver = connection->receive.http_cerver;
+
+	u64 time = 0;
+
+	u64 now = 0;
+	if (
+		renew->counts && !http_connection_loop_is_stopping (connection) && !http_connection_output_is_failed (connection)
+		&& http_connection_confirmed (connection, &now)
+	) {
+		const bool own = connection->carrier
+			&& (__atomic_load_n (&connection->output_window, __ATOMIC_SEQ_CST) == HTTP_PRESSURE_WINDOW_STREAM);
+
+		const u64 before = own ? renew->left : renew->taken;
+		if (own) now = (u64) __atomic_load_n (&connection->output_sent, __ATOMIC_SEQ_CST);
+
+		const u64 took = (now > before) ? (now - before) : 0;
+
+		// one between two looks already took enough before the first
+		if (renew->waited || (took && (took >= http_pressure_least (http_cerver, renew->given)))) {
+			const u64 most = cerver_http_get_send_max_milliseconds (http_cerver);
+			const u64 total = connection->loop->now - renew->started;
+			const u64 left = (total < most) ? (most - total) : 0;
+
+			if (__atomic_load_n (&connection->output_pieces, __ATOMIC_SEQ_CST)) {
+				time = http_connection_renew_pieces (connection, !left);
+			}
+
+			else time = (left < connection->send_timeout) ? left : connection->send_timeout;
+		}
+	}
+
+	return time;
+
+}
+
+// one that is told when some of it was sent, without a stream, already has its time again with each byte that leaves, and
+// a connection that carries streams is not a response
+static bool http_connection_response_renews (const HttpConnection *connection) {
+
+	return connection->output_renew.applies && !connection->http2 && !connection->http3
+		&& (!connection->progress || http_connection_is_stream (connection));
+
+}
+
 // all the sends of a response take its send timeout at most, together: the time that its output waits for its
 // client counts from the part that started the wait until the output is sent, and the next wait has what is left.
 // A handler that writes many parts, or the end of its request, never gives the response more time
@@ -2304,6 +2483,10 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 	if (!connection->output_waits) {
 		connection->output_waits = true;
 		connection->output_since = connection->loop->now;
+
+		if (http_connection_response_renews (connection)) {
+			http_connection_renew_count (connection, connection->output_budget);
+		}
 
 		const bool whole = (connection->output_budget == connection->send_timeout);
 
@@ -5521,6 +5704,7 @@ static bool http_connection_stream_has_thread (const HttpConnection *connection)
 // it shares its connection with other streams, and each one sends a frame in its turn. What was sent while a thread
 // wrote it can give it one more once it is complete, when no thread waits.
 // One that waits for its turn while the other ones send also gets it, but only a few times
+// With the relief of the pools on, a client that took enough since its time started gives it again to any response
 // returns false when nothing moved, or for a connection with a socket whose request does not count its progress: its
 // output fails
 static bool http_connection_stream_output_rearm (HttpConnection *connection) {
@@ -5529,14 +5713,18 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 	const bool thread = http_connection_stream_has_thread (connection);
 
+	const u64 time = http_connection_response_renews (connection) ? http_connection_renew_time (connection) : 0;
+
 	if (
-		(connection->stream && (http2_output_deadline_expired (
+		time || (connection->stream && (http2_output_deadline_expired (
 			connection->carrier->http2, connection->stream, thread
 		) == HTTP2_OUTPUT_EXPIRED_REARM))
 		|| (connection->http3_request && http3_request_deadline_rearms (connection->http3_request, thread))
 	) {
-		connection->output_budget = connection->send_timeout;
+		connection->output_budget = time ? time : connection->send_timeout;
 		connection->output_waits = false;
+		connection->output_renew.counts = false;
+		if (time) (void) __atomic_add_fetch (&connection->output_renewed, 1, __ATOMIC_SEQ_CST);
 
 		http_connection_output_deadline (connection);
 

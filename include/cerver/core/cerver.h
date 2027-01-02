@@ -316,6 +316,8 @@ struct _Cerver {
 
 	/** @brief The SO_SNDTIMEO in seconds of the accepted connections, 0 disables it. */
 	u32 send_timeout;
+	/** @brief Somebody chose #send_timeout, also when it is the default: the responses of HTTP never get it again. */
+	bool send_timeout_set;
 
 	/**
 	 * @brief The pipe that wakes up the threads of the cerver that sleep when the cerver stops: the stop writes a

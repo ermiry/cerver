@@ -246,6 +246,10 @@ struct _HttpCerver {
 
 	/** @brief The most milliseconds that all the sends of a response take together, 0 uses the send timeout of the cerver (seconds). */
 	unsigned int send_timeout;
+	/** @brief A response whose client takes it gets its send timeout again, see cerver_http_set_send_progress (). Atomic. */
+	bool send_progress;
+	/** @brief The most milliseconds that the sends of a response take together when it does. Atomic. */
+	unsigned int send_max;
 
 	/** @brief What the responses that their clients did not read yet keep: only its limit is set before the cerver starts. */
 	HttpOutputHeld output;

@@ -216,6 +216,22 @@ CERVER_HIDDEN void http_pressure_sent (
 	const u64 own, const u64 bytes
 );
 
+/**
+ * @internal
+ * @brief The bytes that the peer of a socket confirmed so far.
+ *
+ * @param[out] full whether it says now that it has no room for a segment more, unchanged when its kernel does not tell
+ * @param[out] round_trip the one to the peer, in microseconds
+ * @return false when the kernel does not tell them
+ */
+CERVER_PRIVATE bool http_pressure_acked (const int sock_fd, u64 *acked, bool *full, u64 *round_trip);
+
+/** @internal @brief The bytes that a client has to take in some milliseconds, at the least speed of its cerver. */
+CERVER_PRIVATE u64 http_pressure_least (const struct _HttpCerver *http_cerver, const u64 milliseconds);
+
+/** @internal @brief Whether a pool has requests that wait and no thread that is free to take them. */
+CERVER_PRIVATE bool http_pressure_needs_thread (Thpool *thpool);
+
 /** @internal @brief The milliseconds of the clock of the pressure. */
 CERVER_PRIVATE u64 http_pressure_now (void);
 

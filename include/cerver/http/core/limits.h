@@ -248,6 +248,79 @@ CERVER_EXPORT void cerver_http_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets whether a response gets its send timeout again while its client takes it, in a cerver with the relief of
+ * the pools on. It is then by default, but the relief is off until cerver_http_set_send_pressure_relief () turns it on:
+ * without it, this changes nothing.
+ *
+ * The send timeout, 32 seconds by default, is all the time that a response waits for its client, so a healthy client that
+ * needs longer for a large one gets only a part of it. With this, when that time ends, what the client confirmed since the
+ * response started to wait, or since the last time, is compared with the least that a client has to take, the 8 KiB per
+ * second of cerver_http_set_send_pressure_min_rate (): one that took it has the send timeout again, and one that did not
+ * ends as before. The times that it gives are never more than cerver_http_set_send_max_milliseconds () together.
+ *
+ * It only applies when nobody chose a send timeout, with cerver_http_set_send_timeout_milliseconds (),
+ * cerver_set_send_timeout () or the settings of the endpoint, also when it is the same as the default: that one is still
+ * all the time of the response. A 0 is the default again. It is for the cervers with event loops: in one with a thread for
+ * each connection the send timeout is always all the time.
+ *
+ * In HTTP/2 and HTTP/3 what counts is what the client confirmed of its whole connection, as a stream that waits for its
+ * turn is not one of a client that does not read. When the client closed the window of the stream, only what left that
+ * stream counts. What makes a response of theirs go on without this, see cerver_http_set_send_timeout_milliseconds (),
+ * still does, also after the most time.
+ *
+ * A stream by pieces (cerver_http_response_stream_write ()) can last longer than the most time: after it, it only ends
+ * when a request waits for a thread of the pool whose thread sends it, with none of them free and up to a second later
+ * too. A deferred response that nobody completed also
+ * ends with the deadline of its request, whatever its client takes.
+ *
+ * What is measured is what the system of the client confirmed, not what its program read. A client that never reads,
+ * but whose system has room for the least of a send timeout, 256 KiB with the defaults, gets one more. So does one that
+ * stops after it took enough: the time that runs then was given for what it took before. And a system with
+ * a large buffer can confirm nothing for longer than a send timeout while its program reads from it, so a client that
+ * is over the least can still end. A cerver with large responses for those clients can choose a longer send timeout, that
+ * has to be enough for the whole response. Behind a proxy, the client is the proxy. A socket that does not tell what was
+ * confirmed, as one of a UNIX domain, is never given more time.
+ *
+ * No response gets its time again while its cerver stops.
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] progress false for the send timeout to be all the time of a response
+ * @since 3.0b-52
+ */
+CERVER_EXPORT void cerver_http_set_send_progress (CerverHttp *http_cerver, const bool progress);
+
+/**
+ * @brief Returns whether a response gets its send timeout again while its client takes it.
+ *
+ * @param[in] http_cerver the CerverHttp
+ * @return what cerver_http_set_send_progress () set, true by default, also when the relief that it needs is off; false
+ * for a NULL CerverHttp
+ * @since 3.0b-52
+ */
+CERVER_EXPORT bool cerver_http_get_send_progress (const CerverHttp *http_cerver);
+
+/**
+ * @brief Sets the most milliseconds that a response waits for its client when it gets its send timeout again, see
+ * cerver_http_set_send_progress (). They count from its first wait. The first send timeout is always whole, also when it is
+ * longer than this. A response of HTTP/3 has a whole one again when its handler returns, and it is looked at each half of
+ * one then, so it can end up to a send timeout and a half later than this.
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] send_max the milliseconds, 0 sets the default, #CERVER_HTTP_DEFAULT_SEND_MAX_MILLISECONDS
+ * @since 3.0b-52
+ */
+CERVER_EXPORT void cerver_http_set_send_max_milliseconds (CerverHttp *http_cerver, const unsigned int send_max);
+
+/**
+ * @brief Returns the most milliseconds that a response waits for its client when it gets its send timeout again.
+ *
+ * @param[in] http_cerver the CerverHttp
+ * @return the milliseconds; 0 for a NULL CerverHttp
+ * @since 3.0b-52
+ */
+CERVER_EXPORT unsigned int cerver_http_get_send_max_milliseconds (const CerverHttp *http_cerver);
+
+/**
  * @brief Sets how much memory the responses that their clients did not read yet take before they keep their threads.
  *
  * A thread of a pool that sends a whole response does not wait for its client: the event loop of its connection ends it,
@@ -345,6 +418,9 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  * The relief is off by default because it can also end the response of a client that does read, while the pool is under
  * pressure: one that takes its response slowly, or one that stops for around three seconds or more when it took too
  * little to pay for that time.
+ *
+ * Turning it on also gives the send timeout again to a response while its client takes it, see
+ * cerver_http_set_send_progress ().
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] relief true to end them; false, the default, for responses that always wait until their send timeout
