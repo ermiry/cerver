@@ -13,6 +13,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include "../test.h"
 #include "faults.h"
 
 // the allocators of glibc, exported for the programs that replace malloc ()
@@ -59,9 +60,8 @@ typedef int (*FaultsPipe) (int *fds, int flags);
 
 typedef int (*FaultsThpoolAdd) (Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args);
 
-// what thpool_add_work_with_reject () returns when it does not take the work, and the time between two looks at the hold
+// what thpool_add_work_with_reject () returns when it does not take the work
 #define FAULTS_THPOOL_REFUSED			1
-#define FAULTS_THPOOL_NANOSECONDS		1000000
 
 // read and written atomically
 static bool faults_thpool_held = false;
@@ -220,12 +220,10 @@ FAULTS_LINKAGE int thpool_add_work_with_reject (
 	Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args
 ) {
 
-	static const struct timespec interval = { 0, FAULTS_THPOOL_NANOSECONDS };
-
 	int result = FAULTS_THPOOL_REFUSED;
 
 	if (faults_fails (FAULTS_FUNCTION_THPOOL, FAULTS_ANY_SIZE)) {
-		while (__atomic_load_n (&faults_thpool_held, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+		test_wait_until (!__atomic_load_n (&faults_thpool_held, __ATOMIC_ACQUIRE));
 	}
 
 	else {
@@ -576,7 +574,7 @@ static FaultsPipe faults_pipe_next (void) {
 
 }
 
-FAULTS_LINKAGE int pipe2 (int *fds, int flags) FAULTS_NO_THROW {
+FAULTS_LINKAGE int pipe2 (int fds[2], int flags) FAULTS_NO_THROW {
 
 	FaultsPipe next = faults_pipe_next ();
 
