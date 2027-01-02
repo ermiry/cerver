@@ -135,7 +135,7 @@ void http2_stream_priority_route (
 }
 
 // only the members that a value has are set: one that it does not have keeps each of two different priorities
-static void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
+void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
 
 	Http2Priority first = { 0, false };
 	Http2Priority second = { HTTP2_PRIORITY_URGENCIES - 1, true };

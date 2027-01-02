@@ -215,6 +215,12 @@ CERVER_HIDDEN void http3_session_delete (Http3Session *session);
 /** @internal @brief The turn of its connection in a lane, shared by its requests; NULL when they take no turns. */
 CERVER_HIDDEN EventTurn *http3_request_turn (Http3Request *request, const unsigned int lane);
 
+/** @internal @brief The priority of the endpoint of a request is used instead of the one of its client. */
+CERVER_HIDDEN void http3_request_priority_route (Http3Request *request, const Http2Priority *priority);
+
+/** @internal @brief The urgency of the response of a request, the default one after its stream ended. */
+CERVER_HIDDEN u8 http3_request_urgency (const Http3Request *request);
+
 /** @internal @brief The deadline of its output starts: what is sent counts from here. */
 CERVER_HIDDEN void http3_request_deadline_armed (Http3Request *request);
 

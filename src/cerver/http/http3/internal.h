@@ -307,6 +307,12 @@ typedef struct Http3Stream {
 	/** @internal @brief Nothing else is done with it. */
 	bool done;
 
+	/** @internal @brief The priority that its client asked for, and what the application says instead. */
+	Http2Priority priority;
+	Http2PriorityOverride override;
+	/** @internal @brief A PRIORITY_UPDATE said it: the header of its request does not change it. */
+	bool updated;
+
 	/** @internal @brief The next one of its connection. */
 	struct Http3Stream *next;
 
@@ -352,6 +358,19 @@ typedef struct Http3Options {
 
 } Http3Options;
 
+/** @internal @brief The priorities of requests that did not arrive yet that a connection remembers. */
+#define HTTP3_PRIORITY_UPDATES					(1 << 5)
+
+/** @internal @brief The PRIORITY_UPDATE frame of a request that did not arrive yet. */
+typedef struct Http3PriorityUpdate {
+
+	/** @internal @brief The stream of the request. */
+	u64 id;
+	/** @internal @brief What its client said. */
+	Http2Priority priority;
+
+} Http3PriorityUpdate;
+
 /** @internal @brief The side of HTTP/3 of a server in a connection of QUIC. */
 typedef struct Http3Connection {
 
@@ -384,6 +403,15 @@ typedef struct Http3Connection {
 	u64 next_request;
 	/** @internal @brief The requests from this id are not taken: the last GOAWAY that was sent, QUIC_VARINT_MAX without one. */
 	u64 goaway;
+
+	/** @internal @brief The client said a priority: without it the responses take turns. */
+	bool prioritized;
+	/** @internal @brief The priorities of requests that did not arrive yet, the last ones. */
+	Http3PriorityUpdate updates[HTTP3_PRIORITY_UPDATES];
+	unsigned int n_updates;
+	/** @internal @brief The one of the header of the head that is being decoded, and whether it has one. */
+	Http2Priority head_priority;
+	bool head_prioritized;
 
 	/** @internal @brief The memory where the fields are decoded, and the head that is built with them. */
 	Http3Qpack qpack;
@@ -444,6 +472,33 @@ CERVER_PRIVATE void http3_stream_reset (Http3Stream *stream, const Http3Error er
 
 /** @internal @brief The owner gave the whole response, and does not use the request after this: what is left of it is dropped. */
 CERVER_PRIVATE void http3_stream_finish (Http3Stream *stream);
+
+#pragma endregion
+
+#pragma region priorities
+
+/** @internal @brief A request arrived: it takes the priority that came before it, or the default one. */
+CERVER_HIDDEN void http3_stream_priority_begin (Http3Stream *stream);
+
+/** @internal @brief Reads the header of the priority of the head that is being decoded, any other field is nothing. */
+CERVER_HIDDEN void http3_priority_field (Http3Connection *connection, const Http2HpackField *field);
+
+/** @internal @brief The head was decoded: its request takes the priority of its header, except after a PRIORITY_UPDATE. */
+CERVER_HIDDEN void http3_stream_priority_head (Http3Stream *stream);
+
+/** @internal @brief A PRIORITY_UPDATE of a request arrived (RFC 9218 section 7.2). Returns the error of the connection. */
+CERVER_HIDDEN Http3Error http3_connection_priority_update (
+	Http3Connection *connection, const u64 id, const char *value, const size_t length
+);
+
+/** @internal @brief The priority of the endpoint of a request is used instead of the one of its client. */
+CERVER_PRIVATE void http3_stream_priority_route (Http3Stream *stream, const Http2Priority *priority);
+
+/** @internal @brief The header of a response changes its priority (RFC 9218 section 8). */
+CERVER_PRIVATE void http3_stream_priority_response (Http3Stream *stream, const char *value, const size_t length);
+
+/** @internal @brief The urgency of the response of a request, from 0 to 7. */
+CERVER_HIDDEN u8 http3_stream_urgency (const Http3Stream *stream);
 
 #pragma endregion
 

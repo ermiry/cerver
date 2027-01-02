@@ -18,9 +18,6 @@
 // the payload of the SETTINGS and the GOAWAY of cerver are never larger
 #define HTTP3_OWN_FRAME_MAX					64
 
-// the last two bits of the id of a stream that a client opens for a request
-#define HTTP3_REQUEST_ID_MASK				0x03
-
 // from the id of a request to the next one
 #define HTTP3_REQUEST_ID_STEP				4
 
@@ -264,7 +261,10 @@ u8 http3_connection_goaway (Http3Connection *connection, const bool last) {
 
 static int http3_request_field (void *data, const Http2HpackField *field) {
 
-	(void) http2_request_head_add ((Http2RequestHead *) data, field);
+	Http3Connection *connection = (Http3Connection *) data;
+
+	(void) http2_request_head_add (&connection->head, field);
+	http3_priority_field (connection, field);
 
 	return 0;
 
@@ -336,9 +336,10 @@ static void http3_request_head (Http3Stream *stream, const u8 *section, const si
 
 	if (!stream->oversized) {
 		http2_request_head_begin (&connection->head);
+		connection->head_prioritized = false;
 		result = http3_qpack_decode (
 			&connection->qpack, section, length, connection->options.max_field_section_size,
-			http3_request_field, &connection->head
+			http3_request_field, connection
 		);
 
 		if (result == HTTP3_QPACK_RESULT_NONE) error = http2_request_head_complete (&connection->head, &head);
@@ -354,7 +355,10 @@ static void http3_request_head (Http3Stream *stream, const u8 *section, const si
 
 	else if (http3_request_is_malformed (error)) http3_stream_fail (stream, HTTP3_ERROR_MESSAGE_ERROR);
 
-	else http3_request_start (stream, error, &head);
+	else {
+		http3_stream_priority_head (stream);
+		http3_request_start (stream, error, &head);
+	}
 
 }
 
@@ -523,8 +527,11 @@ static Http3Error http3_control_payload (Http3Stream *stream, const u8 *payload,
 				connection->max_push = id;
 				break;
 
-			// a hint: only what it is about is checked (RFC 9218 section 7.2)
-			default: if (id & HTTP3_REQUEST_ID_MASK) error = HTTP3_ERROR_ID_ERROR; break;
+			default:
+				error = http3_connection_priority_update (
+					connection, id, (const char *) payload + reader.position, length - reader.position
+				);
+				break;
 		}
 	}
 
@@ -777,7 +784,10 @@ static void http3_connection_accept (Http3Connection *connection) {
 			// the client can send it again in another connection
 			if (quic->id >= connection->goaway) http3_stream_fail (stream, HTTP3_ERROR_REQUEST_REJECTED);
 
-			else if (quic->id >= connection->next_request) connection->next_request = quic->id + HTTP3_REQUEST_ID_STEP;
+			else {
+				if (quic->id >= connection->next_request) connection->next_request = quic->id + HTTP3_REQUEST_ID_STEP;
+				http3_stream_priority_begin (stream);
+			}
 		}
 
 		if (connection->error == HTTP3_ERROR_NONE) quic = quic_streams_accept (connection->quic);

@@ -115,6 +115,20 @@ static u8 http3_response_field_add (Http3ResponseHead *head, const Http2HpackFie
 
 }
 
+// the header of a response changes its priority
+static void http3_response_head_priority (const Http3ResponseHead *head, Http3Stream *stream) {
+
+	const size_t length = strlen (HTTP2_PRIORITY_HEADER);
+
+	for (size_t i = 0; i < head->count; i++) {
+		const Http2HpackField *field = &head->fields[i];
+		if ((field->name_length == length) && !memcmp (field->name, HTTP2_PRIORITY_HEADER, length)) {
+			http3_stream_priority_response (stream, field->value, field->value_length);
+		}
+	}
+
+}
+
 static void http3_response_head_end (Http3ResponseHead *head) {
 
 	free (head->bytes);
@@ -204,6 +218,8 @@ Http3ResponseResult http3_response_head_send (
 
 				else if (!http3_stream_fields_send (stream, own.fields, own.count, end)) {
 					result = HTTP3_RESPONSE_RESULT_SENT;
+
+					if (!interim) http3_response_head_priority (&own, stream);
 
 					response->head_sent = !interim;
 					response->end_sent = end;

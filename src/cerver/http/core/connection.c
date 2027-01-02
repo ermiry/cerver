@@ -486,6 +486,10 @@ void http_connection_endpoint_settings (
 		http2_stream_priority_route (connection->carrier->http2, connection->stream, &resolved->priority);
 	}
 
+	else if ((resolved->set & HTTP_ROUTE_SETTING_PRIORITY) && connection->http3_request) {
+		http3_request_priority_route (connection->http3_request, &resolved->priority);
+	}
+
 }
 
 #pragma endregion
@@ -2378,7 +2382,11 @@ EventTurn *http_connection_turn (HttpConnection *connection) {
 
 u8 http_connection_urgency (const HttpConnection *connection) {
 
-	return connection->stream ? connection->stream->schedule.priority.urgency : HTTP2_PRIORITY_DEFAULT_URGENCY;
+	u8 urgency = HTTP2_PRIORITY_DEFAULT_URGENCY;
+	if (connection->stream) urgency = connection->stream->schedule.priority.urgency;
+	else if (connection->http3_request) urgency = http3_request_urgency (connection->http3_request);
+
+	return urgency;
 
 }
 

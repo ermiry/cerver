@@ -164,6 +164,18 @@ EventTurn *http3_request_turn (Http3Request *request, const unsigned int lane) {
 
 }
 
+void http3_request_priority_route (Http3Request *request, const Http2Priority *priority) {
+
+	if (request->stream) http3_stream_priority_route (request->stream, priority);
+
+}
+
+u8 http3_request_urgency (const Http3Request *request) {
+
+	return request->stream ? http3_stream_urgency (request->stream) : HTTP2_PRIORITY_DEFAULT_URGENCY;
+
+}
+
 void http3_request_deadline_armed (Http3Request *request) {
 
 	request->sent_armed = request->sent;

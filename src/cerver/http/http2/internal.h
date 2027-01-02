@@ -1530,6 +1530,12 @@ CERVER_HIDDEN void http2_stream_priority_route (
 
 /**
  * @internal
+ * @brief Keeps the members that a value of the header of the priority of a response has.
+ */
+CERVER_HIDDEN void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length);
+
+/**
+ * @internal
  * @brief Whether the response of a stream can end as a whole one: its head left, and all the bytes that it said.
  *
  * @param[in] stream the stream
