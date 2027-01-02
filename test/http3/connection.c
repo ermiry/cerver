@@ -1163,6 +1163,29 @@ static void test_connection_drain_reset (void) {
 
 }
 
+// a request that its client leaves before its head costs as much as a frame of control
+static void test_connection_headless_reset (void) {
+
+	ConnectionTest *test = connection_test_ready ();
+	const u64 before = test->http3->control_frames;
+
+	// the type of a HEADERS, and nothing else
+	static const u8 start[] = { 0x01 };
+	QuicStream *stream = quic_streams_open (&test->client, true);
+	test_check_ptr (stream);
+	connection_write (stream, start, sizeof (start), false);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+
+	quic_stream_reset (stream, HTTP3_ERROR_REQUEST_CANCELLED);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+	connection_said (test, "");
+
+	test_check_unsigned_eq (test->http3->control_frames, before + 1, NULL);
+
+	connection_test_delete (test);
+
+}
+
 void http3_tests_connection (void) {
 
 	(void) printf ("Testing HTTP/3 connection...\n");
@@ -1182,5 +1205,6 @@ void http3_tests_connection (void) {
 	test_run (test_connection_priority_response);
 	test_run (test_connection_control_stopped);
 	test_run (test_connection_drain_reset);
+	test_run (test_connection_headless_reset);
 
 }

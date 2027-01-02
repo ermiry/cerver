@@ -752,6 +752,15 @@ static bool http3_stream_step (Http3Stream *stream) {
 }
 
 // what the client sends ended, or was cancelled
+// its owner counts the ones that it knows; one without its head costs as much as a frame of control
+static void http3_stream_cancelled (Http3Stream *stream) {
+
+	if (!stream->owned) stream->connection->control_frames += 1;
+
+	http3_stream_fail (stream, HTTP3_ERROR_REQUEST_CANCELLED);
+
+}
+
 static void http3_stream_check_end (Http3Stream *stream, const QuicStreamState state) {
 
 	Http3Connection *connection = stream->connection;
@@ -764,7 +773,7 @@ static void http3_stream_check_end (Http3Stream *stream, const QuicStreamState s
 
 	else if (stream->kind != HTTP3_STREAM_KIND_REQUEST) http3_connection_fail (connection, HTTP3_ERROR_CLOSED_CRITICAL_STREAM);
 
-	else if (state == QUIC_STREAM_STATE_RESET) http3_stream_fail (stream, HTTP3_ERROR_REQUEST_CANCELLED);
+	else if (state == QUIC_STREAM_STATE_RESET) http3_stream_cancelled (stream);
 
 	// half of a frame (RFC 9114 section 7.1)
 	else if (stream->framed || stream->header.length) http3_connection_fail (connection, HTTP3_ERROR_FRAME_ERROR);
@@ -791,7 +800,7 @@ static void http3_stream_receive (Http3Stream *stream) {
 	if (
 		!stream->done && stream->quic->sends
 		&& (quic_stream_send_state (stream->quic, NULL) == QUIC_STREAM_STATE_RESET)
-	) http3_stream_fail (stream, HTTP3_ERROR_REQUEST_CANCELLED);
+	) http3_stream_cancelled (stream);
 
 }
 
