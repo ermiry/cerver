@@ -4915,19 +4915,25 @@ static void test_server_pressure_healthy (void) {
 // the bytes per second of a client that takes less than the least, and of one that takes more
 #define SERVER_DRIP_SLOW					3072
 #define SERVER_DRIP_ENOUGH					32768
-// the secs in which a response ends, the ones in which none does, and the ones before the request
+// the secs in which a response ends, the ones in which none does, and the ones before the request, without slow clients
+// and with them
 #define SERVER_DRIP_SECONDS					10
 #define SERVER_DRIP_HEALTHY					6
 #define SERVER_DRIP_BEFORE					1
+#define SERVER_DRIP_WATCHED					4.03
+// between the starts of two clients, in ms: their threads look four times in a second
+#define SERVER_DRIP_APART					62
 #define SERVER_DRIP_PACE					250
 // the milliseconds in which each one reads what came
 #define SERVER_DRIP_TAKE					5
 
-// each thread of the pool waits for a client that opens its windows a little, again and again, each one at its turn: what is
-// counted changes each time that they close. The first ones take less than the least
-// that is asked: one of them ends for the request that waits, and never the ones of the others. With none of them, no
-// response ends. A client opens the window of its stream and the one of its connection, or only the last one
+// each thread of the pool waits for a client that opens its windows a little, again and again, each one at its turn: what
+// is counted changes each time that they close. The last ones take less than the least that is asked: one of them ends
+// for the request that waits, and never the ones of the others. With none of them, no response ends. A client opens the
+// window of its stream and the one of its connection, or only the last one
 static void server_pressure_drip (const unsigned int n_slow, const unsigned int every, const bool connection_only) {
+
+	const unsigned int n_healthy = SERVER_TEST_THREADS - n_slow;
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 	ServerTest *server = server_test_start (NULL);
@@ -4941,7 +4947,10 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = 1 << 24;
 
-	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+	// each thread looks at its response at a time of its own, and the ones of the slow clients after the other ones: the
+	// one that looks is not the one whose client takes the least
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST);
+	double start = 0;
 
 	Http2TestClient clients[SERVER_TEST_THREADS];
 	Http2TestResponse taken[SERVER_TEST_THREADS];
@@ -4952,10 +4961,16 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 
 		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
 		http2_client_response_init (&taken[index], 1);
-	}
-	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
 
-	const double asks = test_wait_now () + SERVER_DRIP_BEFORE;
+		const unsigned int expected = handled + index + 1;
+		test_check_unsigned_eq (test_wait_counter (&server_test_handled, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+		start = test_wait_now ();
+		server_order_sleep (SERVER_DRIP_APART);
+	}
+
+	// the slow ones were watched for long enough when the request comes, that is after the last look of all of them
+	const double asks = start + (n_slow ? SERVER_DRIP_WATCHED : SERVER_DRIP_BEFORE);
 	const double end = asks + (n_slow ? (SERVER_DRIP_SECONDS * test_time_scale ()) : SERVER_DRIP_HEALTHY);
 
 	double opened[SERVER_TEST_THREADS];
@@ -4966,7 +4981,7 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 	for (unsigned int turn = 0; !answered && (test_wait_now () < end); turn++) {
 		const unsigned int index = turn % SERVER_TEST_THREADS;
 		const double now = test_wait_now ();
-		const u32 bytes = (u32) ((now - opened[index]) * ((index < n_slow) ? SERVER_DRIP_SLOW : SERVER_DRIP_ENOUGH));
+		const u32 bytes = (u32) ((now - opened[index]) * ((index >= n_healthy) ? SERVER_DRIP_SLOW : SERVER_DRIP_ENOUGH));
 
 		if (!taken[index].reset && bytes) {
 			opened[index] = now;
@@ -5001,8 +5016,8 @@ static void server_pressure_drip (const unsigned int n_slow, const unsigned int 
 		test_check_unsigned_eq (cuts, 0, "a client that takes more than the least lost its response");
 	}
 
-	for (unsigned int index = n_slow; index < SERVER_TEST_THREADS; index++) {
-		(void) http2_client_collect (&clients[index], &taken[index], 1, SERVER_DRIP_TAKE);
+	for (unsigned int index = 0; index < n_healthy; index++) {
+		(void) http2_client_collect (&clients[index], &taken[index], 1, HTTP2_TEST_CLIENT_QUIET);
 		test_check_false (taken[index].reset);
 	}
 
