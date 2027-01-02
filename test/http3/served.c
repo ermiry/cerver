@@ -29,6 +29,7 @@
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
+#include <cerver/http/gateway/gateway.h>
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/http3/http3.h>
 #include <cerver/http/requests/request.h>
@@ -156,6 +157,30 @@ static void served_tls_handler (CerverHttpContext *context) {
 
 }
 
+// a browser asks for the others from here, and tells in its title how each one came
+static void served_page_handler (CerverHttpContext *context) {
+
+	static const char page[] =
+		"<!DOCTYPE html><html><head><title>waits</title></head><body><script>\n"
+		"const get = async (path, options) => (await (await fetch (path, options)).arrayBuffer ()).byteLength;\n"
+		"const run = async () => {\n"
+		"	const sizes = [await get ('/h3/text')];\n"
+		"	for (const group of ['h3', 'pool']) for (const name of ['big', 'file', 'stream']) sizes.push (await get (`/${group}/${name}`));\n"
+		"	const body = new Uint8Array (1000003).fill (7);\n"
+		"	const upload = await (await fetch ('/pool/upload', { method: 'POST', body })).text ();\n"
+		"	const many = await Promise.all (Array.from ({ length: 100 }, (none, i) => get (`/pool/text?n=${i}`)));\n"
+		"	const entries = performance.getEntriesByType ('resource').concat (performance.getEntriesByType ('navigation'));\n"
+		"	const protocols = {};\n"
+		"	for (const entry of entries) protocols[entry.nextHopProtocol] = (protocols[entry.nextHopProtocol] || 0) + 1;\n"
+		"	return JSON.stringify ({ sizes, upload, many: many.filter ((size) => size === 17).length, protocols });\n"
+		"};\n"
+		"run ().then ((text) => { document.title = text; }, (error) => { document.title = `failed: ${error}`; });\n"
+		"</script></body></html>\n";
+
+	(void) cerver_http_response_send_content (context, HTTP_CONTENT_TYPE_HTML, page, sizeof (page) - 1);
+
+}
+
 // the place that the endpoint gives to its response before the ones of the others
 static void served_priority_handler (CerverHttpContext *context) {
 
@@ -246,6 +271,7 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (group, "deferred", served_deferred_handler);
 	served_route (group, "memory", served_memory_handler);
 	served_route (group, "short", served_short_handler);
+	served_route (group, "page", served_page_handler);
 	served_route (group, "default", served_priority_handler);
 	CerverHttpEndpoint *first = cerver_http_group_get (group, "first", served_priority_handler);
 	test_check_ptr (first);
@@ -1255,6 +1281,156 @@ static void test_served_end (void) {
 
 }
 
+static u16 served_origin_port = 0;
+
+// its client can not find the end of the response
+static void served_abort_handler (CerverHttpContext *context) {
+
+	if (!cerver_http_response_stream_begin (context)) {
+		(void) cerver_http_response_stream_write (context, served_big, SERVED_PART_SIZE);
+		(void) cerver_http_response_stream_abort (context);
+	}
+
+}
+
+static void served_origin_routes (CerverHttp *http_cerver) {
+
+	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "behind");
+	test_check_ptr (group);
+	cerver_http_group_set_pool (group, HTTP_POOL_DEFAULT_NAME);
+	served_route (group, "text", served_text_handler);
+	served_route (group, "big", served_big_handler);
+	served_route (group, "stream", served_stream_handler);
+	served_route (group, "abort", served_abort_handler);
+	CerverHttpEndpoint *upload = cerver_http_group_post (group, "upload", served_upload_handler);
+	test_check_ptr (upload);
+	cerver_http_endpoint_set_max_body_size (upload, SERVED_BIG_SIZE);
+
+}
+
+static void served_gateway_routes (CerverHttp *http_cerver) {
+
+	char url[SERVED_TEXT_SIZE];
+	(void) snprintf (url, sizeof (url), "http://127.0.0.1:%u", (unsigned int) served_origin_port);
+
+	CerverHttpGateway *gateway = cerver_http_gateway_create (http_cerver, "/behind");
+	test_check_ptr (gateway);
+	test_check_unsigned_eq (cerver_http_gateway_add_server (gateway, url, 1), 0, NULL);
+	cerver_http_group_set_max_body_size (cerver_http_gateway_get_group (gateway), SERVED_BIG_SIZE);
+
+}
+
+// a gateway takes the bodies by pieces and is told when the output of its client has room: its clients of HTTP/3 get
+// what its servers of HTTP/1.1 say, also that a response was cut
+static void test_served_gateway (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.clear = true;
+	options.without = true;
+	options.routes = served_origin_routes;
+	ServedTest origin;
+	served_start (&origin, &options);
+	served_until (cerver_is_running (origin.cerver), "the server of the gateway did not start");
+	served_origin_port = origin.port;
+
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.routes = served_gateway_routes;
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	const H3Exchange *text = served_get (client, "/behind/text");
+	const H3Exchange *big = served_get (client, "/behind/big");
+	const H3Exchange *stream = served_get (client, "/behind/stream");
+	const H3Exchange *upload = h3_client_ask (client, "POST", "/behind/upload", served_big, SERVED_BIG_SIZE, SERVED_BIG_SIZE);
+	const H3Exchange *chunked = h3_client_ask (client, "POST", "/behind/upload", served_big, SERVED_UPLOAD_SIZE, -1);
+	h3_client_wait (client);
+	served_check_text (text, "hello from cerver");
+	served_check (big, 200, served_big, SERVED_BIG_SIZE);
+	served_check (stream, 200, served_big, SERVED_STREAM_PIECES * SERVED_STREAM_PIECE_SIZE);
+
+	unsigned long sum = 0;
+	char expected[SERVED_TEXT_SIZE];
+	for (size_t i = 0; i < SERVED_BIG_SIZE; i++) {
+		sum += (unsigned char) served_big[i];
+		if (i == (SERVED_UPLOAD_SIZE - 1)) {
+			(void) snprintf (expected, sizeof (expected), "%lu %lu", (unsigned long) SERVED_UPLOAD_SIZE, sum);
+			served_check_text (chunked, expected);
+		}
+	}
+	(void) snprintf (expected, sizeof (expected), "%lu %lu", (unsigned long) SERVED_BIG_SIZE, sum);
+	served_check_text (upload, expected);
+
+	const H3Exchange *aborted = served_get (client, "/behind/abort");
+	h3_client_wait (client);
+	test_check (aborted->cancelled, "a response that was cut ended as a whole one");
+
+	// its client leaves in the middle
+	H3Exchange *left = served_get (client, "/behind/big");
+	while (!left->length) h3_client_step (client);
+	h3_client_leave (left);
+	const H3Exchange *after = served_get (client, "/behind/text");
+	h3_client_wait (client);
+	served_check_text (after, "hello from cerver");
+
+	h3_client_delete (client);
+	served_stop (&test);
+	served_stop (&origin);
+
+}
+
+static u64 served_failures (const ServedTest *test, const TlsFailure failure) {
+
+	TlsStats stats;
+	test_check_unsigned_eq (cerver_tls_get_stats (test->cerver, &stats), 0, NULL);
+
+	return stats.failures[failure];
+
+}
+
+// the handshakes of QUIC that fail are in the stats of TLS, each one once and with its reason
+static void test_served_failures (void) {
+
+	ServedTest test;
+	served_start (&test, NULL);
+
+	// its client leaves
+	H3Client *client = h3_client_begin (test.port);
+	h3_client_send_only (client);
+	(void) usleep (SERVED_END_PAUSE);
+	h3_client_delete (client);
+	served_until (served_failures (&test, TLS_FAILURE_CLOSED), "a handshake that its client left was not counted");
+
+	// its client does not know who signed the certificate
+	TestCertificates others = *served_certificates;
+	(void) memcpy (others.authority, served_certificates->stranger_chain, sizeof (others.authority));
+	h3_client_context_delete ();
+	h3_client_context_create (&others, false);
+	client = h3_client_begin (test.port);
+	h3_client_wait_end (client);
+	h3_client_delete (client);
+	served_until (served_failures (&test, TLS_FAILURE_CERTIFICATE), "a certificate that was not verified was not counted");
+	h3_client_context_delete ();
+	h3_client_context_create (served_certificates, false);
+
+	// one that ends is not a failure
+	client = h3_client_create (test.port);
+	(void) served_get (client, "/h3/text");
+	h3_client_wait (client);
+	h3_client_delete (client);
+
+	TlsStats stats;
+	test_check_unsigned_eq (cerver_tls_get_stats (test.cerver, &stats), 0, NULL);
+	test_check_unsigned_eq (stats.handshakes, 1, NULL);
+	u64 failures = 0;
+	for (unsigned int i = 0; i < TLS_FAILURE_COUNT; i++) failures += stats.failures[i];
+	test_check_unsigned_eq (failures, 2, NULL);
+
+	served_stop (&test);
+
+}
+
 // a client that takes a response slowly, but that never stops, is not cut
 static void test_served_slow (void) {
 
@@ -1806,6 +1982,8 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_slow);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
+	test_run (test_served_gateway);
+	test_run (test_served_failures);
 	test_run (test_served_end);
 	test_run (test_served_end_rests);
 	test_run (test_served_end_waits);
@@ -1818,6 +1996,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_without);
 
 	http3_tests_tunnel ();
+	http3_tests_body ();
 
 	h3_client_context_delete ();
 	served_data_end ();
