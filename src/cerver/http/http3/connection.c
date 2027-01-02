@@ -707,9 +707,11 @@ static void http3_stream_typed (Http3Stream *stream, const u64 type) {
 		// only a server pushes
 		case HTTP3_STREAM_TYPE_PUSH: http3_connection_fail (connection, HTTP3_ERROR_STREAM_CREATION_ERROR); break;
 
+		// it costs as much as a frame of control, and its client can open another one
 		default:
 			quic_stream_stop (stream->quic, HTTP3_ERROR_STREAM_CREATION_ERROR);
 			stream->done = true;
+			connection->control_frames += 1;
 			break;
 	}
 
