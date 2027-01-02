@@ -37,6 +37,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include <cerver/threads/thpool.h>
+
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
 
@@ -61,6 +63,8 @@
 #define SERVED_LINGER_MOST				3000
 
 #define SERVED_THREADS				4
+#define SERVED_READERS				6
+#define SERVED_READERS_TIMEOUT		(1 << 20)
 #define SERVED_LOOPS				4
 #define SERVED_BIG_SIZE				3000017
 #define SERVED_WHOLE_SIZE			200000
@@ -1461,6 +1465,100 @@ static void test_served_slow (void) {
 
 }
 
+static u64 served_completed (const ServedTest *test) {
+
+	ThpoolStats stats;
+	thpool_get_stats (test->cerver->thpool, &stats);
+
+	return (u64) stats.completed_jobs;
+
+}
+
+// a client asks for a large response and reads nothing of it, until a thread of the pool wrote it
+static H3Exchange *served_unread (const ServedTest *test, H3Client *client, const char *path) {
+
+	const u64 completed = served_completed (test);
+
+	client->stopped = true;
+	H3Exchange *exchange = served_get (client, path);
+	h3_client_send_only (client);
+	served_until (served_completed (test) > completed, "the thread waits for a client that does not read");
+
+	return exchange;
+
+}
+
+// more clients than threads do not read a response that is whole: the pool answers the other ones, and each one gets
+// all of its response when it reads
+static void test_served_readers (void) {
+
+	static const char *const paths[] = { "/pool/big", "/pool/file" };
+
+	// far more than the waits of the test: only a thread that does not wait for its client ends before that
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	H3Client *clients[SERVED_READERS];
+	for (size_t i = 0; i < SERVED_READERS; i++) {
+		clients[i] = h3_client_create (test.port);
+		(void) served_unread (&test, clients[i], paths[i & 1]);
+	}
+
+	H3Client *other = h3_client_create (test.port);
+	const H3Exchange *exchange = served_get (other, "/pool/text");
+	h3_client_wait (other);
+	served_check_text (exchange, "hello from cerver");
+	h3_client_delete (other);
+
+	for (size_t i = 0; i < SERVED_READERS; i++) {
+		clients[i]->stopped = false;
+		h3_client_wait (clients[i]);
+		served_check (&clients[i]->exchanges[0], 200, served_big, SERVED_BIG_SIZE);
+		h3_client_delete (clients[i]);
+	}
+
+	served_until (!__atomic_load_n (&test.http_cerver->output.memory, __ATOMIC_SEQ_CST), "the memory of the responses is not back");
+	served_until (!__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), "the files of the responses are open");
+
+	served_stop (&test);
+
+}
+
+// the responses of one connection keep a part of the memory: over it, the thread of the next one waits for its client
+static void test_served_readers_connection (void) {
+
+	// far more than the waits of the test: only a thread that does not wait for its client ends before that
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	H3Client *client = h3_client_create (test.port);
+	const H3Exchange *first = served_unread (&test, client, "/pool/big");
+	const u64 completed = served_completed (&test);
+
+	const H3Exchange *second = served_get (client, "/pool/big");
+	h3_client_send_only (client);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == 1, "the second request has no thread");
+	(void) usleep (SERVED_SLOW_MICROSECONDS);
+	test_check_unsigned_eq (served_completed (&test), completed, "the thread did not wait");
+
+	client->stopped = false;
+	h3_client_wait (client);
+	served_check (first, 200, served_big, SERVED_BIG_SIZE);
+	served_check (second, 200, served_big, SERVED_BIG_SIZE);
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
 // the responses that their streams took complete are cut too when nobody takes them: the requests ended before
 static void test_served_late_whole (void) {
 
@@ -2072,6 +2170,8 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_unknown_streams);
 	test_run (test_served_late);
 	test_run (test_served_slow);
+	test_run (test_served_readers);
+	test_run (test_served_readers_connection);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
 	test_run (test_served_gateway);
