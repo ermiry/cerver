@@ -1008,6 +1008,10 @@ static void server_order_routes (CerverHttp *http_cerver) {
 	server_order_pool_route (member, "pause", server_order_pause_handler);
 	server_order_pool_route (member, "late", server_order_paused_handler);
 
+	// the same in a pool of its own, with one thread
+	server_turns_route (member, "narrow", server_order_waits_handler);
+	server_turns_route (member, "narrow/ok", server_test_ok_handler);
+
 }
 
 // the limits of the routes of test_server_limits (): one request in an hour, and one at the same time
@@ -4845,11 +4849,18 @@ static void test_server_order_threads (void) {
 #define SERVER_PRESSURE_TIMEOUT				(1 << 20)
 
 // a client keeps all the threads of a pool with its streams, that it does not read yet, and a request waits for one
-static ServerTest *server_pressure_start (Http2TestClient *client, Http2TestClient *other) {
+static ServerTest *server_pressure_start_with (
+	Http2TestClient *client, Http2TestClient *other,
+	const char *pool_name, const unsigned int threads, const char *waits, const char *asked
+) {
 
 	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
 
 	ServerTest *server = server_test_start (NULL);
+
+	const HttpPool *pool = cerver_http_pool_get_with_name (server->http_cerver, pool_name);
+	test_check_ptr (pool);
+	Thpool *thpool = pool->thpool ? pool->thpool : server->cerver->thpool;
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = HTTP2_WINDOW_MAX_SIZE;
@@ -4868,22 +4879,46 @@ static ServerTest *server_pressure_start (Http2TestClient *client, Http2TestClie
 	server_order_request (client, 1, "/order/endless", NULL);
 	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
 
-	handled += SERVER_TEST_THREADS;
-	for (unsigned int index = 1; index <= SERVER_TEST_THREADS; index++) {
-		server_order_request (client, (2 * index) + 1, "/member/waits", "u=7");
+	handled += threads;
+	for (unsigned int index = 1; index <= threads; index++) {
+		server_order_request (client, (2 * index) + 1, waits, "u=7");
 	}
 	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
 
 	http2_client_connect (other, server->port);
-	http2_client_request (other, 1, "GET", "/http2/pool", NULL, 0, true);
+	http2_client_request (other, 1, "GET", asked, NULL, 0, true);
 
 	const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
-	while (!thpool_get_queued (server->cerver->thpool)) {
+	while (!thpool_get_queued (thpool)) {
 		test_check (test_wait_now () < end, "the request does not wait for a thread");
 		(void) usleep (SERVER_ORDER_WAITS_PAUSE * 1000);
 	}
 
 	return server;
+
+}
+
+static ServerTest *server_pressure_start (Http2TestClient *client, Http2TestClient *other) {
+
+	return server_pressure_start_with (
+		client, other, HTTP_POOL_DEFAULT_NAME, SERVER_TEST_THREADS, "/member/waits", "/http2/pool"
+	);
+
+}
+
+static void server_pressure_silent (ServerTest *server, Http2TestClient *client, Http2TestClient *other) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (other, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (other);
+	http2_client_close (client);
+	server_test_stop (server);
 
 }
 
@@ -4894,17 +4929,20 @@ static void test_server_pressure_silent (void) {
 	Http2TestClient other;
 	ServerTest *server = server_pressure_start (&client, &other);
 
-	Http2TestResponse response;
-	http2_client_response_init (&response, 1);
-	test_check_true (http2_client_collect (&other, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
-	server_test_check_ok (&response);
-	http2_client_response_end (&response);
+	server_pressure_silent (server, &client, &other);
 
-	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+}
 
-	http2_client_close (&other);
-	http2_client_close (&client);
-	server_test_stop (server);
+// the same in the pool that the endpoint chose: the threads of the default one are free, and are not the ones it needs
+static void test_server_pressure_pool (void) {
+
+	Http2TestClient client;
+	Http2TestClient other;
+	ServerTest *server = server_pressure_start_with (
+		&client, &other, server_test_narrow_name, 1, "/member/narrow", "/member/narrow/ok"
+	);
+
+	server_pressure_silent (server, &client, &other);
 
 }
 
@@ -10031,6 +10069,7 @@ void http2_tests_server (void) {
 	test_run (test_server_order_updates_many);
 	test_run (test_server_order_threads);
 	test_run (test_server_pressure_silent);
+	test_run (test_server_pressure_pool);
 	test_run (test_server_pressure_healthy);
 	test_run (test_server_pressure_drip);
 	test_run (test_server_pressure_drip_paces);
