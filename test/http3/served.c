@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <netinet/in.h>
@@ -51,10 +52,14 @@
 
 // the microseconds that a client says nothing
 #define SERVED_END_PAUSE				100000
+#define SERVED_REST_MILLISECONDS		1000
 
 #define SERVED_THREADS				4
 #define SERVED_LOOPS				4
 #define SERVED_BIG_SIZE				3000017
+#define SERVED_WHOLE_SIZE			200000
+#define SERVED_WHOLE_REQUESTS		12
+#define SERVED_CONTROL_FRAMES		50
 #define SERVED_DRAIN_SECONDS		5
 #define SERVED_STREAM_PIECES		64
 #define SERVED_STREAM_PIECE_SIZE	5000
@@ -78,6 +83,13 @@ static void served_text_handler (CerverHttpContext *context) {
 static void served_big_handler (CerverHttpContext *context) {
 
 	(void) cerver_http_response_send_text (context, served_big, SERVED_BIG_SIZE);
+
+}
+
+// one that its stream takes complete
+static void served_whole_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_text (context, served_big, SERVED_WHOLE_SIZE);
 
 }
 
@@ -181,6 +193,7 @@ static void served_routes (CerverHttp *http_cerver) {
 	test_check_ptr (group);
 	served_route (group, "text", served_text_handler);
 	served_route (group, "big", served_big_handler);
+	served_route (group, "whole", served_whole_handler);
 	served_route (group, "file", served_file_handler);
 	served_route (group, "stream", served_stream_handler);
 	served_route (group, "tls", served_tls_handler);
@@ -258,6 +271,7 @@ static Cerver *served_create (const TestCertificates *certificates, const u16 po
 	test_check_unsigned_eq (cerver_http_set_http3 (http_cerver, true), 0, NULL);
 	if (options->settings) test_check_unsigned_eq (cerver_http_set_http3_settings (http_cerver, options->settings), 0, NULL);
 	if (options->send_timeout) cerver_http_set_send_timeout_milliseconds (http_cerver, options->send_timeout);
+	if (options->headers_timeout) cerver_http_set_headers_timeout_milliseconds (http_cerver, options->headers_timeout);
 	cerver_http_set_not_found_handler (http_cerver);
 	served_routes (http_cerver);
 	if (options->routes) options->routes (http_cerver);
@@ -328,7 +342,7 @@ static u16 served_port = SERVED_PORT;
 
 void served_start (ServedTest *test, const ServedOptions *options) {
 
-	static const ServedOptions none = { false, false, false, 0, 0, NULL, NULL, NULL, NULL };
+	static const ServedOptions none = { false, false, false, 0, 0, 0, NULL, NULL, NULL, NULL };
 
 	__atomic_store_n (&served_open, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&served_deferred, NULL, __ATOMIC_SEQ_CST);
@@ -734,7 +748,7 @@ static void test_served_late (void) {
 
 	Http3Stats stats;
 	(void) memset (&stats, 0, sizeof (Http3Stats));
-	while (stats.n_timeout_streams < 2) {
+	while (stats.n_timeout_streams < 3) {
 		h3_client_step (client);
 		served_stats (&test, &stats);
 	}
@@ -744,8 +758,8 @@ static void test_served_late (void) {
 	client->stopped = false;
 	h3_client_wait (client);
 	test_check_true (loop->cancelled);
+	test_check_true (pool->cancelled);
 	test_check_true (thread->cancelled);
-	(void) pool;
 
 	H3Exchange *after = served_get (client, "/h3/text");
 	h3_client_wait (client);
@@ -792,6 +806,117 @@ static void test_served_end (void) {
 
 }
 
+// the responses that their streams took complete are cut too when nobody takes them: the requests ended before
+static void test_served_late_whole (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = 300;
+
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	client->stopped = true;
+	for (size_t i = 0; i < SERVED_WHOLE_REQUESTS; i++) (void) served_get (client, "/h3/whole");
+
+	// they take turns, and the window of the connection of the client has no place for all of them
+	const size_t late = SERVED_WHOLE_REQUESTS / 2;
+	Http3Stats stats;
+	(void) memset (&stats, 0, sizeof (Http3Stats));
+	while (stats.n_timeout_streams < late) {
+		h3_client_step (client);
+		served_stats (&test, &stats);
+	}
+
+	client->stopped = false;
+	h3_client_wait (client);
+	size_t cancelled = 0;
+	for (size_t i = 0; i < client->count; i++) cancelled += client->exchanges[i].cancelled;
+	test_check_true (cancelled >= late);
+
+	H3Exchange *after = served_get (client, "/h3/text");
+	h3_client_wait (client);
+	served_check_text (after, "hello from cerver");
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
+// a request whose head never ends has the time of the headers, and its connection goes on
+static void test_served_late_head (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.headers_timeout = 300;
+
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	QuicStream *stream = quic_streams_open (&client->connection->streams, true);
+	test_check_ptr (stream);
+	u8 bytes[HTTP3_FRAME_HEADER_MAX];
+	QuicWriter writer;
+	quic_writer_init (&writer, bytes, sizeof (bytes));
+	test_check_unsigned_eq (http3_frame_header_write (&writer, HTTP3_FRAME_TYPE_HEADERS, 1000), 0, NULL);
+	test_check_true (quic_stream_write (stream, bytes, writer.length, false) == writer.length);
+
+	while (!stream->cancelled) h3_client_step (client);
+	test_check_unsigned_eq (stream->cancel_error, HTTP3_ERROR_REQUEST_CANCELLED, NULL);
+
+	Http3Stats stats;
+	served_stats (&test, &stats);
+	test_check_unsigned_eq (stats.n_timeout_streams, 1, NULL);
+
+	H3Exchange *after = served_get (client, "/h3/text");
+	h3_client_wait (client);
+	served_check_text (after, "hello from cerver");
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
+// a client can not keep its cerver busy with the frames of its stream of control
+static void test_served_control (void) {
+
+	Http3Settings settings;
+	cerver_http_http3_settings_init (&settings);
+	settings.max_control_frames = SERVED_CONTROL_FRAMES;
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.settings = &settings;
+
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	// a frame of a type that is reserved, without a payload
+	static const u8 frame[] = { 0x21, 0x00 };
+	for (size_t i = 0; i < (SERVED_CONTROL_FRAMES / 2); i++) {
+		test_check_true (quic_stream_write (client->control, frame, sizeof (frame), false) == sizeof (frame));
+	}
+	H3Exchange *exchange = served_get (client, "/h3/text");
+	h3_client_wait (client);
+	served_check_text (exchange, "hello from cerver");
+
+	for (size_t i = 0; i < SERVED_CONTROL_FRAMES; i++) {
+		test_check_true (quic_stream_write (client->control, frame, sizeof (frame), false) == sizeof (frame));
+	}
+	h3_client_wait_end (client);
+	test_check_unsigned_eq (client->connection->error, HTTP3_ERROR_EXCESSIVE_LOAD, NULL);
+	h3_client_delete (client);
+
+	Http3Stats stats;
+	served_stats (&test, &stats);
+	test_check_unsigned_eq (stats.n_abuse_connections, 1, NULL);
+
+	served_stop (&test);
+
+}
+
 static void *served_stop_thread (void *test_ptr) {
 
 	served_stop ((ServedTest *) test_ptr);
@@ -800,18 +925,56 @@ static void *served_stop_thread (void *test_ptr) {
 
 }
 
-// a cerver whose drain ends with a client that has a request and says nothing
+static u64 served_processor_time (void) {
+
+	struct timespec used;
+	test_check_int_eq (clock_gettime (CLOCK_PROCESS_CPUTIME_ID, &used), 0, NULL);
+
+	return ((u64) used.tv_sec * 1000) + ((u64) used.tv_nsec / 1000000);
+
+}
+
+// a cerver that waits for a request to end uses no processor meanwhile
+static void test_served_end_rests (void) {
+
+	ServedTest test;
+	served_start (&test, NULL);
+	H3Client *client = h3_client_create (test.port);
+	H3Exchange *exchange = served_get (client, "/h3/deferred");
+	while (!__atomic_load_n (&served_deferred, __ATOMIC_SEQ_CST)) h3_client_step (client);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, served_stop_thread, &test), 0, NULL);
+	while (!client->goaway) h3_client_step (client);
+
+	const u64 used = served_processor_time ();
+	(void) usleep (SERVED_REST_MILLISECONDS * 1000);
+	test_check_true ((served_processor_time () - used) < (SERVED_REST_MILLISECONDS / 4));
+
+	CerverHttpContext *context = __atomic_exchange_n (&served_deferred, NULL, __ATOMIC_SEQ_CST);
+	(void) cerver_http_response_send_text (context, "later", 5);
+	test_check_unsigned_eq (cerver_http_context_complete (context), 0, NULL);
+	h3_client_wait (client);
+	served_check_text (exchange, "later");
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	h3_client_delete (client);
+
+}
+
+// a cerver whose drain ends with a client that has a request and says nothing: its client is answered
 static void test_served_end_waits (void) {
 
 	ServedTest test;
 	served_start (&test, NULL);
 	H3Client *client = h3_client_create (test.port);
-	(void) served_get (client, "/h3/deferred");
+	const H3Exchange *exchange = served_get (client, "/h3/deferred");
 	while (!__atomic_load_n (&served_deferred, __ATOMIC_SEQ_CST)) h3_client_step (client);
 
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, served_stop_thread, &test), 0, NULL);
 	h3_client_wait_end (client);
+	test_check_unsigned_eq (exchange->status, 503, NULL);
 
 	CerverHttpContext *context = __atomic_exchange_n (&served_deferred, NULL, __ATOMIC_SEQ_CST);
 	(void) cerver_http_response_send_text (context, "late", 4);
@@ -1082,8 +1245,12 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_leaves);
 	test_run (test_served_certificate);
 	test_run (test_served_abuse);
+	test_run (test_served_control);
 	test_run (test_served_late);
+	test_run (test_served_late_whole);
+	test_run (test_served_late_head);
 	test_run (test_served_end);
+	test_run (test_served_end_rests);
 	test_run (test_served_end_waits);
 	test_run (test_served_end_confirms);
 	test_run (test_served_limit);

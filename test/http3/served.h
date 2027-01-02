@@ -27,6 +27,7 @@ typedef struct ServedOptions {
 	bool without;
 	unsigned int max_connections;
 	unsigned int send_timeout;
+	unsigned int headers_timeout;
 	const Http3Settings *settings;
 	// more routes
 	void (*routes) (CerverHttp *http_cerver);
