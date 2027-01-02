@@ -2022,6 +2022,15 @@ CERVER_HIDDEN void http_connection_stream_body (
 	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
 );
 
+/** @internal @brief Its handler takes its body by pieces: they are of http_connection_stream_piece (), also after the last one. */
+CERVER_HIDDEN bool http_connection_stream_has_pieces (const HttpConnection *stream);
+
+/** @internal @brief Gives a piece of its body. @return the bytes that were taken: none while it is paused, or after its end */
+CERVER_HIDDEN size_t http_connection_stream_piece (HttpConnection *stream, const char *bytes, const size_t length);
+
+/** @internal @brief Its body ended after its last piece. @return false while it is paused: it has to be told again */
+CERVER_HIDDEN bool http_connection_stream_pieces_end (HttpConnection *stream);
+
 /** @internal @brief Its client can not send its body because of its cerver: only the time of its whole request runs. */
 CERVER_HIDDEN void http_connection_stream_held (HttpConnection *stream);
 

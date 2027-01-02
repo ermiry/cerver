@@ -3969,7 +3969,10 @@ static void http_connection_body_stream_run (HttpConnection *connection) {
 static void http_connection_body_run (HttpConnection *connection) {
 
 	if (http_connection_body_takes (connection)) {
-		if (http_connection_is_stream (connection)) {
+		// what the client of HTTP/3 sent is still in its stream of QUIC: its session gives it when it is settled
+		if (connection->http3_request) http3_request_ask (connection->http3_request);
+
+		else if (http_connection_is_stream (connection)) {
 			http_connection_body_stream_run (connection);
 		}
 
@@ -5933,14 +5936,6 @@ static void http_connection_stream_abort_parked (HttpConnection *stream) {
 
 }
 
-void http_connection_carrier_body_cancel (HttpConnection *carrier) {
-
-	http2_connection_streams_each (carrier->http2, http_connection_body_cancel);
-
-	event_loop_settle_add (carrier->loop, carrier);
-
-}
-
 static void http_connection_stream_abandon_deferred (HttpConnection *stream) {
 
 	(void) http_connection_abandon (stream);
@@ -5951,6 +5946,16 @@ static void http_connection_carrier_each (HttpConnection *carrier, void (*method
 
 	if (carrier->http3) http3_session_each (carrier->http3, method);
 	else http2_connection_streams_each (carrier->http2, method);
+
+}
+
+void http_connection_carrier_body_cancel (HttpConnection *carrier) {
+
+	http_connection_carrier_each (carrier, http_connection_body_cancel);
+
+	// a loop that finishes comes here in each step: the requests of HTTP/3 ask for what they need, and doing it always
+	// would ask its loop for another step
+	if (!carrier->http3) event_loop_settle_add (carrier->loop, carrier);
 
 }
 
@@ -6033,6 +6038,39 @@ void http_connection_stream_body (
 	stream->pending_ended = ended;
 
 	http_connection_parse (stream, bytes, length);
+
+}
+
+bool http_connection_stream_has_pieces (const HttpConnection *stream) {
+
+	return (stream->state == HTTP_CONNECTION_STATE_DISPATCHED) && stream->receive.body_streaming;
+
+}
+
+size_t http_connection_stream_piece (HttpConnection *stream, const char *bytes, const size_t length) {
+
+	size_t taken = 0;
+
+	if (http_connection_body_takes (stream)) {
+		taken = length;
+
+		stream->receive.received += length;
+
+		http_connection_body_piece (stream, bytes, length);
+		http_connection_body_go_on (stream);
+	}
+
+	return taken;
+
+}
+
+bool http_connection_stream_pieces_end (HttpConnection *stream) {
+
+	const bool takes = http_connection_body_takes (stream);
+
+	if (takes) http_connection_body_finish (stream, CERVER_HTTP_BODY_EVENT_END);
+
+	return takes;
 
 }
 

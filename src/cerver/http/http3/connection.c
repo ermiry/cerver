@@ -91,6 +91,15 @@ static void http3_stream_fail (Http3Stream *stream, const Http3Error error) {
 
 }
 
+// what follows the head of a request that its owner already has is not valid
+static void http3_stream_malformed (Http3Stream *stream) {
+
+	stream->malformed = true;
+
+	http3_stream_fail (stream, HTTP3_ERROR_MESSAGE_ERROR);
+
+}
+
 void http3_stream_reset (Http3Stream *stream, const Http3Error error) {
 
 	http3_stream_cancel (stream, error);
@@ -381,7 +390,7 @@ static void http3_request_trailers (Http3Stream *stream, const u8 *section, cons
 	else if (result == HTTP3_QPACK_RESULT_MEMORY) http3_stream_fail (stream, HTTP3_ERROR_INTERNAL_ERROR);
 
 	else if ((result != HTTP3_QPACK_RESULT_NONE) || (error != HTTP2_FIELDS_ERROR_NONE) || stream->body_left) {
-		http3_stream_fail (stream, HTTP3_ERROR_MESSAGE_ERROR);
+		http3_stream_malformed (stream);
 	}
 
 	else stream->part = HTTP3_REQUEST_PART_END;
@@ -397,7 +406,7 @@ static Http3Error http3_request_frame (Http3Stream *stream) {
 			if (stream->part != HTTP3_REQUEST_PART_BODY) error = HTTP3_ERROR_FRAME_UNEXPECTED;
 
 			else if (stream->body_known && (stream->left > stream->body_left)) {
-				http3_stream_fail (stream, HTTP3_ERROR_MESSAGE_ERROR);
+				http3_stream_malformed (stream);
 			}
 
 			else if (stream->body_known) stream->body_left -= stream->left;
@@ -437,7 +446,7 @@ static void http3_request_end (Http3Stream *stream) {
 
 	if (stream->part == HTTP3_REQUEST_PART_HEAD) http3_stream_fail (stream, HTTP3_ERROR_REQUEST_INCOMPLETE);
 
-	else if (stream->body_left) http3_stream_fail (stream, HTTP3_ERROR_MESSAGE_ERROR);
+	else if (stream->body_left) http3_stream_malformed (stream);
 
 	else {
 		stream->part = HTTP3_REQUEST_PART_NONE;

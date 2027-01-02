@@ -82,7 +82,8 @@ static void http3_request_proceed (HttpConnection *connection, const HttpConnect
 		return;
 	}
 
-	if (request->stream) {
+	// one that its handler aborted has no end: its client is told when it leaves
+	if (request->stream && !connection->receive.stream.aborted) {
 		if (http3_response_end (&request->response, request->stream)) http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
 
 		else {
@@ -419,6 +420,11 @@ static size_t http3_session_body (void *owner, Http3Stream *stream, const u8 *by
 	size_t taken = 0;
 	if (request->tunnels) taken = http3_tunnel_body (request, bytes, length);
 
+	// what is not taken stays in its stream, and its client can send no more than its window
+	else if (http_connection_stream_has_pieces (request->connection)) {
+		taken = http_connection_stream_piece (request->connection, (const char *) bytes, length);
+	}
+
 	else if (http_connection_stream_drops (request->connection)) taken = length;
 
 	else if (request->connection->state == HTTP_CONNECTION_STATE_READ) {
@@ -444,10 +450,18 @@ static size_t http3_session_body (void *owner, Http3Stream *stream, const u8 *by
 
 static void http3_request_end_give (Http3Request *request) {
 
-	request->end_waits = (request->connection->state != HTTP_CONNECTION_STATE_READ)
-		&& !http_connection_stream_drops (request->connection);
+	if (http_connection_stream_has_pieces (request->connection)) {
+		request->end_waits = !http_connection_stream_pieces_end (request->connection);
+	}
 
-	if (request->connection->state == HTTP_CONNECTION_STATE_READ) http_connection_stream_body (request->connection, "", 0, true);
+	else {
+		request->end_waits = (request->connection->state != HTTP_CONNECTION_STATE_READ)
+			&& !http_connection_stream_drops (request->connection);
+
+		if (request->connection->state == HTTP_CONNECTION_STATE_READ) {
+			http_connection_stream_body (request->connection, "", 0, true);
+		}
+	}
 
 }
 
@@ -513,6 +527,10 @@ static void http3_session_request_left (void *owner, Http3Stream *stream) {
 
 	request->stream = NULL;
 	request->end_waits = false;
+
+	// who takes its body by pieces is told why, before anything else
+	if (stream->malformed) http_connection_stream_body_invalid (request->connection);
+
 	http_connection_stream_reset (request->connection);
 
 }

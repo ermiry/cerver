@@ -301,6 +301,8 @@ typedef struct Http3Stream {
 	/** @internal @brief It said the length of its body, and the bytes that did not arrive. */
 	bool body_known;
 	u64 body_left;
+	/** @internal @brief Its body, or what follows it, is not valid: its owner can look at it when it is told that it left. */
+	bool malformed;
 	/** @internal @brief The owner knows it, until it is told that it ended or it says that it finished. */
 	bool owned;
 	/** @internal @brief What the owner gave for it. */
