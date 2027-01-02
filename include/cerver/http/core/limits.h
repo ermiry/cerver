@@ -270,10 +270,13 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * that take long.
  *
  * In HTTP/2 a stream that waits with its window closed only has what left it, because its client can not take more
- * of it whatever it takes of its other streams. In any other moment what counts is what the client confirmed of the
- * whole connection since the send timeout started, so a stream that waits for its turn behind the others of a
- * client that reads them is not ended; and so a client that reads its other streams and opens the window of this
- * one only a little can be given the send timeout again, always within http_cerver_set_send_max_milliseconds ().
+ * of it whatever it takes of its other streams. What had left it before that count started, and was still on its way
+ * to its client, may not count: a client that fills its window at once and opens it again after more than a send
+ * timeout can lose its response. By pieces, as each one starts its own count, it is what usually happens to that client
+ * with threads, and it also happens with event loops. In any other moment what counts is what the client confirmed of
+ * the whole connection since the send timeout started, so a stream that waits for its turn behind the others of a
+ * client that reads them is not ended; and so a client that reads its other streams and opens the window of this one
+ * only a little can be given the send timeout again, always within http_cerver_set_send_max_milliseconds ().
  * What fits in the window that a client starts with counts as taken: if it is more than the least of a send timeout,
  * 256 KiB with the defaults, a client that never opens it is given one more.
  * With an event loop, what a handler left in the queue of its stream when it returned, and the output of its
@@ -308,12 +311,13 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  *
  * The kernel of a client confirms what it takes in steps, and not as its program reads. Once the buffer that a slow
  * client receives in is full, its kernel can wait to confirm more until the client read a good part of it, and with a
- * large buffer that can be longer than a send timeout. So a client that reads all the time, even at twice the least
- * rate, can have a send timeout in which too little or nothing was confirmed, and its response ends there. The rate
- * that a client needs to be always safe is higher than the least, and depends on the buffer of its system. A cerver
- * with large responses for clients that slow can set a lower http_cerver_set_send_pressure_min_rate (), that still
- * needs something confirmed in each send timeout and also leaves the slow clients of a pool with their threads for
- * longer, or a longer send timeout of its own, that is then all the time of the sends of a response.
+ * large buffer that can be longer than a send timeout. A client that limits its own speed can do the same: it receives
+ * a lot at once, and nothing for a long while. So a client that is well above the least rate can have a send timeout
+ * in which too little or nothing was confirmed, and its response ends there. The rate that a client needs to be always
+ * safe is higher than the least, and depends on its buffer and on how it reads. A cerver with large responses for those
+ * clients can have a longer send timeout of its own, that has to be enough for the whole response because it is not
+ * given again, or a lower http_cerver_set_send_pressure_min_rate (), that still needs something confirmed in each send
+ * timeout and also leaves the slow clients of a pool with their threads for longer.
  *
  * The time that a handler takes between two sends of a response that is not a stream counts as the one of its client,
  * as it always did.
