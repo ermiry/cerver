@@ -40,6 +40,8 @@
 #define H3_BODY_UNREAD_SEND_TIMEOUT		(1 << 19)
 // the body of /pool/big
 #define H3_BODY_SERVED_SIZE				3000017
+// one that its stream takes complete, larger than the window of its client
+#define H3_BODY_REST_SIZE				400000
 // more than the drain and the time to confirm the last bytes, and less than the grace
 #define H3_BODY_SLOW_SECONDS			3
 // the cut of the ones that do not read starts in the last second of a drain of one and its grace, and one that starts
@@ -53,6 +55,14 @@
 
 // the time of the requests of the next cerver, in milliseconds
 static unsigned int h3_body_timeout = 0;
+
+static char h3_body_rest[H3_BODY_REST_SIZE];
+
+static void h3_body_rest_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_text (context, h3_body_rest, sizeof (h3_body_rest));
+
+}
 
 static void h3_body_routes (CerverHttp *http_cerver) {
 
@@ -75,6 +85,8 @@ static void h3_body_routes (CerverHttp *http_cerver) {
 	test_check_ptr (limited);
 	cerver_http_endpoint_set_max_body_size (limited, H3_BODY_LIMIT);
 	test_check_ptr (cerver_http_group_get (group, "ping", body_ping_handler));
+	(void) memset (h3_body_rest, 'r', sizeof (h3_body_rest));
+	test_check_ptr (cerver_http_group_get (group, "rest", h3_body_rest_handler));
 
 	CerverHttpGroup *pool = cerver_http_group_create (http_cerver, "body-pool");
 	test_check_ptr (pool);
@@ -592,6 +604,45 @@ static void test_h3_body_stop_slow (void) {
 
 }
 
+// the end of a response that its stream already has complete, so its request ended: its client has the same time to take it
+// as with a longer one, and when it takes nothing it is cut
+static void test_h3_body_stop_rest (const bool reads) {
+
+	ServedOptions options = h3_body_options ();
+	options.drain = 1;
+	options.send_timeout = H3_BODY_UNREAD_SEND_TIMEOUT;
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	client->stopped = true;
+	const H3Exchange *exchange = h3_client_ask (client, "GET", "/body/rest", NULL, 0, -1);
+	for (const time_t end = time (NULL) + 1; time (NULL) <= end;) h3_client_step (client);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, h3_body_stop_thread, &test), 0, NULL);
+	for (const time_t end = time (NULL) + H3_BODY_SLOW_SECONDS; time (NULL) < end;) h3_client_step (client);
+	test_check_true (quic_connection_is_open (client->connection));
+
+	if (reads) {
+		client->stopped = false;
+		h3_client_wait (client);
+		test_check_int_eq (exchange->status, 200, NULL);
+		test_check_unsigned_eq (exchange->length, H3_BODY_REST_SIZE, NULL);
+	}
+
+	h3_client_wait_end (client);
+	test_check_unsigned_eq (client->connection->error, reads ? HTTP3_ERROR_NO_ERROR : HTTP3_ERROR_INTERNAL_ERROR, NULL);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	h3_client_delete (client);
+
+}
+
+static void test_h3_body_stop_rest_slow (void) { test_h3_body_stop_rest (true); }
+
+static void test_h3_body_stop_rest_unread (void) { test_h3_body_stop_rest (false); }
+
 // a client that reads again a little after the cerver started to cut the ones that do not read gets all its response: its
 // windows were used when the loop looked at them, and it opens them in time
 static void test_h3_body_stop_late (void) {
@@ -642,5 +693,7 @@ void http3_tests_body (void) {
 	test_run (test_h3_body_stop_unread);
 	test_run (test_h3_body_stop_slow);
 	test_run (test_h3_body_stop_late);
+	test_run (test_h3_body_stop_rest_slow);
+	test_run (test_h3_body_stop_rest_unread);
 
 }

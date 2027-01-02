@@ -375,6 +375,62 @@ static void test_stream_renew (void) {
 
 }
 
+// the bytes that never left count only once their stream was released, and as blocked while a window is used
+static void test_stream_released_send (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+
+	QuicFrame frame;
+	QuicSentPacket packet;
+
+	// the window of the stream
+	QuicStream *stream = quic_streams_open (&streams, true);
+	test_check_ptr (stream);
+	(void) quic_stream_write (stream, stream_bytes, STREAM_TEST_WINDOW + 500, true);
+	test_check_false (quic_streams_released_send (&streams, false));
+	quic_stream_release (stream);
+	test_check_true (quic_streams_released_send (&streams, false));
+	test_check_false (quic_streams_released_send (&streams, true));
+
+	test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
+	test_check_true (quic_streams_released_send (&streams, false));
+	test_check_true (quic_streams_released_send (&streams, true));
+
+	test_check_int_eq (stream_value (&streams, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 0, 9000, 0), QUIC_ERROR_NONE, NULL);
+	test_check_true (quic_streams_released_send (&streams, false));
+	test_check_false (quic_streams_released_send (&streams, true));
+
+	// they left: their confirmation is another thing
+	test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
+	test_check_false (quic_streams_released_send (&streams, false));
+	test_check_false (quic_streams_are_received (&streams));
+
+	// the one of the connection
+	for (unsigned int i = 0; i < 2; i++) {
+		stream = quic_streams_open (&streams, true);
+		test_check_ptr (stream);
+		(void) quic_stream_write (stream, stream_bytes, STREAM_TEST_WINDOW, true);
+		quic_stream_release (stream);
+	}
+	for (unsigned int i = 0; (i < 8) && quic_streams_wait (&streams); i++) {
+		(void) stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet);
+	}
+	test_check_true (streams.sent == STREAM_TEST_DATA);
+	test_check_true (quic_streams_released_send (&streams, true));
+
+	// one that was cancelled sends nothing more
+	quic_streams_end (&streams);
+	stream_start (&streams, false);
+	stream = quic_streams_open (&streams, true);
+	(void) quic_stream_write (stream, stream_bytes, 100, false);
+	quic_stream_release (stream);
+	test_check_false (quic_streams_released_send (&streams, false));
+
+	quic_streams_end (&streams);
+
+}
+
 // what this side sends stops at the limits of the peer, that hears once about each one
 static void test_stream_blocked (void) {
 
@@ -694,6 +750,7 @@ void quic_tests_stream (void) {
 	test_run (test_stream_credit);
 	test_run (test_stream_renew);
 	test_run (test_stream_blocked);
+	test_run (test_stream_released_send);
 	test_run (test_stream_reset);
 	test_run (test_stream_end_lost);
 	test_run (test_stream_transfer);
