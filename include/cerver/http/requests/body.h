@@ -34,8 +34,8 @@ extern "C" {
  * - cerver_http_request_body_read (): a handler that runs in a thread of a pool waits for the bytes, and so does a thread
  * that took the request from an external pool (cerver_http_pool_take ()).
  *
- * What is not taken is not received: a client of HTTP/1.1 is stopped by TCP, and one of HTTP/2 by the window of its
- * stream, without stopping the other streams of its connection.
+ * What is not taken is not received: a client of HTTP/1.1 is stopped by TCP, and one of HTTP/2 or HTTP/3 by the window
+ * of its stream, without stopping the other streams of its connection.
  *
  * @code
  * void upload_body (
@@ -68,7 +68,7 @@ extern "C" {
  * @endcode
  *
  * A request that is answered before its body ended closes its connection of HTTP/1.1 after the response; in HTTP/2
- * only its stream ends.
+ * and HTTP/3 only its stream ends.
  *
  * The request timeout is the time without anything that moves: a client that sends slowly is not cut by it, also while
  * its cerver stops. The time of the drain (cerver_set_drain_timeout ()) cuts it then, so do not leave it in 0.
@@ -171,7 +171,7 @@ CERVER_EXPORT u8 cerver_http_request_body_receive (
  * @brief Stops the pieces of the body of a request until cerver_http_request_body_resume ().
  *
  * Its client is not read meanwhile: the bytes that already arrived are kept, up to one read of its socket in HTTP/1.1
- * and to the window of its stream in HTTP/2. The end of the body is an event as any other, it waits too.
+ * and to the window of its stream in HTTP/2 and HTTP/3. The end of the body is an event as any other, it waits too.
  *
  * Called from the event loop of the request (from the method that takes the body) no piece is given after it. From any
  * other thread, the one that was being given can end after it returns.

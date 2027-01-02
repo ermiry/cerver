@@ -362,8 +362,8 @@ CERVER_EXPORT u8 cerver_http_context_defer (CerverHttpContext *context);
  * @retval 0 the request was completed; when its handler has not returned yet, it ends when it does
  * @retval 1 a NULL context, or a request whose response is not deferred or that was already completed; also a
  * request that waits for the verdict of its authentication (cerver_http_context_authentication_complete ()), and
- * one that its event loop gave up on (cerver_http_context_defer ()) or, in HTTP/2, whose client left or whose response
- * could not be kept without memory, that ends now: what was written for it is not sent
+ * one that its event loop gave up on (cerver_http_context_defer ()) or, in HTTP/2 or HTTP/3, whose client left or whose
+ * response could not be kept without memory, that ends now: what was written for it is not sent
  * @threadsafety Any thread, also the handler of the request before it returns; one call for each deferred response.
  * A response is written by one thread at a time.
  * @since 3.0b-13
@@ -382,9 +382,9 @@ typedef void (*CerverHttpClientGone) (CerverHttpContext *context, void *data);
 
 /**
  * @brief Sets the method that the event loop of a deferred request calls, once, when nothing else can be sent to its
- * client: a send failed because it left, it did not read in time, it reset its stream of HTTP/2, or the request was
- * not completed before its request timeout. A piece that was not written without memory is only told by its return
- * value.
+ * client: a send failed because it left, it did not read in time, it reset its stream of HTTP/2 or HTTP/3, or the
+ * request was not completed before its request timeout. A piece that was not written without memory is only told by its
+ * return value.
  *
  * A stream that is written with cerver_http_response_stream_on_drained () needs it: its method is only called after
  * bytes were sent, so without this one nobody completes the request of a client that left.

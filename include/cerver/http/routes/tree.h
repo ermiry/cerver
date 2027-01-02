@@ -531,8 +531,8 @@ CERVER_EXPORT void cerver_http_endpoint_set_send_timeout_milliseconds (
 );
 
 /**
- * @brief Sets the priority of the responses of an endpoint in a connection of HTTP/2 (RFC 9218): it is used instead
- * of the one that the client asked for, and cerver_http_response_set_priority () changes it in one response.
+ * @brief Sets the priority of the responses of an endpoint in a connection of HTTP/2 or HTTP/3 (RFC 9218): it is used
+ * instead of the one that the client asked for, and cerver_http_response_set_priority () changes it in one response.
  *
  * Without it a client decides the order of the responses of its own connection. In a connection that a proxy shares
  * between many clients, one priority for all the endpoints, with cerver_http_group_set_priority (), keeps a client
