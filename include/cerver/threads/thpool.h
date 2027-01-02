@@ -114,7 +114,7 @@ typedef enum ThpoolWaited {
  * one of the threads that wait on it.
  *
  * @threadsafety wait runs in the threads of the thpool at the same time, without the mutex of the thpool; wake
- * runs with that mutex.
+ * runs with or without that mutex, from many threads at the same time, and it must not take it.
  * @since 1.9
  */
 typedef struct ThpoolWaiter {
@@ -269,6 +269,23 @@ typedef struct Thpool {
 	 * @since 2.1.4
 	 */
 	unsigned int queue_returned;
+
+	/**
+	 * @brief The notice of a job is sent once the mutex is unlocked, so the thread that wakes up does not find it
+	 * locked. It is set when the thpool is created: only when the thread that creates it can use one processor,
+	 * where the thread that wakes up takes it from the one that woke it, and with a glibc from the 2.41, the first
+	 * one whose condition does not lose a signal. The threads that it starts inherit its processors.
+	 *
+	 * @since 2.5
+	 */
+	bool notice_unlocked;
+	/**
+	 * @brief The notices that are on their way, with atomic operations: thpool_destroy () and the thpool_set_waiter ()
+	 * that clears a waiter wait until there is none.
+	 *
+	 * @since 2.5
+	 */
+	unsigned int notices;
 
 } Thpool;
 
