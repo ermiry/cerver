@@ -218,6 +218,232 @@ CERVER_PRIVATE Http3Error http3_settings_read (Http3PeerSettings *settings, cons
 
 #pragma endregion
 
+#pragma region connection
+
+/** @internal @brief The largest id that a GOAWAY can say: the client can still open streams. */
+#define HTTP3_GOAWAY_ID_MAX						(QUIC_VARINT_MAX - 3)
+
+/** @internal @brief The major version of the head of a request. */
+#define HTTP3_REQUEST_VERSION_MAJOR				3
+
+/** @internal @brief What a stream of the client is. */
+typedef enum Http3StreamKind {
+
+	/** @internal @brief One of one way whose type did not arrive yet. */
+	HTTP3_STREAM_KIND_NEW			= 0,
+	/** @internal @brief The one of control. */
+	HTTP3_STREAM_KIND_CONTROL		= 1,
+	/** @internal @brief The one of the encoder of QPACK. */
+	HTTP3_STREAM_KIND_ENCODER		= 2,
+	/** @internal @brief The one of the decoder of QPACK. */
+	HTTP3_STREAM_KIND_DECODER		= 3,
+	/** @internal @brief A request. */
+	HTTP3_STREAM_KIND_REQUEST		= 4
+
+} Http3StreamKind;
+
+/** @internal @brief The kinds of streams. */
+#define HTTP3_STREAM_KINDS						5
+
+/** @internal @brief What part of a request comes next. */
+typedef enum Http3RequestPart {
+
+	/** @internal @brief Its head. */
+	HTTP3_REQUEST_PART_HEAD			= 0,
+	/** @internal @brief Its body, or its trailers. */
+	HTTP3_REQUEST_PART_BODY			= 1,
+	/** @internal @brief Its end: the trailers arrived. */
+	HTTP3_REQUEST_PART_END			= 2,
+	/** @internal @brief Nothing, it ended. */
+	HTTP3_REQUEST_PART_NONE			= 3
+
+} Http3RequestPart;
+
+struct Http3Connection;
+
+/** @internal @brief A stream of a client. */
+typedef struct Http3Stream {
+
+	/** @internal @brief Its connection. */
+	struct Http3Connection *connection;
+	/** @internal @brief Its stream of QUIC. */
+	QuicStream *quic;
+	/** @internal @brief What it is. */
+	Http3StreamKind kind;
+
+	/** @internal @brief The type of the stream or the header of a frame, while it arrives. */
+	Http3Header header;
+	/** @internal @brief A frame is being read, with its type and the bytes of its payload that did not arrive. */
+	bool framed;
+	u64 type;
+	u64 left;
+	/** @internal @brief The payload of the frame is dropped. */
+	bool skipped;
+
+	/** @internal @brief The payload of a frame that is needed whole, while it arrives. */
+	u8 *payload;
+	size_t payload_size;
+	size_t payload_length;
+
+	/** @internal @brief What was read of an instruction of QPACK. */
+	Http3QpackStream qpack;
+
+	/** @internal @brief Of a request: the part that comes next. */
+	Http3RequestPart part;
+	/** @internal @brief Its fields are more than the limit. */
+	bool oversized;
+	/** @internal @brief It is a tunnel: only DATA follows its head. */
+	bool tunnel;
+	/** @internal @brief It said the length of its body, and the bytes that did not arrive. */
+	bool body_known;
+	u64 body_left;
+	/** @internal @brief The owner knows it, until it is told that it ended or it says that it finished. */
+	bool owned;
+	/** @internal @brief What the owner gave for it. */
+	void *data;
+	/** @internal @brief Nothing else is done with it. */
+	bool done;
+
+	/** @internal @brief The next one of its connection. */
+	struct Http3Stream *next;
+
+} Http3Stream;
+
+/** @internal @brief Who answers the requests of a connection. None of its functions can release the connection. */
+typedef struct Http3Owner {
+
+	/**
+	 * @internal
+	 * @brief A request started.
+	 *
+	 * @param[in] head its head, valid only here; NULL when it has to be answered with an error
+	 * @param[in] error that error: the method, the size of the target or the size of the fields
+	 * @param[in] ended it has no body
+	 * @return 0 when it takes it, 1 when it is refused: nothing else is said of it
+	 */
+	u8 (*request) (void *owner, Http3Stream *stream, const CerverHttpHead *head, const Http2RequestError error, const bool ended);
+
+	/** @internal @brief Bytes of its body. @return the ones that it takes: the others wait for http3_connection_receive () */
+	size_t (*body) (void *owner, Http3Stream *stream, const u8 *bytes, const size_t length);
+
+	/** @internal @brief Its body ended; not called when the request started without one. */
+	void (*ended) (void *owner, Http3Stream *stream);
+
+	/** @internal @brief The client left it, or it was not valid: the owner can not use it after this. */
+	void (*left) (void *owner, Http3Stream *stream);
+
+} Http3Owner;
+
+/** @internal @brief What a connection needs. */
+typedef struct Http3Options {
+
+	/** @internal @brief The limits of the requests, the ones of HTTP/1.1. */
+	CerverHttpParserLimits limits;
+	/** @internal @brief The most that the fields of a request take (RFC 9114 section 4.2.2). */
+	size_t max_field_section_size;
+	/** @internal @brief WebSockets are taken (RFC 9220). */
+	bool websockets;
+	/** @internal @brief Who answers, and what it is given. */
+	Http3Owner owner;
+	void *owner_data;
+
+} Http3Options;
+
+/** @internal @brief The side of HTTP/3 of a server in a connection of QUIC. */
+typedef struct Http3Connection {
+
+	/** @internal @brief The streams of the connection of QUIC. */
+	QuicStreams *quic;
+	/** @internal @brief What it was created with. */
+	Http3Options options;
+	/** @internal @brief Its own stream of control. */
+	QuicStream *control;
+	/** @internal @brief The error that ends the connection, for quic_connection_close (). */
+	Http3Error error;
+
+	/** @internal @brief The streams of the client. */
+	Http3Stream *streams;
+	/** @internal @brief How many requests its owner has. */
+	size_t requests;
+	/** @internal @brief The kinds that the client already opened: each one, once. */
+	bool opened[HTTP3_STREAM_KINDS];
+
+	/** @internal @brief What the client said. */
+	bool settled;
+	Http3PeerSettings peer;
+	/** @internal @brief The largest push that the client lets, and whether it said one. */
+	bool has_max_push;
+	u64 max_push;
+	/** @internal @brief The last GOAWAY of the client, QUIC_VARINT_MAX without one. */
+	u64 peer_goaway;
+
+	/** @internal @brief The id after the last request that was seen. */
+	u64 next_request;
+	/** @internal @brief The requests from this id are not taken: the last GOAWAY that was sent, QUIC_VARINT_MAX without one. */
+	u64 goaway;
+
+	/** @internal @brief The memory where the fields are decoded, and the head that is built with them. */
+	Http3Qpack qpack;
+	Http2RequestHead head;
+
+} Http3Connection;
+
+/** @internal @brief Creates the side of a server and gives its SETTINGS to the client. @return NULL on error */
+CERVER_PRIVATE Http3Connection *http3_connection_create (QuicStreams *quic, const Http3Options *options);
+
+/** @internal @brief Releases a connection: its owner is told of each request that it has. The streams of QUIC go on. */
+CERVER_PRIVATE void http3_connection_delete (Http3Connection *connection);
+
+/**
+ * @internal
+ * @brief Reads what arrived in all the streams.
+ *
+ * It is called when the connection of QUIC has news, and when the owner can take more of a body or finished a request.
+ *
+ * @return #HTTP3_ERROR_NONE, or the error that ends the connection
+ */
+CERVER_PRIVATE Http3Error http3_connection_receive (Http3Connection *connection);
+
+/**
+ * @internal
+ * @brief Tells the client that the server ends.
+ *
+ * @param[in] last no more requests are taken; false only says that the end is near
+ * @return 0 on success, 1 on error
+ */
+CERVER_PRIVATE u8 http3_connection_goaway (Http3Connection *connection, const bool last);
+
+/**
+ * @internal
+ * @brief Sends some fields: a head, or the trailers.
+ *
+ * @param[in] end they are the last thing of the response
+ * @return 0 on success, 1 when they do not fit or without memory: nothing was sent, or the stream was reset
+ */
+CERVER_PRIVATE u8 http3_stream_fields_send (
+	Http3Stream *stream, const Http2HpackField *fields, const size_t count, const bool end
+);
+
+/**
+ * @internal
+ * @brief Sends bytes of a body.
+ *
+ * @param[in] end they are the last ones; it only counts when all of them fit
+ * @return the ones that fit
+ */
+CERVER_PRIVATE size_t http3_stream_data_send (Http3Stream *stream, const u8 *bytes, const size_t length, const bool end);
+
+/** @internal @brief The bytes that a stream of QUIC still takes. */
+CERVER_HIDDEN size_t http3_stream_room (const QuicStream *quic);
+
+/** @internal @brief The owner ends a request with an error, and does not use it after this. */
+CERVER_PRIVATE void http3_stream_reset (Http3Stream *stream, const Http3Error error);
+
+/** @internal @brief The owner gave the whole response, and does not use the request after this: what is left of it is dropped. */
+CERVER_PRIVATE void http3_stream_finish (Http3Stream *stream);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
