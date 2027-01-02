@@ -410,7 +410,7 @@ static void test_mailbox_threads (const CerverEventsBackend backend) {
 		test_check_true (event_mailbox_sent (test->mailbox) == accepted);
 		test_check_true (event_mailbox_full (test->mailbox) == __atomic_load_n (&test->full, __ATOMIC_SEQ_CST));
 
-		// its bell rang less than once for each message: it does not ring while it is on its way
+		// its bell never rang more than once for each message, and the one of its creation
 		test_check_true (event_mailbox_rings (test->mailbox) <= ((u64) accepted + 1));
 
 		mailbox_test_end_thread ();

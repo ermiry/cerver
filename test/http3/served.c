@@ -2336,6 +2336,8 @@ static void test_served_reload (void) {
 
 	H3Client *other = h3_client_begin (test.port);
 	h3_client_wait_end (other);
+	const u64 error = other->connection->error;
+	test_check ((error > QUIC_ERROR_CRYPTO) && (error < (QUIC_ERROR_CRYPTO + 0x100)), "it did not end for its certificate");
 	h3_client_delete (other);
 
 	H3Exchange *exchange = served_get (client, "/h3/text");

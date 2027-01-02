@@ -1105,6 +1105,8 @@ static void test_network_moves (void) {
 	const u32 losses[] = { 0, 5, 20 };
 
 	for (unsigned int way = 0; way < 4; way++) {
+		unsigned int checked = 0;
+
 		for (size_t i = 0; i < (sizeof (losses) / sizeof (losses[0])); i++) {
 			for (u32 seed = 1; seed <= network_seeds (); seed++) {
 				NetworkOptions options;
@@ -1125,11 +1127,15 @@ static void test_network_moves (void) {
 					test_check_true (quic_address_equal (&server->path->peer, &network.addresses[network.address].address));
 					test_check_true (server->path->used && server->path->has_id);
 					test_check_int_eq (server->path->state, QUIC_PATH_STATE_VALID, NULL);
+
+					checked += 1;
 				}
 
 				network_end (&network);
 			}
 		}
+
+		test_check_unsigned_gt (checked, 0);
 	}
 
 }
