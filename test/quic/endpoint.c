@@ -960,6 +960,14 @@ static void test_endpoint_hellos (void) {
 	test_check_unsigned_eq (test.opened + test.endpoint->half.count, 0, "a hello did not wait");
 	test_check_false (endpoint_take (&test));
 
+	// without a place for its answer it waits, and nobody has to come back until they are sent
+	test_check_true (quic_endpoint_can_greet (test.endpoint));
+	test.endpoint->answers_count = QUIC_ENDPOINT_ANSWERS_MAX;
+	test_check_false (quic_endpoint_can_greet (test.endpoint));
+	test_check_false (quic_endpoint_greet (test.endpoint, test.now));
+	test_check_unsigned_eq (test.endpoint->hellos_count, 3, NULL);
+	test.endpoint->answers_count = 0;
+
 	test_check_true (quic_endpoint_greet (test.endpoint, test.now));
 	test_check_unsigned_eq (test.endpoint->half.count, 1, NULL);
 	test_check_unsigned_eq (test.endpoint->half_proved, 1, "the one that proved its address was not the first one");
@@ -992,6 +1000,7 @@ static void test_endpoint_hellos (void) {
 
 	test_check_true (quic_endpoint_greet (test.endpoint, test.now));
 	test_check_true (quic_endpoint_greet (test.endpoint, test.now));
+	test_check_false (quic_endpoint_can_greet (test.endpoint));
 	test_check_false (quic_endpoint_greet (test.endpoint, test.now));
 	test_check_unsigned_eq (test.endpoint->half.count, 3, NULL);
 
