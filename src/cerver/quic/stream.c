@@ -42,13 +42,19 @@ static void quic_stream_join (QuicStream *stream, QuicStreamList *list) {
 	if (stream->list != list) {
 		quic_stream_leave (stream);
 
-		stream->list = list;
-		stream->list_previous = list->last;
+		// one that goes whole is before the ones that take turns, and after the ones that were opened before it
+		QuicStream *next = stream->whole ? list->first : NULL;
+		while (next && next->whole && (next->id < stream->id)) next = next->list_next;
 
-		if (list->last) list->last->list_next = stream;
+		stream->list = list;
+		stream->list_next = next;
+		stream->list_previous = next ? next->list_previous : list->last;
+
+		if (stream->list_previous) stream->list_previous->list_next = stream;
 		else list->first = stream;
 
-		list->last = stream;
+		if (next) next->list_previous = stream;
+		else list->last = stream;
 	}
 
 }
@@ -56,7 +62,31 @@ static void quic_stream_join (QuicStream *stream, QuicStreamList *list) {
 // it has something to send
 static void quic_stream_wake (QuicStream *stream) {
 
-	quic_stream_join (stream, &stream->streams->waiting);
+	quic_stream_join (stream, &stream->streams->waiting[stream->urgency]);
+
+}
+
+// the next one that sends, NULL without one
+static QuicStream *quic_streams_first (const QuicStreams *streams) {
+
+	QuicStream *first = NULL;
+	for (unsigned int i = 0; !first && (i < QUIC_STREAM_URGENCIES); i++) first = streams->waiting[i].first;
+
+	return first;
+
+}
+
+void quic_stream_prioritize (QuicStream *stream, const u8 urgency, const bool whole) {
+
+	if ((stream->urgency != urgency) || (stream->whole != whole)) {
+		const bool waits = stream->list && (stream->list != &stream->streams->blocked);
+		if (waits) quic_stream_leave (stream);
+
+		stream->urgency = urgency;
+		stream->whole = whole;
+
+		if (waits) quic_stream_wake (stream);
+	}
 
 }
 
@@ -484,7 +514,7 @@ QuicError quic_streams_receive (QuicStreams *streams, const QuicFrame *frame, bo
 
 bool quic_streams_wait (const QuicStreams *streams) {
 
-	return streams->waiting.first || streams->limit_due || streams->blocked_due
+	return quic_streams_first (streams) || streams->limit_due || streams->blocked_due
 		|| streams->peer[0].limit_due || streams->peer[1].limit_due
 		|| streams->own[0].blocked_due || streams->own[1].blocked_due;
 
@@ -689,8 +719,8 @@ void quic_streams_write (QuicStreams *streams, QuicWriter *writer, QuicSentPacke
 
 	// a stream after another, a frame each one
 	bool room = true;
-	while (room && streams->waiting.first) {
-		QuicStream *stream = streams->waiting.first;
+	QuicStream *stream = NULL;
+	while (room && (stream = quic_streams_first (streams)) != NULL) {
 
 		quic_stream_check_blocked (stream);
 		quic_stream_write_control (stream, writer, packet);

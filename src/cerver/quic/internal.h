@@ -1449,6 +1449,9 @@ CERVER_PRIVATE void quic_crypto_end (QuicCrypto *crypto);
 /** @internal @brief The kinds of streams: the ones of both ways and the ones of one way. */
 #define QUIC_STREAM_KINDS						2
 
+/** @internal @brief The urgencies of the streams: one more than the ones of HTTP, for the streams that are not of a request. */
+#define QUIC_STREAM_URGENCIES					9
+
 /** @internal @brief The bit of an id of the streams that a server opens. */
 #define QUIC_STREAM_SERVER_BIT					0x01
 /** @internal @brief The bit of an id of the streams of one way. */
@@ -1547,6 +1550,11 @@ typedef struct QuicStream {
 	/** @internal @brief The application does not use it anymore. */
 	bool released;
 
+	/** @internal @brief Its place before the other ones, 0 the first. */
+	u8 urgency;
+	/** @internal @brief It sends all that it has before the next one of its urgency, the first one that was opened. */
+	bool whole;
+
 	/** @internal @brief The next one of its place in the table. */
 	struct QuicStream *next;
 	/** @internal @brief The list where it waits to send, NULL without one. */
@@ -1637,8 +1645,8 @@ typedef struct QuicStreams {
 	/** @internal @brief A MAX_DATA must be sent. */
 	bool limit_due;
 
-	/** @internal @brief The ones that have something to send. */
-	QuicStreamList waiting;
+	/** @internal @brief The ones that have something to send, by their urgency: the ones of the first list go first. */
+	QuicStreamList waiting[QUIC_STREAM_URGENCIES];
 	/** @internal @brief The ones that wait for #send_limit. */
 	QuicStreamList blocked;
 
@@ -1711,6 +1719,16 @@ CERVER_PRIVATE bool quic_streams_are_received (const QuicStreams *streams);
  * their own stream: the others go on. What a stream keeps still has its own window as its limit.
  */
 CERVER_PRIVATE void quic_stream_set_aside (QuicStream *stream);
+
+/**
+ * @internal
+ * @brief Changes which bytes of the connection go first: a stream has none, so it is before the others and takes turns.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] urgency the one of the stream, less than #QUIC_STREAM_URGENCIES; a lower one is sent first
+ * @param[in] whole all that it has goes before the next one of its urgency, instead of one packet each
+ */
+CERVER_PRIVATE void quic_stream_prioritize (QuicStream *stream, const u8 urgency, const bool whole);
 
 /** @internal @brief Where what the peer sends is. @param[out] error the one of the peer, only when it was cancelled */
 CERVER_PRIVATE QuicStreamState quic_stream_state (const QuicStream *stream, u64 *error);
