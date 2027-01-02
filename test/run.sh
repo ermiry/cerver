@@ -72,6 +72,8 @@ run ./test/bin/tls
 
 run ./test/bin/quic
 
+run ./test/bin/http3
+
 if [ -z "$RUNNER" ] && [ -x ./test/bin/faults ]; then
 	run_backends ./test/bin/faults
 fi
