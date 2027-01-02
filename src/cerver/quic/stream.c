@@ -481,6 +481,7 @@ QuicError quic_streams_receive (QuicStreams *streams, const QuicFrame *frame, bo
 		case QUIC_FRAME_TYPE_MAX_STREAM_DATA:
 			error = quic_streams_find (streams, value->stream, false, &stream);
 			if (stream && (value->value > stream->send_limit)) {
+				streams->granted += value->value - stream->send_limit;
 				stream->send_limit = value->value;
 				quic_stream_wake (stream);
 			}
@@ -488,6 +489,7 @@ QuicError quic_streams_receive (QuicStreams *streams, const QuicFrame *frame, bo
 
 		case QUIC_FRAME_TYPE_MAX_DATA:
 			if (value->value > streams->send_limit) {
+				streams->granted += value->value - streams->send_limit;
 				streams->send_limit = value->value;
 				while (streams->blocked.first) quic_stream_wake (streams->blocked.first);
 			}

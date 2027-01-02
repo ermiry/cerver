@@ -1637,6 +1637,8 @@ typedef struct QuicStreams {
 	u64 confirmed;
 	/** @internal @brief The ones that the peer lets. */
 	u64 send_limit;
+	/** @internal @brief All that the peer added to this limit and to the ones of the streams. */
+	u64 granted;
 	/** @internal @brief A DATA_BLOCKED must be sent. */
 	bool blocked_due;
 	/** @internal @brief The last limit that was said to be short, plus 1. */

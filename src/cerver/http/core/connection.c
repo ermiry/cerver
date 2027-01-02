@@ -5184,11 +5184,33 @@ bool http_connection_drain_expired (const HttpConnection *connection) {
 
 }
 
+// a client that reads can have its window used, or its socket full, just when the loop looks at it: it only stopped
+// when it took nothing more for a while
+static bool http_connection_client_stopped (HttpConnection *connection, const bool waits, const u64 taken) {
+
+	const u64 now = connection->loop->now;
+
+	if (!waits) connection->cut_since = 0;
+
+	else if (!connection->cut_since || (connection->cut_taken != taken)) {
+		connection->cut_taken = taken;
+		connection->cut_since = now;
+	}
+
+	return waits && ((now - connection->cut_since) >= EVENT_LOOP_CUT_STILL_TIME);
+
+}
+
 void http_connection_output_cut (HttpConnection *connection, const bool all) {
 
 	// one of HTTP/3 has no socket: its session knows what its client does not take
 	if (connection->http3) {
-		http3_session_cut (connection->http3, all);
+		const bool stopped = http_connection_client_stopped (
+			connection, http3_session_output_blocked (connection->http3), http3_session_granted (connection->http3)
+		);
+
+		if (all || stopped) http3_session_cut (connection->http3);
+
 		return;
 	}
 
@@ -5199,8 +5221,16 @@ void http_connection_output_cut (HttpConnection *connection, const bool all) {
 		|| (connection->state == HTTP_CONNECTION_STATE_DISPATCHED);
 
 	// a stream can wait for a window that its client does not open, without an output in the socket of its connection
-	const bool waits = (multiplexed && http2_connection_output_blocked (connection->http2))
-		|| (http_connection_output_is_pending (connection) && (all || http_connection_socket_is_full (connection)));
+	const bool blocked = multiplexed && http2_connection_output_blocked (connection->http2);
+	const bool pending = http_connection_output_is_pending (connection);
+
+	// the answers to the frames of a client that opens no window also leave: they are not what it takes
+	const bool stopped = http_connection_client_stopped (
+		connection, blocked || (pending && http_connection_socket_is_full (connection)),
+		blocked ? connection->http2->granted : (u64) __atomic_load_n (&connection->output_sent, __ATOMIC_SEQ_CST)
+	);
+
+	const bool waits = stopped || (all && (blocked || pending));
 
 	// its response left, and only what its client still sends is read: that wait can last more than the drain
 	if (connection->state == HTTP_CONNECTION_STATE_CLOSING) {

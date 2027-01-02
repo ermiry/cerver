@@ -941,6 +941,13 @@ struct HttpConnection {
 	 * Atomic: its loop adds, the thread that owns its request reads.
 	 */
 	size_t output_sent;
+	/**
+	 * @internal
+	 * @brief What its client had taken, or let its cerver send, when it was seen to move last, and the milliseconds of
+	 * the loop of that look: 0 while nothing waits for it. Only for a loop that cuts its connections.
+	 */
+	u64 cut_taken;
+	u64 cut_since;
 	/** @internal @brief What follows when the output was sent, in #HTTP_CONNECTION_STATE_WRITE. */
 	HttpConnectionNext next;
 	/**
@@ -1545,9 +1552,9 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
 
 /**
  * @internal
- * @brief Ends a connection of the loop that has something to send and whose socket is full, before its send timeout:
- * the time of its cerver to stop is ending. One that waits for something else, like the handler of its request, is not
- * changed.
+ * @brief Ends a connection of the loop that has something to send and whose client took nothing more of it in
+ * #EVENT_LOOP_CUT_STILL_TIME, before its send timeout: the time of its cerver to stop is ending. One that waits for
+ * something else, like the handler of its request, is not changed.
  *
  * @param[in,out] connection the connection
  * @param[in] all whether it ends too with a socket that takes more, or when it only waits for its client to close

@@ -222,13 +222,14 @@ CERVER_HIDDEN void http3_session_each (Http3Session *session, void (*method) (st
 /** @internal @brief It takes no more requests, and ends with the last one; http3_session_settle () has to follow. */
 CERVER_HIDDEN void http3_session_shutdown (Http3Session *session);
 
-/**
- * @internal
- * @brief The time that its cerver has to stop is ending: it ends when a response waits for its client.
- *
- * @param[in] all also when its client still takes it
- */
-CERVER_HIDDEN void http3_session_cut (Http3Session *session, const bool all);
+/** @internal @brief Whether a response waits for its client to open the window of its stream, or the one of the connection. */
+CERVER_HIDDEN bool http3_session_output_blocked (const Http3Session *session);
+
+/** @internal @brief All that its client added to those windows: it does not change while its client takes nothing. */
+CERVER_HIDDEN u64 http3_session_granted (const Http3Session *session);
+
+/** @internal @brief The time that its cerver has to stop is ending: it ends when a response is still being sent. */
+CERVER_HIDDEN void http3_session_cut (Http3Session *session);
 
 /** @internal @brief The timer of its carrier expired: its client loses what it does not end, or does not take. */
 CERVER_HIDDEN void http3_session_expired (Http3Session *session);

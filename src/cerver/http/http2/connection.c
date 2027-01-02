@@ -1796,7 +1796,11 @@ static Http2Error http2_connection_on_window_update (
 
 		error = http2_window_increase (&connection->send_window, increment);
 
-		if (error == HTTP2_ERROR_NO_ERROR) http2_connection_blocked_release (connection);
+		if (error == HTTP2_ERROR_NO_ERROR) {
+			connection->granted += increment;
+
+			http2_connection_blocked_release (connection);
+		}
 
 		return error;
 	}
@@ -1818,6 +1822,8 @@ static Http2Error http2_connection_on_window_update (
 	if (http2_window_increase (&stream->send_window, increment) != HTTP2_ERROR_NO_ERROR) {
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_FLOW_CONTROL_ERROR);
 	}
+
+	connection->granted += increment;
 
 	if (stream->list == &connection->blocked) {
 		http2_stream_output_schedule (connection, stream);

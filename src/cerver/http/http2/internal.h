@@ -986,6 +986,8 @@ typedef struct Http2Connection {
 	Http2Scheduler files;
 	/** @internal @brief The ones that wait for a window. */
 	Http2StreamList blocked;
+	/** @internal @brief All that its client added to the windows of the connection and of its streams. */
+	u64 granted;
 
 	/**
 	 * @internal

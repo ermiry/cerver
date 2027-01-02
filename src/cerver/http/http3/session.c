@@ -713,14 +713,33 @@ static bool http3_request_is_blocked (const Http3Request *request) {
 
 }
 
-void http3_session_cut (Http3Session *session, const bool all) {
+// a response of it is still being sent, or only one that its client keeps waiting
+static bool http3_session_sends (const Http3Session *session, const bool blocked) {
 
-	bool waits = false;
-	for (const Http3Request *request = session->requests; session->quic && !waits && request; request = request->next) {
-		waits = request->ready && request->stream && !request->left && (all || http3_request_is_blocked (request));
+	bool sends = false;
+	for (const Http3Request *request = session->requests; session->quic && !sends && request; request = request->next) {
+		sends = request->ready && request->stream && !request->left && (!blocked || http3_request_is_blocked (request));
 	}
 
-	if (waits && !session->cut) {
+	return sends;
+
+}
+
+bool http3_session_output_blocked (const Http3Session *session) {
+
+	return http3_session_sends (session, true);
+
+}
+
+u64 http3_session_granted (const Http3Session *session) {
+
+	return session->quic ? session->quic->streams.granted : 0;
+
+}
+
+void http3_session_cut (Http3Session *session) {
+
+	if (!session->cut && http3_session_sends (session, false)) {
 		session->cut = true;
 
 		event_loop_settle_add (session->carrier->loop, session->carrier);
