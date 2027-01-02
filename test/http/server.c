@@ -7568,8 +7568,9 @@ static void test_server_renew_pieces_paused (void) {
 
 }
 
-// the last chunk of a stream is its last piece: all the time of a response passed, and the socket of its client is
-// full when the stream ends, so the few bytes of its end wait for it, for longer than a send timeout
+// the last chunk of a stream is its last piece: all the time of a response passed, and it is sent as the other ones.
+// Its few bytes have a place in the socket, as it was measured, so they do not wait for their client: the end of a
+// stream that waits for it has its tests in HTTP/2
 static void server_test_renew_pieces_end (void) {
 
 	ServerTestOptions options = server_test_renew_options ();
