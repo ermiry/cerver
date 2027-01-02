@@ -5997,7 +5997,8 @@ void http_connection_carrier_abandon (HttpConnection *carrier) {
 
 	http_connection_carrier_each (carrier, http_connection_stream_abandon_deferred);
 
-	event_loop_settle_add (carrier->loop, carrier);
+	// as above: a request that nobody completes brings its loop here until its end
+	if (!carrier->http3) event_loop_settle_add (carrier->loop, carrier);
 
 }
 

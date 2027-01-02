@@ -2560,7 +2560,11 @@ typedef struct QuicOwner {
 
 	/** @internal @brief The handshake ended. @return the first argument of the others, NULL to close the connection */
 	void *(*opened) (void *endpoint_owner, QuicConnection *connection);
-	/** @internal @brief The handshake did not end, or its time did: the connection leaves after this. #opened is never called. */
+	/**
+	 * @internal
+	 * @brief The handshake did not end, or its time did: the connection leaves after this, and #opened is never called.
+	 * One whose peer closes it with the last bytes of its handshake is one of these too.
+	 */
 	void (*failed) (void *endpoint_owner, const QuicConnection *connection, const bool late);
 	/** @internal @brief Something came for a stream, or there is a new one. */
 	void (*readable) (void *owner, QuicConnection *connection);
