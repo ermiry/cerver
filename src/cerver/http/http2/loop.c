@@ -726,7 +726,8 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 			// a pool that needs the thread ends the wait, as the time of the send does
 			const int waited = http_pressure_stream_wait (
 				stream->receive, stream->send_window <= 0,
-				(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_framed
+				(stream->send_window <= 0) || (connection->send_window <= 0),
+				stream->response_framed, connection->output_kept, &stream->places
 			) ?
 				ETIMEDOUT : http2_connection_wait_part (connection, &connection->condition, stream->send_until);
 
@@ -1522,6 +1523,11 @@ static u8 http2_loop_fill_data (Http2Connection *connection, Http2Stream *stream
 		connection->queued[stream->schedule.priority.urgency] -= length;
 
 		stream->response_framed += length;
+		if (length) {
+			http_pressure_sent (
+				connection->http_cerver, connection, &stream->places, stream->response_framed, length
+			);
+		}
 
 		http2_connection_updates_sent (connection, (u32) length);
 		connection->framed += length;
@@ -1592,6 +1598,8 @@ static void http2_loop_fill (Http2Connection *connection) {
 
 	if (failed) __atomic_store_n (&connection->broken, true, __ATOMIC_RELEASE);
 
+	connection->output_kept = http2_bytes_count (&queue->output);
+
 	// what only has trailers or resets left them in the frames that are ready
 	http2_queue_take_control (queue);
 
@@ -1617,6 +1625,15 @@ static bool http2_loop_output_is_pending (const Http2Connection *connection) {
 	TlsConnection *tls = http2_loop_tls (connection);
 
 	return http2_bytes_count (&connection->queue.output) || (tls && tls_connection_output_waiting (tls));
+
+}
+
+// the bytes of it
+static size_t http2_loop_output_left (const Http2Connection *connection) {
+
+	TlsConnection *tls = http2_loop_tls (connection);
+
+	return http2_bytes_count (&connection->queue.output) + (tls ? tls_connection_output_waiting (tls) : 0);
 
 }
 
@@ -1755,7 +1772,11 @@ static void http2_loop_write (Http2Connection *connection) {
 
 	if (taken && http2_bytes_count (&connection->queue.output)) taken = http2_loop_write_output (connection);
 
+	const size_t kept = taken ? 0 : http2_loop_output_left (connection);
+
 	(void) pthread_mutex_lock (&connection->mutex);
+
+	connection->output_kept = kept;
 
 	// a full output has a time to be written, it is not a new one with each byte that the client reads: when it
 	// passes, the client that confirmed enough of it is given another one (http2_loop_output_renewed ())

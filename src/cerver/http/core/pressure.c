@@ -124,11 +124,22 @@ typedef struct HttpPressureWatch {
 	u64 rated;
 
 	// what its client took of its response pays for the time that it is silent after it: until when, the bytes that
-	// did not pay yet, and when it was looked at last. What its kernel had confirmed then is only of its thread
+	// did not pay yet, and when it was looked at last. What its kernel had confirmed then, or what was delivered of
+	// its response in HTTP/2, is only of its thread
 	u64 paid;
 	u64 unpaid;
 	u64 paid_looked;
 	u64 taken_last;
+
+	// of HTTP/2: its connection, that keeps what its client took of all its responses and until when it paid; what was
+	// delivered of all of them, what waited in this machine, and the places of the bytes of this one between the
+	// others, as it was looked at, only of its thread; and until when they paid when that time is also the one of this
+	// response, with the mutex
+	struct Http2Connection *http2;
+	u64 delivered_all;
+	u64 here;
+	const HttpPressurePlaces *places;
+	u64 lent;
 
 } HttpPressureWatch;
 
@@ -440,7 +451,7 @@ static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 n
 	const u64 least = (far > patient) ? far : patient;
 
 	return watch->judged && (now >= watch->started) && ((now - watch->started) >= least) && observed
-		&& (now >= watch->paid);
+		&& (now >= watch->paid) && (now >= watch->lent);
 
 }
 
@@ -569,12 +580,57 @@ static bool http_pressure_here (const int sock_fd, const u64 kept, u64 *here) {
 
 }
 
-// what the client of a response took since it was looked at last, to pay for its silence
-static void http_pressure_earns (
-	HttpPressureWatch *watch, const u64 acked
+// what arrived of a stream when some bytes of its connection did. Of what left it until one of its places, no more
+// waits than what its connection sent until then and did not arrive: each place tells it without what is behind it,
+// and never more than what arrived
+static u64 http_pressure_places_arrived (const HttpPressurePlaces *places, const u64 arrived) {
+
+	u64 most = 0;
+	for (unsigned int idx = 0; idx < HTTP_PRESSURE_PLACES; idx++) {
+		const u64 waits = (places->all[idx] > arrived) ? (places->all[idx] - arrived) : 0;
+		const u64 own = (places->own[idx] > waits) ? (places->own[idx] - waits) : 0;
+
+		if (own > most) most = own;
+	}
+
+	return most;
+
+}
+
+// what the client of a stream took since it was looked at last, and of all the ones of its connection: what left them
+// and is not in this machine any more. A thread that waits for the socket holds it, so nothing waits behind its stream
+static void http_pressure_earns_delivered (
+	HttpPressureWatch *watch, const int sock_fd, const u64 left, const u64 kept
 ) {
 
-	if (acked > watch->taken_last) {
+	const u64 left_all = __atomic_load_n (&watch->http2->responses_left, __ATOMIC_RELAXED);
+
+	u64 here = 0;
+	if (http_pressure_here (sock_fd, kept, &here)) {
+		const u64 arrived = (left_all > here) ? (left_all - here) : 0;
+
+		u64 delivered = (left > here) ? (left - here) : 0;
+		if (watch->places) delivered = http_pressure_places_arrived (watch->places, arrived);
+
+		if (delivered > watch->taken_last) {
+			watch->unpaid += delivered - watch->taken_last;
+			watch->taken_last = delivered;
+		}
+
+		watch->delivered_all = arrived;
+		watch->here = here;
+	}
+
+}
+
+// what the client of a response took since it was looked at last, to pay for its silence
+static void http_pressure_earns (
+	HttpPressureWatch *watch, const int sock_fd, const u64 acked, const u64 left, const u64 kept
+) {
+
+	if (watch->http2) http_pressure_earns_delivered (watch, sock_fd, left, kept);
+
+	else if (acked > watch->taken_last) {
 		watch->unpaid += acked - watch->taken_last;
 		watch->taken_last = acked;
 	}
@@ -587,10 +643,14 @@ static void http_pressure_earns_first (
 	HttpPressureWatch *watch, const int sock_fd, const u64 acked, const u64 left, const u64 kept
 ) {
 
-	watch->taken_last = acked;
+	if (watch->http2) http_pressure_earns_delivered (watch, sock_fd, left, kept);
 
-	u64 here = 0;
-	if (http_pressure_here (sock_fd, kept, &here) && (left > here)) watch->unpaid = left - here;
+	else {
+		watch->taken_last = acked;
+
+		u64 here = 0;
+		if (http_pressure_here (sock_fd, kept, &here) && (left > here)) watch->unpaid = left - here;
+	}
 
 }
 
@@ -624,6 +684,73 @@ static u64 http_pressure_paid_until (
 
 }
 
+// what leaves the streams of a connection pays from the moment that it leaves, also when no thread waits: a response that
+// waits later has what is left of that time, and what left long ago paid for a time that passed. The threads of two
+// streams can be here at once: the bytes are of the one that takes them
+void http_pressure_sent (
+	const HttpCerver *http_cerver, Http2Connection *connection, HttpPressurePlaces *places,
+	const u64 own, const u64 bytes
+) {
+
+	const u64 left = __atomic_add_fetch (&connection->responses_left, bytes, __ATOMIC_RELAXED);
+
+	// the last place moves with the stream until it is far enough from the one before it
+	const unsigned int before = (places->last + HTTP_PRESSURE_PLACES - 1) % HTTP_PRESSURE_PLACES;
+	if ((places->own[places->last] - places->own[before]) >= HTTP_PRESSURE_PLACES_EACH) {
+		places->last = (places->last + 1) % HTTP_PRESSURE_PLACES;
+	}
+
+	places->all[places->last] = left;
+	places->own[places->last] = own;
+
+	u64 timed = __atomic_load_n (&connection->responses_timed, __ATOMIC_RELAXED);
+	if (
+		(left >= timed) && ((left - timed) >= HTTP_PRESSURE_SENT_LEAST)
+		&& __atomic_compare_exchange_n (
+			&connection->responses_timed, &timed, left, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED
+		)
+	) {
+		const u64 now = http_pressure_now ();
+		const u64 paid = __atomic_load_n (&connection->responses_paid, __ATOMIC_RELAXED);
+
+		__atomic_store_n (
+			&connection->responses_paid,
+			http_pressure_paid_until (http_cerver, left - timed, paid, now, now), __ATOMIC_RELAXED
+		);
+	}
+
+}
+
+// with the mutex: what a client took of all the responses of a connection of HTTP/2 pays once, whichever of them is
+// looked at. It pays from the look before, when one of them waited then. When none did, its time is the one that ran
+// since each byte left, without what still waits in this machine
+static void http_pressure_pays_connection (HttpPressureWatch *watch, const u64 now) {
+
+	Http2Connection *connection = watch->http2;
+
+	u64 bytes = 0;
+	if (watch->delivered_all > connection->pressure_taken) {
+		bytes = watch->delivered_all - connection->pressure_taken;
+		connection->pressure_taken = watch->delivered_all;
+	}
+
+	if ((now - connection->pressure_looked) <= HTTP_PRESSURE_FOLLOWS) {
+		connection->pressure_paid = http_pressure_paid_until (
+			watch->http_cerver, bytes, connection->pressure_paid, connection->pressure_looked, now
+		);
+	}
+
+	else {
+		const u64 paid = __atomic_load_n (&connection->responses_paid, __ATOMIC_RELAXED);
+		const u64 waits = http_pressure_paid_time (watch->http_cerver, watch->here);
+
+		if ((paid > waits) && ((paid - waits) > connection->pressure_paid)) connection->pressure_paid = paid - waits;
+	}
+
+	connection->pressure_looked = now;
+
+}
+
 // with the mutex: what a client took pays for its silence once, after what it paid before
 // a client that uses what it takes at an even speed can say it in few and large steps, as one of HTTP/2 that gives
 // back half of a large window each time: between two of them it looks as one that stopped, for as long as it takes to
@@ -637,6 +764,14 @@ static void http_pressure_pays (HttpPressureWatch *watch, const u64 now) {
 
 	watch->unpaid = 0;
 	watch->paid_looked = now;
+
+	// a stream with its window open waits for what its client does with the whole connection: the other responses can
+	// have taken all of its window. One whose own window is closed only has the time of what it took
+	if (watch->http2) {
+		http_pressure_pays_connection (watch, now);
+
+		watch->lent = watch->own ? 0 : watch->http2->pressure_paid;
+	}
 
 }
 
@@ -1051,7 +1186,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 	const u64 confirmed = measured ? (acked - watch->first) : 0;
 
 	if (measured) {
-		http_pressure_earns (watch, acked);
+		http_pressure_earns (watch, sock_fd, acked, base->written, base->kept);
 	}
 
 	return told ? http_pressure_review (watch, measured, confirmed, closed)
@@ -1155,6 +1290,13 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->paid_looked = 0;
 	watch->taken_last = 0;
 
+	watch->http2 = http_receive->http2 ? http_receive->http2->connection : NULL;
+	watch->delivered_all = 0;
+	watch->here = 0;
+	watch->lent = 0;
+
+	watch->places = NULL;
+
 	return true;
 
 }
@@ -1236,7 +1378,8 @@ void http_pressure_watch (
 }
 
 bool http_pressure_stream_wait (
-	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent
+	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent, const u64 kept,
+	const HttpPressurePlaces *places
 ) {
 
 	HttpPressureWatch *watch = &http_pressure_stream_of_thread;
@@ -1270,6 +1413,8 @@ bool http_pressure_stream_wait (
 	const u64 taken = own ? sent : acked;
 	const bool known = own || confirmed;
 
+	watch->places = places;
+
 	const bool starts = http_pressure_wait_starts (watch);
 
 	if (starts) http_pressure_wait_resumes (watch);
@@ -1277,6 +1422,12 @@ bool http_pressure_stream_wait (
 	if (!watch->started) {
 		http_pressure_starts (watch, known, taken);
 		watch->left = sent;
+
+		// what its client took of the stream before its first wait pays too: with its window it can be all of it
+		u64 before = acked;
+		if (confirmed || http_pressure_watch_acked (watch, sock_fd, &before, &full)) {
+			http_pressure_earns_first (watch, sock_fd, before, sent, kept);
+		}
 
 		return false;
 	}
@@ -1309,11 +1460,11 @@ bool http_pressure_stream_wait (
 
 	if (!told && starts && http_pressure_looked_lately (watch)) return false;
 
-	// one that only waited for its own window did not ask for its connection: it does once, for its distance
-	if (!watch->far_known) {
-		u64 of_connection = 0;
-		bool of_connection_full = false;
-		(void) http_pressure_watch_acked (watch, sock_fd, &of_connection, &of_connection_full);
+	// one that waits for its own window asks for its connection too: for its distance, and for what it took
+	u64 of_connection = acked;
+	bool of_connection_full = false;
+	if (confirmed || http_pressure_watch_acked (watch, sock_fd, &of_connection, &of_connection_full)) {
+		http_pressure_earns (watch, sock_fd, of_connection, sent, kept);
 	}
 
 	const bool measured = watch->measured && known && (taken >= watch->first);

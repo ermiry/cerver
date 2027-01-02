@@ -88,6 +88,13 @@ extern "C" {
  */
 #define HTTP_PRESSURE_PAID_MOST						120000
 
+/** @internal @brief The bytes of the responses of a connection of HTTP/2 whose time is taken at once, as they leave. */
+#define HTTP_PRESSURE_SENT_LEAST					16384
+
+/** @internal @brief The places that are kept of a stream, and the bytes of it between two of them, at least. */
+#define HTTP_PRESSURE_PLACES						32
+#define HTTP_PRESSURE_PLACES_EACH					131072
+
 /** @internal @brief The milliseconds of a part of a wait: a response is looked at once in each one, after the first. */
 #define HTTP_PRESSURE_PART							250
 
@@ -133,6 +140,22 @@ CERVER_HIDDEN void http_pressure_watch (
 
 /**
  * @internal
+ * @brief The places of the last bytes of a stream between the ones of its connection: how much had left all the
+ * streams, and how much of it was of this one, after some of its sends.
+ *
+ * The bytes leave a connection in the order in which they were sent, so what arrived of a stream is known from what
+ * arrived of its connection, whatever the others sent between its bytes or after them.
+ */
+typedef struct HttpPressurePlaces {
+
+	u64 all[HTTP_PRESSURE_PLACES];
+	u64 own[HTTP_PRESSURE_PLACES];
+	unsigned int last;
+
+} HttpPressurePlaces;
+
+/**
+ * @internal
  * @brief Before each part of a wait of the thread of a stream for something that is not its socket: the window of
  * its client, its turn, or room in what its event loop sends.
  *
@@ -145,10 +168,27 @@ CERVER_HIDDEN void http_pressure_watch (
  * @param[in] own the window of the stream has no room: its client is what it waits for
  * @param[in] closed the window of the stream or the one of its connection has no room
  * @param[in] sent the bytes of the response that left the stream so far
+ * @param[in] kept the bytes that left the streams of its connection and that its socket did not take yet
+ * @param[in] places the ones of the stream, as #http_pressure_sent left them
  * @return true to end the wait as one whose deadline passed
  */
 CERVER_HIDDEN bool http_pressure_stream_wait (
-	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent
+	const HttpReceive *http_receive, const bool own, const bool closed, const u64 sent, const u64 kept,
+	const HttpPressurePlaces *places
+);
+
+struct Http2Connection;
+
+/**
+ * @internal
+ * @brief Some bytes of the body of a response of a connection of HTTP/2 left its stream.
+ *
+ * @param[in] places the ones of the stream, only used by what sends it
+ * @param[in] own the bytes of the response that left the stream so far, with these ones
+ */
+CERVER_HIDDEN void http_pressure_sent (
+	const HttpCerver *http_cerver, struct Http2Connection *connection, HttpPressurePlaces *places,
+	const u64 own, const u64 bytes
 );
 
 /** @internal @brief After the wait that #http_pressure_stream_wait was asked about, however it ended. */

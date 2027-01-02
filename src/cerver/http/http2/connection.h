@@ -29,6 +29,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
@@ -230,6 +231,9 @@ struct Http2Stream {
 	// with an event loop, what left the queue of the stream in frames: its thread adds to what was sent only
 	// when a whole write is in the queue. With the mutex of the connection
 	u64 response_framed;
+
+	// where its last bytes are between the ones of the other streams of its connection
+	HttpPressurePlaces places;
 
 	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
 	bool tunnel;
@@ -559,6 +563,23 @@ struct Http2Connection {
 
 	// the timer of the loop has that deadline
 	bool timer_set;
+
+	// the bytes that left the streams and that the socket did not take in the last write of the loop, or all the ones
+	// of the output since it was filled: never less than what waits above the socket
+	size_t output_kept;
+
+	// what left all the streams, of the bodies of their responses: with atomic operations, a thread that writes its
+	// stream has not the mutex. And how many of them had their time taken, and until when they pay for the silence of
+	// their client from the moment that each one left
+	u64 responses_left;
+	u64 responses_timed;
+	u64 responses_paid;
+
+	// what its client took of them that already paid for its silence, until when it did, and when it was looked at
+	// last: with the mutex of the relief
+	u64 pressure_taken;
+	u64 pressure_paid;
+	u64 pressure_looked;
 
 	// only of the loop: when the output has to be written, and the end of the linger
 	double output_deadline;

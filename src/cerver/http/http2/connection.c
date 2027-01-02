@@ -2941,10 +2941,11 @@ static int http2_stream_turn_wait (Http2Stream *stream) {
 	// what its client took so far, for a send deadline that is renewed while it takes the response
 	http_response_renew_stream (stream->receive, stream->send_window <= 0, stream->response_sent);
 
-	// a pool that needs the thread ends the wait, as the time of the send does
+	// a pool that needs the thread ends the wait, as the time of the send does. What a thread sent is in the socket
 	const int error = http_pressure_stream_wait (
 		stream->receive, stream->send_window <= 0,
-		(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_sent
+		(stream->send_window <= 0) || (connection->send_window <= 0), stream->response_sent, 0,
+		&stream->places
 	) ?
 		ETIMEDOUT : http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
 
@@ -3172,6 +3173,9 @@ static int http2_threads_send_frames (Http2Stream *stream, const u8 *bytes, cons
 		else {
 			sent += taken;
 			stream->response_sent += taken;
+			http_pressure_sent (
+				stream->connection->http_cerver, stream->connection, &stream->places, stream->response_sent, taken
+			);
 		}
 	}
 
