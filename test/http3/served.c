@@ -170,7 +170,7 @@ static void served_endless_handler (CerverHttpContext *context) {
 }
 
 // writes less than what a connection keeps, stops for a moment, and goes on: its first wait is after that
-static void served_late_handler (CerverHttpContext *context) {
+static void served_paused_handler (CerverHttpContext *context) {
 
 	u8 failed = cerver_http_response_stream_begin (context);
 	for (unsigned int i = 0; !failed && (i < SERVED_ENDLESS_PIECES); i++) {
@@ -334,7 +334,7 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (pool, "slow", served_slow_handler);
 	served_route (pool, "gate", served_gate_handler);
 	served_route (pool, "endless", served_endless_handler);
-	served_route (pool, "late", served_late_handler);
+	served_route (pool, "late", served_paused_handler);
 	CerverHttpEndpoint *urgent = cerver_http_group_get (pool, "urgent", served_endless_handler);
 	test_check_ptr (urgent);
 	cerver_http_endpoint_set_priority (urgent, 1, false);
