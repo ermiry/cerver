@@ -597,7 +597,6 @@ typedef struct ServerTest {
 #pragma region gate
 
 static pthread_mutex_t server_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t server_gate_condition = PTHREAD_COND_INITIALIZER;
 static bool server_gate_open = false;
 
 // the handlers that wait at the gate, and what their responses did
@@ -623,7 +622,6 @@ static void server_gate_release (void) {
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
 	server_gate_open = true;
-	(void) pthread_cond_broadcast (&server_gate_condition);
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 }
@@ -987,7 +985,10 @@ static void server_test_pieces_held_handler (
 	test_counter_add (&server_blocked);
 
 	unsigned int found = 0;
+	const double limit = test_wait_limit ();
 	while (!server_gate_is_open ()) {
+		test_wait_check (limit, "server_gate_is_open ()");
+
 		size_t length = 0;
 		if (http_request_get_trailer (request, server_test_held_name, &length)) found += 1;
 
@@ -1156,7 +1157,10 @@ static void server_test_endless_handler (const HttpReceive *http_receive, const 
 	test_check_ptr (response);
 
 	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	const double limit = test_wait_limit ();
 	while (!http_response_stream_write (http_receive, server_test_released, strlen (server_test_released))) {
+		test_wait_check (limit, "the end of the stream of a client that left");
+
 		(void) usleep (SERVER_TEST_ENDLESS_PAUSE * SERVER_TEST_MICROSECONDS);
 	}
 
@@ -1194,7 +1198,7 @@ static void server_test_pieces_gated_handler (
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
 	test_counter_add (&server_blocked);
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 	server_test_pieces_handler (http_receive, request);
@@ -1420,7 +1424,7 @@ static void server_test_pause_handler (
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
 	test_counter_add (&server_blocked);
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 	for (unsigned int index = 0; !result && (index < SERVER_TEST_PARTS_LAST); index++) {
@@ -1444,7 +1448,7 @@ static void server_test_block_handler (
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
 	test_counter_add (&server_blocked);
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 	if (http_response_render_text (http_receive, HTTP_STATUS_OK, server_test_released, strlen (server_test_released))) {
@@ -1496,7 +1500,7 @@ static void server_test_queue_handler (
 
 	test_counter_add (&server_queue_started);
 
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, server_test_released, strlen (server_test_released));
@@ -1822,7 +1826,7 @@ static void server_tunnel_late_on_open (HttpWebSocket *web_socket) {
 	server_tunnel_on_open (web_socket);
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 }
@@ -1837,7 +1841,7 @@ static void *server_tunnel_sender (void *web_socket_ptr) {
 
 	HttpWebSocket *web_socket = (HttpWebSocket *) web_socket_ptr;
 
-	while (!http_web_socket_send (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT, "sent", 4)) (void) sched_yield ();
+	test_wait_until_with (http_web_socket_send (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT, "sent", 4), (void) sched_yield ());
 
 	http_web_socket_release (web_socket);
 	test_counter_add (&server_tunnel_messages);
@@ -2963,7 +2967,7 @@ static void server_test_gated_send (const HttpReceive *http_receive, const bool 
 		(void) http_response_stream_write (http_receive, server_test_released, strlen (server_test_released));
 
 		(void) pthread_mutex_lock (&server_gate_mutex);
-		while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+		test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 		(void) pthread_mutex_unlock (&server_gate_mutex);
 
 		if (more) (void) http_response_stream_write (http_receive, server_test_released, strlen (server_test_released));
@@ -5862,7 +5866,7 @@ static void test_server_limiter (void) {
 		if (idx > 1) test_check_str_eq (http2_client_response_field (&response, "retry-after"), "3600", NULL);
 		http2_client_response_end (&response);
 
-		while (__atomic_load_n (&rate->n_concurrent, __ATOMIC_SEQ_CST)) (void) usleep (SERVER_TEST_LIMITER_WAIT);
+		test_wait_until (!__atomic_load_n (&rate->n_concurrent, __ATOMIC_SEQ_CST));
 	}
 
 	test_check_unsigned_eq (CERVER_STATS_GET (rate->n_limited), 2, NULL);
@@ -8634,7 +8638,7 @@ static void server_events_late_handler (
 	test_counter_add (&server_large_started);
 
 	(void) pthread_mutex_lock (&server_gate_mutex);
-	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	test_wait_until_with (server_gate_open, test_wait_pause_unlocked (&server_gate_mutex));
 	(void) pthread_mutex_unlock (&server_gate_mutex);
 
 }
@@ -9067,7 +9071,7 @@ static void server_events_hold (EventTask *task) {
 	ServerTestHold *hold = (ServerTestHold *) task->owner;
 
 	__atomic_store_n (&hold->held, 1, __ATOMIC_SEQ_CST);
-	while (!__atomic_load_n (&hold->released, __ATOMIC_SEQ_CST)) (void) sched_yield ();
+	test_wait_until_with (__atomic_load_n (&hold->released, __ATOMIC_SEQ_CST), (void) sched_yield ());
 
 }
 
@@ -9098,7 +9102,7 @@ static void test_server_events_shutdown_seen (void) {
 	hold.task.run = server_events_hold;
 
 	event_loop_task_push (hold.group->loops[0], &hold.task);
-	while (!__atomic_load_n (&hold.held, __ATOMIC_SEQ_CST)) (void) sched_yield ();
+	test_wait_until_with (__atomic_load_n (&hold.held, __ATOMIC_SEQ_CST), (void) sched_yield ());
 
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, server_events_quiesce, &hold), 0, NULL);
