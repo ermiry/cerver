@@ -5756,6 +5756,61 @@ static void test_server_pressure_large_buffer (void) {
 
 }
 
+// what a kernel keeps for a client that does not read pays as what it reads, nobody can tell one from the other: it is
+// kept for that time, in seconds, and for a few of them more, that are far from the send timeout
+#define SERVER_TEST_PRESSURE_STORED_SIZE		(1 << 19)
+#define SERVER_TEST_PRESSURE_STORED_RATE		65536.0
+#define SERVER_TEST_PRESSURE_STORED_BEFORE		1.0
+#define SERVER_TEST_PRESSURE_STORED_AFTER		6.0
+#define SERVER_TEST_PRESSURE_STORED_PARTS		280
+#define SERVER_TEST_PRESSURE_STORED_LEAST		(1 << 18)
+#define SERVER_TEST_PRESSURE_STORED_FILLS		500000
+
+static void test_server_pressure_stored (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	const double start = test_wait_now ();
+	const int client = server_test_pressure_connect (
+		server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_STORED_SIZE
+	);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// what it keeps is known before anything ends
+	(void) usleep (SERVER_TEST_PRESSURE_STORED_FILLS);
+
+	int kept = 0;
+	test_check_int_eq (ioctl (client, FIONREAD, &kept), 0, NULL);
+	test_check (kept >= SERVER_TEST_PRESSURE_STORED_LEAST, "the kernel of this machine keeps less than what the test needs");
+
+	// a request that waits for more than any other of these tests
+	const int waiting = server_test_pressure_connect (server->port, "127.0.0.3", ok_request, 0);
+	for (unsigned int idx = 0; (idx < SERVER_TEST_PRESSURE_STORED_PARTS) && !server_test_pressure_cuts (server); idx++) {
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	const double took = test_wait_now () - start;
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	const double paid = (double) kept / SERVER_TEST_PRESSURE_STORED_RATE;
+	(void) fprintf (stderr, "STORED %d bytes, %.1f s paid, it ended in %.2f s\n", kept, paid, took);
+
+	test_check (took >= (paid - SERVER_TEST_PRESSURE_STORED_BEFORE), "a client ended in the time that it paid for");
+	test_check (
+		took <= ((paid + SERVER_TEST_PRESSURE_STORED_AFTER) * test_time_scale ()),
+		"a client that does not read kept its thread after what it paid for"
+	);
+
+	(void) close (waiting);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
 // the idle time of the connections that a cerver keeps in these tests, in milliseconds: none of them reaches it
 #define SERVER_TEST_PRESSURE_KEPT_TIMEOUT		60000
 
@@ -10862,6 +10917,7 @@ void http_tests_pressure (void) {
 			test_run (test_server_pressure_paid_between);
 			test_run (test_server_pressure_paid_dear);
 			test_run (test_server_pressure_large_buffer);
+			test_run (test_server_pressure_stored);
 			test_run (test_server_pressure_buffered);
 			test_run (test_server_pressure_buffered_reader);
 			test_run (test_server_pressure_held);
