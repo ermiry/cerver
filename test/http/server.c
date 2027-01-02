@@ -3907,6 +3907,11 @@ static void test_server_send_timeout_ends (void) {
 
 // a send timeout that no test waits for, and the secs in which a request is answered once its pool is relieved
 #define SERVER_TEST_PRESSURE_SEND_TIMEOUT		30
+
+// the one of a client that takes its whole response inside it: a machine that is many times slower, as under valgrind,
+// needs that many times more
+#define SERVER_TEST_PRESSURE_READS_TIMEOUT		(SERVER_TEST_PRESSURE_SEND_TIMEOUT * test_time_scale ())
+
 #define SERVER_TEST_PRESSURE_SOON				8.0
 
 // the send timeout of a cerver that does not relieve its pools, and the least that a request waits behind it
@@ -4561,7 +4566,7 @@ static void server_test_pressure_reader_finish (ServerTestPressureReader *reader
 // under pressure, the response of the client that reads goes on, and the ones of the clients that do not read end
 static void test_server_pressure_reader (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
@@ -4601,7 +4606,7 @@ static void test_server_pressure_reader (void) {
 // the ones that do not read are the ones that end
 static void test_server_pressure_shared (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
@@ -4647,7 +4652,7 @@ static void test_server_pressure_fast (void) {
 	test_check_int_eq (ftruncate (file, (off_t) SERVER_TEST_PRESSURE_FILE_SIZE), 0, NULL);
 	(void) close (file);
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
@@ -4700,7 +4705,7 @@ static void test_server_pressure_fast (void) {
 // waited before; without it, its first wait is the one in which its client stops
 static void server_test_pressure_stream (const bool first) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	__atomic_store_n (&parts_first, first, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&parts_ready, 0, __ATOMIC_SEQ_CST);
@@ -4801,7 +4806,7 @@ static void test_server_pressure_stream_first_wait (void) {
 // time and every thread waits for its client, and no response ends. They are served in turns, and all arrive whole
 static void test_server_pressure_turns (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS];
 	pthread_t threads[SERVER_TEST_PRESSURE_THREADS * SERVER_TEST_PRESSURE_TURNS];
@@ -4904,7 +4909,7 @@ static void test_server_pressure_buffered (void) {
 // read end, each one for a request that waits, and the one that reads has its whole response
 static void test_server_pressure_buffered_reader (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
@@ -5042,7 +5047,7 @@ static void test_server_pressure_held (void) {
 // its two seconds all the same, and none of their responses ends
 static void test_server_pressure_full_reader (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -5106,7 +5111,7 @@ static void test_server_pressure_full_reader (void) {
 // half a second after that wait: no response ends
 static void test_server_pressure_paused_reader (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	__atomic_store_n (&pause_ready, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&pause_go, false, __ATOMIC_SEQ_CST);
@@ -5562,7 +5567,7 @@ static void server_test_pressure_take (const int fd, const size_t size) {
 // the time: under pressure they are the ones that end, when what they took does not pay for their silence any more
 static void test_server_pressure_started_fast (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.fd = server_test_pressure_client (server->port, "127.0.0.2");
@@ -5615,7 +5620,7 @@ static void test_server_pressure_started_fast (void) {
 // silence, none of their responses ends, and each one has the whole of it
 static void server_test_pressure_paid (const bool before, const size_t waits) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -5623,6 +5628,9 @@ static void server_test_pressure_paid (const bool before, const size_t waits) {
 	__atomic_store_n (&pause_starts, before, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&pause_waits, waits, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&pause_go, before, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_failed, 0, __ATOMIC_SEQ_CST);
+
+	const double asked = test_wait_now ();
 
 	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
 	(void) memset (readers, 0, sizeof (readers));
@@ -5651,6 +5659,9 @@ static void server_test_pressure_paid (const bool before, const size_t waits) {
 		test_check (__atomic_load_n (&readers[idx].stopped, __ATOMIC_SEQ_CST), "a client did not take its part");
 	}
 
+	// with a start, the handlers went on with the last piece when their clients had taken it
+	const double went = before ? test_wait_now () : asked;
+
 	int waiting[SERVER_TEST_PRESSURE_FULL_WAITING];
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) {
 		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
@@ -5663,6 +5674,9 @@ static void server_test_pressure_paid (const bool before, const size_t waits) {
 	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a client was ended in the time that it paid for");
 
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		reader_server = server;
+		reader_went = went;
+
 		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
 		(void) close (readers[idx].fd);
 	}
@@ -6044,7 +6058,7 @@ static void test_server_pressure_pause_stopped (void) {
 // nothing, and tells it: it looks at itself with what its client took since then, and its response goes on
 static void test_server_pressure_late (void) {
 
-	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
 
@@ -6640,7 +6654,7 @@ static void test_server_pressure_far_patient (void) {
 // judged with its own round trip and with what it took itself
 static void test_server_pressure_next (void) {
 
-	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_READS_TIMEOUT);
 
 	ServerTestPressureReader reader = { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
 	reader.piece = SERVER_TEST_PRESSURE_FAST_SIZE;
