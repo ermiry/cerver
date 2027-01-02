@@ -747,6 +747,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 	http_connection_output_drop (connection);
 	__atomic_store_n (&connection->output_failed, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_error, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_relieved, false, __ATOMIC_SEQ_CST);
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 
 	// a request that was answered before its body started does not end it
