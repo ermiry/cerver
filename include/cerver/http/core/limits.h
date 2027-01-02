@@ -276,9 +276,12 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * one only a little can be given the send timeout again, always within http_cerver_set_send_max_milliseconds ().
  * What fits in the window that a client starts with counts as taken: if it is more than the least of a send timeout,
  * 256 KiB with the defaults, a client that never opens it is given one more.
- * What a handler left in the queue of its stream when it returned, with an event loop, still has one send timeout to
- * leave: it is the 256 KiB of the max_stream_output of its Http2Settings at the most, that the least rate takes in
- * that time, so it only matters to a cerver that raised it.
+ * With an event loop, what a handler left in the queue of its stream when it returned, and the output of its
+ * connection, are renewed the same way, each time that their send timeout passes; the most time of a response counts
+ * from its first send, and what is in its queue is ended the next time that it is looked at, so up to one send
+ * timeout after it, unless it only waits for its turn behind the other responses of its connection, as before. With
+ * threads, a send timeout that ends in the middle of a frame closes the connection, with its other streams, as it
+ * always did.
  *
  * So a client that stops reading ends after 32 seconds, or after 64 if its system had room to keep much of the
  * response: what is measured is what the kernel of the peer confirmed, that is not what its client read, and it counts
@@ -289,6 +292,16 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * like one of a UNIX domain, is never renewed.
  *
  * The time that a handler takes between two sends of its response counts as the one of its client, as it always did.
+ *
+ * No deadline is renewed while its cerver stops: its stop waits for the send timeout that was running, as before, and
+ * not for the most time of a response.
+ *
+ * A response that is renewed keeps its thread of the pool for longer than one send timeout, up to
+ * http_cerver_set_send_max_milliseconds (). The requests that wait for a thread more than
+ * cerver_set_overload_wait_timeout () are answered with a 503, as before, so a cerver with large responses and slow
+ * clients needs a pool for the ones that it serves at once. With event loops, the streams of one connection of HTTP/2
+ * use half of the threads of the pool at the most, and the 503 of one that waited goes after what its connection
+ * already had to send.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] progress false for the send timeout to be all the time of the sends of a response, as before 2.5
