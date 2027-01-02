@@ -155,7 +155,6 @@ static CerverHandlerType keepalive_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 // keeps the /keepalive/block requests working until it is opened
 static pthread_mutex_t keepalive_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t keepalive_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool keepalive_gate_is_open = false;
 static unsigned int keepalive_gate_waiting = 0;
 
@@ -172,7 +171,6 @@ static void keepalive_gate_open (void) {
 
 	(void) pthread_mutex_lock (&keepalive_gate_mutex);
 	keepalive_gate_is_open = true;
-	(void) pthread_cond_broadcast (&keepalive_gate_cond);
 	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 }
@@ -200,10 +198,7 @@ static void keepalive_sleep (const long milliseconds) {
 // waits until the /keepalive/block requests are working
 static void keepalive_gate_wait_for (const unsigned int waiting) {
 
-	while (keepalive_gate_count () < waiting) {
-		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
-		(void) nanosleep (&interval, NULL);
-	}
+	test_wait_until (keepalive_gate_count () >= waiting);
 
 }
 
@@ -342,7 +337,7 @@ static void keepalive_block_handler (
 
 	(void) pthread_mutex_lock (&keepalive_gate_mutex);
 	keepalive_gate_waiting += 1;
-	while (!keepalive_gate_is_open) (void) pthread_cond_wait (&keepalive_gate_cond, &keepalive_gate_mutex);
+	test_wait_until_with (keepalive_gate_is_open, test_wait_pause_unlocked (&keepalive_gate_mutex));
 	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
@@ -360,7 +355,7 @@ static void keepalive_late_handler (
 
 	(void) pthread_mutex_lock (&keepalive_gate_mutex);
 	keepalive_gate_waiting += 1;
-	while (!keepalive_gate_is_open) (void) pthread_cond_wait (&keepalive_gate_cond, &keepalive_gate_mutex);
+	test_wait_until_with (keepalive_gate_is_open, test_wait_pause_unlocked (&keepalive_gate_mutex));
 	(void) pthread_mutex_unlock (&keepalive_gate_mutex);
 
 }
@@ -2391,10 +2386,7 @@ static void keepalive_read_wait (const HttpConnection *connection) {
 
 	(void) __atomic_add_fetch (&keepalive_read_reached, 1, __ATOMIC_ACQ_REL);
 
-	while (!__atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE)) {
-		struct timespec interval = { 0, KEEPALIVE_CONNECT_INTERVAL };
-		(void) nanosleep (&interval, NULL);
-	}
+	test_wait_until (__atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE));
 
 }
 
