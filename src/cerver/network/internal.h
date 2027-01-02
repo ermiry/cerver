@@ -110,6 +110,12 @@ typedef struct SocketWaitWatch {
 	/** @brief Called once when a wait that was asked about ends, however it ended. */
 	void (*leave) (struct SocketWaitWatch *watch);
 
+	/** @brief The bytes that the sends with that deadline gave to the kernel, or to the TLS of the connection. */
+	u64 written;
+
+	/** @brief The bytes that the TLS of the connection kept in its last wait: the kernel did not take them. */
+	u64 kept;
+
 } SocketWaitWatch;
 
 /**
@@ -119,6 +125,24 @@ typedef struct SocketWaitWatch {
  * @param[in] watch the watch, that must outlive the waits of the thread; it is never released here
  */
 CERVER_HIDDEN void socket_wait_watch_set (SocketWaitWatch *watch);
+
+/**
+ * @internal
+ * @brief Counts bytes that the thread that calls sent with a deadline, for its watch: nothing without one.
+ *
+ * @param[in] deadline the deadline of the send
+ * @param[in] written the bytes
+ */
+CERVER_HIDDEN void socket_wait_watch_written (const struct timespec *deadline, const size_t written);
+
+/**
+ * @internal
+ * @brief Says what the TLS of a connection keeps before a wait of the thread that calls, for its watch.
+ *
+ * @param[in] deadline the deadline of the wait
+ * @param[in] kept the bytes
+ */
+CERVER_HIDDEN void socket_wait_watch_kept (const struct timespec *deadline, const size_t kept);
 
 /**
  * @internal

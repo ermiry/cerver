@@ -467,6 +467,29 @@ void socket_wait_watch_set (SocketWaitWatch *watch) {
 
 }
 
+// the sends with another deadline, as the ones to another server while a response is made, are not of its client
+static SocketWaitWatch *socket_wait_watch_of (const struct timespec *deadline) {
+
+	SocketWaitWatch *watch = socket_wait_watch;
+
+	return (watch && deadline && (watch->deadline == deadline)) ? watch : NULL;
+
+}
+
+void socket_wait_watch_written (const struct timespec *deadline, const size_t written) {
+
+	SocketWaitWatch *watch = socket_wait_watch_of (deadline);
+	if (watch) watch->written += (u64) written;
+
+}
+
+void socket_wait_watch_kept (const struct timespec *deadline, const size_t kept) {
+
+	SocketWaitWatch *watch = socket_wait_watch_of (deadline);
+	if (watch) watch->kept = (u64) kept;
+
+}
+
 // waits until a full socket can be written again, its deadline ends or another thread sets the flag, that can be NULL
 // the flag only ends the wait of a socket that is full, the client of any other one is reading
 // returns true if it can be written
@@ -818,6 +841,7 @@ u8 socket_send_vector_until_cancelled (
 		}
 
 		total += (size_t) result;
+		socket_wait_watch_written (deadline, (size_t) result);
 		socket_send_parts_advance (&parts, &n_parts, (size_t) result);
 	}
 
@@ -1048,6 +1072,7 @@ static u8 socket_send_file_actual (
 		}
 
 		total += (size_t) result;
+		socket_wait_watch_written (deadline, (size_t) result);
 	}
 
 	socket_file_send_end (&file);
