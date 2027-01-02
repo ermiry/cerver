@@ -128,8 +128,8 @@ typedef struct HttpPressureWatch {
 // what is told apart for each HTTP cerver
 typedef struct HttpPressureCerver {
 
+	// written with the mutex and read without it, with atomic operations: each response asks for them
 	const HttpCerver *http_cerver;
-
 	bool relief;
 	u64 min_rate;
 
@@ -169,6 +169,9 @@ static pthread_mutex_t http_pressure_mutex = PTHREAD_MUTEX_INITIALIZER;
 static HttpPressureWatch *http_pressure_waiting = NULL;
 
 static HttpPressureCerver http_pressure_cervers[HTTP_PRESSURE_CERVERS];
+
+// the places from the first one that had an HTTP cerver at some time: the ones after them never had one
+static unsigned int http_pressure_cervers_used = 0;
 
 static HttpPressureCut http_pressure_recent[HTTP_PRESSURE_RECENT];
 static unsigned int http_pressure_recent_next = 0;
@@ -221,36 +224,59 @@ static u64 http_pressure_now (void) {
 
 }
 
-// with the mutex: what is kept of an HTTP cerver, NULL when it has nothing and it is not created
-static HttpPressureCerver *http_pressure_cerver_get (const HttpCerver *http_cerver, const bool create) {
+// what is kept of an HTTP cerver, NULL when it has nothing. Without the mutex only what is atomic can be read: a cerver
+// is only forgotten once nothing uses it, so its place does not change while it is asked for
+static HttpPressureCerver *http_pressure_cerver_find (const HttpCerver *http_cerver) {
 
-	HttpPressureCerver *empty = NULL;
+	const unsigned int used = __atomic_load_n (&http_pressure_cervers_used, __ATOMIC_ACQUIRE);
 
-	for (unsigned int idx = 0; idx < HTTP_PRESSURE_CERVERS; idx++) {
-		if (http_pressure_cervers[idx].http_cerver == http_cerver) return &http_pressure_cervers[idx];
-
-		if (!empty && !http_pressure_cervers[idx].http_cerver) empty = &http_pressure_cervers[idx];
-	}
-
-	if (create && empty && http_cerver) {
-		(void) memset (empty, 0, sizeof (HttpPressureCerver));
-		empty->http_cerver = http_cerver;
-		empty->relief = HTTP_PRESSURE_DEFAULT_RELIEF;
-		empty->min_rate = HTTP_PRESSURE_MIN_RATE;
-
-		return empty;
+	for (unsigned int idx = 0; idx < used; idx++) {
+		HttpPressureCerver *kept = &http_pressure_cervers[idx];
+		if (__atomic_load_n (&kept->http_cerver, __ATOMIC_ACQUIRE) == http_cerver) return kept;
 	}
 
 	return NULL;
 
 }
 
-// with the mutex: an HTTP cerver without a place is as one that was never told anything
+// with the mutex: what is kept of an HTTP cerver, that takes a place if it has none; NULL when all of them are taken
+static HttpPressureCerver *http_pressure_cerver_get (const HttpCerver *http_cerver) {
+
+	if (!http_cerver) return NULL;
+
+	HttpPressureCerver *kept = http_pressure_cerver_find (http_cerver);
+
+	for (unsigned int idx = 0; !kept && (idx < HTTP_PRESSURE_CERVERS); idx++) {
+		if (!http_pressure_cervers[idx].http_cerver) {
+			kept = &http_pressure_cervers[idx];
+
+			kept->cuts = 0;
+			kept->logged = 0;
+			kept->unlogged = 0;
+			kept->pool[0] = '\0';
+			__atomic_store_n (&kept->relief, HTTP_PRESSURE_DEFAULT_RELIEF, __ATOMIC_RELAXED);
+			__atomic_store_n (&kept->min_rate, HTTP_PRESSURE_MIN_RATE, __ATOMIC_RELAXED);
+
+			// a thread that finds it has all of the above
+			__atomic_store_n (&kept->http_cerver, http_cerver, __ATOMIC_RELEASE);
+			if (idx >= http_pressure_cervers_used) {
+				__atomic_store_n (&http_pressure_cervers_used, idx + 1, __ATOMIC_RELEASE);
+			}
+		}
+	}
+
+	return kept;
+
+}
+
+// an HTTP cerver without a place is as one that was never told anything
 static bool http_pressure_relieves (const HttpCerver *http_cerver) {
 
-	const HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, false);
+	if (!http_cerver) return false;
 
-	return kept ? kept->relief : HTTP_PRESSURE_DEFAULT_RELIEF;
+	const HttpPressureCerver *kept = http_pressure_cerver_find (http_cerver);
+
+	return kept ? __atomic_load_n (&kept->relief, __ATOMIC_RELAXED) : HTTP_PRESSURE_DEFAULT_RELIEF;
 
 }
 
@@ -260,8 +286,8 @@ void http_pressure_forget (const HttpCerver *http_cerver) {
 
 	(void) pthread_mutex_lock (&http_pressure_mutex);
 
-	HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, false);
-	if (kept) (void) memset (kept, 0, sizeof (HttpPressureCerver));
+	HttpPressureCerver *kept = http_pressure_cerver_find (http_cerver);
+	if (kept) __atomic_store_n (&kept->http_cerver, NULL, __ATOMIC_RELEASE);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
@@ -273,8 +299,8 @@ void http_cerver_set_send_pressure_relief (HttpCerver *http_cerver, const bool r
 
 	(void) pthread_mutex_lock (&http_pressure_mutex);
 
-	HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, true);
-	if (kept) kept->relief = relief;
+	HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver);
+	if (kept) __atomic_store_n (&kept->relief, relief, __ATOMIC_RELAXED);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
@@ -289,20 +315,17 @@ void http_cerver_set_send_pressure_relief (HttpCerver *http_cerver, const bool r
 
 bool http_cerver_get_send_pressure_relief (const HttpCerver *http_cerver) {
 
-	(void) pthread_mutex_lock (&http_pressure_mutex);
-	const bool relief = http_cerver && http_pressure_relieves (http_cerver);
-	(void) pthread_mutex_unlock (&http_pressure_mutex);
-
-	return relief;
+	return http_pressure_relieves (http_cerver);
 
 }
 
-// with the mutex
 static u64 http_pressure_min_rate (const HttpCerver *http_cerver) {
 
-	const HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, false);
+	if (!http_cerver) return 0;
 
-	return kept ? kept->min_rate : HTTP_PRESSURE_MIN_RATE;
+	const HttpPressureCerver *kept = http_pressure_cerver_find (http_cerver);
+
+	return kept ? __atomic_load_n (&kept->min_rate, __ATOMIC_RELAXED) : HTTP_PRESSURE_MIN_RATE;
 
 }
 
@@ -312,8 +335,8 @@ void http_cerver_set_send_pressure_min_rate (HttpCerver *http_cerver, const u64 
 
 	(void) pthread_mutex_lock (&http_pressure_mutex);
 
-	HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, true);
-	if (kept) kept->min_rate = min_rate ? min_rate : HTTP_PRESSURE_MIN_RATE;
+	HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver);
+	if (kept) __atomic_store_n (&kept->min_rate, min_rate ? min_rate : HTTP_PRESSURE_MIN_RATE, __ATOMIC_RELAXED);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
@@ -328,11 +351,7 @@ void http_cerver_set_send_pressure_min_rate (HttpCerver *http_cerver, const u64 
 
 u64 http_cerver_get_send_pressure_min_rate (const HttpCerver *http_cerver) {
 
-	(void) pthread_mutex_lock (&http_pressure_mutex);
-	const u64 min_rate = http_cerver ? http_pressure_min_rate (http_cerver) : 0;
-	(void) pthread_mutex_unlock (&http_pressure_mutex);
-
-	return min_rate;
+	return http_pressure_min_rate (http_cerver);
 
 }
 
@@ -340,7 +359,7 @@ u64 http_cerver_get_send_pressure_cuts (const HttpCerver *http_cerver) {
 
 	(void) pthread_mutex_lock (&http_pressure_mutex);
 
-	const HttpPressureCerver *kept = http_pressure_cerver_get (http_cerver, false);
+	const HttpPressureCerver *kept = http_cerver ? http_pressure_cerver_find (http_cerver) : NULL;
 	const u64 cuts = kept ? kept->cuts : 0;
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
@@ -514,7 +533,7 @@ static void http_pressure_ended (HttpPressureWatch *watch, const u64 now) {
 	http_pressure_recent[http_pressure_recent_next] = (HttpPressureCut) { watch->thpool, now };
 	http_pressure_recent_next = (http_pressure_recent_next + 1) % HTTP_PRESSURE_RECENT;
 
-	HttpPressureCerver *kept = http_pressure_cerver_get (watch->http_cerver, true);
+	HttpPressureCerver *kept = http_pressure_cerver_get (watch->http_cerver);
 	if (kept) {
 		kept->cuts += 1;
 		kept->unlogged += 1;
