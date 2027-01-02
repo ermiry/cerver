@@ -103,6 +103,9 @@ typedef struct DatagramTest {
 	// the number in the first bytes of each one followed the one before it
 	bool ordered;
 	unsigned int next;
+	// the ones whose number, that is not 0, was received before
+	bool seen[DATAGRAM_TEST_BURST];
+	unsigned int repeated;
 
 	DatagramKept kept[DATAGRAM_TEST_KEPT];
 
@@ -143,6 +146,11 @@ static void datagram_test_keep (DatagramTest *test, const Datagram *datagram) {
 
 		if (number != test->next) test->ordered = false;
 		test->next = number + 1;
+
+		if (number && (number < DATAGRAM_TEST_BURST)) {
+			if (test->seen[number]) test->repeated += 1;
+			test->seen[number] = true;
+		}
 	}
 
 }
@@ -813,6 +821,7 @@ static void test_datagram_burst (const CerverEventsBackend backend) {
 		test_check_true (stats.received > 0);
 		test_check_true (stats.received == test->received);
 		test_check_true ((stats.received + stats.truncated) <= DATAGRAM_TEST_BURST);
+		test_check_unsigned_eq (test->repeated, 0, "a datagram was received two times");
 		test_check_true (!stats.errors);
 
 		// it still receives

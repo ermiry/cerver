@@ -155,11 +155,15 @@ static void test_qpack_fields (void) {
 	test_check_unsigned_eq (fields.count, QPACK_TEST_FIELDS - 1, NULL);
 
 	// a section that is cut ends between two fields, or fails
+	unsigned int taken = 0;
 	for (size_t length = 0; length < writer.length; length++) {
 		const Http3QpackResult result = qpack_read (&fields, bytes, length, size);
 		test_check_true ((result == HTTP3_QPACK_RESULT_NONE) || (result == HTTP3_QPACK_RESULT_FAILED));
 		if (length < HTTP3_QPACK_PREFIX_SIZE) test_check_int_eq (result, HTTP3_QPACK_RESULT_FAILED, NULL);
+		if (result == HTTP3_QPACK_RESULT_NONE) taken += 1;
 	}
+	// after the prefix, and after each field but the last one, that is the whole section
+	test_check_unsigned_eq (taken, QPACK_TEST_FIELDS, NULL);
 
 	// nothing is written when the field may not fit
 	quic_writer_init (&writer, bytes, http3_qpack_field_bound (&sent[2]) - 1);
