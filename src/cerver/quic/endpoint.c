@@ -972,6 +972,37 @@ static u8 quic_entry_start (
 
 }
 
+// whether the first packet of a client opens with the keys that anyone can make from it. It is opened in a copy, before the
+// session and the connection of its client are made: what does not open costs only this
+static bool quic_endpoint_opens (const Datagram *datagram, const QuicPacket *packet) {
+
+	bool opens = false;
+	u64 failed = 0;
+
+	u8 client[QUIC_SECRET_SIZE_MAX];
+	u8 server[QUIC_SECRET_SIZE_MAX];
+
+	QuicKeys keys;
+	(void) memset (&keys, 0, sizeof (QuicKeys));
+
+	u8 bytes[QUIC_UDP_PAYLOAD_SIZE_OWN];
+	if (
+		(datagram->length <= sizeof (bytes))
+		&& !quic_secret_initial (&packet->destination, client, server)
+		&& !quic_keys_create (&keys, QUIC_CIPHER_AES_128_GCM, client, false, false, &failed)
+	) {
+		(void) memcpy (bytes, datagram->data, datagram->length);
+
+		QuicPayload payload;
+		opens = (quic_protection_open (&keys, packet, bytes, 0, &payload) == QUIC_OPEN_RESULT_DONE);
+	}
+
+	quic_keys_end (&keys);
+
+	return opens;
+
+}
+
 // the first packet of a client: nothing stays of the ones that do not open
 // returns whether its handshake started
 static bool quic_endpoint_accept (
@@ -980,7 +1011,7 @@ static bool quic_endpoint_accept (
 
 	bool started = false;
 
-	QuicEntry *entry = (QuicEntry *) calloc (1, sizeof (QuicEntry));
+	QuicEntry *entry = quic_endpoint_opens (datagram, packet) ? (QuicEntry *) calloc (1, sizeof (QuicEntry)) : NULL;
 	if (entry) {
 		entry->endpoint = endpoint;
 		entry->peer = datagram->peer;

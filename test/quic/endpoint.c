@@ -643,8 +643,76 @@ static void test_endpoint_unknown (void) {
 
 }
 
-// the first packets of a connection of another thread go to it, and the ones that never open make the next ones prove
-// their address
+// an Initial with only one frame, with or without a token that proves the address of its client
+static void endpoint_initial (
+	EndpointTest *test, const struct sockaddr_storage *peer, const u32 number, const bool proved,
+	const u8 *frame, const size_t frame_length, u8 *bytes
+) {
+
+	QuicConnectionId original;
+	QuicConnectionId retry;
+	QuicConnectionId own;
+	(void) memset (&original, 0, sizeof (QuicConnectionId));
+	(void) memset (&retry, 0, sizeof (QuicConnectionId));
+	(void) memset (&own, 0, sizeof (QuicConnectionId));
+
+	original.length = QUIC_TEST_ID_LENGTH;
+	original.bytes[0] = 1;
+	(void) memcpy (original.bytes + 4, &number, sizeof (number));
+	retry.length = QUIC_ENDPOINT_ID_SIZE;
+	retry.bytes[0] = ENDPOINT_TEST_LOOP;
+	(void) memcpy (retry.bytes + 1, &number, sizeof (number));
+	own.length = QUIC_TEST_ID_LENGTH;
+	own.bytes[0] = 3;
+	(void) memcpy (own.bytes + 4, &number, sizeof (number));
+
+	u8 token[QUIC_TOKEN_SIZE_MAX];
+	size_t token_length = 0;
+	if (proved) {
+		test_check_unsigned_eq (quic_token_write (&test->secrets, peer, &original, &retry, test->now, token, &token_length), 0, NULL);
+	}
+	const QuicConnectionId *destination = proved ? &retry : &original;
+
+	u8 client[QUIC_SECRET_SIZE_MAX];
+	u8 server[QUIC_SECRET_SIZE_MAX];
+	QuicKeys keys;
+	(void) memset (&keys, 0, sizeof (QuicKeys));
+	test_check_unsigned_eq (quic_secret_initial (destination, client, server), 0, NULL);
+	test_check_unsigned_eq (quic_keys_create (&keys, QUIC_CIPHER_AES_128_GCM, client, true, false, NULL), 0, NULL);
+
+	QuicPacket packet;
+	(void) memset (&packet, 0, sizeof (QuicPacket));
+	packet.type = QUIC_PACKET_TYPE_INITIAL;
+	packet.destination = *destination;
+	packet.source = own;
+	packet.token = token;
+	packet.token_length = token_length;
+
+	const size_t header = quic_packet_header_size (&packet, 1);
+	const size_t payload = QUIC_DATAGRAM_SIZE_MIN - header - QUIC_TAG_SIZE;
+
+	(void) memset (bytes, 0, QUIC_DATAGRAM_SIZE_MIN);
+	(void) memcpy (bytes + header, frame, frame_length);
+
+	QuicWriter writer;
+	quic_writer_init (&writer, bytes, header);
+	test_check_unsigned_eq (quic_packet_header_write (&writer, &packet, false, 0, 1, payload), 0, NULL);
+	test_check_unsigned_eq (quic_protection_seal (&keys, bytes, header - 1, 1, payload, 0), 0, NULL);
+
+	quic_keys_end (&keys);
+
+}
+
+// the Initial of a client that proved its address, with only a PING: it opens, and its handshake never ends
+static void endpoint_proved_ping (EndpointTest *test, const struct sockaddr_storage *peer, const u32 number, u8 *bytes) {
+
+	const u8 ping[] = { QUIC_FRAME_TYPE_PING };
+	endpoint_initial (test, peer, number, true, ping, sizeof (ping), bytes);
+
+}
+
+// the first packets of a connection of another thread go to it, the ones that never open cost nothing to the next ones, and
+// the handshakes that fail make them prove their address
 static void test_endpoint_failed (void) {
 
 	EndpointTest test;
@@ -667,15 +735,33 @@ static void test_endpoint_failed (void) {
 	test_check_unsigned_eq (quic_packet_header_write (&writer, &packet, false, 0, 1, 1100), 0, NULL);
 	test_check_int_eq (endpoint_give (&test, &client.address, bytes, sizeof (bytes)), QUIC_ENDPOINT_RESULT_OTHER, NULL);
 
+	// what does not open is not a handshake, without a token and with a good one
 	(void) memcpy (bytes, first, length);
 	bytes[length - 1] ^= 1;
 	for (unsigned int i = 0; i < QUIC_ENDPOINT_FAILED_RETRY; i++) (void) endpoint_give (&test, &client.address, bytes, length);
+
+	const struct sockaddr_storage copier = endpoint_address (ENDPOINT_TEST_HOST + 2, 4000);
+	endpoint_proved_ping (&test, &copier, 1, bytes);
+	bytes[sizeof (bytes) - 1] ^= 1;
+	for (unsigned int i = 0; i < QUIC_ENDPOINT_FAILED_RETRY; i++) (void) endpoint_give (&test, &copier, bytes, sizeof (bytes));
+
 	test_check_false (endpoint_take (&test));
+	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
+	test_check_unsigned_eq (test.endpoint->failed.count, 0, "what does not open had the cost of a handshake");
+	test_check_unsigned_eq (test.failed, 0, NULL);
+
+	// what opens is one, also when it fails at once: no Initial has this frame
+	const u8 done[] = { QUIC_FRAME_TYPE_HANDSHAKE_DONE };
+	for (u32 i = 0; i < QUIC_ENDPOINT_FAILED_RETRY; i++) {
+		endpoint_initial (&test, &copier, 1 + i, false, done, sizeof (done), bytes);
+		(void) endpoint_give (&test, &copier, bytes, sizeof (bytes));
+		while (endpoint_take (&test));
+	}
 	test_check_unsigned_eq (test.endpoint->half.count, 0, NULL);
 	test_check_unsigned_eq (test.failed, QUIC_ENDPOINT_FAILED_RETRY, NULL);
 	test_check_unsigned_eq (test.late, 0, NULL);
 
-	(void) endpoint_give (&test, &client.address, bytes, length);
+	(void) endpoint_give (&test, &client.address, first, length);
 	test_check_true (endpoint_take (&test));
 	endpoint_client_give (&client, 1, &test);
 	test_check_true (client.connection->retried);
@@ -1292,60 +1378,6 @@ static void test_endpoint_places (void) {
 	for (size_t i = 0; i < 2; i++) endpoint_client_delete (&clients[i]);
 	free (waiting);
 	endpoint_delete (&test);
-
-}
-
-// the Initial of a client that proved its address, with only a PING: it opens, and its handshake never ends
-static void endpoint_proved_ping (EndpointTest *test, const struct sockaddr_storage *peer, const u32 number, u8 *bytes) {
-
-	QuicConnectionId original;
-	QuicConnectionId retry;
-	QuicConnectionId own;
-	(void) memset (&original, 0, sizeof (QuicConnectionId));
-	(void) memset (&retry, 0, sizeof (QuicConnectionId));
-	(void) memset (&own, 0, sizeof (QuicConnectionId));
-
-	original.length = QUIC_TEST_ID_LENGTH;
-	original.bytes[0] = 1;
-	(void) memcpy (original.bytes + 4, &number, sizeof (number));
-	retry.length = QUIC_ENDPOINT_ID_SIZE;
-	retry.bytes[0] = ENDPOINT_TEST_LOOP;
-	(void) memcpy (retry.bytes + 1, &number, sizeof (number));
-	own.length = QUIC_TEST_ID_LENGTH;
-	own.bytes[0] = 3;
-	(void) memcpy (own.bytes + 4, &number, sizeof (number));
-
-	u8 token[QUIC_TOKEN_SIZE_MAX];
-	size_t token_length = 0;
-	test_check_unsigned_eq (quic_token_write (&test->secrets, peer, &original, &retry, test->now, token, &token_length), 0, NULL);
-
-	u8 client[QUIC_SECRET_SIZE_MAX];
-	u8 server[QUIC_SECRET_SIZE_MAX];
-	QuicKeys keys;
-	(void) memset (&keys, 0, sizeof (QuicKeys));
-	test_check_unsigned_eq (quic_secret_initial (&retry, client, server), 0, NULL);
-	test_check_unsigned_eq (quic_keys_create (&keys, QUIC_CIPHER_AES_128_GCM, client, true, false, NULL), 0, NULL);
-
-	QuicPacket packet;
-	(void) memset (&packet, 0, sizeof (QuicPacket));
-	packet.type = QUIC_PACKET_TYPE_INITIAL;
-	packet.destination = retry;
-	packet.source = own;
-	packet.token = token;
-	packet.token_length = token_length;
-
-	const size_t header = quic_packet_header_size (&packet, 1);
-	const size_t payload = QUIC_DATAGRAM_SIZE_MIN - header - QUIC_TAG_SIZE;
-
-	(void) memset (bytes, 0, QUIC_DATAGRAM_SIZE_MIN);
-	bytes[header] = QUIC_FRAME_TYPE_PING;
-
-	QuicWriter writer;
-	quic_writer_init (&writer, bytes, header);
-	test_check_unsigned_eq (quic_packet_header_write (&writer, &packet, false, 0, 1, payload), 0, NULL);
-	test_check_unsigned_eq (quic_protection_seal (&keys, bytes, header - 1, 1, payload, 0), 0, NULL);
-
-	quic_keys_end (&keys);
 
 }
 
