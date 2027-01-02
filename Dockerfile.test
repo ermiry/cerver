@@ -15,7 +15,5 @@ RUN make TYPE=test SANITIZER=${SANITIZER} COVERAGE=${COVERAGE} ZLIB=${ZLIB} ORAC
 RUN if [ -z "${SANITIZER}" ]; then make TYPE=test load; fi
 
 ENV LD_LIBRARY_PATH=/opt/cerver/bin:/opt/cerver/test/bin/app
-# its OpenSSL has QUIC: the tests fail without it
-ENV CERVER_TEST_QUIC=1
 
 CMD ["bash", "test/pair.sh", "web/web"]

@@ -49,11 +49,7 @@ int main (void) {
 	quic_tests_path ();
 	quic_tests_token ();
 
-	// an older OpenSSL has no QUIC: what needs it is not tested, and the images of the tests say that they have it
-	if (!quic_provider_available ()) {
-		(void) printf ("WITHOUT the tests of the connections: this OpenSSL has no QUIC\n");
-		test_check (!getenv ("CERVER_TEST_QUIC"), "the image of the tests has to have QUIC");
-	}
+	test_quic_check (quic_provider_available ());
 
 	TestCertificates certificates;
 	test_certificates_create (&certificates);

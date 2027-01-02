@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "cerver/quic/provider.h"
+
 #include "../test.h"
 #include "body.h"
 #include "client.h"
@@ -48,6 +50,7 @@ int main (void) {
 	faults_tests_jwt ();
 	faults_tests_compression ();
 	faults_tests_tls ();
+	test_quic_check (quic_provider_available ());
 	faults_tests_quic ();
 	faults_tests_websockets ();
 	faults_tests_http2 ();
