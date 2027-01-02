@@ -3875,6 +3875,13 @@ static void test_server_send_timeout_ends (void) {
 // its file, with more bytes left when it stops than the buffers of a connection take
 #define SERVER_TEST_PRESSURE_FILE_SIZE			((size_t) 3 << 23)
 
+// the HTTP cervers of a process that are told apart, the threads that ask for what one of them was told while others
+// are told something and are deleted, and how many times that happens
+#define SERVER_TEST_PRESSURE_PLACES				32
+#define SERVER_TEST_PRESSURE_ASKERS				4
+#define SERVER_TEST_PRESSURE_TOLD				4096
+#define SERVER_TEST_PRESSURE_RATE				((u64) 1 << 20)
+
 // the time in which a response that waits is judged, and more
 static void server_test_pressure_quiet (void) {
 
@@ -4020,9 +4027,194 @@ static void test_server_pressure_relief (void) {
 	// and the ones after it do not wait either
 	test_check (server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON, NULL);
 
+	// a response that ended is counted for a cerver that was told nothing, that still has what every cerver starts with
+	HttpCerver *untold = http_cerver_new ();
+	const HttpCerver *relieved = (const HttpCerver *) server->cerver->cerver_data;
+	test_check_true (http_cerver_get_send_pressure_relief (relieved));
+	test_check (
+		http_cerver_get_send_pressure_min_rate (relieved) == http_cerver_get_send_pressure_min_rate (untold), NULL
+	);
+	http_cerver_delete (untold);
+
 	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (clients[idx]);
 
 	server_test_pressure_stop (server);
+
+}
+
+// what a cerver was told is of that cerver, it can be changed, and it goes away with it
+static void test_server_pressure_settings (void) {
+
+	HttpCerver *told = http_cerver_new ();
+	HttpCerver *other = http_cerver_new ();
+
+	const bool relief = http_cerver_get_send_pressure_relief (other);
+	const u64 min_rate = http_cerver_get_send_pressure_min_rate (other);
+	test_check (min_rate > 0, NULL);
+
+	// one of them does not change the other one, nor what else it was told
+	http_cerver_set_send_pressure_relief (told, !relief);
+	test_check (http_cerver_get_send_pressure_relief (told) == !relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == min_rate, NULL);
+
+	http_cerver_set_send_pressure_min_rate (told, SERVER_TEST_PRESSURE_RATE);
+	test_check (http_cerver_get_send_pressure_relief (told) == !relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == SERVER_TEST_PRESSURE_RATE, NULL);
+
+	test_check (http_cerver_get_send_pressure_relief (other) == relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (other) == min_rate, NULL);
+
+	http_cerver_set_send_pressure_min_rate (other, SERVER_TEST_PRESSURE_RATE + 1);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == SERVER_TEST_PRESSURE_RATE, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (other) == (SERVER_TEST_PRESSURE_RATE + 1), NULL);
+
+	// and back, 0 is what it started with
+	http_cerver_set_send_pressure_relief (told, relief);
+	http_cerver_set_send_pressure_min_rate (told, 0);
+	test_check (http_cerver_get_send_pressure_relief (told) == relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == min_rate, NULL);
+
+	// the next cerver can have the place and the address of one that was deleted, and nothing of what it was told
+	http_cerver_set_send_pressure_relief (told, !relief);
+	http_cerver_set_send_pressure_min_rate (told, SERVER_TEST_PRESSURE_RATE);
+	http_cerver_delete (told);
+
+	told = http_cerver_new ();
+	test_check (http_cerver_get_send_pressure_relief (told) == relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == min_rate, NULL);
+	test_check_unsigned_eq ((unsigned int) http_cerver_get_send_pressure_cuts (told), 0, NULL);
+
+	http_cerver_set_send_pressure_relief (told, !relief);
+	test_check (http_cerver_get_send_pressure_min_rate (told) == min_rate, "a cerver has the rate of the one before it");
+	test_check (http_cerver_get_send_pressure_min_rate (other) == (SERVER_TEST_PRESSURE_RATE + 1), NULL);
+
+	// the same for the relief, with a cerver that is only told its rate
+	http_cerver_delete (told);
+
+	told = http_cerver_new ();
+	http_cerver_set_send_pressure_min_rate (told, SERVER_TEST_PRESSURE_RATE);
+	test_check (http_cerver_get_send_pressure_relief (told) == relief, "a cerver has the relief of the one before it");
+
+	// without a cerver there is nothing to tell
+	http_cerver_set_send_pressure_relief (NULL, true);
+	http_cerver_set_send_pressure_min_rate (NULL, SERVER_TEST_PRESSURE_RATE);
+	test_check_false (http_cerver_get_send_pressure_relief (NULL));
+	test_check (!http_cerver_get_send_pressure_min_rate (NULL), NULL);
+	test_check (!http_cerver_get_send_pressure_cuts (NULL), NULL);
+
+	http_cerver_delete (told);
+	http_cerver_delete (other);
+
+}
+
+// with every place taken, one more cerver keeps what it started with until one of the others is deleted
+static void test_server_pressure_settings_places (void) {
+
+	HttpCerver *cervers[SERVER_TEST_PRESSURE_PLACES + 1];
+	for (unsigned int idx = 0; idx <= SERVER_TEST_PRESSURE_PLACES; idx++) cervers[idx] = http_cerver_new ();
+
+	HttpCerver *last = cervers[SERVER_TEST_PRESSURE_PLACES];
+	const bool relief = http_cerver_get_send_pressure_relief (last);
+	const u64 min_rate = http_cerver_get_send_pressure_min_rate (last);
+
+	for (unsigned int idx = 0; idx <= SERVER_TEST_PRESSURE_PLACES; idx++) {
+		http_cerver_set_send_pressure_relief (cervers[idx], !relief);
+		http_cerver_set_send_pressure_min_rate (cervers[idx], SERVER_TEST_PRESSURE_RATE + idx);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_PLACES; idx++) {
+		test_check (http_cerver_get_send_pressure_relief (cervers[idx]) == !relief, NULL);
+		test_check (http_cerver_get_send_pressure_min_rate (cervers[idx]) == (SERVER_TEST_PRESSURE_RATE + idx), NULL);
+	}
+
+	test_check (http_cerver_get_send_pressure_relief (last) == relief, NULL);
+	test_check (http_cerver_get_send_pressure_min_rate (last) == min_rate, NULL);
+
+	http_cerver_delete (cervers[0]);
+	http_cerver_set_send_pressure_relief (last, !relief);
+	test_check (http_cerver_get_send_pressure_relief (last) == !relief, "the place of a deleted cerver was not free");
+	test_check (http_cerver_get_send_pressure_min_rate (last) == min_rate, NULL);
+
+	for (unsigned int idx = 1; idx <= SERVER_TEST_PRESSURE_PLACES; idx++) http_cerver_delete (cervers[idx]);
+
+}
+
+typedef struct ServerTestPressureAsker {
+
+	const HttpCerver *told;
+	const HttpCerver *untold;
+
+	bool relief;
+	u64 min_rate;
+
+	unsigned int *ends;
+	unsigned int asked;
+	unsigned int wrong;
+
+} ServerTestPressureAsker;
+
+static void *server_test_pressure_asker (void *asker_ptr) {
+
+	ServerTestPressureAsker *asker = (ServerTestPressureAsker *) asker_ptr;
+
+	do {
+		// the one that was told has one of its two rates, and never the one of another cerver
+		const u64 rate = http_cerver_get_send_pressure_min_rate (asker->told);
+		if ((rate != SERVER_TEST_PRESSURE_RATE) && (rate != (SERVER_TEST_PRESSURE_RATE << 1))) asker->wrong += 1;
+		if (http_cerver_get_send_pressure_relief (asker->told) == asker->relief) asker->wrong += 1;
+
+		if (http_cerver_get_send_pressure_min_rate (asker->untold) != asker->min_rate) asker->wrong += 1;
+		if (http_cerver_get_send_pressure_relief (asker->untold) != asker->relief) asker->wrong += 1;
+
+		asker->asked += 1;
+	} while (!__atomic_load_n (asker->ends, __ATOMIC_ACQUIRE));
+
+	return NULL;
+
+}
+
+// the threads of a cerver ask while it is told something else and while other cervers take places and leave them
+static void test_server_pressure_settings_threads (void) {
+
+	HttpCerver *first = http_cerver_new ();
+	HttpCerver *told = http_cerver_new ();
+	HttpCerver *untold = http_cerver_new ();
+
+	const bool relief = http_cerver_get_send_pressure_relief (untold);
+	const u64 min_rate = http_cerver_get_send_pressure_min_rate (untold);
+
+	// the one that is told is behind a place that is taken and left
+	http_cerver_set_send_pressure_relief (first, relief);
+	http_cerver_set_send_pressure_relief (told, !relief);
+	http_cerver_set_send_pressure_min_rate (told, SERVER_TEST_PRESSURE_RATE);
+	http_cerver_delete (first);
+
+	unsigned int ends = 0;
+	pthread_t threads[SERVER_TEST_PRESSURE_ASKERS];
+	ServerTestPressureAsker askers[SERVER_TEST_PRESSURE_ASKERS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_ASKERS; idx++) {
+		askers[idx] = (ServerTestPressureAsker) { told, untold, relief, min_rate, &ends, 0, 0 };
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_asker, &askers[idx]), 0, NULL);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TOLD; idx++) {
+		HttpCerver *other = http_cerver_new ();
+		http_cerver_set_send_pressure_relief (other, (idx & 1) ? relief : !relief);
+		http_cerver_set_send_pressure_min_rate (other, SERVER_TEST_PRESSURE_RATE + 1 + (idx & 1));
+		http_cerver_set_send_pressure_min_rate (told, SERVER_TEST_PRESSURE_RATE << (idx & 1));
+		http_cerver_delete (other);
+	}
+
+	__atomic_store_n (&ends, 1, __ATOMIC_RELEASE);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_ASKERS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		test_check (askers[idx].asked > 0, NULL);
+		test_check_unsigned_eq (askers[idx].wrong, 0, "a thread got what its cerver was not told");
+	}
+
+	http_cerver_delete (told);
+	http_cerver_delete (untold);
 
 }
 
@@ -10371,6 +10563,9 @@ void http_tests_pressure (void) {
 		if (!renewal) {
 			test_run (test_server_send_timeout);
 			test_run (test_server_send_timeout_ends);
+			test_run (test_server_pressure_settings);
+			test_run (test_server_pressure_settings_places);
+			test_run (test_server_pressure_settings_threads);
 			test_run (test_server_pressure_relief);
 			test_run (test_server_pressure_off);
 			test_run (test_server_pressure_address);
