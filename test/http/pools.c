@@ -134,6 +134,12 @@
 // the milliseconds that a client that does not read has, in the test of its timeout
 #define POOLS_READERS_SEND_TIMEOUT			2000
 
+// the secs without requests that wait, longer than the time before a response can be judged
+#define POOLS_PRESSURE_QUIET				2
+
+// the pause of a client that reads slowly: 2^26 ns
+#define POOLS_READER_PAUSE					67108864L
+
 // the times that a value that must not change is read
 #define POOLS_READERS_LOOKS					(1 << 6)
 
@@ -2533,6 +2539,128 @@ static void test_pools_readers_drain (void) {
 
 }
 
+static unsigned int pools_cuts (const PoolsServer *server) {
+
+	return (unsigned int) cerver_http_get_send_pressure_cuts (server->http_cerver);
+
+}
+
+// every thread of the slow pool sends a stream to a client that does not read it
+static PoolsServer *pools_pressure_start (const unsigned int send_timeout, const bool relief, int *fds) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = send_timeout;
+	PoolsServer *server = pools_server_start (&options);
+
+	// it is the default
+	test_check_true (cerver_http_get_send_pressure_relief (server->http_cerver));
+	cerver_http_set_send_pressure_relief (server->http_cerver, relief);
+	test_check_bool_eq (cerver_http_get_send_pressure_relief (server->http_cerver), relief, NULL);
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		fds[idx] = pools_large_ask (server, pools_large_stream_request);
+
+		pools_server_wait (server, pools_slow_working, idx + 1);
+	}
+
+	return server;
+
+}
+
+static void pools_pressure_stop (PoolsServer *server, const int *fds) {
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) (void) close (fds[idx]);
+
+	pools_server_stop (server);
+
+}
+
+// a client that does not read keeps its thread while no request waits for it, and leaves it when one does
+static void test_pools_pressure (void) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+
+	const struct timespec quiet = { POOLS_PRESSURE_QUIET, 0 };
+	(void) nanosleep (&quiet, NULL);
+	test_check_unsigned_eq (pools_cuts (server), 0, "a response ended and nobody waited");
+	test_check_unsigned_eq (pools_slow_working (server), POOLS_SLOW_THREADS, NULL);
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+	test_check_unsigned_gt (pools_cuts (server), 0);
+
+	pools_pressure_stop (server, fds);
+
+}
+
+// without the relief the request waits for the send timeout of the ones that do not read
+static void test_pools_pressure_off (void) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_SEND_TIMEOUT, false, fds);
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+	test_check_unsigned_eq (pools_cuts (server), 0, NULL);
+
+	pools_pressure_stop (server, fds);
+
+	cerver_http_set_send_pressure_relief (NULL, true);
+	test_check_false (cerver_http_get_send_pressure_relief (NULL));
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (NULL), 0, NULL);
+
+}
+
+typedef struct PoolsReader {
+
+	int fd;
+	size_t read;
+
+} PoolsReader;
+
+// takes 2^16 bytes, the piece of a stream, each 2^26 ns: far more than the least speed, and it ends after many judgements
+static void *pools_reader_thread (void *reader_ptr) {
+
+	PoolsReader *reader = (PoolsReader *) reader_ptr;
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	const struct timespec pause = { 0, POOLS_READER_PAUSE };
+
+	ssize_t bytes = 0;
+	while ((bytes = recv (reader->fd, piece, POOLS_LARGE_PIECE, 0)) > 0) {
+		reader->read += (size_t) bytes;
+
+		(void) nanosleep (&pause, NULL);
+	}
+
+	free (piece);
+
+	return NULL;
+
+}
+
+// the response that ends is the one of the client that does not read, never the one of who reads slowly
+static void test_pools_pressure_reader (void) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+
+	PoolsReader reader = { fds[0], 0 };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, pools_reader_thread, &reader), 0, NULL);
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+	test_check_unsigned_eq (pools_cuts (server), 1, NULL);
+
+	// its stream has its chunks too
+	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+	test_check_unsigned_gt (reader.read, POOLS_LARGE_SIZE);
+
+	pools_pressure_stop (server, fds);
+
+}
+
 static unsigned int pools_descriptors (void) {
 
 	unsigned int count = 0;
@@ -2604,6 +2732,9 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_readers_timeout);
 	test_run (test_pools_readers_drain);
 	test_run (test_pools_readers_stop);
+	test_run (test_pools_pressure);
+	test_run (test_pools_pressure_off);
+	test_run (test_pools_pressure_reader);
 
 	(void) alarm (0);
 
