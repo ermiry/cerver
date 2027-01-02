@@ -15118,12 +15118,17 @@ static void test_server_renew_pieces_behind (void) {
 
 }
 
-// what the slow stream sends at once, more than what a stream writes before it leaves the socket; and what its client
+// what the slow stream sends at once, more than what a stream writes before it leaves the socket; and what a slow client
 // takes each time: 80 KiB per second
-#define SERVER_TEST_PARTED_SOCKET				((size_t) 3 << 18)
+#define SERVER_TEST_PARTED_SOCKET				((size_t) 3 << 19)
 #define SERVER_TEST_PARTED_SLOW					4096
 #define SERVER_TEST_PARTED_TRAILER				((size_t) 3 << 17)
 #define SERVER_TEST_PARTED_LITTLE				((size_t) 1 << 15)
+
+// what the clients of a buffer that has to be full take each time, 160 KiB per second: what they read is confirmed in steps
+// of its size, and at half of it some systems take almost a send timeout between two of them
+#define SERVER_TEST_PARTED_PACE					8192
+
 #define SERVER_TEST_PARTED_STOPS				3
 #define SERVER_TEST_PARTED_STOP_COUNT			8
 #define SERVER_TEST_PARTED_STOP_MOST			7.5
@@ -15164,7 +15169,7 @@ static void server_test_parted_check_socket (
 	take.sizes[0] = count * server_test_parted_few.size;
 	take.paths[1] = "/parted";
 	take.sizes[1] = SERVER_TEST_PARTED_SOCKET;
-	take.piece = SERVER_TEST_PARTED_SLOW;
+	take.piece = SERVER_TEST_PARTED_PACE;
 	take.frames = true;
 	server_test_parted_take (server->port, &take);
 
@@ -15725,7 +15730,7 @@ static void test_server_renew_pieces_end (void) {
 // have it their send timeout already passed, and they still wait for their client
 static void test_server_renew_pieces_trailers (void) {
 
-	server_test_parted_check_socket (1, 0, 0.7, true, SERVER_TEST_PARTED_TRAILER);
+	server_test_parted_check_socket (1, 0, 0.7, true, 2 * SERVER_TEST_PARTED_TRAILER);
 
 }
 
@@ -15770,12 +15775,16 @@ static void test_server_renew_pieces_trailers_late (void) {
 // less than theirs, one after the other, and the end has its own from when it has the socket
 static void server_test_parted_check_end_full (const bool chosen) {
 
-	// a full socket sometimes has a place for the few bytes of an end: about half of the sizes find it without one
-	static const size_t sizes[] = { 301111, 311999, 322223, 333337, 345677, 398887, 412345, 423457 };
+	// a full socket sometimes has a place for the few bytes of an end, that depends on the size: with one piece it comes
+	// back each 96 KiB or so, and about half of them find it without one, so these ones are spread over that. The ones of
+	// several pieces are others
+	static const size_t whole_sizes[] = { 627117, 639407, 651697, 663985, 676273, 688561, 700849, 713137 };
+	static const size_t chosen_sizes[] = { 602221, 644447, 684179, 709151, 724717, 763149, 765647, 773829 };
+	const size_t *sizes = chosen ? chosen_sizes : whole_sizes;
 
 	// the frames of an event loop wait in its queue, and not for the socket: one of them is enough
 	const unsigned int count = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS)
-		? 1 : (sizeof (sizes) / sizeof (size_t));
+		? 1 : (sizeof (whole_sizes) / sizeof (size_t));
 
 	for (unsigned int index = 0; index < count; index++) {
 		ServerTest *server = server_test_parted_create (true, 0, 0);
@@ -15796,7 +15805,7 @@ static void server_test_parted_check_end_full (const bool chosen) {
 		take.sizes[0] = server_test_parted_few.size;
 		take.paths[1] = "/parted";
 		take.sizes[1] = server_test_parted_large.count * server_test_parted_large.size;
-		take.piece = SERVER_TEST_PARTED_SLOW;
+		take.piece = SERVER_TEST_PARTED_PACE;
 		take.frames = true;
 		server_test_parted_take (server->port, &take);
 
