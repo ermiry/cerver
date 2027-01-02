@@ -2567,7 +2567,7 @@ CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const Qu
 #define QUIC_ENDPOINT_HALF_RETRY				256
 /** @internal @brief The hellos that wait for their turn in a thread. */
 #define QUIC_ENDPOINT_HELLOS_MAX				256
-/** @internal @brief The ones of an address that proved itself, over which it has no more once half of all the places are taken. */
+/** @internal @brief The ones of an address that proved itself, over which it has no more once half of all the places are of them. */
 #define QUIC_ENDPOINT_HELLOS_ADDRESS			64
 /** @internal @brief The most of them between which the rest of one is looked for: each datagram pays for it. */
 #define QUIC_ENDPOINT_HELLOS_LOOK				8

@@ -30,6 +30,9 @@
 #define ENDPOINT_TEST_IDLE				((u64) 5000000)
 #define ENDPOINT_TEST_STEP				((u64) 10000)
 
+// the clients of an address that wait at once, more than its part of the turns
+#define ENDPOINT_TEST_CLIENTS_SITE				100
+
 #define ENDPOINT_TEST_HANDSHAKE_TYPE	0x20
 #define ENDPOINT_TEST_LONG				0xc0
 
@@ -1027,6 +1030,50 @@ static void test_endpoint_hellos (void) {
 
 }
 
+// the copies of one hello with its token do not take the places of the clients that wait
+static void test_endpoint_hello_copies (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+	test.endpoint->settings.greets = true;
+
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+
+	// one client proves its address
+	EndpointClient copier;
+	endpoint_client (&copier, ENDPOINT_TEST_HOST + 50, 4000);
+	size_t length = endpoint_first (&test, &copier, bytes);
+	test.endpoint->settings.retries = true;
+	(void) endpoint_give (&test, &copier.address, bytes, length);
+	test_check_true (endpoint_take (&test));
+	endpoint_client_give (&copier, 1, &test);
+	test_check_true (copier.connection->retried);
+	test.endpoint->settings.retries = false;
+
+	// the others wait for their turn
+	EndpointClient clients[4];
+	for (u8 i = 0; i < 4; i++) {
+		u8 hello[QUIC_DATAGRAM_SIZE_MIN];
+		endpoint_client (&clients[i], ENDPOINT_TEST_HOST + i, 4000);
+		const size_t size = endpoint_first (&test, &clients[i], hello);
+		(void) endpoint_give (&test, &clients[i].address, hello, size);
+	}
+	test_check_unsigned_eq (test.endpoint->hellos_count, 4, NULL);
+
+	// the same datagram, as many times as there are places
+	length = endpoint_first (&test, &copier, bytes);
+	for (unsigned int i = 0; i < QUIC_ENDPOINT_HELLOS_MAX; i++) (void) endpoint_give (&test, &copier.address, bytes, length);
+
+	size_t waiting = 0;
+	for (const QuicHello *hello = test.endpoint->hellos.first; hello; hello = hello->next) waiting += 1;
+	test_check_unsigned_eq (waiting, 4, "the copies of one hello took the places of the clients that waited");
+
+	for (u8 i = 0; i < 4; i++) endpoint_client_delete (&clients[i]);
+	endpoint_client_delete (&copier);
+	endpoint_delete (&test);
+
+}
+
 // the datagrams of a hello are of one client: with one place it is not asked to prove its address, nor refused
 static void test_endpoint_hello_parts (void) {
 
@@ -1379,19 +1426,75 @@ static void test_endpoint_site (void) {
 
 }
 
+// a hello with a good token arrives, and how many answers it has
+static unsigned int endpoint_hello (EndpointTest *test, const u32 host, const u16 port, const u32 number) {
+
+	const struct sockaddr_storage peer = endpoint_address (host, port);
+
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	endpoint_proved_ping (test, &peer, number, bytes);
+	(void) endpoint_give (test, &peer, bytes, sizeof (bytes));
+
+	unsigned int answers = 0;
+	while (endpoint_take (test)) answers += 1;
+
+	return answers;
+
+}
+
 // an address asks for all the turns: half of them are for the other ones
 static void endpoint_crowd (EndpointTest *test, const u32 number) {
 
 	test->endpoint->settings.greets = true;
 
-	for (u16 i = 0; i < QUIC_ENDPOINT_HELLOS_MAX; i++) {
-		endpoint_ping (test, ENDPOINT_TEST_HOST, (u16) (6000 + i), number + 1 + i);
+	for (u16 i = 0; i < ((QUIC_ENDPOINT_HELLOS_MAX / 2) - 1); i++) {
+		(void) endpoint_hello (test, ENDPOINT_TEST_HOST, (u16) (6000 + i), number + 1 + i);
+	}
+
+	// one of two datagrams: the second one is lost and not refused, its client would leave with the first one waiting
+	const u32 last = number + QUIC_ENDPOINT_HELLOS_MAX;
+	for (unsigned int i = 0; i < 2; i++) {
+		test_check_unsigned_eq (endpoint_hello (test, ENDPOINT_TEST_HOST, 7000, last), 0, "a client that waits was refused");
 	}
 	test_check_unsigned_eq (test->endpoint->hellos_count, QUIC_ENDPOINT_HELLOS_MAX / 2, "an address took the turns of all");
+	test_check_true (test->endpoint->hellos_dropped == 1);
 
-	endpoint_ping (test, ENDPOINT_TEST_HOST + 1, 4001, number + 1 + QUIC_ENDPOINT_HELLOS_MAX);
+	for (u16 i = 0; i < (QUIC_ENDPOINT_HELLOS_MAX / 2); i++) {
+		(void) endpoint_hello (test, ENDPOINT_TEST_HOST, (u16) (8000 + i), last + 1 + i);
+	}
+	test_check_unsigned_eq (test->endpoint->hellos_count, QUIC_ENDPOINT_HELLOS_MAX / 2, "an address took the turns of all");
+	test_check_true (test->endpoint->hellos_dropped == (1 + (QUIC_ENDPOINT_HELLOS_MAX / 2)));
+
+	(void) endpoint_hello (test, ENDPOINT_TEST_HOST + 1, 4001, number + (QUIC_ENDPOINT_HELLOS_MAX * 2));
 	test_check_unsigned_eq (test->endpoint->hellos_count, (QUIC_ENDPOINT_HELLOS_MAX / 2) + 1, NULL);
-	test_check_true (!test->endpoint->hellos_dropped);
+	test_check_true (test->endpoint->hellos_dropped == (1 + (QUIC_ENDPOINT_HELLOS_MAX / 2)));
+
+}
+
+// the turns of the ones that did not prove their address, that anyone can take, are not counted against the ones that did
+static void test_endpoint_hellos_unproved (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+	test.endpoint->settings.greets = true;
+
+	for (u16 i = 0; i < (QUIC_ENDPOINT_HELLOS_MAX / 2); i++) {
+		u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+		EndpointClient client;
+		endpoint_client (&client, ENDPOINT_TEST_HOST + 2 + i, 4000);
+		const size_t length = endpoint_first (&test, &client, bytes);
+		(void) endpoint_give (&test, &client.address, bytes, length);
+		endpoint_client_delete (&client);
+	}
+	test_check_unsigned_eq (test.endpoint->hellos_count, QUIC_ENDPOINT_HELLOS_MAX / 2, NULL);
+
+	for (u16 i = 0; i < ENDPOINT_TEST_CLIENTS_SITE; i++) {
+		(void) endpoint_hello (&test, ENDPOINT_TEST_HOST, (u16) (6000 + i), 1 + (u32) i);
+	}
+	test_check_unsigned_eq (test.endpoint->hellos_count, (QUIC_ENDPOINT_HELLOS_MAX / 2) + ENDPOINT_TEST_CLIENTS_SITE, NULL);
+	test_check_true (!test.endpoint->hellos_dropped);
+
+	endpoint_delete (&test);
 
 }
 
@@ -1620,6 +1723,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_blind);
 		test_run (test_endpoint_retry);
 		test_run (test_endpoint_hellos);
+		test_run (test_endpoint_hello_copies);
 		test_run (test_endpoint_hello_parts);
 		test_run (test_endpoint_address);
 		test_run (test_endpoint_places);
@@ -1627,6 +1731,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_sites);
 		test_run (test_endpoint_site);
 		test_run (test_endpoint_site_waits);
+		test_run (test_endpoint_hellos_unproved);
 		test_run (test_endpoint_hello_room);
 		test_run (test_endpoint_closed);
 		test_run (test_endpoint_moves);

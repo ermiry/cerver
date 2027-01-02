@@ -737,22 +737,22 @@ static QuicHello *quic_hello_take (QuicEndpoint *endpoint) {
 
 }
 
-// without a place, or without memory, it is lost as any other datagram: the client says it again
-// whether the hellos of the address of a client that proved it take the places of the ones of other addresses
+// whether the hellos of the address of a client that proved it take the places of the ones of other addresses that did
 static bool quic_hellos_are_full (const QuicEndpoint *endpoint, const struct sockaddr_storage *peer) {
 
+	size_t proved = 0;
 	size_t count = 0;
 
-	if (endpoint->hellos_count >= (QUIC_ENDPOINT_HELLOS_MAX / 2)) {
-		for (const QuicHello *hello = endpoint->hellos_proved.first; hello; hello = hello->next) {
-			if (quic_address_same_site (&hello->datagram.peer, peer)) count += 1;
-		}
+	for (const QuicHello *hello = endpoint->hellos_proved.first; hello; hello = hello->next) {
+		proved += 1;
+		if (quic_address_same_site (&hello->datagram.peer, peer)) count += 1;
 	}
 
-	return count >= QUIC_ENDPOINT_HELLOS_ADDRESS;
+	return (proved >= (QUIC_ENDPOINT_HELLOS_MAX / 2)) && (count >= QUIC_ENDPOINT_HELLOS_ADDRESS);
 
 }
 
+// without a place, or without memory, it is lost as any other datagram: the client says it again
 static void quic_hello_add (QuicEndpoint *endpoint, const Datagram *datagram, const bool proved) {
 
 	// addresses that nobody proved do not leave out a client that did: the oldest one of them goes
@@ -1036,12 +1036,11 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 
 			case QUIC_TOKEN_RESULT_VALID:
 				// one without a place does not wait for its turn: it would leave out the ones of other addresses
-				if (
-					!quic_endpoint_has_place (endpoint, &datagram->peer, full, &leaves)
-					|| (later && quic_hellos_are_full (endpoint, &datagram->peer))
-				) {
+				if (!quic_endpoint_has_place (endpoint, &datagram->peer, full, &leaves)) {
 					quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
 				}
+				// it says its hello again: some of it can be waiting already, so it is not refused
+				else if (later && quic_hellos_are_full (endpoint, &datagram->peer)) endpoint->hellos_dropped += 1;
 				else if (later) quic_hello_add (endpoint, datagram, true);
 				else if (quic_endpoint_accept (endpoint, datagram, packet, &original) && leaves) quic_entry_delete (leaves);
 				break;
