@@ -1,14 +1,216 @@
+## What to know
+- Added HTTP/3 over QUIC, off by default: `cerver_http_set_http3 (http_cerver, true)` turns it on in a cerver with TLS and
+  event loops. It needs OpenSSL 3.5 or later and the UDP port with the number of the TCP one
+- Added the relief of the pools, off by default: `cerver_http_set_send_pressure_relief (http_cerver, true)` ends the
+  responses of the clients that do not read when other requests wait for their threads
+- Giving more send time, with the relief on and no send timeout chosen, to a client that confirms at least 8 KiB per second:
+  the default 32 seconds again, up to `cerver_http_set_send_max_milliseconds ()`, 10 minutes. A stream by pieces goes on
+  after it until a request waits for its thread, and a response of HTTP/3 can end up to a send timeout and a half later.
+  `cerver_http_set_send_progress (http_cerver, false)` turns it off
+
 ## General
-- Added the changes of this 3.0b-51 to the incompatibilities
+- Added whether a thread is one of the threads of its thpool
+- Updated the teardown of a cerver that two threads ask for
+- Releasing the cerver only after cerver_start () has returned
+- Releasing the balancer & the ports once their threads end
+- Giving a limit to the drains of a cerver from its own threads
+- Added the changes of this 3.0b-52 to the incompatibilities
+
+## Events
+- Added the readable operation to the backend of the loops
+- Telling once in io_uring when a socket has bytes for a read
+- Telling once in epoll when a socket has its bytes to be read
+- Added to the cerver who takes what its event loops accept
+- Giving what a loop accepts to who takes it in other cervers
+- Running the event loops of cervers that are not a web one
+- Added the handle type that the timer of precise clocks has
+- Added the precise clocks of a loop with a heap and a timer
+- Added the mailbox of a loop that tells who sends when full
+- Added tools to time the precise clocks and check the filter
+- Draining the event loops of cervers that are not a web one
+- Holding the event loops of a cerver from the other threads
+- Added sockets of datagrams to the event loops in batches
+- Sharing the datagrams between the event loops by a filter
+- Removing sockets of datagrams closed ahead of their loop
+- Suppressing the cast of the control data of the datagrams
+- Added the datagrams that leave in one message with GSO
+- Reading the last part of an output only from the event loop
+
+## QUIC
+- Added the readers and the writers of the integers of QUIC
+- Added the headers of the packets of QUIC with their limits
+- Sharing the session of the TLS provider with its QUIC part
+- Added the keys and the protection of the packets of QUIC
+- Added the QUIC frames and which packets can have them
+- Added the QUIC transport parameters and their valid limits
+- Added the buffers of the data that QUIC sends or receives
+- Added the QUIC loss detection and its congestion window
+- Added the buffers that put the handshake of QUIC in order
+- Added the QUIC streams with the flow control of each one
+- Added the ids of QUIC connections and their reset tokens
+- Added the QUIC paths with the proof of each new address
+- Added the tokens of the Retry packets of QUIC, encrypted
+- Added the QUIC connections and their TLS 1.3 handshake
+- Added the endpoint with the QUIC connections of a thread
+- Added a QUIC server on the datagrams of the event loops
+- Added the protocol that a session of QUIC takes from TLS
+- Freeing the QUIC window of the bytes that wait to be read
+- Added the parts of a large QUIC hello that wait for the rest
+- Added the urgency that decides which QUIC stream is first
+- Added a limit of time to the last bytes of a released stream
+- Added the QUIC handshakes that failed to the stats of TLS
+- Fixed the hellos of QUIC that never rested without a place
+- Making the output of the QUIC streams follow the network
+- Giving the place of old handshakes of QUIC to new clients
+- Limiting the memory that the hellos of new clients can use
+- Looking for the oldest handshakes only with proved clients
+- Limiting the turns that the hellos of each address can take
+- Closing connections of QUIC that only have reset streams
+- Losing the hellos of an address that are over its own turns
+- Dividing the answers of a second between their addresses
+- Opening the first packets of a client before its connections
+- Counting the first packets of QUIC clients that do not open
+- Adding parentheses to the direction that the ciphers keep
+- Refusing the QUIC parameters that do not have an integer
 
 ## HTTP
-- Added a shared buffer for small messages of WebSockets
-- Added the memory of the WebSocket queues to their docs
-- Added what the stats of a buffer that was cut do not count
+- Waiting for the slow clients that still read as the drain ends
+- Giving slow clients the time of a round trip as a drain ends
+- Freeing the pool threads from the clients that stop reading
+- Ending only the responses of clients under the least speed
+- Telling each thread which window the stream of it waits for
+- Counting what a client takes after what its kernel took first
+- Updated the docs of the relief with what the clients buffer
+- Updated the docs of the relief with the cost of slow clients
+- Resetting the connections of HTTP/1.x that the relief ends
+- Clearing the relief mark of a connection once it is recycled
+- Watching for two seconds the clients that were full before
+- Counting in the relief only the waits of a thread of the pool
+- Waiting for two round trips of the far clients before a relief
+- Giving the clients all the time that they paid for in the relief
+- Keeping the relief of the slow clients off until it is asked for
+- Giving more send time to the responses that a client takes
+- Giving more time to the HTTP/2 output that its client takes
+
+## HTTP/3
+- Added the fields of HTTP/3 with the static table of QPACK
+- Added the frames of HTTP/3 and the settings of its clients
+- Added the connections of HTTP/3 on top of QUIC streams
+- Added the responses of HTTP/3 from the ones of a cerver
+- Added HTTP/3 to the cervers that have TLS, off by default
+- Added the WebSockets that go inside a request of HTTP/3
+- Added the Alt-Svc header that offers HTTP/3 to the clients
+- Added the priorities that clients give to HTTP/3 responses
+- Added the limits for the slow and hostile clients of HTTP/3
+- Added the bodies that go by pieces to requests of HTTP/3
+- Added the grace of the drains to the responses of HTTP/3
+- Added HTTP/3 to the docs of the bodies and of responses
+- Fixed the busy loop that ran while an HTTP/3 cerver ended
+- Added the unknown streams of HTTP/3 to its frames limits
+- Cutting only the HTTP/3 clients whose window is all in use
+- Reading the certificate of an HTTP/3 client that went away
+- Counting streams without any type in the limits of HTTP/3
+- Leaving less of the response for the slow clients of HTTP/3
+- Giving the end of the HTTP/3 responses the time of drains
+- Judging clients of HTTP/3 by what all of their streams take
+- Telling the open window of HTTP/3 streams to their thread
+- Naming the HTTP/3 handler that stops like the HTTP/2 one
+- Keeping the connections of HTTP/3 while its requests wait
+- Ending HTTP/3 connections that stop their control stream
+- Counting the HTTP/3 requests that end without their head
+- Refusing the requests of HTTP/3 that do not say their host
+- Checking the cuts of QPACK and the datagrams of a burst
+- Refusing the requests of HTTP/3 whose host field is empty
+- Documenting the requests that count as frames of control
+- Sending HTTP/3 files over their limit without keeping them
+- Keeping the streams of HTTP/3 while their clients are slow
+- Giving no spare room to the deferred responses of HTTP/3
+- Added HTTP/3 to the send timeout notes of its WebSocket
+- Giving more time to the HTTP/3 streams that a client takes
+
+## Examples
+- Added the example of a web cerver that can serve HTTP/3
 
 ## Tests
-- Added the test of WebSocket queues with small messages
-- Added the tests of the small messages of HTTP/2 and TLS
-- Added the tests of the small messages that share a buffer
-- Fixed the small messages test to wait until its queue is full
-- Fixed the fuzzer of the queue for the messages of a buffer
+- Added the tests of the sockets and datagrams told to read
+- Added the tests of the event loops of a cerver without web
+- Added the tests of the precise clocks that move and expire
+- Added the tests of the mailboxes that are full or are closed
+- Added the tests of the loops that end with slower sources
+- Added the memory faults of precise clocks and mailboxes
+- Added the tests of the drain of loops without a thread pool
+- Added the test of the threads sending while a cerver ends
+- Added tests of the sockets of datagrams of the event loop
+- Added the tests of the groups of the sockets of datagrams
+- Added the test of a datagram socket closed before its loop
+- Waiting for any senders in the test of a mailbox that closes
+- Testing the web cervers that have no thpool for their loops
+- Giving the loops a turn in the test of the threads that send
+- Added a certificate for the tests that TLS cannot compress
+- Added the tests of the QUIC packets with the RFC vectors
+- Added the tests of the frames and the parameters of QUIC
+- Added the tests of the QUIC streams and packet recovery
+- Added the tests of the ids, the paths & the tokens of QUIC
+- Added the tests of a QUIC handshake between both sides
+- Added the tests of QUIC over a network that loses packets
+- Added the tests of QUIC clients that change their address
+- Added the tests of the QUIC server over UDP and its loops
+- Added the tests of QUIC with OpenSSL clients and servers
+- Added the tests of QUIC when each allocation of it can fail
+- Added the fuzzers of the QUIC packets and of their frames
+- Added the fuzzers of the QUIC streams, tokens & endpoint
+- Added the tests of the QPACK fields and frames of HTTP/3
+- Added the tests of HTTP/3 connections without a network
+- Added the tests of the HTTP/3 responses to the test suite
+- Added the fuzzer of what an HTTP/3 client sends to cerver
+- Added the HTTP/3 client that the tests use to ask a cerver
+- Added the tests of a cerver that answers its HTTP/3 clients
+- Added the tests of an HTTP/3 cerver without free memory
+- Added the tests of the priorities of each HTTP/3 response
+- Added the tests of the slow and the hostile HTTP/3 clients
+- Added the tests of the turns between the streams of QUIC
+- Added the tests of the limits that an HTTP/3 cerver applies
+- Added the tests of the bodies that HTTP/3 takes by pieces
+- Added the tests of a gateway that has clients with HTTP/3
+- Added the tests of the handshakes of QUIC that never end
+- Added the tests of the HTTP/3 bodies without any memory
+- Added the tests of the HTTP/3 loops that rest as they end
+- Added the tests of the QUIC hellos that wait for an answer
+- Added the tests of the streams that HTTP/3 does not know
+- Running the tests of HTTP/3 in every one of the backends
+- Failing the tests when their image does not have any QUIC
+- Added the fuzzers of QUIC and HTTP/3 to a scheduled run
+- Asking for an OpenSSL that has QUIC in every run of tests
+- Moving the clients of the QUIC tests when each one is due
+- Fixed a comment & a tab in the endpoint tests of the QUIC
+- Moved two comments of the QUIC tests to their own tests
+- Added the tests of the slow clients at the end of the drains
+- Added the tests of the HTTP/3 streams that lack their type
+- Added the tests of the windows that the slow clients open
+- Added the tests of the ends of the responses in the drains
+- Added the tests of the room that the streams of QUIC use
+- Added the tests of the slow readers for HTTP/3 responses
+- Added the tests of thread pools whose clients do not read
+- Added the tests of clients that stop and read again in relief
+- Added the tests of clients that read a bit at a time in a pool
+- Added tests of HTTP/3 clients that only read a bit at a time
+- Added tests of the windows of HTTP/2 that open bit by bit
+- Updated the tests of the relief with threads that look apart
+- Telling why the time between two drip clients is not scaled
+- Updated the drip tests to count the ends before they read
+- Updated the drip tests so that a thread takes time to leave
+- Testing the relief with clients that were full before the wait
+- Limiting the time that an HTTP/3 test waits for its handlers
+- Checking in the tests why each connection of QUIC ended
+- Testing the replaced file of HTTP/3 with a new connection
+- Added the tests of the datagrams that are sent as a group
+- Testing the relief of the streams with frames that keep files
+- Taking all the free descriptors at once in the test of accept
+- Added the two false findings of QUIC and of HTTP/3 code
+- Testing the relief with the streams that have their own pool
+- Testing videos whose clients do not read in both protocols
+- Testing the HTTP/3 clients who take almost nothing in time
+- Testing the relief with the second response of connections
+- Keeping the fd limit of the accept tests over the reserve fd
+- Testing the relief with a deferred response of connections
+- Scaled the time that the tests wait for a WebSocket frame
