@@ -368,8 +368,16 @@ void socket_deadline_create_milliseconds (
 
 }
 
-// returns the milliseconds that are left until the deadline, 0 if it has expired
-int socket_deadline_remaining (const struct timespec *deadline) {
+// the deadline of the sends of its thread that can be renewed when it passes, see socket_deadline_renew_set ()
+static __thread SocketDeadlineRenew *socket_deadline_renew = NULL;
+
+void socket_deadline_renew_set (SocketDeadlineRenew *renew) {
+
+	socket_deadline_renew = renew;
+
+}
+
+static int socket_deadline_left (const struct timespec *deadline) {
 
 	struct timespec now = { 0, 0 };
 	(void) clock_gettime (CLOCK_MONOTONIC, &now);
@@ -379,6 +387,22 @@ int socket_deadline_remaining (const struct timespec *deadline) {
 		+ ((deadline->tv_nsec - now.tv_nsec) / SOCKET_NANOSECONDS_PER_MILLISECOND);
 
 	return (remaining > 0) ? (int) remaining : 0;
+
+}
+
+// returns the milliseconds that are left until the deadline, 0 if it has expired
+int socket_deadline_remaining (const struct timespec *deadline) {
+
+	int remaining = socket_deadline_left (deadline);
+
+	// the one deadline that its thread can renew is asked each time, so that it knows when its sends started to wait;
+	// when it passed and it was written again, what it has left now is the answer
+	SocketDeadlineRenew *renew = socket_deadline_renew;
+	if (renew && (renew->deadline == deadline) && renew->renew (renew, !remaining)) {
+		remaining = socket_deadline_left (deadline);
+	}
+
+	return remaining;
 
 }
 

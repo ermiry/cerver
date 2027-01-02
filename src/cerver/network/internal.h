@@ -118,6 +118,31 @@ typedef struct SocketWaitWatch {
  */
 CERVER_HIDDEN void socket_wait_watch_set (SocketWaitWatch *watch);
 
+/**
+ * @internal
+ * @brief How a thread renews one deadline of its sends when it passes: socket_deadline_remaining () asks it.
+ */
+typedef struct SocketDeadlineRenew {
+
+	/** @brief The deadline that can be renewed: any other one is never asked about. */
+	const struct timespec *deadline;
+
+	/**
+	 * @brief Called each time that what is left of #deadline is asked, with whether it passed. True means that it was
+	 * written again and has time left. It can be called while a mutex is held: it must not log or take another one.
+	 */
+	bool (*renew) (struct SocketDeadlineRenew *renew, const bool passed);
+
+} SocketDeadlineRenew;
+
+/**
+ * @internal
+ * @brief Sets how the thread that calls renews one deadline of its sends, NULL for none.
+ *
+ * @param[in] renew it must outlive the waits of the thread; it is never released here
+ */
+CERVER_HIDDEN void socket_deadline_renew_set (SocketDeadlineRenew *renew);
+
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {
 
