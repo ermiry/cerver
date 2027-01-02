@@ -394,6 +394,15 @@ CERVER_HIDDEN void cerver_crypto_provider_tls_session_delete (CryptoTlsSession *
 
 /**
  * @internal
+ * @brief Sets the only protocol of ALPN that a session of a server takes, instead of the ones of its context.
+ *
+ * @param[in,out] session the session, before its handshake
+ * @param[in] protocol the protocol, that lives more than the session
+ */
+CERVER_HIDDEN void cerver_crypto_provider_tls_session_protocol_set (CryptoTlsSession *session, const char *protocol);
+
+/**
+ * @internal
  * @brief The session of the provider itself, for the part of it that speaks QUIC (quic/provider.h).
  *
  * @param[in] session the session

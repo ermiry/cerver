@@ -1702,6 +1702,16 @@ CERVER_PRIVATE size_t quic_stream_peek (const QuicStream *stream, const u8 **dat
 /** @internal @brief Some of the bytes of quic_stream_peek () were used: the peer can send others. */
 CERVER_PRIVATE void quic_stream_read (QuicStream *stream, const size_t length);
 
+/** @internal @brief Whether the peer confirmed all that was written in the streams: a close loses nothing. */
+CERVER_PRIVATE bool quic_streams_are_received (const QuicStreams *streams);
+
+/**
+ * @internal
+ * @brief The bytes of a stream that wait to be read stop using the window of their connection, so they hold back only
+ * their own stream: the others go on. What a stream keeps still has its own window as its limit.
+ */
+CERVER_PRIVATE void quic_stream_set_aside (QuicStream *stream);
+
 /** @internal @brief Where what the peer sends is. @param[out] error the one of the peer, only when it was cancelled */
 CERVER_PRIVATE QuicStreamState quic_stream_state (const QuicStream *stream, u64 *error);
 
@@ -2314,6 +2324,8 @@ typedef struct QuicConnectionOptions {
 
 	/** @internal @brief The context of TLS, the connection takes a reference; its ALPN is required. */
 	CryptoTlsContext *context;
+	/** @internal @brief The only protocol of ALPN of a server, NULL for the ones of the context; it lives more. */
+	const char *protocol;
 	/** @internal @brief True for a server. */
 	bool server;
 	/** @internal @brief The name that a client asks for and verifies, NULL in a server. */
@@ -2469,6 +2481,8 @@ CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const Qu
 #define QUIC_ENDPOINT_HALF_RETRY				256
 /** @internal @brief The hellos that wait for their turn in a thread. */
 #define QUIC_ENDPOINT_HELLOS_MAX				256
+/** @internal @brief The most of them between which the rest of one is looked for: each datagram pays for it. */
+#define QUIC_ENDPOINT_HELLOS_LOOK				8
 /** @internal @brief The ones that failed in a second, with the same effect. */
 #define QUIC_ENDPOINT_FAILED_RETRY				256
 /** @internal @brief The ones after which no more of them start. */
@@ -2510,6 +2524,11 @@ typedef struct QuicEndpointSettings {
 
 	/** @internal @brief The context of TLS, with its ALPN. */
 	CryptoTlsContext *context;
+	/** @internal @brief Gives the one of each connection instead, with a reference; in the thread of any loop. */
+	CryptoTlsContext *(*context_get) (void *owner);
+	void *context_owner;
+	/** @internal @brief The only protocol of ALPN of the connections, NULL for the ones of the context; it lives more. */
+	const char *protocol;
 	/** @internal @brief What each connection lets; it is copied. */
 	const QuicParameters *parameters;
 	/** @internal @brief The secrets of the server, they live more than the endpoint. */
@@ -2787,6 +2806,11 @@ typedef struct QuicServerSettings {
 	const struct sockaddr_storage *address;
 	/** @internal @brief The context of TLS, with its ALPN; it lives more than the server. */
 	CryptoTlsContext *context;
+	/** @internal @brief Gives the one of each connection instead, with a reference; in the thread of any loop. */
+	CryptoTlsContext *(*context_get) (void *owner);
+	void *context_owner;
+	/** @internal @brief The only protocol of ALPN of the connections, NULL for the ones of the context; it lives more. */
+	const char *protocol;
 	/** @internal @brief What each connection lets; it is copied. */
 	const QuicParameters *parameters;
 	/** @internal @brief Who uses the connections, in the thread of the loop of each one; it is copied. */

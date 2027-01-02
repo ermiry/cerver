@@ -94,6 +94,8 @@ static u8 quic_connection_start (QuicConnection *connection, const QuicConnectio
 	);
 
 	if (connection->tls) {
+		if (options->protocol) cerver_crypto_provider_tls_session_protocol_set (connection->tls->session, options->protocol);
+
 		retval = quic_connection_own_parameters (connection, options)
 			|| quic_connection_initial_keys (connection, quic_connection_first_id (connection))
 			|| quic_provider_session_start (connection);

@@ -266,6 +266,9 @@ struct CryptoTlsSession {
 
 	char destination[TLS_DESTINATION_SIZE];
 
+	// the only protocol of ALPN that it takes, NULL for the ones of its context
+	const char *protocol;
+
 };
 
 #pragma endregion
@@ -590,7 +593,16 @@ static int crypto_tls_alpn_select_callback (
 
 	int result = SSL_TLSEXT_ERR_ALERT_FATAL;
 
-	unsigned int at = 0;
+	const CryptoTlsSession *session = (const CryptoTlsSession *) SSL_get_app_data (ssl);
+	const char *only = session ? session->protocol : NULL;
+	if (only && crypto_tls_alpn_offers (in, in_size, (const u8 *) only, strlen (only))) {
+		*out = (const unsigned char *) only;
+		*out_size = (unsigned char) strlen (only);
+
+		result = SSL_TLSEXT_ERR_OK;
+	}
+
+	unsigned int at = only ? context->alpn_size : 0;
 	while ((result != SSL_TLSEXT_ERR_OK) && (at < context->alpn_size)) {
 		const u8 *protocol = context->alpn + at + 1;
 		const size_t length = context->alpn[at];
@@ -2589,6 +2601,12 @@ CryptoTlsSession *cerver_crypto_provider_tls_session_create (
 	}
 
 	return session;
+
+}
+
+void cerver_crypto_provider_tls_session_protocol_set (CryptoTlsSession *session, const char *protocol) {
+
+	session->protocol = protocol;
 
 }
 

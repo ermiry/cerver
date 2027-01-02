@@ -332,6 +332,9 @@ static u8 quic_server_loop_init (QuicServer *server, const unsigned int id, Even
 	QuicEndpointSettings endpoint;
 	(void) memset (&endpoint, 0, sizeof (QuicEndpointSettings));
 	endpoint.context = settings->context;
+	endpoint.context_get = settings->context_get;
+	endpoint.context_owner = settings->context_owner;
+	endpoint.protocol = settings->protocol;
 	endpoint.parameters = settings->parameters;
 	endpoint.secrets = &server->secrets;
 	endpoint.owner = settings->owner;
