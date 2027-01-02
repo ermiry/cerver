@@ -4218,6 +4218,95 @@ static void test_server_pressure_settings_threads (void) {
 
 }
 
+// the cervers that take their places at the same time in the next test, and how many times it is done
+#define SERVER_TEST_PRESSURE_TAKERS				16
+#define SERVER_TEST_PRESSURE_TAKES				512
+
+typedef struct ServerTestPressureTaken {
+
+	HttpCerver *cervers[SERVER_TEST_PRESSURE_TAKERS];
+
+	bool relief;
+	u64 min_rate;
+
+	unsigned int asking;
+	unsigned int ends;
+	unsigned int wrong;
+
+} ServerTestPressureTaken;
+
+static void *server_test_pressure_taken_asker (void *taken_ptr) {
+
+	ServerTestPressureTaken *taken = (ServerTestPressureTaken *) taken_ptr;
+
+	unsigned int wrong = 0;
+
+	(void) __atomic_add_fetch (&taken->asking, 1, __ATOMIC_ACQ_REL);
+
+	do {
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TAKERS; idx++) {
+			if (http_cerver_get_send_pressure_min_rate (taken->cervers[idx]) != taken->min_rate) wrong += 1;
+			if (http_cerver_get_send_pressure_relief (taken->cervers[idx]) != taken->relief) wrong += 1;
+		}
+	} while (!__atomic_load_n (&taken->ends, __ATOMIC_ACQUIRE));
+
+	(void) __atomic_add_fetch (&taken->wrong, wrong, __ATOMIC_ACQ_REL);
+
+	return NULL;
+
+}
+
+// a cerver takes a place while its threads ask, as with the first response that ends to free a thread: they never get
+// what the deleted cerver that had the place before was told
+static void test_server_pressure_settings_taken (void) {
+
+	ServerTestPressureTaken taken;
+	(void) memset (&taken, 0, sizeof (ServerTestPressureTaken));
+
+	HttpCerver *untold = http_cerver_new ();
+	taken.relief = http_cerver_get_send_pressure_relief (untold);
+	taken.min_rate = http_cerver_get_send_pressure_min_rate (untold);
+	http_cerver_delete (untold);
+
+	for (unsigned int take = 0; take < SERVER_TEST_PRESSURE_TAKES; take++) {
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TAKERS; idx++) {
+			taken.cervers[idx] = http_cerver_new ();
+			http_cerver_set_send_pressure_relief (taken.cervers[idx], !taken.relief);
+			http_cerver_set_send_pressure_min_rate (taken.cervers[idx], SERVER_TEST_PRESSURE_RATE);
+		}
+
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TAKERS; idx++) {
+			http_cerver_delete (taken.cervers[idx]);
+			taken.cervers[idx] = http_cerver_new ();
+		}
+
+		taken.asking = 0;
+		taken.ends = 0;
+
+		pthread_t threads[SERVER_TEST_PRESSURE_ASKERS];
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_ASKERS; idx++) {
+			test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_taken_asker, &taken), 0, NULL);
+		}
+
+		(void) test_wait_counter (&taken.asking, SERVER_TEST_PRESSURE_ASKERS, TEST_WAIT_SECONDS);
+
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TAKERS; idx++) {
+			http_cerver_set_send_pressure_relief (taken.cervers[idx], taken.relief);
+		}
+
+		__atomic_store_n (&taken.ends, 1, __ATOMIC_RELEASE);
+
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_ASKERS; idx++) {
+			test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		}
+
+		for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_TAKERS; idx++) http_cerver_delete (taken.cervers[idx]);
+	}
+
+	test_check_unsigned_eq (taken.wrong, 0, "a thread got what the cerver before was told");
+
+}
+
 // a cerver that was told nothing does not relieve its pools: the request waits for a send timeout, as in the 2.3
 static void test_server_pressure_off (void) {
 
@@ -10566,6 +10655,7 @@ void http_tests_pressure (void) {
 			test_run (test_server_pressure_settings);
 			test_run (test_server_pressure_settings_places);
 			test_run (test_server_pressure_settings_threads);
+			test_run (test_server_pressure_settings_taken);
 			test_run (test_server_pressure_relief);
 			test_run (test_server_pressure_off);
 			test_run (test_server_pressure_address);
