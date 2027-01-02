@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -140,6 +141,14 @@
 // the least bytes per second of a client, and the secs that one that reads fast stops for
 #define POOLS_PRESSURE_MIN_RATE				8192
 #define POOLS_PRESSURE_STOP					2
+
+// a client that reads a little at a time: its bytes per second, less and more than the least, the milliseconds between
+// two reads, and the secs in which a response ends and in which none does
+#define POOLS_DRIP_SLOW						3072
+#define POOLS_DRIP_ENOUGH					65536
+#define POOLS_DRIP_PACE						25
+#define POOLS_DRIP_SECONDS					15
+#define POOLS_DRIP_HEALTHY					6
 
 // the pause of a client that reads slowly: 2^26 ns
 #define POOLS_READER_PAUSE					67108864L
@@ -2722,6 +2731,51 @@ static void test_pools_pressure_healthy (void) {
 
 }
 
+// each client reads a little at a time, many times in a second, from the start: under the least that is asked, a response
+// ends for the request that waits, and over it none does
+static void pools_pressure_drip (const size_t speed, const bool ends) {
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+
+	const int fd = pools_connect (server->port);
+	test_check_true (send (fd, pools_slow_ok_request, strlen (pools_slow_ok_request), MSG_NOSIGNAL) > 0);
+
+	char *piece = (char *) malloc (POOLS_LARGE_PIECE);
+	test_check_ptr (piece);
+
+	const double start = test_wait_now ();
+	const double end = start + (ends ? (POOLS_DRIP_SECONDS * test_time_scale ()) : POOLS_DRIP_HEALTHY);
+
+	size_t read = 0;
+	bool answered = false;
+	while (!answered && (test_wait_now () < end)) {
+		const size_t due = (size_t) ((test_wait_now () - start) * (double) speed) - read;
+		const size_t bytes = (due < POOLS_LARGE_PIECE) ? due : POOLS_LARGE_PIECE;
+
+		for (unsigned int idx = 0; bytes && (idx < POOLS_SLOW_THREADS); idx++) {
+			(void) recv (fds[idx], piece, bytes, MSG_DONTWAIT);
+		}
+		read += bytes;
+
+		struct pollfd waits = { fd, POLLIN, 0 };
+		answered = poll (&waits, 1, POOLS_DRIP_PACE) > 0;
+	}
+
+	test_check_bool_eq (answered, ends, "the request was answered");
+	test_check_unsigned_eq (pools_cuts (server), ends ? 1 : 0, NULL);
+
+	free (piece);
+	(void) close (fd);
+
+	pools_pressure_stop (server, fds);
+
+}
+
+static void test_pools_pressure_drip (void) { pools_pressure_drip (POOLS_DRIP_SLOW, true); }
+
+static void test_pools_pressure_drip_enough (void) { pools_pressure_drip (POOLS_DRIP_ENOUGH, false); }
+
 static unsigned int pools_descriptors (void) {
 
 	unsigned int count = 0;
@@ -2798,6 +2852,8 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_min_rate);
 	test_run (test_pools_pressure_reader);
 	test_run (test_pools_pressure_healthy);
+	test_run (test_pools_pressure_drip);
+	test_run (test_pools_pressure_drip_enough);
 
 	(void) alarm (0);
 
