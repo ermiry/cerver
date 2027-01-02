@@ -125,6 +125,12 @@ static void served_file_handler (CerverHttpContext *context) {
 
 }
 
+static void served_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, served_file);
+
+}
+
 static void served_slow_handler (CerverHttpContext *context) {
 
 	(void) usleep (SERVED_SLOW_MICROSECONDS);
@@ -331,6 +337,7 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (pool, "text", served_text_handler);
 	served_route (pool, "big", served_big_handler);
 	served_route (pool, "file", served_file_handler);
+	served_route (pool, "video", served_video_handler);
 	served_route (pool, "stream", served_stream_handler);
 	served_route (pool, "slow", served_slow_handler);
 	served_route (pool, "gate", served_gate_handler);
@@ -1768,6 +1775,32 @@ static void test_served_readers_files (void) {
 
 }
 
+// more videos than threads, over the files that can stay open: the thread of each one ends before its client reads any
+// of it, and all of them are whole when it does
+static void test_served_videos (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	__atomic_store_n (&test.http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	H3Client *client = h3_client_create (test.port);
+	const H3Exchange *exchanges[SERVED_READERS];
+	for (size_t i = 0; i < SERVED_READERS; i++) exchanges[i] = served_unread (&test, client, "/pool/video");
+	test_check_unsigned_eq (__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), 1, NULL);
+
+	client->stopped = false;
+	h3_client_wait (client);
+	for (size_t i = 0; i < SERVED_READERS; i++) served_check (exchanges[i], 200, served_big, SERVED_BIG_SIZE);
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
 // a file that does not stay open is whole while it is the same one; when another one takes its name its stream ends, and
 // its connection goes on
 static void test_served_files_closed (void) {
@@ -2705,6 +2738,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_readers);
 	test_run (test_served_readers_connection);
 	test_run (test_served_readers_files);
+	test_run (test_served_videos);
 	test_run (test_served_files_closed);
 	test_run (test_served_pressure_priority);
 	test_run (test_served_pressure_silent);

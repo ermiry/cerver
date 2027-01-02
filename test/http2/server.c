@@ -745,6 +745,12 @@ static void server_test_file_handler (CerverHttpContext *context) {
 
 }
 
+static void server_test_video_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_video (context, server_test_file_name);
+
+}
+
 // a response that only ends when its client, or its cerver, does not take more of it
 static void server_test_endless_handler (CerverHttpContext *context) {
 
@@ -1113,6 +1119,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *file = cerver_http_group_get (group, "file", server_test_file_handler);
 	test_check_ptr (file);
 	cerver_http_endpoint_set_pool (file, HTTP_POOL_DEFAULT_NAME);
+
+	CerverHttpEndpoint *video = cerver_http_group_get (group, "video", server_test_video_handler);
+	test_check_ptr (video);
+	cerver_http_endpoint_set_pool (video, HTTP_POOL_DEFAULT_NAME);
 
 	test_check_ptr (cerver_http_group_get (group, "file/short", server_test_file_short_handler));
 
@@ -3284,6 +3294,50 @@ static void test_server_file_short (void) {
 	server_test_file_short (HTTP2_WINDOW_DEFAULT_SIZE, SERVER_TEST_LARGE_SIZE);
 	server_test_file_short (SERVER_TEST_FILE_SHORT_WINDOW, SERVER_TEST_LARGE_SIZE);
 	server_test_file_short (SERVER_TEST_FILE_SHORT_WINDOW, SERVER_TEST_FILE_SHORT_WHOLE);
+
+}
+
+// more videos than threads, over the files that can stay open: the thread of each one ends before its client reads any
+// of it, and all of them are whole when it does
+static void test_server_videos (void) {
+
+	// more than what a stream takes without a wait
+	server_test_file_create (SERVER_TEST_HUGE_SIZE);
+
+	// far more than the waits of the test: only a thread that does not wait for its client ends before that
+	server_test_send_timeout = SERVER_TEST_UNREAD_SEND_TIMEOUT * SERVER_TEST_MILLISECONDS;
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server->http_cerver->output.max_files, 1, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse responses[SERVER_TEST_READERS];
+	for (u32 index = 0; index < SERVER_TEST_READERS; index++) {
+		const u32 id = (index * 2) + 1;
+		http2_client_request (&client, id, "GET", "/http2/video", NULL, 0, true);
+		http2_client_response_init (&responses[index], id);
+
+		server_test_completed_wait (server, index + 1);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&server->http_cerver->output.files, __ATOMIC_SEQ_CST), 1, NULL);
+
+	client.auto_window = true;
+	test_check_true (http2_client_collect (&client, responses, SERVER_TEST_READERS, HTTP2_TEST_CLIENT_TIMEOUT));
+	for (unsigned int index = 0; index < SERVER_TEST_READERS; index++) {
+		test_check_unsigned_eq (responses[index].status, SERVER_TEST_STATUS_OK, NULL);
+		test_check_true (responses[index].ended && !responses[index].reset);
+		test_check_true (responses[index].body_size == SERVER_TEST_HUGE_SIZE);
+		test_check_true (server_test_body_check (responses[index].body, responses[index].body_size));
+		http2_client_response_end (&responses[index]);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
 
 }
 
@@ -9994,6 +10048,7 @@ void http2_tests_server (void) {
 	test_run (test_server_file);
 	test_run (test_server_file_range);
 	test_run (test_server_file_short);
+	test_run (test_server_videos);
 	test_run (test_server_file_closed);
 
 	test_run (test_server_echo);
