@@ -31,6 +31,10 @@
  *
  * Its handshakes are in the stats of TLS of the cerver too, also the ones that failed, with their reason (#TlsStats).
  *
+ * The time of cerver_http_set_keep_alive_timeout () is the one of a connection that says nothing. While it has requests
+ * without their whole response, its client is asked if it is there in the middle of that time, and only one that does
+ * not answer leaves: a route can take longer than it.
+ *
  * @warning A firewall has to let UDP in the port. The early data (0-RTT) of the clients is not taken.
  *
  * @since 3.0b-52
@@ -101,7 +105,8 @@ typedef struct Http3Settings {
 
 	/**
 	 * @brief The ones of all the requests of a connection, from #stream_window to #HTTP3_MAX_WINDOW. A request that waits
-	 * for a thread, or for memory, does not use it: the most that a connection keeps is #stream_window for each request.
+	 * for a thread, or for memory, does not use it: the most that a connection keeps is #stream_window for each request,
+	 * 32 MiB with the values by default. A client can have more than one connection.
 	 */
 	u32 connection_window;
 

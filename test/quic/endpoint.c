@@ -27,6 +27,8 @@
 #define ENDPOINT_TEST_SERVER			0x0a000001
 #define ENDPOINT_TEST_SECOND			((u64) 1000000)
 #define ENDPOINT_TEST_ROUNDS			2000
+#define ENDPOINT_TEST_IDLE				((u64) 5000000)
+#define ENDPOINT_TEST_STEP				((u64) 10000)
 
 #define ENDPOINT_TEST_HANDSHAKE_TYPE	0x20
 #define ENDPOINT_TEST_LONG				0xc0
@@ -1115,6 +1117,86 @@ static void test_endpoint_address (void) {
 
 }
 
+// moves what the clients and the server have to say during some time; the network can lose the first datagrams of the server
+static void endpoint_pass_lost (EndpointTest *test, EndpointClient *client, const u64 time, const unsigned int lost) {
+
+	unsigned int left = lost;
+
+	const u64 end = test->now + time;
+	while (test->now < end) {
+		if (client) {
+			quic_connection_expire (client->connection, test->now);
+
+			u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+			size_t length = 0;
+			while (endpoint_client_take (client, test, bytes, &length)) (void) endpoint_give (test, &client->address, bytes, length);
+		}
+
+		quic_endpoint_expire (test->endpoint, test->now);
+		while (endpoint_take (test)) {
+			if (left) left -= 1;
+			else if (client) endpoint_client_give (client, 1, test);
+		}
+
+		test->now += ENDPOINT_TEST_STEP;
+	}
+
+	test_check_unsigned_eq (left, 0, "the server said nothing");
+
+}
+
+static void endpoint_pass (EndpointTest *test, EndpointClient *client, const u64 time) {
+
+	endpoint_pass_lost (test, client, time, 0);
+
+}
+
+// a client that waits for its response is asked if it is there, and it does not lose its connection; one that left does,
+// in the same time as always, and so does one without requests
+static void test_endpoint_keeps (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+	test.endpoint->parameters.idle_timeout = ENDPOINT_TEST_IDLE / QUIC_TIME_GRANULARITY;
+	quic_parameters_mark (&test.endpoint->parameters, QUIC_PARAMETER_IDLE_TIMEOUT);
+	EndpointClient client;
+
+	for (unsigned int asks = 0; asks < 2; asks++) {
+		endpoint_client (&client, ENDPOINT_TEST_HOST, (u16) (4000 + asks));
+		endpoint_run (&test, &client, 1, test.answer);
+		endpoint_pass (&test, &client, ENDPOINT_TEST_SECOND);
+		test_check_unsigned_eq (test.endpoint->live.count, 1, NULL);
+
+		const QuicConnection *server = test.endpoint->live.first->connection;
+
+		// a request without its end: it has no response yet
+		if (asks) {
+			QuicStream *stream = quic_streams_open (&client.connection->streams, true);
+			test_check_ptr (stream);
+			test_check_true (quic_stream_write (stream, (const u8 *) "GET", 3, false) == 3);
+
+			endpoint_pass (&test, &client, ENDPOINT_TEST_IDLE * 4);
+			test_check_unsigned_eq (test.endpoint->live.count, 1, "a client that waits for its response lost its connection");
+
+			// the question can be lost
+			endpoint_pass_lost (&test, &client, ENDPOINT_TEST_IDLE * 2, 1);
+			test_check_unsigned_eq (test.endpoint->live.count, 1, "a question that was lost ended a connection");
+		}
+
+		// from here on nothing comes from the client
+		const u64 start = server->idle_start;
+		endpoint_pass (&test, NULL, (start + ENDPOINT_TEST_IDLE - ENDPOINT_TEST_STEP) - test.now);
+		test_check_unsigned_eq (test.endpoint->live.count, 1, "it left before its time");
+		endpoint_pass (&test, NULL, ENDPOINT_TEST_STEP * 3);
+		test_check_unsigned_eq (test.endpoint->live.count, 0, "a client that is not there has more time");
+
+		endpoint_client_delete (&client);
+	}
+
+	endpoint_delete (&test);
+
+}
+
 // false addresses do not take all the places of an endpoint that has few
 static void test_endpoint_places (void) {
 
@@ -1516,6 +1598,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_hello_parts);
 		test_run (test_endpoint_address);
 		test_run (test_endpoint_places);
+		test_run (test_endpoint_keeps);
 		test_run (test_endpoint_sites);
 		test_run (test_endpoint_site);
 		test_run (test_endpoint_site_waits);

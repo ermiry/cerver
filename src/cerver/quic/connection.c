@@ -913,6 +913,7 @@ static void quic_connection_opened (
 	if (!repeated) {
 		connection->idle_start = connection->now;
 		connection->idle_sent = false;
+		connection->keep_sent = false;
 		connection->probe_start = connection->now;
 	}
 
@@ -1153,6 +1154,18 @@ static u64 quic_connection_loss_time (const QuicConnection *connection) {
 
 }
 
+// a peer that waits for the answer of a request says nothing, and it is not idle: it is asked in the middle of the time
+static u64 quic_connection_keep_time (const QuicConnection *connection) {
+
+	const bool ready = (connection->state == QUIC_CONNECTION_STATE_COMPLETE)
+		|| (connection->state == QUIC_CONNECTION_STATE_CONFIRMED);
+
+	const bool keeps = ready && !connection->keep_sent && quic_streams_has_requests (&connection->streams);
+
+	return keeps ? (connection->idle_start + (quic_connection_idle_time (connection) / 2)) : QUIC_TIME_NEVER;
+
+}
+
 u64 quic_connection_deadline (const QuicConnection *connection) {
 
 	u64 time = QUIC_TIME_NEVER;
@@ -1168,6 +1181,9 @@ u64 quic_connection_deadline (const QuicConnection *connection) {
 			const QuicSpace *space = &connection->spaces[i];
 			if (!space->ack_due && (space->ack_time < time)) time = space->ack_time;
 		}
+
+		const u64 keep_time = quic_connection_keep_time (connection);
+		if (keep_time < time) time = keep_time;
 
 		if (connection->forget_time < time) time = connection->forget_time;
 		if (connection->ids.give_time < time) time = connection->ids.give_time;
@@ -1235,6 +1251,11 @@ static void quic_connection_check_time (QuicConnection *connection) {
 	else if (quic_connection_is_open (connection)) {
 		for (int i = 0; i < QUIC_LEVEL_COUNT; i++) {
 			if (connection->spaces[i].ack_time <= now) connection->spaces[i].ack_due = true;
+		}
+
+		if (quic_connection_keep_time (connection) <= now) {
+			connection->keep_sent = true;
+			connection->ping_due = true;
 		}
 
 		if (connection->forget_time <= now) {
@@ -1426,7 +1447,9 @@ static void quic_connection_sent (QuicConnection *connection, const QuicLevel le
 		if (sent->eliciting) {
 			if (space->probes_due) space->probes_due -= 1;
 
-			if (!connection->idle_sent) {
+			// the first packet that asks for an answer starts the time again (RFC 9000, section 10.1), but not the
+			// question of whether the peer is there, nor its repetitions: one that left has the same time as without it
+			if (!connection->idle_sent && (sent->n_frames || !connection->keep_sent)) {
 				connection->idle_sent = true;
 				connection->idle_start = connection->now;
 			}

@@ -81,6 +81,7 @@
 #define SERVED_PARTS				3
 #define SERVED_LIMIT_STREAMS		7
 #define SERVED_IDLE_MILLISECONDS	300
+#define SERVED_IDLE_TIMES			4
 #define SERVED_WAIT_STEPS			50
 #define SERVED_SHARE_REQUESTS		40
 #define SERVED_PACE_STEPS			8
@@ -782,6 +783,64 @@ static void test_served_held (void) {
 static void served_quiet_routes (CerverHttp *http_cerver) {
 
 	cerver_http_set_keep_alive_timeout_milliseconds (http_cerver, test_milliseconds (SERVED_IDLE_MILLISECONDS));
+
+}
+
+// it says nothing for much longer than the time of a connection that is idle
+static void served_late_handler (CerverHttpContext *context) {
+
+	(void) usleep (test_milliseconds (SERVED_IDLE_MILLISECONDS) * 1000 * SERVED_IDLE_TIMES);
+	served_text_handler (context);
+
+}
+
+// the same between two pieces of a stream
+static void served_silent_handler (CerverHttpContext *context) {
+
+	u8 failed = cerver_http_response_stream_begin (context) || cerver_http_response_stream_write (context, "one ", 4);
+	(void) usleep (test_milliseconds (SERVED_IDLE_MILLISECONDS) * 1000 * SERVED_IDLE_TIMES);
+	failed = failed || cerver_http_response_stream_write (context, "two", 3);
+	if (!failed) (void) cerver_http_response_stream_end (context);
+
+}
+
+static void served_late_routes (CerverHttp *http_cerver) {
+
+	served_quiet_routes (http_cerver);
+
+	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "quiet");
+	test_check_ptr (group);
+	served_route (group, "late", served_late_handler);
+	served_route (group, "silent", served_silent_handler);
+	cerver_http_group_set_pool (group, HTTP_POOL_DEFAULT_NAME);
+
+}
+
+// a connection is not idle while a request waits for its response, also when nobody says anything
+static void test_served_late_route (void) {
+
+	static const char *const paths[] = { "/quiet/late", "/quiet/silent" };
+	static const char *const texts[] = { "hello from cerver", "one two" };
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.routes = served_late_routes;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	for (size_t i = 0; i < 2; i++) {
+		H3Client *client = h3_client_create (test.port);
+		const H3Exchange *exchange = served_get (client, paths[i]);
+		h3_client_wait (client);
+		served_check_text (exchange, texts[i]);
+
+		// without requests it leaves as always
+		served_until (!served_active (&test), "an idle connection is still there");
+		h3_client_delete (client);
+	}
+
+	served_stop (&test);
 
 }
 
@@ -2462,6 +2521,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_buffered);
 	test_run (test_served_held);
 	test_run (test_served_parameters);
+	test_run (test_served_late_route);
 	test_run (test_served_fields);
 	test_run (test_served_verdict);
 	test_run (test_served_share);

@@ -2331,6 +2331,8 @@ typedef struct QuicConnection {
 	u64 idle_start;
 	/** @internal @brief A packet that asks for an acknowledgement was sent after the last one that came. */
 	bool idle_sent;
+	/** @internal @brief Its peer was asked if it is there, since the last packet that came: a request waits for its answer. */
+	bool keep_sent;
 	/** @internal @brief The longest time without packets of this side, 0 without a limit. */
 	u64 idle_time;
 	/** @internal @brief The most that this side waits to acknowledge 1-RTT. */
