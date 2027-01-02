@@ -14,6 +14,7 @@
 #include "gateway.h"
 #include "http.h"
 #include "http2.h"
+#include "http3.h"
 #include "json.h"
 #include "jwt.h"
 #include "multiplex.h"
@@ -50,6 +51,7 @@ int main (void) {
 	faults_tests_quic ();
 	faults_tests_websockets ();
 	faults_tests_http2 ();
+	faults_tests_http3 ();
 
 	faults_tests_clock ();
 

@@ -50,6 +50,12 @@ extern void faults_arm_syscall (const long number, const int error, const unsign
 // what runs before a pthread_create () that fails returns, once: what another thread does meanwhile. NULL for nothing
 extern void faults_set_thread_failed (void (*work) (void *), void *arguments);
 
+// the calls of this thread never match an arm, from now on: a client in it sees what its cerver does without memory
+extern void faults_spare_thread (const bool spared);
+
+// the allocations of all the threads that are alive, from any moment: only its changes say something
+extern long faults_alive (void);
+
 // the function does not fail, even if it was armed and not called
 extern void faults_disarm (const FaultsFunction function);
 

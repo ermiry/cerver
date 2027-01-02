@@ -84,6 +84,20 @@ typedef struct FaultsArm {
 
 static FaultsArm faults_arms[FAULTS_FUNCTION_COUNT];
 
+static __thread bool faults_spared = false;
+
+static long faults_balance = 0;
+
+void faults_spare_thread (const bool spared) { faults_spared = spared; }
+
+long faults_alive (void) { return __atomic_load_n (&faults_balance, __ATOMIC_ACQUIRE); }
+
+static void faults_count (const void *pointer, const long change) {
+
+	if (pointer) (void) __atomic_add_fetch (&faults_balance, change, __ATOMIC_RELAXED);
+
+}
+
 void faults_arm_times (
 	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed,
 	const unsigned int times
@@ -135,7 +149,7 @@ static bool faults_matches (const FaultsArm *arm, const size_t size) {
 	const bool thread = !arm->this_thread || pthread_equal (arm->thread, pthread_self ());
 	const bool sized = (arm->size == FAULTS_ANY_SIZE) || (arm->size == size);
 
-	return thread && sized;
+	return thread && sized && !faults_spared;
 
 }
 
@@ -319,6 +333,7 @@ FAULTS_LINKAGE void *malloc (size_t size) FAULTS_NO_THROW {
 	else pointer = __libc_malloc (size);
 
 	faults_watch_add (pointer, size);
+	faults_count (pointer, 1);
 
 	return pointer;
 
@@ -332,6 +347,7 @@ FAULTS_LINKAGE void *calloc (size_t count, size_t size) FAULTS_NO_THROW {
 	else pointer = __libc_calloc (count, size);
 
 	faults_watch_add (pointer, count * size);
+	faults_count (pointer, 1);
 
 	return pointer;
 
@@ -346,9 +362,13 @@ FAULTS_LINKAGE void *realloc (void *pointer, size_t size) FAULTS_NO_THROW {
 	else resized = __libc_realloc (pointer, size);
 
 	// the old pointer is released when the resize succeeded, or by a resize to 0 bytes in glibc
-	if (!failed && (resized || !size)) faults_watch_remove (pointer);
+	if (!failed && (resized || !size)) {
+		faults_watch_remove (pointer);
+		faults_count (pointer, -1);
+	}
 
 	faults_watch_add (resized, size);
+	faults_count (resized, 1);
 
 	return resized;
 
@@ -357,6 +377,7 @@ FAULTS_LINKAGE void *realloc (void *pointer, size_t size) FAULTS_NO_THROW {
 FAULTS_LINKAGE void free (void *pointer) FAULTS_NO_THROW {
 
 	faults_watch_remove (pointer);
+	faults_count (pointer, -1);
 
 	__libc_free (pointer);
 
