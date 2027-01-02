@@ -325,6 +325,9 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * The time that a handler takes between two sends of a response that is not a stream counts as the one of its client,
  * as it always did.
  *
+ * The time of a response is counted by the thread of its loop: no handler of a loop should take about as long as the
+ * send timeout. With a loop that late, a response can end before its client had all of its time.
+ *
  * No deadline is renewed while its cerver stops: its stop waits for the send timeout that was running, as before, and
  * not for the most time of a response.
  *
