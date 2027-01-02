@@ -67,6 +67,27 @@ extern "C" {
 /** @internal @brief The milliseconds of each of the two windows where what a client confirmed lately is counted. */
 #define HTTP_PRESSURE_WINDOW						2000
 
+/**
+ * @internal
+ * @brief The bytes that a client takes to pay for one second of silence after them, at least.
+ *
+ * A client that takes its response faster than this, on the average, is not ended for being silent, however large the
+ * steps are in which it says what it took. It is never less than #HTTP_PRESSURE_PAID_TIMES the least speed of its
+ * cerver: to be silent is never the cheapest way to keep a thread.
+ */
+#define HTTP_PRESSURE_PAID_RATE						65536
+
+/** @internal @brief The times that a second of silence costs what the least speed asks for in one. */
+#define HTTP_PRESSURE_PAID_TIMES					8
+
+/**
+ * @internal
+ * @brief The most milliseconds of silence that a client can have paid for: the deadline of its sends ends it before
+ * with the send timeout of the default. The largest window of a client that is known, of 10 MiB, takes 80 seconds at
+ * 128 KiB per second.
+ */
+#define HTTP_PRESSURE_PAID_MOST						120000
+
 /** @internal @brief The milliseconds of a part of a wait: a response is looked at once in each one, after the first. */
 #define HTTP_PRESSURE_PART							250
 

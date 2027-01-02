@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -5473,8 +5474,8 @@ static void test_server_pressure_stop_late_plain (void) {
 
 }
 
-// the bytes that a client takes fast before it stops, and the time that makes them old
-#define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 22)
+// the bytes that a client takes fast before it stops, that pay for less than the time that makes them old
+#define SERVER_TEST_PRESSURE_START_SIZE			((size_t) 1 << 17)
 #define SERVER_TEST_PRESSURE_START_AGE			5
 
 // reads the start of a response at once
@@ -5494,8 +5495,8 @@ static void server_test_pressure_take (const int fd, const size_t size) {
 
 }
 
-// clients that take the start of their responses fast and then stop are slower than the one that reads slowly all
-// the time: under pressure they are the ones that end, whatever they did at first
+// clients that take a small start of their responses fast and then stop are slower than the one that reads slowly all
+// the time: under pressure they are the ones that end, when what they took does not pay for their silence any more
 static void test_server_pressure_started_fast (void) {
 
 	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
@@ -5537,6 +5538,9 @@ static void test_server_pressure_started_fast (void) {
 
 }
 
+// the most that the kernel of the client with a large buffer keeps: it is more than what pays for the time before
+#define SERVER_TEST_PRESSURE_LARGE_MOST			((int) 1 << 19)
+
 // a client with a large buffer that does not read: what its kernel takes is confirmed, and it ends there
 static void test_server_pressure_large_buffer (void) {
 
@@ -5544,14 +5548,18 @@ static void test_server_pressure_large_buffer (void) {
 
 	const int client = server_test_pressure_client (server->port, "127.0.0.2");
 
-	// as large as the kernel gives
-	const int size = 1 << 22;
+	// as large as the kernel gives when nobody configured it to give more
+	const int size = 1 << 18;
 	(void) setsockopt (client, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
 
 	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	// its buffer is full, and what filled it is old
 	(void) sleep (SERVER_TEST_PRESSURE_START_AGE);
+
+	int kept = 0;
+	test_check_int_eq (ioctl (client, FIONREAD, &kept), 0, NULL);
+	test_check (kept <= SERVER_TEST_PRESSURE_LARGE_MOST, "the kernel of this machine keeps more than the ones of the test");
 
 	test_check (
 		server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON,

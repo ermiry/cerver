@@ -123,6 +123,13 @@ typedef struct HttpPressureWatch {
 	u64 discount;
 	u64 rated;
 
+	// what its client took of its response pays for the time that it is silent after it: until when, the bytes that
+	// did not pay yet, and when it was looked at last. What its kernel had confirmed then is only of its thread
+	u64 paid;
+	u64 unpaid;
+	u64 paid_looked;
+	u64 taken_last;
+
 } HttpPressureWatch;
 
 // what is told apart for each HTTP cerver
@@ -432,7 +439,8 @@ static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 n
 	const u64 far = __atomic_load_n (&watch->far, __ATOMIC_RELAXED);
 	const u64 least = (far > patient) ? far : patient;
 
-	return watch->judged && (now >= watch->started) && ((now - watch->started) >= least) && observed;
+	return watch->judged && (now >= watch->started) && ((now - watch->started) >= least) && observed
+		&& (now >= watch->paid);
 
 }
 
@@ -549,10 +557,95 @@ static void http_pressure_ended (HttpPressureWatch *watch, const u64 now) {
 
 }
 
+// what waits in this machine of a connection: above its socket, and in it until its client confirms it
+// returns false when it is not known
+static bool http_pressure_here (const int sock_fd, const u64 kept, u64 *here) {
+
+	const int queued = socket_get_queued (sock_fd);
+
+	*here = kept + ((queued > 0) ? (u64) queued : 0);
+
+	return (queued >= 0);
+
+}
+
+// what the client of a response took since it was looked at last, to pay for its silence
+static void http_pressure_earns (
+	HttpPressureWatch *watch, const u64 acked
+) {
+
+	if (acked > watch->taken_last) {
+		watch->unpaid += acked - watch->taken_last;
+		watch->taken_last = acked;
+	}
+
+}
+
+// the first look: what its client took of the response before it waited pays too, it can be all that it took. What it
+// confirmed before it in the same connection does not
+static void http_pressure_earns_first (
+	HttpPressureWatch *watch, const int sock_fd, const u64 acked, const u64 left, const u64 kept
+) {
+
+	watch->taken_last = acked;
+
+	u64 here = 0;
+	if (http_pressure_here (sock_fd, kept, &here) && (left > here)) watch->unpaid = left - here;
+
+}
+
+// the bytes that pay for a second of silence in a cerver
+static u64 http_pressure_paid_rate (const HttpCerver *http_cerver) {
+
+	const u64 min_rate = http_pressure_min_rate (http_cerver);
+	const u64 rate = (min_rate < (UINT64_MAX / HTTP_PRESSURE_PAID_TIMES)) ? (min_rate * HTTP_PRESSURE_PAID_TIMES) : UINT64_MAX;
+
+	return (rate > HTTP_PRESSURE_PAID_RATE) ? rate : HTTP_PRESSURE_PAID_RATE;
+
+}
+
+static u64 http_pressure_paid_time (const HttpCerver *http_cerver, const u64 bytes) {
+
+	return (bytes * HTTP_PRESSURE_MILLISECONDS_PER_SECOND) / http_pressure_paid_rate (http_cerver);
+
+}
+
+// until when some bytes pay, after what was paid before and from the moment that they were taken in
+static u64 http_pressure_paid_until (
+	const HttpCerver *http_cerver, const u64 bytes, const u64 paid, const u64 since, const u64 now
+) {
+
+	if (!bytes) return paid;
+
+	const u64 from = (paid > since) ? paid : since;
+	const u64 until = from + http_pressure_paid_time (http_cerver, bytes);
+
+	return (until < (now + HTTP_PRESSURE_PAID_MOST)) ? until : (now + HTTP_PRESSURE_PAID_MOST);
+
+}
+
+// with the mutex: what a client took pays for its silence once, after what it paid before
+// a client that uses what it takes at an even speed can say it in few and large steps, as one of HTTP/2 that gives
+// back half of a large window each time: between two of them it looks as one that stopped, for as long as it takes to
+// use a step. It pays from the look before, when it was not taken yet: one that takes a little again and again is
+// always behind, and is judged as soon as one that takes nothing
+static void http_pressure_pays (HttpPressureWatch *watch, const u64 now) {
+
+	watch->paid = http_pressure_paid_until (
+		watch->http_cerver, watch->unpaid, watch->paid, watch->paid_looked ? watch->paid_looked : now, now
+	);
+
+	watch->unpaid = 0;
+	watch->paid_looked = now;
+
+}
+
 // with the mutex: what the client of a response took so far
 static void http_pressure_count (
 	HttpPressureWatch *watch, const u64 now, const u64 confirmed, const bool closed
 ) {
+
+	http_pressure_pays (watch, now);
 
 	// the first look after the response settled: a client without room then was given what was counted so far
 	// without reading it, by its kernel or by the window that its stream started with, and what it takes is
@@ -631,6 +724,8 @@ static void http_pressure_pause_ends (const HttpReceive *http_receive, const u64
 				other->started += pause;
 				other->rated += pause;
 				other->window_started += pause;
+				if (other->paid) other->paid += pause;
+				if (other->paid_looked) other->paid_looked += pause;
 			}
 		}
 	}
@@ -935,6 +1030,9 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 			const bool measured = http_pressure_watch_acked (watch, sock_fd, &acked, &closed);
 
 			http_pressure_starts (watch, measured, acked);
+			if (measured) {
+				http_pressure_earns_first (watch, sock_fd, acked, base->written, base->kept);
+			}
 
 			return false;
 		}
@@ -951,6 +1049,10 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 		&& (acked >= watch->first);
 
 	const u64 confirmed = measured ? (acked - watch->first) : 0;
+
+	if (measured) {
+		http_pressure_earns (watch, acked);
+	}
 
 	return told ? http_pressure_review (watch, measured, confirmed, closed)
 		: http_pressure_part (watch, measured, confirmed, closed);
@@ -1048,6 +1150,11 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->discount = 0;
 	watch->rated = 0;
 
+	watch->paid = 0;
+	watch->unpaid = 0;
+	watch->paid_looked = 0;
+	watch->taken_last = 0;
+
 	return true;
 
 }
@@ -1121,6 +1228,8 @@ void http_pressure_watch (
 	watch->base.deadline = deadline;
 	watch->base.tick = http_pressure_socket_tick;
 	watch->base.leave = http_pressure_leave;
+	watch->base.written = 0;
+	watch->base.kept = 0;
 
 	socket_wait_watch_set (&watch->base);
 
