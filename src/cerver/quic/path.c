@@ -30,6 +30,9 @@
 #define QUIC_PATH_MAPPED_OFFSET				12
 // the bytes of an address of version 6 that are of its network
 #define QUIC_PATH_SITE_SIZE					8
+// what its number starts with, and what it is multiplied by
+#define QUIC_PATH_SITE_START				2166136261U
+#define QUIC_PATH_SITE_PRIME				16777619U
 
 // a datagram with this many bytes left has room for a packet with only a frame of a path
 #define QUIC_PATH_ROOM_MIN					64
@@ -69,6 +72,29 @@ bool quic_address_same_site (const struct sockaddr_storage *first, const struct 
 	}
 
 	return same;
+
+}
+
+unsigned int quic_address_site (const struct sockaddr_storage *address) {
+
+	const u8 *bytes = NULL;
+	size_t size = sizeof (struct in_addr);
+
+	if (address->ss_family == AF_INET6) {
+		const struct in6_addr *host = &((const struct sockaddr_in6 *) address)->sin6_addr;
+		const bool mapped = IN6_IS_ADDR_V4MAPPED (host);
+
+		bytes = mapped ? (host->s6_addr + sizeof (struct in6_addr) - sizeof (struct in_addr)) : host->s6_addr;
+		if (!mapped) size = QUIC_PATH_SITE_SIZE;
+	}
+
+	else bytes = (const u8 *) &((const struct sockaddr_in *) address)->sin_addr;
+
+	// FNV-1a
+	u32 site = QUIC_PATH_SITE_START;
+	for (size_t i = 0; i < size; i++) site = (site ^ bytes[i]) * QUIC_PATH_SITE_PRIME;
+
+	return site;
 
 }
 

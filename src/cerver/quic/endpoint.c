@@ -370,9 +370,9 @@ static unsigned int quic_second_count (QuicAnswerLimit *limit, const u64 now, co
 
 }
 
-static bool quic_answer_is_allowed (QuicAnswerLimit *limit, const u64 now) {
+static bool quic_answer_is_allowed (QuicAnswerLimit *limits, const struct sockaddr_storage *peer, const u64 now) {
 
-	return quic_second_count (limit, now, 1) <= QUIC_ENDPOINT_ANSWERS_SECOND;
+	return quic_second_count (&limits[quic_address_site (peer) % QUIC_ENDPOINT_ANSWERS_PARTS], now, 1) <= QUIC_ENDPOINT_ANSWERS_SECOND;
 
 }
 
@@ -592,7 +592,7 @@ static u8 quic_answer_write_version (QuicWriter *writer, const u32 version) {
 // the versions of this side (RFC 9000 section 17.2.1)
 static void quic_endpoint_negotiate (QuicEndpoint *endpoint, const Datagram *datagram, const QuicPacket *packet) {
 
-	QuicAnswer *answer = quic_answer_is_allowed (&endpoint->negotiations, endpoint->now)
+	QuicAnswer *answer = quic_answer_is_allowed (endpoint->negotiations, &datagram->peer, endpoint->now)
 		? quic_answer_next (endpoint, datagram) : NULL;
 
 	u8 first = 0;
@@ -650,7 +650,7 @@ static void quic_endpoint_refuse (
 	QuicEndpoint *endpoint, const Datagram *datagram, const QuicPacket *packet, const QuicError error
 ) {
 
-	QuicAnswer *answer = quic_answer_is_allowed (&endpoint->closes, endpoint->now)
+	QuicAnswer *answer = quic_answer_is_allowed (endpoint->closes, &datagram->peer, endpoint->now)
 		? quic_answer_next (endpoint, datagram) : NULL;
 
 	QuicKeys keys;
@@ -698,7 +698,7 @@ static void quic_endpoint_refuse (
 // a connection that this side does not know, or not anymore (RFC 9000 section 10.3)
 static void quic_endpoint_reset (QuicEndpoint *endpoint, const Datagram *datagram, const QuicPacket *packet) {
 
-	QuicAnswer *answer = ((datagram->length >= QUIC_ENDPOINT_RESET_ASKED_MIN) && quic_answer_is_allowed (&endpoint->resets, endpoint->now))
+	QuicAnswer *answer = ((datagram->length >= QUIC_ENDPOINT_RESET_ASKED_MIN) && quic_answer_is_allowed (endpoint->resets, &datagram->peer, endpoint->now))
 		? quic_answer_next (endpoint, datagram) : NULL;
 
 	if (answer) {

@@ -2085,6 +2085,9 @@ CERVER_PRIVATE bool quic_path_same_network (const QuicPath *path, const struct s
 /** @internal @brief Whether two addresses are of the same client: in version 6 it has all the ones of its first 64 bits. */
 CERVER_PRIVATE bool quic_address_same_site (const struct sockaddr_storage *first, const struct sockaddr_storage *second);
 
+/** @internal @brief A number that is the same for all the addresses of a client, see quic_address_same_site (). */
+CERVER_PRIVATE unsigned int quic_address_site (const struct sockaddr_storage *address);
+
 /** @internal @brief Asks the peer to prove its address. @param[in] timeout the probe timeout: it has three of them */
 CERVER_PRIVATE void quic_path_challenge (QuicPath *path, const u64 now, const u64 timeout);
 
@@ -2593,8 +2596,10 @@ CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const Qu
 #define QUIC_ENDPOINT_ANSWERS_MAX				64
 /** @internal @brief The largest one of them. */
 #define QUIC_ENDPOINT_ANSWER_SIZE				256
-/** @internal @brief The ones of each type in a second; a Retry has no limit. */
-#define QUIC_ENDPOINT_ANSWERS_SECOND			1000
+/** @internal @brief The parts of the ones of each type, so an address does not use the ones of all: each one has its own. */
+#define QUIC_ENDPOINT_ANSWERS_PARTS				16
+/** @internal @brief The ones of each type and of each part in a second; a Retry has no limit. */
+#define QUIC_ENDPOINT_ANSWERS_SECOND			64
 
 /**
  * @internal
@@ -2856,12 +2861,12 @@ typedef struct QuicEndpoint {
 	u64 hellos_dropped;
 	/** @internal @brief The handshakes that failed in this second. */
 	QuicAnswerLimit failed;
-	/** @internal @brief The limit of the version negotiations. */
-	QuicAnswerLimit negotiations;
-	/** @internal @brief The limit of the closes. */
-	QuicAnswerLimit closes;
-	/** @internal @brief The limit of the stateless resets. */
-	QuicAnswerLimit resets;
+	/** @internal @brief The limits of the version negotiations. */
+	QuicAnswerLimit negotiations[QUIC_ENDPOINT_ANSWERS_PARTS];
+	/** @internal @brief The limits of the closes. */
+	QuicAnswerLimit closes[QUIC_ENDPOINT_ANSWERS_PARTS];
+	/** @internal @brief The limits of the stateless resets. */
+	QuicAnswerLimit resets[QUIC_ENDPOINT_ANSWERS_PARTS];
 
 } QuicEndpoint;
 

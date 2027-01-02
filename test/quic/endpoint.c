@@ -722,6 +722,30 @@ static void test_endpoint_limits (void) {
 
 }
 
+// one address does not use the resets of everybody
+static void test_endpoint_limits_shared (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+
+	const struct sockaddr_storage loud = endpoint_address (ENDPOINT_TEST_HOST, 1);
+	const struct sockaddr_storage other = endpoint_address (ENDPOINT_TEST_HOST + 1, 1);
+	u8 bytes[100];
+	(void) memset (bytes, 0x44, sizeof (bytes));
+	bytes[1] = ENDPOINT_TEST_LOOP;
+
+	for (unsigned int i = 0; i < (QUIC_ENDPOINT_ANSWERS_SECOND + 50); i++) {
+		(void) endpoint_give (&test, &loud, bytes, sizeof (bytes));
+		(void) endpoint_take (&test);
+	}
+
+	(void) endpoint_give (&test, &other, bytes, sizeof (bytes));
+	test_check (endpoint_take (&test), "one address used the resets of the second of everybody");
+
+	endpoint_delete (&test);
+
+}
+
 // a server that is full or that ends says it, and the client believes it
 static void test_endpoint_refused (void) {
 
@@ -1719,6 +1743,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_unknown);
 		test_run (test_endpoint_failed);
 		test_run (test_endpoint_limits);
+		test_run (test_endpoint_limits_shared);
 		test_run (test_endpoint_refused);
 		test_run (test_endpoint_blind);
 		test_run (test_endpoint_retry);

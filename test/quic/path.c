@@ -74,6 +74,12 @@ static void test_path_addresses (void) {
 	test_check_true (quic_address_same_site (&mapped, &mapped));
 	test_check_false (quic_address_same_site (&mapped, &mapped_other));
 
+	test_check_unsigned_eq (quic_address_site (&six), quic_address_site (&six_other), NULL);
+	test_check_unsigned_eq (quic_address_site (&four), quic_address_site (&port), NULL);
+	test_check_true (quic_address_site (&six) != quic_address_site (&site));
+	test_check_true (quic_address_site (&four) != quic_address_site (&other));
+	test_check_true (quic_address_site (&mapped) != quic_address_site (&mapped_other));
+
 	const char *inner[] = { "0.0.0.0", "::", "::ffff:0.0.0.0", "127.0.0.1", "127.9.9.9", "169.254.1.1", "::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:169.254.7.7" };
 	for (size_t i = 0; i < (sizeof (inner) / sizeof (inner[0])); i++) {
 		const struct sockaddr_storage address = path_address (inner[i], 1);
