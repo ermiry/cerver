@@ -2775,6 +2775,82 @@ CERVER_PRIVATE void quic_endpoint_close (QuicEndpoint *endpoint);
 
 #pragma endregion
 
+#pragma region server
+
+/** @internal @brief The sockets of QUIC of some loops, with an endpoint in each one. */
+typedef struct QuicServer QuicServer;
+
+/** @internal @brief How a server of QUIC works. */
+typedef struct QuicServerSettings {
+
+	/** @internal @brief The address, with the port 0 the kernel chooses one. */
+	const struct sockaddr_storage *address;
+	/** @internal @brief The context of TLS, with its ALPN; it lives more than the server. */
+	CryptoTlsContext *context;
+	/** @internal @brief What each connection lets; it is copied. */
+	const QuicParameters *parameters;
+	/** @internal @brief Who uses the connections, in the thread of the loop of each one; it is copied. */
+	QuicOwner owner;
+	/** @internal @brief The first argument of #QuicOwner opened for each loop, NULL for none. */
+	void *const *owners;
+	/** @internal @brief The most connections of each loop, 0 without a limit. */
+	size_t connections_max;
+	/** @internal @brief Every client proves its address first, and not only when many wait. */
+	bool retries;
+	/** @internal @brief The kernel does not choose the loop of each datagram, for the tests: they go through the mailboxes. */
+	bool unfiltered;
+	/** @internal @brief The copies of other loops that wait for each one, 0 for the default. */
+	unsigned int forwarded;
+
+} QuicServerSettings;
+
+/** @internal @brief What a loop of a server did. */
+typedef struct QuicServerStats {
+
+	/** @internal @brief Its socket. */
+	DatagramStats socket;
+	/** @internal @brief The hellos that had no place. */
+	u64 hellos_dropped;
+	/** @internal @brief The times that its precise clock could not be armed: the one of its source was. */
+	u64 clocks_failed;
+
+} QuicServerStats;
+
+/**
+ * @internal
+ * @brief Starts QUIC in some loops that share an address.
+ *
+ * @param[in] loops the loops, that end together, in their order @param[in] n_loops 255 at most
+ * @return the server, NULL on error; its connections end with their loops
+ * @threadsafety Any thread, while the memory of the loops is valid.
+ */
+CERVER_PRIVATE QuicServer *quic_server_create (
+	EventLoop *const *loops, const unsigned int n_loops, const QuicServerSettings *settings
+);
+
+/** @internal @brief The address of a server, with the port that it got. */
+CERVER_PRIVATE const struct sockaddr_storage *quic_server_address (const QuicServer *server);
+
+/** @internal @brief Whether the kernel chooses the loop of each datagram. */
+CERVER_PRIVATE bool quic_server_is_filtered (const QuicServer *server);
+
+/** @internal @brief The owner wrote in a stream, or closed the connection, out of its methods: it is seen in the next step of the loop. @threadsafety The thread of its loop. */
+CERVER_PRIVATE void quic_server_wake (QuicServer *server, const unsigned int loop, const QuicConnection *connection);
+
+/** @internal @brief What a loop did. @threadsafety Any thread. */
+CERVER_PRIVATE void quic_server_stats (const QuicServer *server, const unsigned int loop, QuicServerStats *stats);
+
+/** @internal @brief The loop of a datagram, as the filter of the kernel says it (DatagramRoute). */
+CERVER_PRIVATE int quic_server_route (const u8 *data, const size_t length, const unsigned int n_loops);
+
+/** @internal @brief Whether nothing of the server is in its loops: it can be deleted. @threadsafety Any thread. */
+CERVER_PRIVATE bool quic_server_is_removed (const QuicServer *server);
+
+/** @internal @brief Releases a server that left its loops. @return 0 on success, 1 when it did not leave them */
+CERVER_PRIVATE u8 quic_server_delete (QuicServer *server);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
