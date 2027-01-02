@@ -1611,9 +1611,10 @@ static bool http_connection_output_is_file (const HttpConnectionOutput *output) 
 // Only the loop writes there: its memory does not move, so the bytes of that part that are being sent stay
 static bool http_connection_output_joins (const HttpConnection *connection, const size_t bytes) {
 
-	const HttpConnectionOutput *tail = connection->output_tail;
+	// only the loop reads the last part: the other threads stop here
+	const HttpConnectionOutput *tail = http_connection_is_loop_owned (connection) ? connection->output_tail : NULL;
 
-	return http_connection_is_loop_owned (connection) && tail && !http_connection_output_is_file (tail)
+	return tail && !http_connection_output_is_file (tail)
 		&& (tail->kind == HTTP_CONNECTION_OUTPUT_KIND_BYTES)
 		&& ((tail->capacity - sizeof (HttpConnectionOutput) - tail->length) >= bytes);
 
