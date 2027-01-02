@@ -2016,6 +2016,47 @@ static void test_served_pressure_silent (void) { served_pressure_check (false); 
 
 static void test_served_pressure_healthy (void) { served_pressure_check (true); }
 
+// the round trip of a client that is far away, in microseconds; the window of its responses, that closes at once; and the
+// secs before which none of them ends, more than for one that is near, and in which one does, less than for one whose
+// distance is not known
+#define SERVED_FAR_ROUND_TRIP		500000
+#define SERVED_FAR_WINDOW			1024
+#define SERVED_FAR_LEAST			3.0
+#define SERVED_FAR_MOST				4.2
+
+static void test_served_pressure_far (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, true);
+
+	H3Client *client = h3_client_create_far (test.port, SERVED_FAR_WINDOW, SERVED_FAR_ROUND_TRIP);
+	H3Client *other = h3_client_create (test.port);
+
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) (void) served_get (client, "/pool/endless");
+	h3_client_send_only (client);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	const double start = test_wait_now ();
+	const H3Exchange *text = served_get (other, "/pool/text");
+	h3_client_wait (other);
+	served_check_text (text, "hello from cerver");
+
+	const double took = test_wait_now () - start;
+	test_check (took >= SERVED_FAR_LEAST, "a client that is far away was judged as one that is near");
+	test_check (took < (SERVED_FAR_MOST * test_time_scale ()), "the distance of a client was not known");
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (test.http_cerver), 1, NULL);
+
+	h3_client_delete (client);
+	h3_client_delete (other);
+	served_stop (&test);
+
+}
+
 // the window of a client that reads a little at a time, the bytes per second of one that takes less than the least and of
 // one that takes more, and the secs in which a response ends, in which none does, and before the request
 #define SERVED_DRIP_WINDOW			4096
@@ -2796,6 +2837,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_pressure_priority);
 	test_run (test_served_pressure_silent);
 	test_run (test_served_pressure_healthy);
+	test_run (test_served_pressure_far);
 	test_run (test_served_pressure_drip);
 	test_run (test_served_pressure_drip_enough);
 	test_run (test_served_pressure_drip_one);

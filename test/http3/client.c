@@ -165,17 +165,29 @@ static H3Client *h3_client_begin_window (const u16 port, const u64 window) {
 
 }
 
+// what its server sent waits for a round trip before it is taken
+void h3_client_far_step (H3Client *client, const unsigned int round_trip) {
+
+	h3_client_send (client);
+	(void) usleep (round_trip);
+	h3_client_step (client);
+
+}
+
 H3Client *h3_client_begin (const u16 port) { return h3_client_begin_window (port, H3_CLIENT_WINDOW); }
 
 H3Client *h3_client_create (const u16 port) { return h3_client_create_window (port, H3_CLIENT_WINDOW); }
 
-H3Client *h3_client_create_window (const u16 port, const u64 window) {
+H3Client *h3_client_create_window (const u16 port, const u64 window) { return h3_client_create_far (port, window, 0); }
+
+H3Client *h3_client_create_far (const u16 port, const u64 window, const unsigned int round_trip) {
 
 	H3Client *client = h3_client_begin_window (port, window);
 
 	const u64 end = h3_client_time () + (H3_CLIENT_TIME * test_time_scale ());
 	while (client->connection->state < QUIC_CONNECTION_STATE_CONFIRMED) {
-		h3_client_step (client);
+		if (round_trip) h3_client_far_step (client, round_trip);
+		else h3_client_step (client);
 		test_check (h3_client_time () < end, "the handshake did not end");
 	}
 

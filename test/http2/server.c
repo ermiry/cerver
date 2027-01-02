@@ -40,6 +40,7 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
+#include "../far.h"
 #include "../handler.h"
 #include "../test.h"
 #include "../websockets/raw.h"
@@ -5501,6 +5502,58 @@ static void test_server_pressure_own (void) {
 
 }
 
+// the round trip that the clients tell, longer than what a response waits for, in microseconds; the secs in which nothing
+// is confirmed; and the ones before which no response ends, and in which one does
+#define SERVER_FAR_ROUND_TRIP				10000000
+#define SERVER_FAR_CONFIRMS					3600.0
+#define SERVER_FAR_LEAST					3.5
+#define SERVER_FAR_MOST						7.0
+
+// the clients are far away and never open the windows of their streams: one response ends, later than the one of a client
+// that is near, and not after all the distance that it tells
+static void test_server_pressure_far (void) {
+
+	server_test_send_timeout = SERVER_PRESSURE_TIMEOUT;
+	ServerTest *server = server_test_start (NULL);
+	cerver_http_set_send_pressure_relief (server->http_cerver, true);
+
+	test_far_start (SERVER_FAR_ROUND_TRIP, true, SERVER_FAR_CONFIRMS);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST) + SERVER_TEST_THREADS;
+
+	static const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	static const u32 closed = 0;
+
+	Http2TestClient clients[SERVER_TEST_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) {
+		http2_client_open (&clients[index], server->port);
+		http2_client_start (&clients[index], &setting, &closed, 1);
+		http2_client_request (&clients[index], 1, "GET", "/member/stream", NULL, 0, true);
+	}
+	test_check_unsigned_eq (test_wait_counter (&server_test_handled, handled, TEST_WAIT_SECONDS), handled, NULL);
+
+	const double start = test_wait_now ();
+
+	Http2TestClient other;
+	http2_client_connect (&other, server->port);
+	Http2TestResponse response;
+	http2_client_get (&other, 1, "/http2/pool", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	const double took = test_wait_now () - start;
+	test_check (took >= SERVER_FAR_LEAST, "a client that is far away was judged as one that is near");
+	test_check (took < (SERVER_FAR_MOST * test_time_scale ()), "a response waited for all the distance of its client");
+	test_check_unsigned_eq (cerver_http_get_send_pressure_cuts (server->http_cerver), 1, NULL);
+
+	http2_client_close (&other);
+	for (unsigned int index = 0; index < SERVER_TEST_THREADS; index++) http2_client_close (&clients[index]);
+
+	test_far_end ();
+	server_test_stop (server);
+
+}
+
 // the requests of the connection that fills the pool that are not urgent
 #define SERVER_TURNS_REST					6
 
@@ -10136,6 +10189,7 @@ void http2_tests_server (void) {
 	test_run (test_server_pressure_window);
 	test_run (test_server_pressure_late);
 	test_run (test_server_pressure_own);
+	test_run (test_server_pressure_far);
 	test_run (test_server_turns);
 	test_run (test_server_files_unread);
 	test_run (test_server_files_relief);

@@ -40,6 +40,7 @@
 
 #include <cerver/threads/thpool.h>
 
+#include "../far.h"
 #include "../handler.h"
 #include "../test.h"
 #include "http.h"
@@ -2867,6 +2868,104 @@ static void test_pools_pressure_late (void) {
 
 }
 
+// the round trips of the clients that are far away, in microseconds: one that is near, one that is not, and one that is
+// longer than what a response waits for
+#define POOLS_FAR_NEAR						1000
+#define POOLS_FAR_ROUND_TRIP				900000
+#define POOLS_FAR_LONGEST					10000000
+// the secs after which something is confirmed: with room, after a second of waiting and before the two and a half of the
+// most; without it, after the two and a half in which one that is near is judged and before the four of one that is far
+#define POOLS_FAR_CONFIRMS					2.0
+#define POOLS_FAR_CLOSED_CONFIRMS			3.2
+#define POOLS_FAR_NEVER						3600.0
+// the secs before which the response of one that confirms nothing does not end, and the ones in which it does
+#define POOLS_FAR_LEAST						3.5
+#define POOLS_FAR_MOST						7.0
+
+// the clients of a pool under pressure read, and what they take is only known later: no response ends before it is, and
+// one does when nothing is ever confirmed
+static void pools_pressure_far (const unsigned int round_trip, const bool known, const bool room, const double confirms) {
+
+	const bool reads = (confirms < POOLS_FAR_NEVER);
+
+	test_far_window = room ? TEST_FAR_WINDOW : 0;
+	test_far_start (round_trip, known, confirms);
+
+	int fds[POOLS_SLOW_THREADS];
+	PoolsServer *server = pools_pressure_start (POOLS_READERS_NO_TIMEOUT, true, fds);
+	const double start = test_wait_now ();
+	const int waiting = pools_send (server, pools_slow_ok_request);
+
+	PoolsReader readers[POOLS_SLOW_THREADS];
+	pthread_t threads[POOLS_SLOW_THREADS];
+
+	if (reads) {
+		while (test_wait_now () < test_far_until) pools_pause ();
+		test_check_unsigned_eq (pools_cuts (server), 0, "a response ended before what its client took was known");
+
+		for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+			readers[idx].fd = fds[idx];
+			readers[idx].read = 0;
+			readers[idx].stops = 0;
+			test_check_int_eq (pthread_create (&threads[idx], NULL, pools_reader_thread, &readers[idx]), 0, NULL);
+		}
+	}
+
+	pools_expect_answer (waiting, pools_status_ok);
+	const double took = test_wait_now () - start;
+
+	for (unsigned int idx = 0; reads && (idx < POOLS_SLOW_THREADS); idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+		test_check_unsigned_gt (readers[idx].read, POOLS_LARGE_SIZE);
+	}
+
+	test_check_unsigned_eq (pools_cuts (server), reads ? 0 : 1, NULL);
+	if (!reads) {
+		test_check (took >= POOLS_FAR_LEAST, "a client that is far away was judged as one that is near");
+		test_check (took < (POOLS_FAR_MOST * test_time_scale ()), "a response waited for all the distance of its client");
+	}
+
+	pools_pressure_stop (server, fds);
+
+	// its threads read it until they end
+	test_far_end ();
+	test_far_window = TEST_FAR_WINDOW;
+
+}
+
+// the network of a client that is near is slow: it has room, and what it took is on its way
+static void test_pools_pressure_far_room (void) {
+
+	pools_pressure_far (POOLS_FAR_NEAR, true, true, POOLS_FAR_CONFIRMS);
+
+}
+
+static void test_pools_pressure_far (void) {
+
+	pools_pressure_far (POOLS_FAR_ROUND_TRIP, true, false, POOLS_FAR_CLOSED_CONFIRMS);
+
+}
+
+// a distance that was not measured yet is the longest one
+static void test_pools_pressure_far_unknown (void) {
+
+	pools_pressure_far (POOLS_FAR_ROUND_TRIP, false, false, POOLS_FAR_CLOSED_CONFIRMS);
+
+}
+
+static void test_pools_pressure_far_stopped (void) {
+
+	pools_pressure_far (POOLS_FAR_ROUND_TRIP, true, false, POOLS_FAR_NEVER);
+
+}
+
+// a client can not keep its thread with the distance that it tells
+static void test_pools_pressure_far_longest (void) {
+
+	pools_pressure_far (POOLS_FAR_LONGEST, true, false, POOLS_FAR_NEVER);
+
+}
+
 // a thread of the application, that is not one of any pool: it sends a large response and completes its request
 static void *pools_held_thread (void *context_ptr) {
 
@@ -3215,6 +3314,11 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_off);
 	test_run (test_pools_pressure_min_rate);
 	test_run (test_pools_pressure_late);
+	test_run (test_pools_pressure_far_room);
+	test_run (test_pools_pressure_far);
+	test_run (test_pools_pressure_far_unknown);
+	test_run (test_pools_pressure_far_stopped);
+	test_run (test_pools_pressure_far_longest);
 	test_run (test_pools_pressure_reader);
 	test_run (test_pools_pressure_healthy);
 	test_run (test_pools_pressure_drip);

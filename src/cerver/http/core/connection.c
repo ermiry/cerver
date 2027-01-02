@@ -786,6 +786,8 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 	connection->stop_waits = false;
 
+	__atomic_store_n (&connection->output_round_trip, 0, __ATOMIC_RELAXED);
+
 	// a stream was never one of the connections of its loop: only its memory goes back
 	const bool counted = !http_connection_is_stream (connection);
 
@@ -1365,6 +1367,7 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 	response.thpool = http_connection_output_pool (connection);
 	response.sock_fd = carrier->http3 ? -1 : http_connection_fd (carrier);
 	response.taken = &carrier->output_sent;
+	response.round_trip = &carrier->output_round_trip;
 	response.stream_taken = connection->carrier ? &connection->output_sent : NULL;
 	response.stream_window = connection->carrier ? &connection->output_window : NULL;
 

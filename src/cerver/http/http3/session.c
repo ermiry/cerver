@@ -602,6 +602,11 @@ static void http3_session_clean (Http3Session *session) {
 
 static void http3_session_run (Http3Session *session) {
 
+	// a thread that waits for the client of a response reads it
+	if (session->quic && session->quic->recovery.rtt.sampled) {
+		__atomic_store_n (&session->carrier->output_round_trip, session->quic->recovery.rtt.smoothed, __ATOMIC_RELAXED);
+	}
+
 	for (Http3Request *request = session->requests; request; request = request->next) {
 		if (request->end_waits && !request->left) http3_request_end_give (request);
 	}

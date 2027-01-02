@@ -953,6 +953,8 @@ struct HttpConnection {
 	 * 0 before it. Atomic, as a response that is given to another thread is written by it.
 	 */
 	u64 output_began;
+	/** @internal @brief Of a connection of HTTP/3: the round trip to its client in microseconds, 0 until it is measured. Atomic: its loop writes it. */
+	u64 output_round_trip;
 	/**
 	 * @internal
 	 * @brief Of a stream: the window that its output waits for, a value of HttpPressureWindow. Atomic: its loop writes it,

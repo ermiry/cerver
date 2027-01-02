@@ -90,6 +90,12 @@ extern H3Client *h3_client_create (const u16 port);
 // the same with a window for each response, that opens again when half of it was read
 extern H3Client *h3_client_create_window (const u16 port, const u64 window);
 
+// one that is far away: its handshake takes the round trips, in microseconds
+extern H3Client *h3_client_create_far (const u16 port, const u64 window, const unsigned int round_trip);
+
+// takes and sends what there is, a round trip after it was sent
+extern void h3_client_far_step (H3Client *client, const unsigned int round_trip);
+
 // one that only sends its first bytes
 extern H3Client *h3_client_begin (const u16 port);
 

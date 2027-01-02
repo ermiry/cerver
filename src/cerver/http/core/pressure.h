@@ -58,6 +58,16 @@ struct _HttpCerver;
 /** @internal @brief The responses that ended, or that were told to look at themselves, a moment ago that are remembered. */
 #define HTTP_PRESSURE_RECENT						64
 
+/**
+ * @internal
+ * @brief The most milliseconds that the distance of a client puts off when its response is judged.
+ *
+ * What a client takes is known a round trip later, and in the first one it is only given a few segments: before two of
+ * them, a client that reads all the time looks as one that takes nothing. The time is of the first measure that the
+ * response had of its connection, so a client can not make it longer as it waits.
+ */
+#define HTTP_PRESSURE_FAR_MOST						(HTTP_PRESSURE_SETTLE + HTTP_PRESSURE_OBSERVED)
+
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
 #define HTTP_PRESSURE_LOG_INTERVAL					5000
 
@@ -106,6 +116,8 @@ typedef struct HttpPressureResponse {
 	int sock_fd;
 	/** @internal @brief What its client took of its connection, for the ones without a socket; atomic, its loop adds to it. */
 	const size_t *taken;
+	/** @internal @brief The round trip to that client in microseconds, 0 until it is measured; atomic, its loop writes it. */
+	const u64 *round_trip;
 
 	/** @internal @brief Of a stream: the bytes of it that left, and its #HttpPressureWindow; both atomic. NULL without one. */
 	const size_t *stream_taken;
