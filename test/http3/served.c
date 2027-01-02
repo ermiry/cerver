@@ -55,6 +55,8 @@
 // the microseconds that a client says nothing
 #define SERVED_END_PAUSE				100000
 #define SERVED_REST_MILLISECONDS		1000
+// after the drain of a second, and long before the end of its grace
+#define SERVED_LATE_MILLISECONDS		1400
 #define SERVED_LINGER_HALF				500
 #define SERVED_LINGER_MOST				3000
 
@@ -1626,6 +1628,42 @@ static void test_served_end_rests (void) {
 
 }
 
+// neither does one whose drain ended, with a request that nobody completes and a client that stops to read for a while
+static void test_served_end_late_rests (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.drain = 1;
+	ServedTest test;
+	served_start (&test, &options);
+	H3Client *client = h3_client_create (test.port);
+
+	const H3Exchange *big = served_get (client, "/h3/big");
+	while (!big->length) h3_client_step (client);
+	client->stopped = true;
+	(void) served_get (client, "/h3/deferred");
+	while (!__atomic_load_n (&served_deferred, __ATOMIC_SEQ_CST)) h3_client_step (client);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, served_stop_thread, &test), 0, NULL);
+	for (const u64 end = served_time () + SERVED_LATE_MILLISECONDS; served_time () < end;) h3_client_step (client);
+
+	const u64 used = served_processor_time ();
+	(void) usleep (SERVED_REST_MILLISECONDS * 1000);
+	const u64 spent = served_processor_time () - used;
+	test_check (spent < (SERVED_REST_MILLISECONDS / 4), "a loop that waits does not sleep");
+
+	client->stopped = false;
+	h3_client_wait (client);
+	served_check (big, 200, served_big, SERVED_BIG_SIZE);
+
+	CerverHttpContext *context = __atomic_exchange_n (&served_deferred, NULL, __ATOMIC_SEQ_CST);
+	(void) cerver_http_context_complete (context);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	h3_client_delete (client);
+
+}
+
 // a cerver whose drain ends with a client that has a request and says nothing: its client is answered
 static void test_served_end_waits (void) {
 
@@ -1986,6 +2024,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_failures);
 	test_run (test_served_end);
 	test_run (test_served_end_rests);
+	test_run (test_served_end_late_rests);
 	test_run (test_served_end_waits);
 	test_run (test_served_end_answers);
 	test_run (test_served_end_confirms);
