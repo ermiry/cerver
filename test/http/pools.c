@@ -149,6 +149,8 @@
 #define POOLS_DRIP_PACE						25
 #define POOLS_DRIP_SECONDS					15
 #define POOLS_DRIP_HEALTHY					6
+// the milliseconds in which a client knows that its connection was reset
+#define POOLS_RESET_WAIT					2000
 
 // the pause of a client that reads slowly: 2^26 ns
 #define POOLS_READER_PAUSE					67108864L
@@ -2682,6 +2684,57 @@ static void *pools_reader_thread (void *reader_ptr) {
 
 }
 
+// the connection of a response that ends is reset: its client has no room, so a FIN would wait behind what its socket has
+// a response with its length only keeps its thread over a limit, that the first one takes
+static void pools_pressure_reset (const char *request, const bool keeps) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	options.max_output_memory = 1;
+	PoolsServer *server = pools_server_start (&options);
+
+	int first = -1;
+	if (!keeps) {
+		first = pools_large_ask (server, request);
+		pools_server_wait (server, pools_slow_completed, 1);
+	}
+
+	struct pollfd waits[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		waits[idx].fd = pools_large_ask (server, request);
+		waits[idx].events = 0;
+		waits[idx].revents = 0;
+
+		pools_server_wait (server, pools_slow_working, idx + 1);
+	}
+
+	pools_expect (server, pools_slow_ok_request, pools_status_ok);
+	test_check_unsigned_eq (pools_cuts (server), 1, NULL);
+
+	// nobody reads: only a reset is told
+	test_check_int_eq (
+		poll (waits, POOLS_SLOW_THREADS, (int) test_milliseconds (POOLS_RESET_WAIT)), 1, "no connection was reset"
+	);
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		int error = 0;
+		socklen_t size = sizeof (int);
+		test_check_int_eq (getsockopt (waits[idx].fd, SOL_SOCKET, SO_ERROR, &error, &size), 0, NULL);
+		test_check_int_eq (error, waits[idx].revents ? ECONNRESET : 0, NULL);
+
+		(void) close (waits[idx].fd);
+	}
+
+	if (first >= 0) (void) close (first);
+
+	pools_server_stop (server);
+
+}
+
+static void test_pools_pressure_reset (void) { pools_pressure_reset (pools_large_stream_request, true); }
+
+static void test_pools_pressure_reset_length (void) { pools_pressure_reset (pools_large_request, false); }
+
 // the response that ends is the one of the client that does not read, never the one of who reads slowly
 static void test_pools_pressure_reader (void) {
 
@@ -2848,6 +2901,8 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_readers_drain);
 	test_run (test_pools_readers_stop);
 	test_run (test_pools_pressure);
+	test_run (test_pools_pressure_reset);
+	test_run (test_pools_pressure_reset_length);
 	test_run (test_pools_pressure_off);
 	test_run (test_pools_pressure_min_rate);
 	test_run (test_pools_pressure_reader);

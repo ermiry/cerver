@@ -912,6 +912,12 @@ struct HttpConnection {
 	bool output_failed;
 	/**
 	 * @internal
+	 * @brief The relief of its pool ended its response, that its client does not read: its socket is reset, so the kernel
+	 * keeps nothing of it. Atomic: the thread that waited sets it before #output_failed. Never of a stream.
+	 */
+	bool output_relieved;
+	/**
+	 * @internal
 	 * @brief Who writes the response of its request: nobody yet, its handler or who completes it, or its loop, that
 	 * answers a deferred request that nobody completed. Atomic: the first one that writes takes it.
 	 *

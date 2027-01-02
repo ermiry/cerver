@@ -274,10 +274,11 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  *
  * A thread that sends a stream, or a response over the limit of cerver_http_set_max_output_memory (), waits for its
  * client until the send timeout. Clients that do not read keep those threads, and with as many of them as the pool has
- * threads no other request is handled until the timeout. With the relief, while a request keeps waiting for a thread and
- * all the threads of the pool but one wait for their clients, the response whose client takes the least ends as if its
- * send timeout had passed, when that is less than 8 KiB per second (see cerver_http_set_send_pressure_min_rate ()). One
- * response ends at a time, and never more of them than requests wait.
+ * threads no other request is handled until the timeout. With the relief, while a request keeps waiting for a thread
+ * and all the threads of the pool but one wait for their clients, the response whose client takes the least ends as if
+ * its send timeout had passed, when that is less than 8 KiB per second (see cerver_http_set_send_pressure_min_rate ()).
+ * One response ends at a time, and never more of them than requests wait. In HTTP/1.x its connection is reset, so the
+ * system keeps nothing of what its client did not read; in HTTP/2 and HTTP/3 only its stream ends.
  *
  * A client that takes more than the minimum keeps its thread, when it takes that much in the last two to four seconds
  * at any moment, so one that takes its response in bursts needs around twice as much, and when it took some of its

@@ -426,6 +426,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_began, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_window, HTTP_PRESSURE_WINDOW_OPEN, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_relieved, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
 }
@@ -951,13 +952,17 @@ static void http_connection_cut (HttpConnection *connection) {
 
 // a stream without chunks whose output failed is not complete either: a close would send a FIN after what the
 // socket still has, and its client would take a cut body as a whole one. The answer that the loop gave to a request
-// that nobody completed is whole, also when a stream was started after it
+// that nobody completed is whole, also when a stream was started after it. One that the relief ended is reset too: its
+// client does not read, and the kernel would keep what the socket still has for minutes after a FIN
 static void http_connection_failed_end (HttpConnection *connection) {
 
 	const bool of_loop =
 		__atomic_load_n (&connection->output_owner, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_OUTPUT_LOOP;
 
-	if (!of_loop && http_connection_ends_body (connection)) http_connection_cut (connection);
+	const bool resets = http_connection_ends_body (connection)
+		|| __atomic_load_n (&connection->output_relieved, __ATOMIC_SEQ_CST);
+
+	if (!of_loop && resets) http_connection_cut (connection);
 	else http_connection_end (connection);
 
 }
@@ -1375,7 +1380,11 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 
 	http_pressure_leave ();
 
-	if (ends) http_connection_output_refuse (connection, EAGAIN);
+	if (ends) {
+		if (!connection->carrier) __atomic_store_n (&connection->output_relieved, true, __ATOMIC_SEQ_CST);
+
+		http_connection_output_refuse (connection, EAGAIN);
+	}
 
 	return taken;
 
