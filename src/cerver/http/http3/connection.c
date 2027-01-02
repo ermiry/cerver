@@ -764,8 +764,11 @@ static void http3_stream_check_end (Http3Stream *stream, const QuicStreamState s
 
 	Http3Connection *connection = stream->connection;
 
-	// a stream of one way that did not say its type can end
-	if (stream->kind == HTTP3_STREAM_KIND_NEW) stream->done = true;
+	// a stream of one way that did not say its type can end, and it costs as much as one whose type is not known
+	if (stream->kind == HTTP3_STREAM_KIND_NEW) {
+		stream->done = true;
+		connection->control_frames += 1;
+	}
 
 	else if (stream->kind != HTTP3_STREAM_KIND_REQUEST) http3_connection_fail (connection, HTTP3_ERROR_CLOSED_CRITICAL_STREAM);
 
