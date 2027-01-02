@@ -4921,7 +4921,8 @@ static void test_server_pressure_healthy (void) {
 #define SERVER_DRIP_HEALTHY					6
 #define SERVER_DRIP_BEFORE					1
 #define SERVER_DRIP_WATCHED					4.03
-// between the starts of two clients, in ms: their threads look four times in a second
+// between the starts of two clients, in ms: their threads look each 250, that is the same in a slow run, so this one is
+// not scaled either: with four times as much they would look at the same time
 #define SERVER_DRIP_APART					62
 #define SERVER_DRIP_PACE					250
 // the milliseconds in which each one reads what came
