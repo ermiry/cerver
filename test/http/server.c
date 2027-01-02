@@ -6167,6 +6167,76 @@ static void test_server_renew_whole (void) {
 
 }
 
+// what the thread that stops a cerver during a test of the renewal is told, and the seconds that the stop took
+typedef struct ServerTestRenewStop {
+
+	ServerTest *server;
+	double seconds;
+
+} ServerTestRenewStop;
+
+static void *server_test_renew_stopper (void *stop_ptr) {
+
+	ServerTestRenewStop *stop = (ServerTestRenewStop *) stop_ptr;
+
+	// half a send timeout after the response started
+	const double wait = 0.5 * server_test_renew_timeout ();
+	const double start = test_wait_now ();
+	while ((test_wait_now () - start) < wait) server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+
+	const double stopped = test_wait_now ();
+	server_test_pressure_stop (stop->server);
+	stop->seconds = test_wait_now () - stopped;
+
+	return NULL;
+
+}
+
+// a cerver stops while a client takes its response, that would take four send timeouts. Returns the seconds of its stop
+static double server_test_renew_stop_takes (const bool renewed) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_progress_off = !renewed;
+	ServerTest *server = server_test_renew_start (&options);
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	ServerTestRenewStop stop = { server, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_renew_stopper, &stop), 0, NULL);
+
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_FAST_PIECE, &failed);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	(void) printf (
+		"the stop of its cerver, %s, took %.2f send timeouts; its client took %zu bytes\n",
+		renewed ? "with the renewal" : "without the renewal", stop.seconds / server_test_renew_timeout (), taken
+	);
+
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, "the response of a cerver that stopped was sent whole");
+
+	(void) close (client);
+
+	return stop.seconds;
+
+}
+
+// nothing is renewed for a cerver that stops: its stop takes what it takes without the renewal, when a response ends
+// with the send timeout that runs
+static void test_server_renew_stop (void) {
+
+	const double without = server_test_renew_stop_takes (false);
+	const double with = server_test_renew_stop_takes (true);
+
+	test_check (
+		with < (without + (0.5 * server_test_renew_timeout ())),
+		"the stop of a cerver waited for a client that takes its response slowly"
+	);
+
+}
+
 // the same client, with the renewal off: its response ends after its send timeout, as before
 static void test_server_renew_off (void) {
 
@@ -9561,6 +9631,7 @@ void http_tests_pressure (void) {
 		test_run (test_server_renew_chosen_http);
 		test_run (test_server_renew_chosen_cerver);
 		test_run (test_server_renew_again);
+		test_run (test_server_renew_stop);
 
 		(void) alarm (0);
 
