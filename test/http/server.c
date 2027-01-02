@@ -849,12 +849,119 @@ static void server_test_busy_handler (
 
 	(void) __atomic_add_fetch (&busy_started, 1, __ATOMIC_SEQ_CST);
 
-	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	// as long as the waits of a test, that take longer when its times are scaled
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
 	while (__atomic_load_n (&busy_on, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
 		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
 	}
 
 	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static const char *big_pieces_request = {
+	"GET /big-pieces HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// the bytes of each piece of the big response by pieces, and the milliseconds that its handler takes between two
+static size_t big_pieces_size = 0;
+static unsigned int big_pieces_pause = 0;
+
+
+// the pool of the route of that response: 0 for the one of the cerver, 1 for a pool of its own, 2 for that pool with
+// the route of the handlers that are busy in it too; and its threads
+static unsigned int big_pieces_pool = 0;
+static const char *big_pieces_pool_name = { "pieces" };
+#define SERVER_TEST_BIG_PIECES_THREADS			4
+
+// the big response as a stream, by pieces of the size that its test chose, from the thread that calls
+static void server_test_big_pieces_send (const HttpReceive *http_receive) {
+
+	const size_t size = __atomic_load_n (&big_pieces_size, __ATOMIC_SEQ_CST);
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+
+	u8 result = (response && size) ? http_response_stream_begin (http_receive, response) : 1;
+	http_response_delete (response);
+
+	const size_t total = SERVER_TEST_BIG_RESPONSE_SIZE;
+
+	for (size_t sent = 0; !result && (sent < total); sent += size) {
+		const size_t left = total - sent;
+
+		result = http_response_stream_write (http_receive, big_response + sent, (left < size) ? left : size);
+
+		// what its handler takes between two pieces is not time of its client
+		const unsigned int pause = __atomic_load_n (&big_pieces_pause, __ATOMIC_SEQ_CST);
+		if (!result && pause && (left > size)) (void) usleep ((useconds_t) pause * 1000);
+	}
+
+	if (!result) result = http_response_stream_end (http_receive);
+
+	if (result) (void) __atomic_add_fetch (&big_failed, 1, __ATOMIC_SEQ_CST);
+	else (void) __atomic_add_fetch (&big_sent, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /big-pieces: its handler sends it
+static void server_test_big_pieces_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) __atomic_add_fetch (&big_started, 1, __ATOMIC_SEQ_CST);
+
+	server_test_big_pieces_send (http_receive);
+
+}
+
+static const char *big_pieces_held_request = {
+	"GET /big-pieces-held HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// the request whose stream a thread of the test sends
+static const HttpReceive *big_pieces_held = NULL;
+
+// GET /big-pieces-held: its response is deferred, and a thread of the application sends it
+static void server_test_big_pieces_held_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	test_check_unsigned_eq (http_receive_defer (http_receive), 0, NULL);
+
+	__atomic_store_n (&big_pieces_held, http_receive, __ATOMIC_SEQ_CST);
+
+	(void) __atomic_add_fetch (&big_started, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// a thread of the application, that is not one of any pool: it sends the stream of the request that was deferred,
+// and completes it
+static void *server_test_big_pieces_thread (void *unused) {
+
+	(void) unused;
+
+	const HttpReceive *http_receive = NULL;
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (!http_receive && (test_wait_now () < deadline)) {
+		http_receive = __atomic_exchange_n (&big_pieces_held, NULL, __ATOMIC_SEQ_CST);
+		if (!http_receive) (void) usleep (4000);
+	}
+
+	if (http_receive) {
+		server_test_big_pieces_send (http_receive);
+
+		(void) http_receive_complete (http_receive);
+	}
+
+	return NULL;
 
 }
 
@@ -1950,10 +2057,26 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpRoute *big_route = http_route_create (REQUEST_METHOD_GET, "big", server_test_big_handler);
 	http_cerver_route_register (http_cerver, big_route);
 
+	// a test can give the stream by pieces a pool of its own, with event loops
+	const unsigned int pieces_pool = __atomic_load_n (&big_pieces_pool, __ATOMIC_SEQ_CST);
+	if (pieces_pool) {
+		test_check_ptr (http_cerver_pool_create (http_cerver, big_pieces_pool_name, SERVER_TEST_BIG_PIECES_THREADS));
+	}
+
+	HttpRoute *big_pieces_route = http_route_create (REQUEST_METHOD_GET, "big-pieces", server_test_big_pieces_handler);
+	if (pieces_pool) http_route_set_pool (big_pieces_route, big_pieces_pool_name);
+	http_cerver_route_register (http_cerver, big_pieces_route);
+
+	HttpRoute *big_pieces_held_route = http_route_create (
+		REQUEST_METHOD_GET, "big-pieces-held", server_test_big_pieces_held_handler
+	);
+	http_cerver_route_register (http_cerver, big_pieces_held_route);
+
 	HttpRoute *held_route = http_route_create (REQUEST_METHOD_GET, "held", server_test_held_handler);
 	http_cerver_route_register (http_cerver, held_route);
 
 	HttpRoute *busy_route = http_route_create (REQUEST_METHOD_GET, "busy", server_test_busy_handler);
+	if (pieces_pool > 1) http_route_set_pool (busy_route, big_pieces_pool_name);
 	http_cerver_route_register (http_cerver, busy_route);
 
 	HttpRoute *file_route = http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler);
@@ -5991,6 +6114,9 @@ static void test_server_pressure_next (void) {
 // the most seconds of a client that is taken to the end of its response
 #define SERVER_TEST_RENEW_PATIENCE				100.0
 
+// the request of the clients of these tests, the one of the big response without it
+static const char *renew_request = NULL;
+
 static ServerTestOptions server_test_renew_options (void) {
 
 	ServerTestOptions options = server_test_options_default ();
@@ -6116,7 +6242,7 @@ static size_t server_test_renew_take_whole (const int fd, const size_t piece) {
 static int server_test_renew_client (const ServerTest *server, const size_t piece) {
 
 	return server_test_pressure_connect (
-		server->port, "127.0.0.2", big_request,
+		server->port, "127.0.0.2", renew_request ? renew_request : big_request,
 		(piece >= SERVER_TEST_RENEW_FAST_PIECE) ? SERVER_TEST_PRESSURE_FAST_BUFFER : SERVER_TEST_RENEW_BUFFER
 	);
 
@@ -6295,6 +6421,697 @@ static void test_server_renew_slow (void) {
 
 // all the time of a response ends it, also while its client takes it
 #define SERVER_TEST_RENEW_MAX					5000
+
+// the same with a response that is a stream, by pieces: the bytes of a piece that takes longer than a send timeout
+// with the client that takes 2 MiB per second, 8 MiB, two of them in the big response; and the ones of a small one
+#define SERVER_TEST_RENEW_PIECES_LARGE			((size_t) 1 << 23)
+#define SERVER_TEST_RENEW_PIECES_SMALL			((size_t) 1 << 17)
+
+// the request of the stream by pieces of a test, the one of the route whose handler sends it without it
+static const char *renew_request_other = NULL;
+
+// runs a test of the renewal with the big response by pieces of a size
+static void server_test_renew_pieces (const size_t size, void (*test) (void)) {
+
+	__atomic_store_n (&big_pieces_size, size, __ATOMIC_SEQ_CST);
+	renew_request = renew_request_other ? renew_request_other : big_pieces_request;
+
+	test ();
+
+	renew_request = NULL;
+	__atomic_store_n (&big_pieces_size, 0, __ATOMIC_SEQ_CST);
+
+}
+
+// with the renewal off a large piece ends after its send timeout, as before
+static void test_server_renew_pieces_off (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test_server_renew_off);
+
+}
+
+// a client that does not read, and one under the least rate, are not given the send timeout of a piece again
+static void test_server_renew_pieces_no_reader (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test_server_renew_no_reader);
+
+}
+
+static void test_server_renew_pieces_slow (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test_server_renew_slow);
+
+}
+
+// the last bytes of a stream by pieces that ended: its last chunk
+#define SERVER_TEST_RENEW_PIECES_END			"0\r\n\r\n"
+#define SERVER_TEST_RENEW_PIECES_END_SIZE		5
+
+// what the client of a stream by pieces takes each time, the piece of a fast one without it
+static size_t renew_pieces_pace = 0;
+
+// what the client of a stream takes each time in the tests of all the time of a response, 1 MiB per second: its 16
+// MiB take three times that time, so a deadline of a piece passes after it whatever its kernel keeps of the stream
+#define SERVER_TEST_RENEW_PIECES_MAX_PACE		((size_t) 52429)
+
+// the connection of a request that waits for a thread while a stream is taken, none without it: once the stream
+// took longer than what its test asks for and one send timeout more, that request still waits
+static int renew_pieces_waiting = -1;
+
+// the first bytes of a stream that its client keeps, where its head ends
+#define SERVER_TEST_RENEW_PIECES_HEAD			1024
+
+// the bytes of a chunk of a size more than the ones of its data: its size in hexadecimal and its two ends of line
+static size_t server_test_renew_pieces_chunk (size_t size) {
+
+	size_t digits = 0;
+	for (; size; size >>= 4) digits += 1;
+
+	return digits + 4;
+
+}
+
+// a client takes all the big response by pieces, a piece of its own each time and some times a second, for longer
+// than some time: the stream arrives whole, with the exact bytes of its head, of each one of its chunks and of the
+// last one, and its handler did not fail
+static void server_test_renew_pieces_taken (
+	const int client, const double start, const double longer, const char *message
+) {
+
+	const size_t size = __atomic_load_n (&big_pieces_size, __ATOMIC_SEQ_CST);
+	const size_t total = SERVER_TEST_BIG_RESPONSE_SIZE;
+	const size_t pieces = (total + size - 1) / size;
+	const size_t last = total - ((pieces - 1) * size);
+
+	// what it takes each time
+	const size_t pace = renew_pieces_pace ? renew_pieces_pace : SERVER_TEST_RENEW_FAST_PIECE;
+
+	// what follows its head
+	const size_t body = total + ((pieces - 1) * server_test_renew_pieces_chunk (size))
+		+ server_test_renew_pieces_chunk (last) + SERVER_TEST_RENEW_PIECES_END_SIZE;
+
+	char *buffer = (char *) malloc (SERVER_TEST_RENEW_FAST_PIECE);
+	test_check_ptr (buffer);
+
+	char head[SERVER_TEST_RENEW_PIECES_HEAD + 1] = { 0 };
+	size_t head_size = 0;
+	char end[SERVER_TEST_RENEW_PIECES_END_SIZE] = { 0 };
+
+	size_t taken = 0;
+	size_t whole = 0;
+
+	const double patience = SERVER_TEST_RENEW_PATIENCE * (double) test_time_scale ();
+
+	bool looked = false;
+	bool waited = false;
+
+	bool ended = false;
+	while (!ended && ((test_wait_now () - start) < patience)) {
+		size_t left = pace;
+		while (left && !ended) {
+			const ssize_t bytes = recv (client, buffer, left, MSG_DONTWAIT);
+			if (bytes > 0) {
+				const size_t got = (size_t) bytes;
+
+				// its first bytes, where its head ends
+				if (head_size < SERVER_TEST_RENEW_PIECES_HEAD) {
+					const size_t room = SERVER_TEST_RENEW_PIECES_HEAD - head_size;
+					const size_t kept = (got < room) ? got : room;
+
+					(void) memcpy (head + head_size, buffer, kept);
+					head_size += kept;
+				}
+
+				// and its last ones
+				if (got >= SERVER_TEST_RENEW_PIECES_END_SIZE) {
+					(void) memcpy (end, buffer + got - SERVER_TEST_RENEW_PIECES_END_SIZE, SERVER_TEST_RENEW_PIECES_END_SIZE);
+				}
+
+				else {
+					(void) memmove (end, end + got, SERVER_TEST_RENEW_PIECES_END_SIZE - got);
+					(void) memcpy (end + SERVER_TEST_RENEW_PIECES_END_SIZE - got, buffer, got);
+				}
+
+				taken += (size_t) bytes;
+				left -= (size_t) bytes;
+
+				// all of it, once its head told where its body starts
+				if (!whole) {
+					const char *body_start = strstr (head, "\r\n\r\n");
+					if (body_start) whole = (size_t) (body_start - head) + 4 + body;
+				}
+
+				if (whole && (taken >= whole)) ended = true;
+			}
+
+			else {
+				if (!bytes || ((errno != EAGAIN) && (errno != EWOULDBLOCK))) ended = true;
+				left = 0;
+			}
+		}
+
+		if (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST)) ended = true;
+
+		if (
+			!ended && !looked && (renew_pieces_waiting >= 0)
+			&& ((test_wait_now () - start) > (longer + server_test_renew_timeout ()))
+		) {
+			char answer = 0;
+
+			looked = true;
+			waited = (recv (renew_pieces_waiting, &answer, 1, MSG_PEEK | MSG_DONTWAIT) < 0);
+		}
+
+		if (!ended) server_test_sleep ((1000000000L / SERVER_TEST_RENEW_READS) * (long) test_time_scale ());
+	}
+
+	free (buffer);
+
+	test_check (whole > 0, "the head of the stream did not arrive");
+
+	test_check_unsigned_eq (
+		(unsigned int) taken, (unsigned int) whole, "the stream did not arrive with its exact bytes"
+	);
+	test_check (
+		!memcmp (end, SERVER_TEST_RENEW_PIECES_END, SERVER_TEST_RENEW_PIECES_END_SIZE),
+		"the stream did not end with its last chunk"
+	);
+	test_check ((test_wait_now () - start) > longer, message);
+
+	if (renew_pieces_waiting >= 0) {
+		test_check (looked, "the stream ended before the request that waits was looked at");
+		test_check (waited, "the request that waits was answered while the stream went on: nothing waited");
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&big_sent, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) close (client);
+
+}
+
+static void server_test_renew_pieces_whole (const ServerTest *server, const double longer, const char *message) {
+
+	const double start = test_wait_now ();
+
+	server_test_renew_pieces_taken (
+		server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE), start, longer, message
+	);
+
+}
+
+// a client that takes each large piece for longer than its send timeout, two of them each one, has all the stream
+static void server_test_renew_pieces_longer (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	server_test_renew_pieces_whole (
+		server, 2.0 * server_test_renew_timeout (),
+		"the stream did not take more than two send timeouts: the test did not need its deadline to be renewed"
+	);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_large (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_longer);
+
+}
+
+// and with small pieces, that it takes in less than a send timeout each one
+static void test_server_renew_pieces_small (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_SMALL, server_test_renew_pieces_longer);
+
+}
+
+// all the time of a response passed, and no request waits for a thread: the stream goes on, and arrives whole
+static void server_test_renew_pieces_alone (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	server_test_renew_pieces_whole (
+		server, (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0,
+		"the stream did not take more than all the time of a response: the test did not need it"
+	);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_alone (void) {
+
+	renew_pieces_pace = SERVER_TEST_RENEW_PIECES_MAX_PACE;
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_alone);
+
+	renew_pieces_pace = 0;
+
+}
+
+// all the time of a response passed, the other threads of the pool are busy and a request waits for one: the stream
+// is not given the send timeout of its piece again, and that request is answered
+static void server_test_renew_pieces_needed (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	__atomic_store_n (&busy_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_on, true, __ATOMIC_SEQ_CST);
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	int busy[SERVER_TEST_PRESSURE_THREADS - 1];
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		busy[idx] = server_test_connect (server->port);
+		server_test_send (busy[idx], busy_request);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&busy_started, SERVER_TEST_PRESSURE_THREADS - 1, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS - 1, NULL
+	);
+
+	const int waiting = server_test_connect (server->port);
+	server_test_send (waiting, ok_request);
+
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_PIECES_MAX_PACE, &failed);
+
+	const double max = (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0;
+
+	test_check (failed > 0, "the stream went on with a request that waits for its thread");
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, NULL);
+	test_check (failed >= max, "the stream ended before all the time of a response");
+	test_check (failed < (max + (2.0 * server_test_renew_timeout ())), "the stream did not end at its next deadline");
+
+	test_check (server_test_pressure_answered (waiting, TEST_WAIT_SECONDS), "the request that waited was not answered");
+
+	__atomic_store_n (&busy_on, false, __ATOMIC_SEQ_CST);
+
+	(void) close (client);
+	(void) close (waiting);
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (busy[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_needed (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_needed);
+
+}
+
+// the handlers that are busy, each one with its client: as many as the test says wait first for a thread
+static void server_test_renew_pieces_busy (const ServerTest *server, int *busy, const unsigned int n_busy) {
+
+	const unsigned int before = __atomic_load_n (&busy_started, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < n_busy; idx++) {
+		busy[idx] = server_test_connect (server->port);
+		server_test_send (busy[idx], busy_request);
+	}
+
+	test_check_unsigned_eq (test_wait_counter (&busy_started, before + n_busy, TEST_WAIT_SECONDS), before + n_busy, NULL);
+
+}
+
+// the same with the stream that a thread of the application sends: ending it would give no thread to the request
+// that waits, so it goes on, and arrives whole
+static void server_test_renew_pieces_foreign (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	__atomic_store_n (&busy_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_on, true, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&big_pieces_held, NULL, __ATOMIC_SEQ_CST);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_big_pieces_thread, NULL), 0, NULL);
+
+	// all the threads of the pool but one are busy, and that one takes the request of the stream
+	int busy[SERVER_TEST_PRESSURE_THREADS];
+	server_test_renew_pieces_busy (server, busy, SERVER_TEST_PRESSURE_THREADS - 1);
+
+	const double start = test_wait_now ();
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// with event loops its handler returned: one more takes its thread. And a request waits
+	busy[SERVER_TEST_PRESSURE_THREADS - 1] = server_test_connect (server->port);
+	server_test_send (busy[SERVER_TEST_PRESSURE_THREADS - 1], busy_request);
+
+	const int waiting = server_test_connect (server->port);
+	server_test_send (waiting, ok_request);
+
+	// the request that waits is looked at while the stream goes on
+	renew_pieces_waiting = waiting;
+
+	server_test_renew_pieces_taken (
+		client, start, (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0,
+		"the stream did not take more than all the time of a response: the test did not need it"
+	);
+
+	renew_pieces_waiting = -1;
+
+	__atomic_store_n (&busy_on, false, __ATOMIC_SEQ_CST);
+
+	test_check (server_test_pressure_answered (waiting, TEST_WAIT_SECONDS), "the request that waited was not answered");
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	(void) close (waiting);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (busy[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_foreign (void) {
+
+	renew_request_other = big_pieces_held_request;
+
+	renew_pieces_pace = SERVER_TEST_RENEW_PIECES_MAX_PACE;
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_foreign);
+
+	renew_pieces_pace = 0;
+
+	renew_request_other = NULL;
+
+}
+
+// the stream is of a route with a pool of its own, with event loops. The threads of the pool of the cerver are busy
+// and a request waits for one of them: it is not one of the pool of the stream, that goes on and arrives whole
+static void server_test_renew_pieces_pool_other (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	__atomic_store_n (&busy_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_on, true, __ATOMIC_SEQ_CST);
+
+	const double start = test_wait_now ();
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	int busy[SERVER_TEST_PRESSURE_THREADS];
+	server_test_renew_pieces_busy (server, busy, SERVER_TEST_PRESSURE_THREADS);
+
+	const int waiting = server_test_connect (server->port);
+	server_test_send (waiting, ok_request);
+
+	// the request that waits is looked at while the stream goes on
+	renew_pieces_waiting = waiting;
+
+	server_test_renew_pieces_taken (
+		client, start, (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0,
+		"the stream did not take more than all the time of a response: the test did not need it"
+	);
+
+	renew_pieces_waiting = -1;
+
+	__atomic_store_n (&busy_on, false, __ATOMIC_SEQ_CST);
+
+	test_check (server_test_pressure_answered (waiting, TEST_WAIT_SECONDS), "the request that waited was not answered");
+
+	(void) close (waiting);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) (void) close (busy[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// and with the handlers that are busy in its own pool, and a request that waits for a thread of it: the stream ends
+static void server_test_renew_pieces_pool_own (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	__atomic_store_n (&busy_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&busy_on, true, __ATOMIC_SEQ_CST);
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// the other threads of its pool, and one more request for it, that waits
+	int busy[SERVER_TEST_BIG_PIECES_THREADS];
+	server_test_renew_pieces_busy (server, busy, SERVER_TEST_BIG_PIECES_THREADS - 1);
+
+	busy[SERVER_TEST_BIG_PIECES_THREADS - 1] = server_test_connect (server->port);
+	server_test_send (busy[SERVER_TEST_BIG_PIECES_THREADS - 1], busy_request);
+
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_PIECES_MAX_PACE, &failed);
+
+	const double max = (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0;
+
+	test_check (failed > 0, "the stream went on with a request that waits for a thread of its pool");
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, NULL);
+	test_check (failed >= max, "the stream ended before all the time of a response");
+	test_check (failed < (max + (2.0 * server_test_renew_timeout ())), "the stream did not end at its next deadline");
+
+	__atomic_store_n (&busy_on, false, __ATOMIC_SEQ_CST);
+
+	(void) close (client);
+	for (unsigned int idx = 0; idx < SERVER_TEST_BIG_PIECES_THREADS; idx++) (void) close (busy[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a pool of its own is of the event loops
+static void server_test_renew_pieces_pool (const unsigned int pool, void (*test) (void)) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	__atomic_store_n (&big_pieces_pool, pool, __ATOMIC_SEQ_CST);
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, test);
+
+	__atomic_store_n (&big_pieces_pool, 0, __ATOMIC_SEQ_CST);
+
+}
+
+static void test_server_renew_pieces_pool_other (void) {
+
+	renew_pieces_pace = SERVER_TEST_RENEW_PIECES_MAX_PACE;
+
+	server_test_renew_pieces_pool (1, server_test_renew_pieces_pool_other);
+
+	renew_pieces_pace = 0;
+
+}
+
+static void test_server_renew_pieces_pool_own (void) {
+
+	server_test_renew_pieces_pool (2, server_test_renew_pieces_pool_own);
+
+}
+
+// the milliseconds that a handler takes between two pieces, more than a send timeout
+#define SERVER_TEST_RENEW_PIECES_PAUSE			3000
+
+// the handler of the stream takes more than a send timeout between two pieces: that time is not one of its client
+static void server_test_renew_pieces_paused (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	server_test_renew_pieces_whole (
+		server, (double) test_milliseconds (SERVER_TEST_RENEW_PIECES_PAUSE) / 1000.0,
+		"the handler did not take its time between two pieces"
+	);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_paused (void) {
+
+	__atomic_store_n (&big_pieces_pause, test_milliseconds (SERVER_TEST_RENEW_PIECES_PAUSE), __ATOMIC_SEQ_CST);
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_paused);
+
+	__atomic_store_n (&big_pieces_pause, 0, __ATOMIC_SEQ_CST);
+
+}
+
+// the last chunk of a stream is its last piece: all the time of a response passed, and the socket of its client is
+// full when the stream ends, so the few bytes of its end wait for it, for longer than a send timeout
+static void server_test_renew_pieces_end (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_max = SERVER_TEST_RENEW_MAX;
+	ServerTest *server = server_test_renew_start (&options);
+
+	const double start = test_wait_now ();
+
+	server_test_renew_pieces_taken (
+		server_test_pressure_connect (server->port, "127.0.0.2", big_pieces_request, SERVER_TEST_PRESSURE_FAST_BUFFER),
+		start, (double) test_milliseconds (SERVER_TEST_RENEW_MAX) / 1000.0,
+		"the stream did not take more than all the time of a response: the test did not need it"
+	);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_end (void) {
+
+	renew_pieces_pace = SERVER_TEST_RENEW_PIECES_MAX_PACE;
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_SMALL, server_test_renew_pieces_end);
+
+	renew_pieces_pace = 0;
+
+}
+
+// the milliseconds that a handler takes between two pieces in the test of the count of each piece, ten send timeouts,
+// and its least rate, a quarter of what its client takes: what the client took of the piece before, and the time
+// of its handler, do not count for the next one
+#define SERVER_TEST_RENEW_PIECES_LONG			20000
+#define SERVER_TEST_RENEW_PIECES_LONG_RATE		((u64) 1 << 19)
+
+static void server_test_renew_pieces_long (void) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	// a quarter of what its client takes, also when the times of the test are scaled
+	options.send_min_rate = SERVER_TEST_RENEW_PIECES_LONG_RATE / (u64) test_time_scale ();
+	ServerTest *server = server_test_renew_start (&options);
+
+	server_test_renew_pieces_whole (
+		server, (double) test_milliseconds (SERVER_TEST_RENEW_PIECES_LONG) / 1000.0,
+		"the handler did not take its time between two pieces"
+	);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_renew_pieces_long (void) {
+
+	__atomic_store_n (&big_pieces_pause, test_milliseconds (SERVER_TEST_RENEW_PIECES_LONG), __ATOMIC_SEQ_CST);
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_long);
+
+	__atomic_store_n (&big_pieces_pause, 0, __ATOMIC_SEQ_CST);
+
+}
+
+// the thread that stops a cerver while a piece is sent: it says the seconds that all its stop took
+static void *server_test_renew_pieces_stop (void *stop_ptr) {
+
+	ServerTestRenewStop *stop = (ServerTestRenewStop *) stop_ptr;
+
+	const double start = test_wait_now ();
+
+	server_test_stop (stop->server);
+
+	stop->seconds = test_wait_now () - start;
+
+	return NULL;
+
+}
+
+// a cerver stops in the middle of a large piece, that its client takes well: the piece is not given its send timeout
+// again, so the stop does not wait for it for longer than with the renewal off
+static void server_test_renew_pieces_stopping (const bool off) {
+
+	ServerTestOptions options = server_test_renew_options ();
+	options.send_progress_off = off;
+	ServerTest *server = server_test_renew_start (&options);
+
+	const int client = server_test_renew_client (server, SERVER_TEST_RENEW_FAST_PIECE);
+
+	test_check_unsigned_eq (test_wait_counter (&big_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// in the middle of its first piece
+	server_test_sleep ((long) (500000000.0 * server_test_renew_timeout ()));
+
+	ServerTestRenewStop stop = { server, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_renew_pieces_stop, &stop), 0, NULL);
+
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_RENEW_FAST_PIECE, &failed);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	(void) printf (
+		"STOPPING %s, renewal %s: the cerver stopped in %.2f s; its client took %zu bytes\n",
+		cerver_handler_type_to_string (server_test_handler_type), off ? "off" : "on", stop.seconds, taken
+	);
+	(void) fflush (stdout);
+
+	test_check (taken < SERVER_TEST_BIG_RESPONSE_SIZE, "the stop waited for all the stream");
+	test_check (
+		stop.seconds < (1.5 * server_test_renew_timeout ()),
+		"the stop of the cerver waited for a piece that was given its send timeout again"
+	);
+
+	(void) close (client);
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
+static void server_test_renew_pieces_stopping_on (void) { server_test_renew_pieces_stopping (false); }
+
+static void server_test_renew_pieces_stopping_off (void) { server_test_renew_pieces_stopping (true); }
+
+static void test_server_renew_pieces_stopping (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_stopping_on);
+
+}
+
+static void test_server_renew_pieces_stopping_off (void) {
+
+	server_test_renew_pieces (SERVER_TEST_RENEW_PIECES_LARGE, server_test_renew_pieces_stopping_off);
+
+}
+
+// PIECES_ONE chooses one of them: each one stops its binary when it fails
+static void server_tests_renew_pieces (void) {
+
+	const char *one = getenv ("PIECES_ONE");
+
+	if (!one || !strcmp (one, "large")) test_run (test_server_renew_pieces_large);
+	if (!one || !strcmp (one, "small")) test_run (test_server_renew_pieces_small);
+	if (!one || !strcmp (one, "off")) test_run (test_server_renew_pieces_off);
+	if (!one || !strcmp (one, "no-reader")) test_run (test_server_renew_pieces_no_reader);
+	if (!one || !strcmp (one, "slow")) test_run (test_server_renew_pieces_slow);
+	if (!one || !strcmp (one, "alone")) test_run (test_server_renew_pieces_alone);
+	if (!one || !strcmp (one, "needed")) test_run (test_server_renew_pieces_needed);
+	if (!one || !strcmp (one, "paused")) test_run (test_server_renew_pieces_paused);
+	if (!one || !strcmp (one, "foreign")) test_run (test_server_renew_pieces_foreign);
+	if (!one || !strcmp (one, "pool-other")) test_run (test_server_renew_pieces_pool_other);
+	if (!one || !strcmp (one, "pool-own")) test_run (test_server_renew_pieces_pool_own);
+	if (!one || !strcmp (one, "end")) test_run (test_server_renew_pieces_end);
+	if (!one || !strcmp (one, "long")) test_run (test_server_renew_pieces_long);
+	if (!one || !strcmp (one, "stopping")) test_run (test_server_renew_pieces_stopping);
+	if (!one || !strcmp (one, "stopping-off")) test_run (test_server_renew_pieces_stopping_off);
+
+}
+
 
 static void test_server_renew_max (void) {
 
@@ -9530,6 +10347,17 @@ void http_tests_pressure (void) {
 			continue;
 		}
 
+		// PIECES_ONLY runs only the tests of the renewal with the pieces of a stream
+		if (getenv ("PIECES_ONLY")) {
+			(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+			server_tests_renew_pieces ();
+
+			(void) alarm (0);
+
+			continue;
+		}
+
 		// RENEW_ONLY runs only the tests of the renewal of the send deadline, to repeat them: the parts of the relief
 		// keep their alarms and run nothing
 		const bool renewal = (getenv ("RENEW_ONLY") != NULL);
@@ -9632,6 +10460,13 @@ void http_tests_pressure (void) {
 		test_run (test_server_renew_chosen_cerver);
 		test_run (test_server_renew_again);
 		test_run (test_server_renew_stop);
+
+		(void) alarm (0);
+
+		// the same with the pieces of a stream. PIECES_ONE chooses one of them: each one stops its binary when it fails
+		(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+		server_tests_renew_pieces ();
 
 		(void) alarm (0);
 
