@@ -1572,8 +1572,9 @@ static void test_served_control (void) {
 
 }
 
-// the streams of a type that is not known are closed, and a client has as many as frames of control
-static void test_served_unknown_streams (void) {
+// the streams of a type that is not known are closed, and so are the ones that end without their type (a length of 0): a
+// client has as many as frames of control
+static void served_unknown_streams (const size_t length) {
 
 	Http3Settings settings;
 	cerver_http_http3_settings_init (&settings);
@@ -1591,7 +1592,7 @@ static void test_served_unknown_streams (void) {
 	while (quic_connection_is_open (client->connection) && (opened < (SERVED_CONTROL_FRAMES * 4))) {
 		QuicStream *stream = quic_streams_open (&client->connection->streams, false);
 		if (stream) {
-			test_check_true (quic_stream_write (stream, type, sizeof (type), true) == sizeof (type));
+			test_check_true (quic_stream_write (stream, type, length, true) == length);
 			quic_stream_release (stream);
 			opened += 1;
 		}
@@ -1609,6 +1610,14 @@ static void test_served_unknown_streams (void) {
 	h3_client_delete (client);
 
 	served_stop (&test);
+
+}
+
+static void test_served_unknown_streams (void) {
+
+	served_unknown_streams (1);
+
+	served_unknown_streams (0);
 
 }
 
