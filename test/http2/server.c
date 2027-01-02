@@ -1409,11 +1409,16 @@ static void server_test_whole_handler (
 
 static u8 server_test_huge[SERVER_TEST_HUGE_SIZE];
 
+// this thread is the one that sends it: it also asks the kernel for what its client confirmed, while it waits
+static __thread bool server_test_huge_sends = false;
+
 static void server_test_huge_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	(void) request;
+
+	server_test_huge_sends = true;
 
 	test_counter_add (&server_large_started);
 
@@ -1424,6 +1429,8 @@ static void server_test_huge_handler (
 	}
 
 	test_counter_add (&server_large_ended);
+
+	server_test_huge_sends = false;
 
 }
 
@@ -13947,11 +13954,24 @@ static void test_server_renew_tail_max (void) {
 // the times that this program asked the kernel for the state of a TCP connection
 static unsigned int server_test_tcp_asked = 0;
 
+// the kernel does not say the state of a TCP connection to this program
+static bool server_test_tcp_unknown = false;
+
+// it does not say it once, the next time that a thread that is not the one of a large response asks for it
+static bool server_test_tcp_unknown_once = false;
+
 // before the kernel answers (test/far.h): false hides what it says
 static bool server_test_tcp_before (const int level, const int name) {
 
 	if ((level == IPPROTO_TCP) && (name == TCP_INFO)) {
 		(void) __atomic_add_fetch (&server_test_tcp_asked, 1, __ATOMIC_SEQ_CST);
+
+		if (
+			(!server_test_huge_sends && __atomic_exchange_n (&server_test_tcp_unknown_once, false, __ATOMIC_SEQ_CST))
+			|| __atomic_load_n (&server_test_tcp_unknown, __ATOMIC_SEQ_CST)
+		) {
+			return false;
+		}
 	}
 
 	return true;
@@ -14026,6 +14046,146 @@ static void test_server_renew_asked (void) {
 	http2_client_close (&client);
 
 	server_test_stop (server);
+
+}
+
+// what the client of the next test takes each 50 milliseconds, 64 KiB per second: over the least rate, and less than an
+// output of the connection in a send timeout, so what waits in it is not given more time by its turn. Its kernel
+// confirms in steps of about its buffer to receive: with a larger one a step can take longer than a send timeout
+#define SERVER_TEST_RENEW_COUNTED_PIECE			3277
+#define SERVER_TEST_RENEW_COUNTED_BUFFER		32768
+#define SERVER_TEST_RENEW_COUNTED_WINDOW		(1 << 30)
+
+// the end of the cerver in its only connection has more to send than its buffer can have now: it takes nothing else until
+// its client reads almost all of it, whatever the buffers of the machine are
+static void server_test_renew_counted_fill (const u16 port) {
+
+	const int size = SERVER_TEST_PAUSE_BUFFER;
+
+	unsigned int n_accepted = 0;
+	for (int fd = 0; fd < SERVER_TEST_MAX_FD; fd++) {
+		if (server_test_is_accepted (fd, port)) {
+			test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int)), 0, NULL);
+			n_accepted += 1;
+		}
+	}
+
+	test_check_unsigned_eq (n_accepted, 1, NULL);
+
+}
+
+// a client with all its windows open takes a large response slowly, and a short one, whose handler ended, waits behind
+// it for the socket; when it is not counted, the kernel does not say what the client confirmed to the write that left it
+// there, and only to it: the output of the connection and the large one keep their counts. Returns the send timeouts
+// after which its cerver gave up the short one, 0 when it did not in two and a half
+static double server_test_renew_counted_ends (const bool counted) {
+
+	server_test_renew_rate_scaled = true;
+	ServerTest *server = server_test_renew_start (true, 0);
+	server_test_renew_rate_scaled = false;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const int size = SERVER_TEST_RENEW_COUNTED_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_COUNTED_WINDOW);
+	http2_client_request (&client, 1, "GET", "/huge", NULL, 0, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_RENEW_COUNTED_WINDOW);
+
+	// the socket is full when the short one is asked for
+	(void) usleep ((useconds_t) (SERVER_TEST_RENEW_EVERY * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+
+	// the last write can be one that filled it without a byte left: the answer of a PING is one that it does not take, so
+	// the output of the connection has its count before the short response has to have its own
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping_payload, HTTP2_FRAME_PING_SIZE);
+	(void) usleep ((useconds_t) (SERVER_TEST_RENEW_EVERY * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+
+	server_test_renew_counted_fill (server->port);
+
+	__atomic_store_n (&server_test_tcp_unknown_once, !counted, __ATOMIC_SEQ_CST);
+
+	http2_client_request (&client, 3, "GET", "/tail", NULL, 0, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, SERVER_TEST_RENEW_COUNTED_WINDOW);
+
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	static char piece[SERVER_TEST_RENEW_COUNTED_PIECE];
+
+	const double start = test_wait_now ();
+	double passed = 0;
+	double ended = 0;
+	bool closed = false;
+	while (!closed && (ended <= 0) && (passed < 2.5)) {
+		const ssize_t bytes = recv (client.fd, piece, SERVER_TEST_RENEW_COUNTED_PIECE, MSG_DONTWAIT);
+		closed = !bytes || ((bytes < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK));
+
+		passed = (test_wait_now () - start) / server_test_renew_timeout ();
+
+		if (server_test_stats (server).n_stream_errors) ended = passed;
+
+		(void) usleep ((useconds_t) (SERVER_TEST_RENEW_SLOW_TURN * SERVER_TEST_MICROSECONDS * test_time_scale ()));
+	}
+
+	(void) printf (
+		"a short response behind a large one: given up after %.2f send timeouts, stream errors %u, failed %u\n",
+		ended, (unsigned int) server_test_stats (server).n_stream_errors,
+		__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST)
+	);
+
+	test_check (!closed, "the connection of a client that takes it ended");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, "the large response ended");
+	test_check_unsigned_eq ((unsigned int) server_test_stats (server).n_stream_errors, counted ? 0 : 1, NULL);
+	test_check (
+		!__atomic_exchange_n (&server_test_tcp_unknown_once, false, __ATOMIC_SEQ_CST),
+		"nobody asked for what the client confirmed when the short response was left"
+	);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+	return ended;
+
+}
+
+// what is left of a response whose handler ended counts what its client confirms after the write that left it there
+static void test_server_renew_counted (void) {
+
+	// with a thread for each connection a handler does not end before its response left
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) {
+		(void) printf ("Skipped: only an event loop keeps what is left of a response\n");
+		return;
+	}
+
+	test_check (
+		server_test_renew_counted_ends (true) <= 0,
+		"a response that waited in its queue, of a client that takes its connection, was given up"
+	);
+
+}
+
+// without what the client confirmed, a response with its windows open ends in its send timeout, and one that waits for
+// its windows is still given more time by what leaves its stream
+static void test_server_renew_uncounted (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) {
+		(void) printf ("Skipped: only an event loop keeps what is left of a response\n");
+		return;
+	}
+
+	const double ended = server_test_renew_counted_ends (false);
+	test_check (ended > 0, "a response was given more time without knowing what its client confirmed");
+	test_check ((ended >= 0.9) && (ended < 1.6), "a response did not end in its send timeout");
+
+	__atomic_store_n (&server_test_tcp_unknown, true, __ATOMIC_SEQ_CST);
+
+	test_server_renew_tail ();
+
+	__atomic_store_n (&server_test_tcp_unknown, false, __ATOMIC_SEQ_CST);
 
 }
 
@@ -16403,6 +16563,8 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_tail);
 	server_test_renew_run (test_server_renew_tail_max);
 	server_test_renew_run (test_server_renew_asked);
+	server_test_renew_run (test_server_renew_counted);
+	server_test_renew_run (test_server_renew_uncounted);
 	server_test_renew_run (test_server_renew_part_late);
 	server_test_renew_run (test_server_renew_downloads);
 	server_test_renew_run (test_server_renew_downloads_three);
