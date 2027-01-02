@@ -1142,6 +1142,161 @@ static void test_endpoint_places (void) {
 
 }
 
+// the Initial of a client that proved its address, with only a PING: it opens, and its handshake never ends
+static void endpoint_proved_ping (EndpointTest *test, const struct sockaddr_storage *peer, const u32 number, u8 *bytes) {
+
+	QuicConnectionId original;
+	QuicConnectionId retry;
+	QuicConnectionId own;
+	(void) memset (&original, 0, sizeof (QuicConnectionId));
+	(void) memset (&retry, 0, sizeof (QuicConnectionId));
+	(void) memset (&own, 0, sizeof (QuicConnectionId));
+
+	original.length = QUIC_TEST_ID_LENGTH;
+	original.bytes[0] = 1;
+	(void) memcpy (original.bytes + 4, &number, sizeof (number));
+	retry.length = QUIC_ENDPOINT_ID_SIZE;
+	retry.bytes[0] = ENDPOINT_TEST_LOOP;
+	(void) memcpy (retry.bytes + 1, &number, sizeof (number));
+	own.length = QUIC_TEST_ID_LENGTH;
+	own.bytes[0] = 3;
+	(void) memcpy (own.bytes + 4, &number, sizeof (number));
+
+	u8 token[QUIC_TOKEN_SIZE_MAX];
+	size_t token_length = 0;
+	test_check_unsigned_eq (quic_token_write (&test->secrets, peer, &original, &retry, test->now, token, &token_length), 0, NULL);
+
+	u8 client[QUIC_SECRET_SIZE_MAX];
+	u8 server[QUIC_SECRET_SIZE_MAX];
+	QuicKeys keys;
+	(void) memset (&keys, 0, sizeof (QuicKeys));
+	test_check_unsigned_eq (quic_secret_initial (&retry, client, server), 0, NULL);
+	test_check_unsigned_eq (quic_keys_create (&keys, QUIC_CIPHER_AES_128_GCM, client, true, false, NULL), 0, NULL);
+
+	QuicPacket packet;
+	(void) memset (&packet, 0, sizeof (QuicPacket));
+	packet.type = QUIC_PACKET_TYPE_INITIAL;
+	packet.destination = retry;
+	packet.source = own;
+	packet.token = token;
+	packet.token_length = token_length;
+
+	const size_t header = quic_packet_header_size (&packet, 1);
+	const size_t payload = QUIC_DATAGRAM_SIZE_MIN - header - QUIC_TAG_SIZE;
+
+	(void) memset (bytes, 0, QUIC_DATAGRAM_SIZE_MIN);
+	bytes[header] = QUIC_FRAME_TYPE_PING;
+
+	QuicWriter writer;
+	quic_writer_init (&writer, bytes, header);
+	test_check_unsigned_eq (quic_packet_header_write (&writer, &packet, false, 0, 1, payload), 0, NULL);
+	test_check_unsigned_eq (quic_protection_seal (&keys, bytes, header - 1, 1, payload, 0), 0, NULL);
+
+	quic_keys_end (&keys);
+
+}
+
+static bool endpoint_waits (const EndpointTest *test, const struct sockaddr_storage *peer) {
+
+	bool found = false;
+	for (const QuicEntry *entry = test->endpoint->half.first; entry && !found; entry = entry->group.next) {
+		found = quic_address_equal (&entry->peer, peer);
+	}
+
+	return found;
+
+}
+
+static void endpoint_ping (EndpointTest *test, const u32 host, const u16 port, const u32 number) {
+
+	const struct sockaddr_storage peer = endpoint_address (host, port);
+
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	endpoint_proved_ping (test, &peer, number, bytes);
+	(void) endpoint_give (test, &peer, bytes, sizeof (bytes));
+	while (endpoint_take (test));
+
+}
+
+// the ones that wait for nothing leave their places, once they had their time: the oldest one of the address that has too
+// many, and never the ones of another one
+static void test_endpoint_sites (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+
+	// a client that is alone in its address is the oldest one of all
+	const struct sockaddr_storage alone = endpoint_address (ENDPOINT_TEST_HOST + 0x4000, 4000);
+	u32 number = 1;
+	endpoint_ping (&test, ENDPOINT_TEST_HOST + 0x4000, 4000, number);
+
+	const u32 sites = QUIC_ENDPOINT_HALF_MAX / QUIC_ENDPOINT_HALF_ADDRESS;
+	for (u32 site = 0; site < sites; site++) {
+		for (u16 i = 0; (i < QUIC_ENDPOINT_HALF_ADDRESS) && (number < QUIC_ENDPOINT_HALF_MAX); i++) {
+			number += 1;
+			endpoint_ping (&test, ENDPOINT_TEST_HOST + 0x2000 + site, (u16) (4000 + i), number);
+		}
+	}
+	test_check_unsigned_eq (test.endpoint->half.count, QUIC_ENDPOINT_HALF_MAX, NULL);
+
+	// all of them are new: nobody takes the place of who just arrived
+	const struct sockaddr_storage last = endpoint_address (ENDPOINT_TEST_HOST + 0x3000, 4000);
+	endpoint_ping (&test, ENDPOINT_TEST_HOST + 0x3000, 4000, number + 1);
+	test_check_false (endpoint_waits (&test, &last));
+
+	test.now += QUIC_ENDPOINT_HALF_AGE;
+	endpoint_ping (&test, ENDPOINT_TEST_HOST + 0x3000, 4000, number + 2);
+	test_check (endpoint_waits (&test, &last), "a few addresses took every handshake of the endpoint");
+	test_check_unsigned_eq (test.endpoint->half.count, QUIC_ENDPOINT_HALF_MAX, NULL);
+
+	const struct sockaddr_storage first = endpoint_address (ENDPOINT_TEST_HOST + 0x2000, 4000);
+	test_check_false (endpoint_waits (&test, &first));
+	test_check (endpoint_waits (&test, &alone), "the only one of an address left for one that had many");
+
+	// one that did not prove its address has to, and nobody leaves for it
+	EndpointClient client;
+	endpoint_client (&client, ENDPOINT_TEST_HOST, 4000);
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	const size_t length = endpoint_first (&test, &client, bytes);
+	(void) endpoint_give (&test, &client.address, bytes, length);
+	test_check_true (endpoint_take (&test));
+	endpoint_client_give (&client, 1, &test);
+	test_check_true (client.connection->retried);
+	test_check_unsigned_eq (test.endpoint->half.count, QUIC_ENDPOINT_HALF_MAX, NULL);
+
+	endpoint_client_delete (&client);
+	endpoint_delete (&test);
+
+}
+
+// an address that has all its places gives the one of its oldest one, and not the ones of others
+static void test_endpoint_site (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 0);
+
+	const struct sockaddr_storage other = endpoint_address (ENDPOINT_TEST_HOST + 1, 4000);
+	endpoint_ping (&test, ENDPOINT_TEST_HOST + 1, 4000, 1);
+	for (u16 i = 0; i < QUIC_ENDPOINT_HALF_ADDRESS; i++) endpoint_ping (&test, ENDPOINT_TEST_HOST, (u16) (4000 + i), 2 + (u32) i);
+
+	const u32 number = 2 + QUIC_ENDPOINT_HALF_ADDRESS;
+	const struct sockaddr_storage last = endpoint_address (ENDPOINT_TEST_HOST, 3000);
+	endpoint_ping (&test, ENDPOINT_TEST_HOST, 3000, number);
+	test_check_false (endpoint_waits (&test, &last));
+
+	test.now += QUIC_ENDPOINT_HALF_AGE;
+	endpoint_ping (&test, ENDPOINT_TEST_HOST, 3000, number + 1);
+	test_check_true (endpoint_waits (&test, &last));
+	test_check_true (endpoint_waits (&test, &other));
+
+	const struct sockaddr_storage first = endpoint_address (ENDPOINT_TEST_HOST, 4000);
+	test_check_false (endpoint_waits (&test, &first));
+	test_check_unsigned_eq (test.endpoint->half.count, 1 + QUIC_ENDPOINT_HALF_ADDRESS, NULL);
+
+	endpoint_delete (&test);
+
+}
+
 // what is left of a connection that the server closed answers less each time, and only to its address
 static void test_endpoint_closed (void) {
 
@@ -1273,6 +1428,8 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_hello_parts);
 		test_run (test_endpoint_address);
 		test_run (test_endpoint_places);
+		test_run (test_endpoint_sites);
+		test_run (test_endpoint_site);
 		test_run (test_endpoint_closed);
 		test_run (test_endpoint_moves);
 

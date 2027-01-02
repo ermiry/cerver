@@ -2572,6 +2572,12 @@ CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const Qu
 #define QUIC_ENDPOINT_HALF_ADDRESS				256
 /** @internal @brief The time that a client has to end its handshake. */
 #define QUIC_ENDPOINT_HALF_TIME					10000000
+/** @internal @brief The time that each one has before it can leave its place to another one. */
+#define QUIC_ENDPOINT_HALF_AGE					1000000
+/** @internal @brief The oldest ones between which the address that has the most is looked for. */
+#define QUIC_ENDPOINT_HALF_LOOK					64
+/** @internal @brief An address has too many when it has more than one of each of these. */
+#define QUIC_ENDPOINT_HALF_SHARE				8
 /** @internal @brief The connections that ended and still answer. */
 #define QUIC_ENDPOINT_CLOSED_MAX				4096
 /** @internal @brief The datagrams that a connection sends before the other ones have their turn. */

@@ -822,6 +822,73 @@ static bool quic_endpoint_address_is_full (const QuicEndpoint *endpoint, const s
 
 }
 
+// a handshake that had its time: they are in the order in which they started
+static bool quic_entry_is_old (const QuicEntry *entry) {
+
+	return entry->endpoint->now >= ((entry->half_end - QUIC_ENDPOINT_HALF_TIME) + QUIC_ENDPOINT_HALF_AGE);
+
+}
+
+// the oldest handshake of an address that proved itself, NULL when it did not have its time yet
+static QuicEntry *quic_endpoint_oldest_of (const QuicEndpoint *endpoint, const struct sockaddr_storage *peer) {
+
+	QuicEntry *entry = endpoint->half.first;
+	while (entry && !(entry->proved && quic_address_same_site (&entry->connection->path->peer, peer))) entry = entry->group.next;
+
+	return (entry && quic_entry_is_old (entry)) ? entry : NULL;
+
+}
+
+// the handshake that leaves when there is no place for another one: the oldest of the address that has the most of the
+// oldest ones, when it has too many, and the oldest of all without one. NULL when none had its time
+static QuicEntry *quic_endpoint_oldest (const QuicEndpoint *endpoint) {
+
+	QuicEntry *entries[QUIC_ENDPOINT_HALF_LOOK];
+	size_t count = 0;
+
+	for (
+		QuicEntry *entry = endpoint->half.first;
+		entry && (count < QUIC_ENDPOINT_HALF_LOOK) && quic_entry_is_old (entry);
+		entry = entry->group.next
+	) {
+		entries[count] = entry;
+		count += 1;
+	}
+
+	QuicEntry *oldest = count ? entries[0] : NULL;
+	size_t most = count / QUIC_ENDPOINT_HALF_SHARE;
+
+	for (size_t i = 0; i < count; i++) {
+		size_t same = 0;
+		for (size_t j = i; j < count; j++) {
+			if (quic_address_same_site (&entries[i]->connection->path->peer, &entries[j]->connection->path->peer)) same += 1;
+		}
+
+		if (same > most) {
+			most = same;
+			oldest = entries[i];
+		}
+	}
+
+	return oldest;
+
+}
+
+// whether a client that proved its address has a place, also the one of a handshake that did not end in its time
+static bool quic_endpoint_has_place (QuicEndpoint *endpoint, const struct sockaddr_storage *peer, const bool full) {
+
+	const bool crowded = quic_endpoint_address_is_full (endpoint, peer);
+
+	QuicEntry *leaves = NULL;
+	if (crowded) leaves = quic_endpoint_oldest_of (endpoint, peer);
+	else if (full) leaves = quic_endpoint_oldest (endpoint);
+
+	if (leaves) quic_entry_delete (leaves);
+
+	return leaves || (!crowded && !full);
+
+}
+
 // many clients that wait, or that failed in this second: the next ones prove their address first
 // the false ones never have more than half of the places that are free
 static bool quic_endpoint_is_pressed (QuicEndpoint *endpoint) {
@@ -924,10 +991,11 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 		&& (packet->destination.length >= QUIC_ORIGINAL_ID_SIZE_MIN);
 
 	const size_t count = endpoint->half.count + endpoint->live.count;
-	const bool full = endpoint->closing || (endpoint->half.count >= QUIC_ENDPOINT_HALF_MAX)
+	const bool full = (endpoint->half.count >= QUIC_ENDPOINT_HALF_MAX)
 		|| (endpoint->settings.connections_max && (count >= endpoint->settings.connections_max));
 
-	if (possible && full) quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
+	// one that is full has a place only when a handshake can leave its own
+	if (possible && (endpoint->closing || (full && !quic_endpoint_oldest (endpoint)))) quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
 
 	else if (possible) {
 		QuicConnectionId original;
@@ -942,19 +1010,19 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 				break;
 
 			case QUIC_TOKEN_RESULT_VALID:
-				if (quic_endpoint_address_is_full (endpoint, &datagram->peer)) {
-					quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
+				// its place is looked for in its turn
+				if (later) quic_hello_add (endpoint, datagram, true);
+				else if (quic_endpoint_has_place (endpoint, &datagram->peer, full)) {
+					quic_endpoint_accept (endpoint, datagram, packet, &original);
 				}
-
-				else if (later) quic_hello_add (endpoint, datagram, true);
-				else quic_endpoint_accept (endpoint, datagram, packet, &original);
+				else quic_endpoint_refuse (endpoint, datagram, packet, QUIC_ERROR_CONNECTION_REFUSED);
 				break;
 
 			default:
 				// the rest of a hello is not one more client, neither when it arrives nor when its turn comes: one
 				// that waited was measured with the others when it arrived
 				if (later && quic_hello_waits (endpoint, datagram, packet)) quic_hello_add (endpoint, datagram, false);
-				else if ((later || !endpoint->settings.greets) && quic_endpoint_is_pressed (endpoint)) {
+				else if (full || ((later || !endpoint->settings.greets) && quic_endpoint_is_pressed (endpoint))) {
 					quic_endpoint_retry (endpoint, datagram, packet);
 				}
 				else if (later) quic_hello_add (endpoint, datagram, false);
