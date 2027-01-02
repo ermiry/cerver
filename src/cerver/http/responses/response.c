@@ -1377,6 +1377,49 @@ static u64 http_response_renew_took (const HttpReceive *receive, const u64 acked
 
 }
 
+// a response that is sent by pieces: a stream that started, and the one that just ended, whose last chunk or
+// trailers are its last piece
+static bool http_response_renew_by_pieces (const HttpReceive *receive) {
+
+	return (receive->stream.state == HTTP_STREAM_STATE_STARTED) || (receive->stream.state == HTTP_STREAM_STATE_ENDED);
+
+}
+
+// what a response whose deadline passed is given: the milliseconds of its next deadline, 0 when it ends. It is told
+// what its client took and since when, and not how that was counted, so it is the same for any response
+// - a client that took nothing, or less than the least rate asks for since then, is not given more time
+// - a response that is not a stream has all its time, and never more than what is left of it
+// - a stream by pieces can last longer than that: each piece is given its send timeout again while its client takes
+//   it. Once all its time passed it is only ended for a request that waits for a thread of its pool, when the thread
+//   that sends it is one of them: ending the one that another thread sends gives no thread back
+static u32 http_response_renew_time (const HttpReceive *receive, const u64 took, const u64 since, const u64 now) {
+
+	const u64 total = now - receive->send_progress.started;
+	const u64 least = (receive->send_progress.min_rate * (now - since)) / SOCKET_MILLISECONDS_PER_SECOND;
+
+	u32 timeout = 0;
+
+	// one that took nothing is never given more time, however little the least rate asks for in the moment that
+	// passed since its count started
+	if (took && (took >= least)) {
+		if (http_response_renew_by_pieces (receive)) {
+			if ((total < receive->send_progress.max) || !http_pressure_needs_thread (receive)) {
+				timeout = receive->send_progress.timeout;
+			}
+		}
+
+		else if (total < receive->send_progress.max) {
+			// never more than what is left of all its time
+			const u64 left = receive->send_progress.max - total;
+
+			timeout = (left < receive->send_progress.timeout) ? (u32) left : receive->send_progress.timeout;
+		}
+	}
+
+	return timeout;
+
+}
+
 // asked each time that what the deadline of the response has left is asked: the first time, by the first wait of its
 // sends, it keeps what its client had confirmed; when the deadline passed, a client that confirmed since then what the
 // least rate asks for is given the send timeout again, until all the time of the response ends
@@ -1413,22 +1456,13 @@ static bool http_response_renew (SocketDeadlineRenew *base, const bool passed) {
 	}
 
 	else {
-		const u64 total = now - receive->send_progress.started;
 		const u64 took = http_response_renew_took (receive, acked);
-		const u64 least = (receive->send_progress.min_rate * (now - receive->send_progress.base_time))
-			/ SOCKET_MILLISECONDS_PER_SECOND;
+		const u32 timeout = http_response_renew_time (receive, took, receive->send_progress.base_time, now);
 
-		// one that took nothing is never given more time, however little the least rate asks for in the moment that
-		// passed since its count started
-		if ((total >= receive->send_progress.max) || (took < least) || !took) {
-			receive->send_progress.ended = true;
-		}
+		if (!timeout) receive->send_progress.ended = true;
 
 		// a cerver that stops does not wait for a client that takes long: the deadline that runs is the last one
 		else if (!cerver_is_stopping (receive->cr->cerver)) {
-			// never more than what is left of all its time
-			const u64 left = receive->send_progress.max - total;
-			const u32 timeout = (left < receive->send_progress.timeout) ? (u32) left : receive->send_progress.timeout;
 			socket_deadline_create_milliseconds (&receive->send_deadline, timeout);
 
 			http_response_renew_base (receive, acked, now);
@@ -1535,7 +1569,11 @@ static void http_response_renew_leave (void) {
 }
 
 // the thread that sends the response is the one that asks, and the one before of its thread is not asked anymore
-static void http_response_renew_set (HttpReceive *receive, const bool starts, const u32 timeout) {
+// a piece of a stream has a deadline of its own, and its own count of what its client takes: the time between two
+// pieces is the one of its handler, and not the one of its client
+static void http_response_renew_set (
+	HttpReceive *receive, const bool starts, const bool fresh, const u32 timeout
+) {
 
 	if (starts) {
 		(void) memset (&receive->send_progress, 0, sizeof (receive->send_progress));
@@ -1549,8 +1587,13 @@ static void http_response_renew_set (HttpReceive *receive, const bool starts, co
 		}
 	}
 
-	// each piece of a stream has its own deadline
-	if (receive->stream.state == HTTP_STREAM_STATE_STARTED) receive->send_progress.armed = false;
+	else if (fresh) {
+		receive->send_progress.based = false;
+		receive->send_progress.timeout = timeout;
+	}
+
+	// the pieces of a stream of HTTP/2 are not renewed yet: each one has its own deadline
+	if (receive->http2 && http_response_renew_by_pieces (receive)) receive->send_progress.armed = false;
 
 	if (receive->send_progress.armed && !receive->send_progress.ended) {
 		http_response_renew_of_thread.base.deadline = &receive->send_deadline;
@@ -1575,15 +1618,18 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 	// the pieces of a stream renew its deadline, and what its client took so far still counts
 	const bool starts = !receive->send_deadline_set;
 
-	const bool fresh = starts || (receive->stream.state == HTTP_STREAM_STATE_STARTED);
+	// the end of a stream whose pieces are renewed is its last piece; without the renewal it keeps the deadline of
+	// the piece before, as it always did
+	const bool fresh = starts || (receive->stream.state == HTTP_STREAM_STATE_STARTED)
+		|| (receive->send_progress.armed && (receive->stream.state == HTTP_STREAM_STATE_ENDED));
 	const u32 timeout = http_response_send_timeout (http_receive);
 	if (fresh) {
 		socket_deadline_create_milliseconds (&receive->send_deadline, timeout);
 		receive->send_deadline_set = true;
 	}
 
-	// while its client takes it, a response that is not a stream is given its send timeout again when it passes
-	http_response_renew_set (receive, starts, timeout);
+	// while its client takes it, a response, or the piece of a stream, is given its send timeout again when it passes
+	http_response_renew_set (receive, starts, fresh, timeout);
 
 	// the waits of its thread for the client of this response are compared with the ones of the other threads of
 	// its pool: one that does not read does not keep its thread when the pool has no more of them
