@@ -68,7 +68,7 @@ static const HttpReceive *after_receive = NULL;
 
 static void after_gate_wait (void) {
 
-	while (!__atomic_load_n (&after_gate, __ATOMIC_SEQ_CST)) (void) usleep (AFTER_MICROSECONDS);
+	test_wait_until (__atomic_load_n (&after_gate, __ATOMIC_SEQ_CST));
 
 }
 
