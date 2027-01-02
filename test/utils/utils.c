@@ -26,6 +26,8 @@ int main (void) {
 
 	utils_tests_histogram ();
 
+	utils_tests_wait ();
+
 	(void) printf ("\nDone with UTILS tests!\n\n");
 
 	return 0;
