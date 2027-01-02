@@ -336,6 +336,7 @@ static const char *pools_kept_next_request = { "GET /pools/slow/next HTTP/1.1\r\
 static const char *pools_before_request = {
 	"GET /pools/slow/before HTTP/1.1\r\nHost: localhost\r\n\r\nGET /pools/slow/after HTTP/1.1\r\nHost: localhost\r\n\r\n"
 };
+static const char *pools_piece_request = { "GET /pools/slow/piece HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *pools_ahead_request = {
 	"GET /pools/slow/ahead HTTP/1.1\r\nHost: localhost\r\n\r\nGET /pools/slow/after HTTP/1.1\r\nHost: localhost\r\n\r\n"
 };
@@ -680,6 +681,29 @@ static void pools_after_handler (CerverHttpContext *context) {
 
 }
 
+// its thread sends the body of a response that was deferred, and that another thread started
+static void pools_piece_handler (CerverHttpContext *context) {
+
+	CerverHttpContext *held = __atomic_load_n (&pools_held_contexts[0], __ATOMIC_SEQ_CST);
+
+	char *large = pools_large_create ();
+
+	u8 failed = 0;
+	for (size_t sent = 0; !failed && (sent < POOLS_LARGE_SIZE); sent += POOLS_LARGE_PIECE) {
+		failed = cerver_http_response_stream_write (held, large + sent, POOLS_LARGE_PIECE);
+	}
+
+	if (failed) test_counter_add (&pools_held_failed);
+
+	free (large);
+
+	(void) cerver_http_response_stream_end (held);
+	(void) cerver_http_context_complete (held);
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_OK);
+
+}
+
 // little of it fits in its socket, so its thread waits for its client from the start
 static void pools_kept_handler (CerverHttpContext *context) {
 
@@ -767,6 +791,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (ahead_endpoint, HTTP_POOL_LOOP_NAME);
 
 	test_check_ptr (cerver_http_group_get (slow, "after", pools_after_handler));
+	test_check_ptr (cerver_http_group_get (slow, "piece", pools_piece_handler));
 	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
 	CerverHttpEndpoint *fast_endpoint = cerver_http_group_get (slow, "fast", pools_ok_handler);
@@ -3255,9 +3280,12 @@ static void pools_kept_take (const PoolsServer *server, const int fd, const size
 
 // a thread sends a response to a client that is slow, and then the next one of the same connection: it is watched from
 // its own start, never with what its client took of the one before. The other thread of the pool is busy in its handler
-static void pools_pressure_kept (const bool reads) {
+static void pools_pressure_kept (const bool reads, const bool deferred) {
 
 	pools_gate_reset ();
+	__atomic_store_n (&pools_held_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pools_held_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pools_held_contexts[0], NULL, __ATOMIC_SEQ_CST);
 
 	PoolsOptions options = pools_options_default ();
 	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
@@ -3278,8 +3306,27 @@ static void pools_pressure_kept (const bool reads) {
 	pools_server_wait (server, pools_slow_working, 1);
 	test_check_unsigned_eq (pools_cuts (server), 0, NULL);
 
-	const size_t length = strlen (pools_kept_next_request);
-	test_check (send (fd, pools_kept_next_request, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+	const char *next = deferred ? pools_held_request : pools_kept_next_request;
+	const size_t length = strlen (next);
+	test_check (send (fd, next, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	// this thread, that is not one of the pool, starts the response that was deferred: no one watches it until a thread of
+	// the pool sends its body
+	int piece = -1;
+	if (deferred) {
+		CerverHttpContext *held = NULL;
+		const double end = test_wait_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+		while (!held && (test_wait_now () < end)) {
+			held = __atomic_load_n (&pools_held_contexts[0], __ATOMIC_SEQ_CST);
+			pools_pause ();
+		}
+		test_check_ptr (held);
+		pools_server_wait (server, pools_slow_working, 1);
+
+		test_check_unsigned_eq (cerver_http_response_stream_begin (held), 0, NULL);
+		piece = pools_send (server, pools_piece_request);
+	}
+
 	pools_server_wait (server, pools_slow_working, POOLS_SLOW_THREADS);
 
 	const double start = test_wait_now ();
@@ -3293,6 +3340,11 @@ static void pools_pressure_kept (const bool reads) {
 	test_check_unsigned_eq (pools_cuts (server), reads ? 0 : 1, NULL);
 	if (!reads) test_check (took >= POOLS_KEPT_WATCHED, "a response ended before its own client was watched");
 
+	if (deferred) {
+		pools_expect_answer (piece, pools_status_ok);
+		test_check_unsigned_eq (__atomic_load_n (&pools_held_failed, __ATOMIC_SEQ_CST), reads ? 0 : 1, NULL);
+	}
+
 	(void) close (fd);
 
 	pools_gate_open ();
@@ -3302,9 +3354,13 @@ static void pools_pressure_kept (const bool reads) {
 
 }
 
-static void test_pools_pressure_kept (void) { pools_pressure_kept (true); }
+static void test_pools_pressure_kept (void) { pools_pressure_kept (true, false); }
 
-static void test_pools_pressure_kept_stopped (void) { pools_pressure_kept (false); }
+static void test_pools_pressure_kept_stopped (void) { pools_pressure_kept (false, false); }
+
+static void test_pools_pressure_kept_deferred (void) { pools_pressure_kept (true, true); }
+
+static void test_pools_pressure_kept_deferred_stopped (void) { pools_pressure_kept (false, true); }
 
 // what each client takes of its response before it stops, that pays for a minute, and the secs that are watched then
 #define POOLS_PAID_SIZE						(1 << 22)
@@ -3541,6 +3597,8 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_drip_enough);
 	test_run (test_pools_pressure_kept);
 	test_run (test_pools_pressure_kept_stopped);
+	test_run (test_pools_pressure_kept_deferred);
+	test_run (test_pools_pressure_kept_deferred_stopped);
 	test_run (test_pools_pressure_paid);
 	test_run (test_pools_pressure_paid_dear);
 	test_run (test_pools_pressure_paid_before);
