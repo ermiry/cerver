@@ -3,6 +3,44 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-52 (from 3.0b-51)
+
+HTTP/3 over QUIC and the relief of the pools, both off by default, and the end of a cerver that more than one thread
+tears down. Without turning them on, the requests and the responses of HTTP/1.1 and HTTP/2 are handled as before, with
+the two exceptions that are below. `struct _Cerver` changes its size.
+
+- **The size of `struct _Cerver` changed:** what was compiled with an older version has to be compiled again.
+- **HTTP/3 is served only after `cerver_http_set_http3 (http_cerver, true)`,** with TLS, the event loops and OpenSSL 3.5
+  or later. Each listener with TLS also takes the UDP port with the number of its TCP one: a firewall has to let it in.
+  Without TLS, with an older OpenSSL or with its UDP port taken, the cerver says it in its log and goes on with its
+  other protocols.
+- **The responses of HTTP/1.1 and HTTP/2 of a listener that serves HTTP/3 have the `Alt-Svc` header,** unless they have
+  their own. The clients remember it for a day: `Http3Settings` has its time, and whether it is sent.
+- **At the end of a drain, a client that still reads is cut when it took nothing for about half a second,** or when the
+  drain ends, and not the first time that its socket or its window is full.
+- **A 304 keeps the `Alt-Svc` header that the application set.**
+- **The tests ask for an OpenSSL with QUIC:** with an older one, `CERVER_TEST_QUIC=0` runs them without the ones that
+  need it.
+- **When two threads call `cerver_teardown ()`, only one tears the cerver down** and the other one waits for it. A
+  thread that the cerver waits for, like the one of a handler, gets 0 at once, and the cerver is still being torn
+  down. Only one thread can call `balancer_teardown ()` at a time.
+- **`balancer_teardown ()` can be called again when it kept the balancer:** one of its handlers or the thread of
+  `balancer_start ()` called it, or something did not end in its wait.
+- **The port of a cerver with event loops is not closed by a `cerver_teardown ()` whose loops did not end:** the call
+  that releases the cerver closes it.
+- **A handler that called `cerver_teardown ()` no longer keeps the memory of the cerver for good:** the next call,
+  from another thread, waits for that handler and releases it.
+- **`cerver_teardown ()` waits for `cerver_start ()` to return in its thread,** up to the drain timeout and 4 seconds
+  more, or without a limit when that timeout is 0. When it does not return, the cerver is not released, like one that
+  was not drained, and its port stays open. The drain starts after that wait, with its own time, so the call can take
+  up to twice the drain timeout and 8 seconds more, and what the admins take: who ends the process after a fixed time
+  has to count both.
+- **The thread of `cerver_start ()` can call `cerver_teardown ()`,** from the handler of a signal or an event, and the
+  cerver stops, but its memory and its port are released by another call, once `cerver_start ()` returned.
+- **A thread that the drain waits for, like the handler of an event loop or of a connection, can call
+  `cerver_teardown ()` also with a drain timeout of 0:** it waits 4 seconds and the grace instead of waiting for
+  itself without a limit. The next call closes the port and releases the cerver.
+
 ## 3.0b-51 (from 3.0b-50)
 
 The memory of the queue of a WebSocket with small messages. The API does not change, and neither does any public
