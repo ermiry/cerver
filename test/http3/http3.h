@@ -15,6 +15,8 @@ extern void http3_tests_response (void);
 
 extern void http3_tests_tunnel (void);
 
+extern void http3_tests_body (void);
+
 // the WebSockets of its tests, that a client of another library uses too
 extern void http3_tunnel_routes (CerverHttp *http_cerver);
 
