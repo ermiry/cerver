@@ -945,6 +945,146 @@ CERVER_PRIVATE u8 quic_parameters_write (const QuicParameters *parameters, QuicW
 
 #pragma endregion
 
+#pragma region buffers
+
+/** @internal @brief The bytes of a block of the ones that a stream received. */
+#define QUIC_INPUT_BLOCK_SIZE					4096
+/** @internal @brief The most pieces with gaps between them of a stream: 2^8. */
+#define QUIC_INPUT_SPANS_MAX					256
+
+/** @internal @brief Some bytes of a stream: #end is not included. */
+typedef struct QuicSpan {
+
+	/** @internal @brief The offset of the first one. */
+	u64 start;
+	/** @internal @brief The offset after the last one. */
+	u64 end;
+
+} QuicSpan;
+
+/** @internal @brief Some spans in order, none touches another. */
+typedef struct QuicSpans {
+
+	/** @internal @brief The spans, NULL without them. */
+	QuicSpan *spans;
+	/** @internal @brief How many. */
+	size_t count;
+	/** @internal @brief The room of #spans. */
+	size_t size;
+
+} QuicSpans;
+
+/** @internal @brief Whether some bytes overlap or touch a span. */
+CERVER_PRIVATE bool quic_spans_touches (const QuicSpans *spans, const u64 start, const u64 end);
+
+/** @internal @brief Whether a byte is in a span. */
+CERVER_PRIVATE bool quic_spans_has (const QuicSpans *spans, const u64 offset);
+
+/** @internal @brief Adds some bytes. @return 0 on success, 1 without memory: nothing changes */
+CERVER_PRIVATE u8 quic_spans_add (QuicSpans *spans, const u64 start, const u64 end);
+
+/** @internal @brief Removes some bytes. @return 0 on success, 1 without memory to split a span: nothing changes */
+CERVER_PRIVATE u8 quic_spans_remove (QuicSpans *spans, const u64 start, const u64 end);
+
+/** @internal @brief Releases the spans. */
+CERVER_PRIVATE void quic_spans_end (QuicSpans *spans);
+
+/** @internal @brief The bytes that this side sends, kept until they are acknowledged. */
+typedef struct QuicOutput {
+
+	/** @internal @brief The bytes, NULL without them. */
+	u8 *bytes;
+	/** @internal @brief The room of #bytes. */
+	size_t size;
+	/** @internal @brief Where the byte of #base is. */
+	size_t start;
+	/** @internal @brief The offset of the first byte that is kept: the ones before were acknowledged. */
+	u64 base;
+	/** @internal @brief The offset of the first byte that was never sent. */
+	u64 sent;
+	/** @internal @brief The offset after the last byte. */
+	u64 end;
+	/** @internal @brief The ones after #base that were acknowledged. */
+	QuicSpans acknowledged;
+	/** @internal @brief The ones that must be sent again. */
+	QuicSpans lost;
+
+} QuicOutput;
+
+/** @internal @brief Adds bytes at the end. @return 0 on success, 1 without memory */
+CERVER_PRIVATE u8 quic_output_append (QuicOutput *output, const u8 *data, const size_t length);
+
+/**
+ * @internal
+ * @brief The next bytes to send: first the ones that were lost.
+ *
+ * @param[in] limit the offset that the new ones do not pass
+ * @param[in] most the most bytes
+ * @param[out] offset where they start
+ * @param[out] bytes the bytes
+ * @return how many, 0 without them
+ */
+CERVER_PRIVATE size_t quic_output_next (
+	const QuicOutput *output, const u64 limit, const size_t most, u64 *offset, const u8 **bytes
+);
+
+/** @internal @brief The first bytes of the ones of quic_output_next () were sent. */
+CERVER_PRIVATE void quic_output_sent (QuicOutput *output, const u64 offset, const size_t length);
+
+/** @internal @brief Some bytes were acknowledged. @return 0 on success, 1 without memory */
+CERVER_PRIVATE u8 quic_output_acknowledged (QuicOutput *output, const u64 offset, const size_t length);
+
+/** @internal @brief Some bytes were lost: the ones that did not come in another packet are sent again. @return as above */
+CERVER_PRIVATE u8 quic_output_lost (QuicOutput *output, const u64 offset, const size_t length);
+
+/** @internal @brief Releases the bytes; the offsets stay. */
+CERVER_PRIVATE void quic_output_end (QuicOutput *output);
+
+/** @internal @brief What happened to some bytes that came. */
+typedef enum QuicInputResult {
+
+	/** @internal @brief They were taken, or they were already there. */
+	QUIC_INPUT_RESULT_TAKEN				= 0,
+	/** @internal @brief There are too many gaps: their packet must come again. */
+	QUIC_INPUT_RESULT_REFUSED			= 1,
+	/** @internal @brief There is no memory. */
+	QUIC_INPUT_RESULT_FAILED			= 2
+
+} QuicInputResult;
+
+/** @internal @brief The bytes of a stream that came and were not read; the room is by blocks, only of what came. */
+typedef struct QuicInput {
+
+	/** @internal @brief The blocks from the one of #read, NULL each one without bytes. */
+	u8 **blocks;
+	/** @internal @brief The room of #blocks. */
+	size_t size;
+	/** @internal @brief The offset of the first byte that was not read. */
+	u64 read;
+	/** @internal @brief The ones that came. */
+	QuicSpans received;
+
+} QuicInput;
+
+/** @internal @brief Takes some bytes; the ones that already came do not change. */
+CERVER_PRIVATE QuicInputResult quic_input_receive (
+	QuicInput *input, const u64 offset, const u8 *data, const size_t length
+);
+
+/** @internal @brief The bytes that can be read, without a gap. */
+CERVER_PRIVATE u64 quic_input_ready (const QuicInput *input);
+
+/** @internal @brief The first of them that are together in memory. @return how many, 0 without them */
+CERVER_PRIVATE size_t quic_input_peek (const QuicInput *input, const u8 **data);
+
+/** @internal @brief Some of the bytes that are ready were read. */
+CERVER_PRIVATE void quic_input_read (QuicInput *input, const size_t length);
+
+/** @internal @brief Releases the bytes. */
+CERVER_PRIVATE void quic_input_end (QuicInput *input);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
