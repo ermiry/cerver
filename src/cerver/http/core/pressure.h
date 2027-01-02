@@ -145,6 +145,17 @@ CERVER_HIDDEN void http_pressure_blocked (const HttpReceive *http_receive, const
 
 /**
  * @internal
+ * @brief Asks the kernel what the peer of a socket confirmed since it was connected.
+ *
+ * @param[in] sock_fd the socket
+ * @param[out] acked the bytes that its peer confirmed, of everything that the connection sent; only set when known
+ * @param[out] closed its peer says now that it has no room for a segment more; false in a kernel that does not tell it
+ * @return false when the kernel does not tell the bytes that were confirmed
+ */
+CERVER_HIDDEN bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed);
+
+/**
+ * @internal
  * @brief Whether the response of a request is the one that its thread ended to relieve its pool.
  *
  * @param[in] http_receive the request

@@ -866,7 +866,7 @@ static void http_pressure_far (HttpPressureWatch *watch, const u32 round_trip) {
 
 // the bytes that the peer of a socket confirmed since it was connected, and whether it says now that it has no room
 // for a segment more: a kernel that does not tell its window is one whose client always has room
-static bool http_pressure_acked (HttpPressureWatch *watch, const int sock_fd, u64 *acked, bool *closed) {
+static bool http_pressure_watch_acked (HttpPressureWatch *watch, const int sock_fd, u64 *acked, bool *closed) {
 
 	struct tcp_info info;
 	(void) memset (&info, 0, sizeof (struct tcp_info));
@@ -878,7 +878,7 @@ static bool http_pressure_acked (HttpPressureWatch *watch, const int sock_fd, u6
 	if (known) {
 		*acked = (u64) info.tcpi_bytes_acked;
 
-		http_pressure_far (watch, info.tcpi_rtt);
+		if (watch) http_pressure_far (watch, info.tcpi_rtt);
 	}
 
 	*closed = false;
@@ -890,6 +890,12 @@ static bool http_pressure_acked (HttpPressureWatch *watch, const int sock_fd, u6
 	#endif
 
 	return known;
+
+}
+
+bool http_pressure_acked (const int sock_fd, u64 *acked, bool *closed) {
+
+	return http_pressure_watch_acked (NULL, sock_fd, acked, closed);
 
 }
 
@@ -907,7 +913,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 		http_pressure_wait_resumes (watch);
 
 		if (!watch->started) {
-			const bool measured = http_pressure_acked (watch, sock_fd, &acked, &closed);
+			const bool measured = http_pressure_watch_acked (watch, sock_fd, &acked, &closed);
 
 			http_pressure_starts (watch, measured, acked);
 
@@ -922,7 +928,7 @@ static bool http_pressure_tick (SocketWaitWatch *base, const int sock_fd) {
 
 	if (!told && starts && http_pressure_looked_lately (watch)) return false;
 
-	const bool measured = watch->measured && http_pressure_acked (watch, sock_fd, &acked, &closed)
+	const bool measured = watch->measured && http_pressure_watch_acked (watch, sock_fd, &acked, &closed)
 		&& (acked >= watch->first);
 
 	const u64 confirmed = measured ? (acked - watch->first) : 0;
@@ -1131,7 +1137,7 @@ bool http_pressure_stream_wait (
 	// stream just closed
 	u64 acked = 0;
 	bool full = false;
-	const bool confirmed = (!own || !watch->own) && http_pressure_acked (watch, sock_fd, &acked, &full);
+	const bool confirmed = (!own || !watch->own) && http_pressure_watch_acked (watch, sock_fd, &acked, &full);
 
 	const u64 taken = own ? sent : acked;
 	const bool known = own || confirmed;
@@ -1179,7 +1185,7 @@ bool http_pressure_stream_wait (
 	if (!watch->far_known) {
 		u64 of_connection = 0;
 		bool of_connection_full = false;
-		(void) http_pressure_acked (watch, sock_fd, &of_connection, &of_connection_full);
+		(void) http_pressure_watch_acked (watch, sock_fd, &of_connection, &of_connection_full);
 	}
 
 	const bool measured = watch->measured && known && (taken >= watch->first);
