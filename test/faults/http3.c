@@ -16,6 +16,7 @@
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/pool.h>
 #include <cerver/http/http3/http3.h>
+#include <cerver/http/requests/body.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -66,6 +67,9 @@ typedef struct FaultsHttp3 {
 
 static FaultsHttp3 *faults_http3 = NULL;
 
+// the requests whose body did not have its last event; only the loop of the cerver changes it
+static long faults_http3_takes = 0;
+
 #pragma region server
 
 static void faults_http3_text (CerverHttpContext *context) {
@@ -101,6 +105,78 @@ static void faults_http3_upload (CerverHttpContext *context) {
 
 }
 
+typedef struct FaultsHttp3Take {
+
+	size_t length;
+	bool same;
+
+} FaultsHttp3Take;
+
+static void faults_http3_taken (CerverHttpContext *context, const FaultsHttp3Take *take, const bool ended) {
+
+	const bool same = take->same && (take->length == FAULTS_HTTP3_UPLOAD);
+
+	if (ended) (void) cerver_http_response_send_text (context, same ? "same" : "none", 4);
+	else (void) cerver_http_response_send_json_error (context, HTTP_STATUS_INTERNAL_SERVER_ERROR, "cut");
+
+}
+
+static void faults_http3_take (FaultsHttp3Take *take, const void *piece, const size_t length) {
+
+	take->same = take->same && ((take->length + length) <= FAULTS_HTTP3_UPLOAD)
+		&& !memcmp (piece, faults_http3->large + take->length, length);
+	take->length += length;
+
+}
+
+static void faults_http3_piece (
+	CerverHttpContext *context, const CerverHttpBodyEvent event, const void *piece, const size_t length, void *data
+) {
+
+	FaultsHttp3Take *take = (FaultsHttp3Take *) data;
+
+	if (event == CERVER_HTTP_BODY_EVENT_PIECE) faults_http3_take (take, piece, length);
+
+	else {
+		faults_http3_taken (context, take, event == CERVER_HTTP_BODY_EVENT_END);
+		(void) cerver_http_context_complete (context);
+		faults_http3_takes -= 1;
+		free (take);
+	}
+
+}
+
+// the body comes by pieces to the loop of its request
+static void faults_http3_receive (CerverHttpContext *context) {
+
+	FaultsHttp3Take *take = (FaultsHttp3Take *) calloc (1, sizeof (FaultsHttp3Take));
+	if (take) take->same = true;
+
+	// its method can be called as soon as this handler returns, never before
+	const bool taken = take && !cerver_http_request_body_receive (context, faults_http3_piece, take);
+
+	if (taken) faults_http3_takes += 1;
+	else (void) cerver_http_response_send_json_error (context, HTTP_STATUS_INTERNAL_SERVER_ERROR, "cut");
+
+	if (!taken) free (take);
+
+}
+
+// or a thread waits for its pieces
+static void faults_http3_read (CerverHttpContext *context) {
+
+	FaultsHttp3Take take = { 0, true };
+	char buffer[FAULTS_HTTP3_PIECE];
+
+	ssize_t got = 0;
+	while ((got = cerver_http_request_body_read (context, buffer, sizeof (buffer))) > 0) {
+		faults_http3_take (&take, buffer, (size_t) got);
+	}
+
+	faults_http3_taken (context, &take, !got);
+
+}
+
 static void faults_http3_message (CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size) {
 
 	(void) cerver_http_web_socket_send (web_socket, type, data, size);
@@ -121,6 +197,9 @@ static void faults_http3_routes (CerverHttp *http_cerver) {
 		test_check_ptr (cerver_http_group_get (group, "large", faults_http3_large));
 		test_check_ptr (cerver_http_group_get (group, "stream", faults_http3_stream));
 		test_check_ptr (cerver_http_group_post (group, "upload", faults_http3_upload));
+		CerverHttpEndpoint *pieces = cerver_http_group_post (group, "pieces", i ? faults_http3_read : faults_http3_receive);
+		test_check_ptr (pieces);
+		cerver_http_endpoint_set_body_streaming (pieces, true);
 		test_check_ptr (cerver_http_group_web_socket_add (group, "socket", &handlers));
 	}
 
@@ -164,6 +243,7 @@ static void faults_http3_stop (FaultsHttp3 *faults) {
 	(void) cerver_shutdown (faults->cerver);
 	(void) pthread_join (faults->thread, NULL);
 	test_check_unsigned_eq (cerver_teardown (faults->cerver), 0, NULL);
+	test_check_true (!faults_http3_takes);
 
 }
 
@@ -212,6 +292,11 @@ static void faults_http3_ask (FaultsHttp3 *faults, H3Client *client, const char 
 		client, "POST", path, faults->large, FAULTS_HTTP3_UPLOAD, i ? FAULTS_HTTP3_UPLOAD : -1
 	);
 
+	(void) snprintf (path, sizeof (path), "/%s/pieces", place);
+	for (unsigned int i = 0; i < 2; i++) (void) h3_client_ask (
+		client, "POST", path, faults->large, FAULTS_HTTP3_UPLOAD, i ? FAULTS_HTTP3_UPLOAD : -1
+	);
+
 	(void) snprintf (path, sizeof (path), "/%s/socket", place);
 	H3Exchange *socket = h3_client_tunnel (client, path);
 	static const u8 hello[] = { 0x82, 0x85, 0, 0, 0, 0, 'h', 'e', 'l', 'l', 'o' };
@@ -231,8 +316,7 @@ static void faults_http3_ask (FaultsHttp3 *faults, H3Client *client, const char 
 	faults_http3_check (faults, &client->exchanges[first], 4, "text");
 	faults_http3_check (faults, &client->exchanges[first + 1], FAULTS_HTTP3_LARGE, faults->large);
 	faults_http3_check (faults, &client->exchanges[first + 2], (size_t) FAULTS_HTTP3_PIECE * FAULTS_HTTP3_PIECES, NULL);
-	faults_http3_check (faults, &client->exchanges[first + 4], 4, "same");
-	faults_http3_check (faults, &client->exchanges[first + 5], 4, "same");
+	for (size_t i = 4; i < 8; i++) faults_http3_check (faults, &client->exchanges[first + i], 4, "same");
 
 }
 
