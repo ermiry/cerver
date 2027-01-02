@@ -2461,6 +2461,320 @@ CERVER_HIDDEN void quic_connection_prepare (QuicConnection *connection, const Qu
 
 #pragma endregion
 
+#pragma region endpoint
+
+/** @internal @brief The bytes of all the ids of a server: the number of its thread, and the rest at random. */
+#define QUIC_ENDPOINT_ID_SIZE					9
+/** @internal @brief The handshakes of a thread that did not end, after which a client has to prove its address. */
+#define QUIC_ENDPOINT_HALF_RETRY				256
+/** @internal @brief The hellos that wait for their turn in a thread. */
+#define QUIC_ENDPOINT_HELLOS_MAX				256
+/** @internal @brief The ones that failed in a second, with the same effect. */
+#define QUIC_ENDPOINT_FAILED_RETRY				256
+/** @internal @brief The ones after which no more of them start. */
+#define QUIC_ENDPOINT_HALF_MAX					4096
+/** @internal @brief The ones of an address that proved itself with a Retry. */
+#define QUIC_ENDPOINT_HALF_ADDRESS				256
+/** @internal @brief The time that a client has to end its handshake. */
+#define QUIC_ENDPOINT_HALF_TIME					10000000
+/** @internal @brief The connections that ended and still answer. */
+#define QUIC_ENDPOINT_CLOSED_MAX				4096
+/** @internal @brief The datagrams that a connection sends before the other ones have their turn. */
+#define QUIC_ENDPOINT_TURN						10
+/** @internal @brief The answers without a connection that wait to be sent. */
+#define QUIC_ENDPOINT_ANSWERS_MAX				64
+/** @internal @brief The largest one of them. */
+#define QUIC_ENDPOINT_ANSWER_SIZE				256
+/** @internal @brief The ones of each type in a second; a Retry has no limit. */
+#define QUIC_ENDPOINT_ANSWERS_SECOND			1000
+
+/**
+ * @internal
+ * @brief Who uses the connections, always in their thread. A connection can be closed inside of any of these methods.
+ */
+typedef struct QuicOwner {
+
+	/** @internal @brief The handshake ended. @return the first argument of the others, NULL to close the connection */
+	void *(*opened) (void *endpoint_owner, QuicConnection *connection);
+	/** @internal @brief Something came for a stream, or there is a new one. */
+	void (*readable) (void *owner, QuicConnection *connection);
+	/** @internal @brief The streams can have more room. */
+	void (*writable) (void *owner, QuicConnection *connection);
+	/** @internal @brief The connection ended: its streams can not be used after it. Only after #opened gave an owner. */
+	void (*closed) (void *owner, const u64 error, const bool application);
+
+} QuicOwner;
+
+/** @internal @brief How an endpoint works. */
+typedef struct QuicEndpointSettings {
+
+	/** @internal @brief The context of TLS, with its ALPN. */
+	CryptoTlsContext *context;
+	/** @internal @brief What each connection lets; it is copied. */
+	const QuicParameters *parameters;
+	/** @internal @brief The secrets of the server, they live more than the endpoint. */
+	const QuicSecrets *secrets;
+	/** @internal @brief Who uses the connections; it is copied. */
+	QuicOwner owner;
+	/** @internal @brief The first argument of #QuicOwner opened. */
+	void *endpoint_owner;
+	/** @internal @brief The number of its thread. */
+	u8 loop;
+	/** @internal @brief How many threads. */
+	u8 n_loops;
+	/** @internal @brief The most connections, 0 without a limit. */
+	size_t connections_max;
+	/** @internal @brief The hellos wait for quic_endpoint_greet (): each one is expensive, and the owner chooses when. */
+	bool greets;
+	/** @internal @brief Every client proves its address first, and not only when many wait. */
+	bool retries;
+
+} QuicEndpointSettings;
+
+/** @internal @brief What an endpoint did with a datagram. */
+typedef enum QuicEndpointResult {
+
+	/** @internal @brief It was read, answered or dropped. */
+	QUIC_ENDPOINT_RESULT_TAKEN				= 0,
+	/** @internal @brief It is of another thread: the first byte of its id is the number of it. */
+	QUIC_ENDPOINT_RESULT_OTHER				= 1
+
+} QuicEndpointResult;
+
+struct QuicEntry;
+
+/** @internal @brief An id that leads to a connection. */
+typedef struct QuicEntryKey {
+
+	/** @internal @brief The id. */
+	QuicConnectionId id;
+	/** @internal @brief Its hash. */
+	u64 hash;
+	/** @internal @brief It is in the table. */
+	bool used;
+	/** @internal @brief The client chose it: it is only of its address. */
+	bool chosen;
+	/** @internal @brief Its connection. */
+	struct QuicEntry *entry;
+	/** @internal @brief The next one of the same place. */
+	struct QuicEntryKey *next;
+
+} QuicEntryKey;
+
+/** @internal @brief A list of connections. */
+typedef struct QuicEntryList {
+
+	/** @internal @brief The first one. */
+	struct QuicEntry *first;
+	/** @internal @brief The last one. */
+	struct QuicEntry *last;
+	/** @internal @brief How many. */
+	size_t count;
+
+} QuicEntryList;
+
+/** @internal @brief The place of a connection in a list. */
+typedef struct QuicEntryLink {
+
+	/** @internal @brief The one before it. */
+	struct QuicEntry *previous;
+	/** @internal @brief The one after it. */
+	struct QuicEntry *next;
+	/** @internal @brief It is in the list. */
+	bool linked;
+
+} QuicEntryLink;
+
+/** @internal @brief A connection of an endpoint, or what is left of one that ended. */
+typedef struct QuicEntry {
+
+	/** @internal @brief Its endpoint. */
+	struct QuicEndpoint *endpoint;
+	/** @internal @brief The connection, NULL when it ended. */
+	QuicConnection *connection;
+	/** @internal @brief The ids of this side, and the one that the client chose. */
+	QuicEntryKey keys[QUIC_IDS_MAX + 1];
+
+	/** @internal @brief The address of the client; in a connection, the first one. */
+	struct sockaddr_storage peer;
+	/** @internal @brief The one of this side. */
+	struct sockaddr_storage local;
+
+	/** @internal @brief The owner was told, and gave its data. */
+	bool opened;
+	/** @internal @brief Its data. */
+	void *owner;
+	/** @internal @brief The handshake did not end. */
+	bool half;
+	/** @internal @brief The client proved its address with a Retry. */
+	bool proved;
+	/** @internal @brief When the handshake is given up. */
+	u64 half_end;
+
+	/** @internal @brief Its place in the ones that can have something to send. */
+	QuicEntryLink ready;
+	/** @internal @brief The datagrams of its turn. */
+	unsigned int turn;
+	/** @internal @brief Its place in the handshakes, in the ones that work or in the ones that ended. */
+	QuicEntryLink group;
+
+	/** @internal @brief Its place in the heap of times, plus 1; 0 when it is not there. */
+	size_t place;
+	/** @internal @brief Its time. */
+	u64 time;
+
+	/** @internal @brief The close that is said again, NULL when the client is the one that closed. */
+	u8 *close;
+	/** @internal @brief The bytes of #close. */
+	size_t close_length;
+	/** @internal @brief The datagrams that came after the end. */
+	u64 close_count;
+	/** @internal @brief Their bytes. */
+	u64 close_received;
+	/** @internal @brief The bytes of the answers. */
+	u64 close_sent;
+	/** @internal @brief One must be sent. */
+	bool close_due;
+
+} QuicEntry;
+
+/** @internal @brief An answer to a datagram without a connection. */
+typedef struct QuicAnswer {
+
+	/** @internal @brief Who gets it. */
+	struct sockaddr_storage peer;
+	/** @internal @brief The address that it leaves from. */
+	struct sockaddr_storage local;
+	/** @internal @brief Its bytes. */
+	u8 bytes[QUIC_ENDPOINT_ANSWER_SIZE];
+	/** @internal @brief How many. */
+	size_t length;
+
+} QuicAnswer;
+
+/** @internal @brief The answers of a type, that have a limit for each second. */
+typedef struct QuicAnswerLimit {
+
+	/** @internal @brief When the second started. */
+	u64 start;
+	/** @internal @brief The ones since then. */
+	unsigned int count;
+
+} QuicAnswerLimit;
+
+/** @internal @brief A hello that waits, with its bytes after it. */
+typedef struct QuicHello {
+
+	/** @internal @brief The next one of its type. */
+	struct QuicHello *next;
+	/** @internal @brief Its datagram, that points to #bytes. */
+	Datagram datagram;
+	/** @internal @brief Its bytes. */
+	u8 bytes[];
+
+} QuicHello;
+
+/** @internal @brief The hellos of a type that wait, in their order. */
+typedef struct QuicHellos {
+
+	/** @internal @brief The first one. */
+	QuicHello *first;
+	/** @internal @brief The last one. */
+	QuicHello *last;
+
+} QuicHellos;
+
+/** @internal @brief The connections of a thread; it does not know its sockets. Only its thread uses it. */
+typedef struct QuicEndpoint {
+
+	/** @internal @brief How it works. */
+	QuicEndpointSettings settings;
+	/** @internal @brief What each connection lets. */
+	QuicParameters parameters;
+	/** @internal @brief No more connections are taken. */
+	bool closing;
+	/** @internal @brief The last time that the caller gave. */
+	u64 now;
+
+	/** @internal @brief The ids, by their hash. */
+	QuicEntryKey **table;
+	/** @internal @brief The places of #table, a power of two. */
+	size_t table_size;
+	/** @internal @brief The ids of the table. */
+	size_t table_count;
+
+	/** @internal @brief The connections whose handshake did not end. */
+	QuicEntryList half;
+	/** @internal @brief How many of them proved their address with a Retry. */
+	size_t half_proved;
+	/** @internal @brief The connections. */
+	QuicEntryList live;
+	/** @internal @brief The ones that ended, the oldest one first. */
+	QuicEntryList closed;
+	/** @internal @brief The ones that can have something to send. */
+	QuicEntryList ready;
+
+	/** @internal @brief The entries by their time: the first one is the next. */
+	QuicEntry **heap;
+	/** @internal @brief The places of #heap; each entry has its own. */
+	size_t heap_size;
+	/** @internal @brief How many. */
+	size_t heap_count;
+
+	/** @internal @brief The answers that wait. */
+	QuicAnswer *answers;
+	/** @internal @brief The first one. */
+	size_t answers_start;
+	/** @internal @brief How many. */
+	size_t answers_count;
+	/** @internal @brief The hellos of the clients that proved their address, that go first. */
+	QuicHellos hellos_proved;
+	/** @internal @brief The other ones. */
+	QuicHellos hellos;
+	/** @internal @brief How many wait, of the two. */
+	size_t hellos_count;
+	/** @internal @brief The ones that had no place. */
+	u64 hellos_dropped;
+	/** @internal @brief The handshakes that failed in this second. */
+	QuicAnswerLimit failed;
+	/** @internal @brief The limit of the version negotiations. */
+	QuicAnswerLimit negotiations;
+	/** @internal @brief The limit of the closes. */
+	QuicAnswerLimit closes;
+	/** @internal @brief The limit of the stateless resets. */
+	QuicAnswerLimit resets;
+
+} QuicEndpoint;
+
+/** @internal @brief Makes an endpoint. @return the endpoint, NULL without memory or without QUIC in the provider */
+CERVER_PRIVATE QuicEndpoint *quic_endpoint_create (const QuicEndpointSettings *settings);
+
+/** @internal @brief Deletes an endpoint with its connections, without a word to their peers; it can be NULL. */
+CERVER_PRIVATE void quic_endpoint_delete (void *endpoint_ptr);
+
+/** @internal @brief Gives a datagram to its connection, or answers it. @param[in,out] datagram it is opened in its place */
+CERVER_PRIVATE QuicEndpointResult quic_endpoint_receive (QuicEndpoint *endpoint, Datagram *datagram, const u64 now);
+
+/** @internal @brief Takes the first hello that waits. @return false without one, or when the answers have to be sent first */
+CERVER_PRIVATE bool quic_endpoint_greet (QuicEndpoint *endpoint, const u64 now);
+
+/** @internal @brief The next datagram of any connection. It is called until it has none: one that waits for it has no clock. @param[in] size the room of its bytes @return false without one */
+CERVER_PRIVATE bool quic_endpoint_send (QuicEndpoint *endpoint, Datagram *datagram, const size_t size, const u64 now);
+
+/** @internal @brief When quic_endpoint_expire () must be called, #QUIC_TIME_NEVER without a reason. */
+CERVER_PRIVATE u64 quic_endpoint_deadline (const QuicEndpoint *endpoint);
+
+/** @internal @brief Does what its time came. */
+CERVER_PRIVATE void quic_endpoint_expire (QuicEndpoint *endpoint, const u64 now);
+
+/** @internal @brief The owner wrote in a stream, or closed the connection, out of its methods. */
+CERVER_PRIVATE void quic_endpoint_wake (QuicEndpoint *endpoint, const QuicConnection *connection);
+
+/** @internal @brief No more connections are taken, and the ones that are there are closed; it is said once. */
+CERVER_PRIVATE void quic_endpoint_close (QuicEndpoint *endpoint);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
