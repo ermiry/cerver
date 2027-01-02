@@ -930,7 +930,6 @@ static void test_endpoint_retry (void) {
 
 }
 
-// an address that proved itself can not have all the places; the ones that did not prove it do not count against it
 // the hellos wait until they are asked for: the ones that proved their address go first, and one without a place is lost
 static void test_endpoint_hellos (void) {
 
@@ -1066,6 +1065,7 @@ static void test_endpoint_hello_parts (void) {
 
 }
 
+// an address that proved itself can not have all the places; the ones that did not prove it do not count against it
 static void endpoint_check_address (const bool six) {
 
 	endpoint_six = six;
@@ -1270,7 +1270,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_blind);
 		test_run (test_endpoint_retry);
 		test_run (test_endpoint_hellos);
-	test_run (test_endpoint_hello_parts);
+		test_run (test_endpoint_hello_parts);
 		test_run (test_endpoint_address);
 		test_run (test_endpoint_places);
 		test_run (test_endpoint_closed);
