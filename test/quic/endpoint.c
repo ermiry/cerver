@@ -1379,6 +1379,22 @@ static void test_endpoint_site (void) {
 
 }
 
+// an address asks for all the turns: half of them are for the other ones
+static void endpoint_crowd (EndpointTest *test, const u32 number) {
+
+	test->endpoint->settings.greets = true;
+
+	for (u16 i = 0; i < QUIC_ENDPOINT_HELLOS_MAX; i++) {
+		endpoint_ping (test, ENDPOINT_TEST_HOST, (u16) (6000 + i), number + 1 + i);
+	}
+	test_check_unsigned_eq (test->endpoint->hellos_count, QUIC_ENDPOINT_HELLOS_MAX / 2, "an address took the turns of all");
+
+	endpoint_ping (test, ENDPOINT_TEST_HOST + 1, 4001, number + 1 + QUIC_ENDPOINT_HELLOS_MAX);
+	test_check_unsigned_eq (test->endpoint->hellos_count, (QUIC_ENDPOINT_HELLOS_MAX / 2) + 1, NULL);
+	test_check_true (!test->endpoint->hellos_dropped);
+
+}
+
 // an address that has all its places does not take the ones of the hellos that wait for their turn, and a packet that does
 // not open does not make a handshake leave
 static void test_endpoint_site_waits (void) {
@@ -1417,6 +1433,15 @@ static void test_endpoint_site_waits (void) {
 	test_check_false (endpoint_waits (&test, &last));
 	test_check (endpoint_waits (&test, &first), "a handshake left for a packet that does not open");
 
+	// once its handshakes can leave their places it can wait
+	number += 1;
+	endpoint_crowd (&test, number);
+
+	endpoint_delete (&test);
+
+	// the same without any handshake
+	endpoint_create (&test, 0);
+	endpoint_crowd (&test, 1);
 	endpoint_delete (&test);
 
 }
