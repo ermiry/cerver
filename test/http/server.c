@@ -5317,6 +5317,103 @@ static void test_server_pressure_late (void) {
 
 }
 
+// the tenths of a second that a client waits before it reads, what it reads in each one after them, four times the
+// least that is asked; the tenths of a second that it has read when the requests arrive; those requests; and the
+// seconds in which its response ends
+#define SERVER_TEST_PRESSURE_AGAIN_DELAY		150
+#define SERVER_TEST_PRESSURE_AGAIN_PIECE		3277
+#define SERVER_TEST_PRESSURE_AGAIN_READS		10
+#define SERVER_TEST_PRESSURE_AGAIN_WAITING		(SERVER_TEST_PRESSURE_THREADS * 2)
+#define SERVER_TEST_PRESSURE_AGAIN_SOON			3.0
+
+// a client that did not read for fifteen seconds, with no request waiting, and that reads again well over the least
+// that is asked: its response went on, as no pool needed its thread. Then twice as many requests as the pool has
+// threads wait, with its other threads waiting for clients that read fast: its speed of the last seconds is over the
+// minimum, the one since its response first waited for it is not yet, so it is the one that ends, and only it
+static void test_server_pressure_again (void) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS - 1] = { "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	ServerTestPressureReader fast[SERVER_TEST_PRESSURE_THREADS - 1];
+	pthread_t fast_threads[SERVER_TEST_PRESSURE_THREADS - 1];
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		fast[idx] = (ServerTestPressureReader) { -1, false, false, 0, 0, 0, false, 0, 0, 0, false, 0 };
+		fast[idx].fd = server_test_pressure_client (server->port, addresses[idx]);
+
+		test_check_int_eq (pthread_create (&fast_threads[idx], NULL, server_test_pressure_reader, &fast[idx]), 0, NULL);
+	}
+
+	ServerTestPressureReader again = {
+		-1, false, false, 0, SERVER_TEST_PRESSURE_AGAIN_PIECE, 0, false, 0, 0, SERVER_TEST_PRESSURE_AGAIN_DELAY, false,
+		0
+	};
+	again.fd = server_test_pressure_client (server->port, "127.0.0.2");
+
+	pthread_t again_thread;
+	test_check_int_eq (pthread_create (&again_thread, NULL, server_test_pressure_reader, &again), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&big_started, SERVER_TEST_PRESSURE_THREADS, TEST_WAIT_SECONDS),
+		SERVER_TEST_PRESSURE_THREADS, NULL
+	);
+
+	// by the clock, and not by the sleeps that a loaded machine makes longer: the requests arrive a second after the
+	// client reads again, when its speed since the first wait is still far from the minimum
+	const double started = test_wait_now ();
+	const unsigned int parts = SERVER_TEST_PRESSURE_AGAIN_DELAY + SERVER_TEST_PRESSURE_AGAIN_READS;
+	const double until = started + ((double) parts / 10.0);
+	while (test_wait_now () < until) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a response ended without pressure");
+	test_check_false (__atomic_load_n (&again.ended, __ATOMIC_SEQ_CST));
+
+	int waiting[SERVER_TEST_PRESSURE_AGAIN_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_AGAIN_WAITING; idx++) {
+		waiting[idx] = server_test_connect (server->port);
+		server_test_send (waiting[idx], ok_request);
+	}
+
+	const double pressed = test_wait_now ();
+	while (
+		!__atomic_load_n (&again.ended, __ATOMIC_SEQ_CST)
+		&& ((test_wait_now () - pressed) < SERVER_TEST_PRESSURE_AGAIN_SOON)
+	) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	const double ended = test_wait_now () - pressed;
+	const bool was_ended = __atomic_load_n (&again.ended, __ATOMIC_SEQ_CST);
+	const u64 cuts = server_test_pressure_cuts (server);
+
+	__atomic_store_n (&again.stop, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (again_thread, NULL), 0, NULL);
+
+	(void) fprintf (
+		stderr, "AGAIN ended %d, %.2f s after the requests, %.2f s after its response: %zu bytes read, %u cuts\n",
+		was_ended, ended, pressed - started, again.read, (unsigned int) cuts
+	);
+
+	test_check (was_ended, "the client that reads again kept its thread with its whole speed under the least");
+	test_check_unsigned_eq (cuts, 1, "a response of a client that reads fast ended");
+	test_check (again.read < SERVER_TEST_BIG_RESPONSE_SIZE, NULL);
+
+	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) {
+		test_check_false (__atomic_load_n (&fast[idx].ended, __ATOMIC_SEQ_CST));
+
+		__atomic_store_n (&fast[idx].stop, true, __ATOMIC_SEQ_CST);
+		test_check_int_eq (pthread_join (fast_threads[idx], NULL), 0, NULL);
+		(void) close (fast[idx].fd);
+	}
+
+	(void) close (again.fd);
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_AGAIN_WAITING; idx++) (void) close (waiting[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
 #define SERVER_TEST_PRESSURE_IDLE				2
 #define SERVER_TEST_PRESSURE_IDLE_SECONDS		5
 
@@ -9260,6 +9357,7 @@ void http_tests_pressure (void) {
 			test_run (test_server_pressure_idle);
 			test_run (test_server_pressure_kept);
 			test_run (test_server_pressure_late);
+			test_run (test_server_pressure_again);
 		}
 
 		const double stopped = test_wait_now ();
