@@ -294,7 +294,7 @@ typedef struct Http2RequestHead {
 	/** @internal @brief The limits of the target and of the fields, the ones of the requests of HTTP/1.1. */
 	CerverHttpParserLimits limits;
 
-	/** @internal @brief A request without a host, or with an empty authority, is malformed: the rule of HTTP/3 (RFC 9114 section 4.3.1). */
+	/** @internal @brief A request without a host, or with an empty one, is malformed: the rule of HTTP/3 (RFC 9114 section 4.3.1). */
 	bool needs_host;
 
 	/** @internal @brief The peer was not told that it can use :protocol, so a request with it is malformed (RFC 8441 section 4). */

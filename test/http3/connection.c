@@ -1206,6 +1206,10 @@ static void test_connection_authority (void) {
 	connection_fields (&bytes, ":method", "GET", ":scheme", "https", ":authority", "", ":path", "/", NULL);
 	connection_check_reset (&bytes, true, HTTP3_ERROR_MESSAGE_ERROR, "");
 
+	connection_begin (&bytes);
+	connection_fields (&bytes, ":method", "GET", ":scheme", "https", ":path", "/", "host", "", NULL);
+	connection_check_reset (&bytes, true, HTTP3_ERROR_MESSAGE_ERROR, "");
+
 }
 
 // a server that did not offer the extended CONNECT takes none (RFC 9220 section 3)

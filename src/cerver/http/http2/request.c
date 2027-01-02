@@ -405,6 +405,8 @@ static Http2RequestError http2_request_head_host (Http2RequestHead *head, const 
 		return HTTP2_REQUEST_ERROR_TARGET;
 	}
 
+	if (head->needs_host && !field->value_length) return HTTP2_REQUEST_ERROR_HOST;
+
 	if (!http2_request_head_keep (head, field->value, field->value_length, &head->host)) {
 		return HTTP2_REQUEST_ERROR_MEMORY;
 	}
