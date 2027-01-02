@@ -372,6 +372,8 @@
 #define SERVER_ORDER_ENDLESS_SIZE			(1 << 25)
 #define SERVER_ORDER_WAITS_SIZE				(1 << 21)
 #define SERVER_DRIP_PIECE					4096
+// in ms, more than the time between two looks of the threads of a pool and less than the one that an end counts
+#define SERVER_DRIP_LEAVES					150
 #define SERVER_PAUSE_SIZE					(HTTP_CONNECTION_OUTPUT_LIMIT + (1 << 21))
 // the milliseconds that a handler takes before it writes more
 #define SERVER_PAUSE_LONG					6000
@@ -902,7 +904,18 @@ static void server_order_waits_handler (CerverHttpContext *context) {
 
 }
 
-// GET /member/stream
+static void server_order_sleep (const unsigned int milliseconds) {
+
+	const struct timespec pause = {
+		(time_t) (milliseconds / SERVER_TEST_MILLISECONDS),
+		(long) (milliseconds % SERVER_TEST_MILLISECONDS) * SERVER_TEST_NANOSECONDS_PER_MILLISECOND
+	};
+
+	(void) nanosleep (&pause, NULL);
+
+}
+
+// GET /member/stream: its thread takes a moment to go back when its response ends, and only one ends meanwhile
 static void server_order_stream_handler (CerverHttpContext *context) {
 
 	test_counter_add (&server_test_handled);
@@ -912,16 +925,7 @@ static void server_order_stream_handler (CerverHttpContext *context) {
 	u8 failed = cerver_http_response_stream_begin (context);
 	while (!failed) failed = cerver_http_response_stream_write (context, piece, SERVER_DRIP_PIECE);
 
-}
-
-static void server_order_sleep (const unsigned int milliseconds) {
-
-	const struct timespec pause = {
-		(time_t) (milliseconds / SERVER_TEST_MILLISECONDS),
-		(long) (milliseconds % SERVER_TEST_MILLISECONDS) * SERVER_TEST_NANOSECONDS_PER_MILLISECOND
-	};
-
-	(void) nanosleep (&pause, NULL);
+	server_order_sleep (SERVER_DRIP_LEAVES);
 
 }
 
