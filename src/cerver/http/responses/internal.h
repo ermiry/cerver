@@ -247,6 +247,16 @@ CERVER_HIDDEN void http_response_renew_stream (
 
 /**
  * @internal
+ * @brief The seconds since the first send of a response whose send deadline is renewed.
+ *
+ * @param[in] http_receive the receive of the response
+ * @return 0 for one that sent nothing with a deadline that is renewed
+ * @since 2.5
+ */
+CERVER_HIDDEN double http_response_renew_elapsed (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Starts the counts of the renewal of the send deadline of a response of HTTP/2, if they had not started:
  * before it waits for the socket that another response of its connection writes.
  *

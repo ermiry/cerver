@@ -1467,6 +1467,16 @@ void http_response_renew_stream (const HttpReceive *http_receive, const bool own
 
 }
 
+// the seconds since the first send of a response whose send deadline is renewed, 0 for one that sent nothing with it
+double http_response_renew_elapsed (const HttpReceive *http_receive) {
+
+	const bool started = http_receive && http_receive->send_progress.started;
+
+	return started ? ((double) (http_response_renew_now () - http_receive->send_progress.started)
+		/ SOCKET_MILLISECONDS_PER_SECOND) : 0;
+
+}
+
 // before a response of HTTP/2 waits for the socket that another response of its connection writes: its counts start
 // there, if they had not, with what its client confirmed of the connection. When it takes the socket with its
 // deadline passed, what its client took of the other response meanwhile is what it is measured with: a client that

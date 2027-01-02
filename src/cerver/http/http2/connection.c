@@ -4275,6 +4275,10 @@ static void http2_stream_handled (Http2Stream *stream, const bool opened, const 
 
 	http_access_request (http_receive);
 
+	// the most time of all the sends of a response counts from its first one, also for what it leaves in its queue
+	const double elapsed = http_response_renew_elapsed (http_receive);
+	if (elapsed > 0) stream->send_first = http2_time () - elapsed;
+
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection
 	stream->receive = NULL;

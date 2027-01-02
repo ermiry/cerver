@@ -289,6 +289,14 @@ struct Http2Stream {
 	double send_deadline;
 	u64 send_framed;
 
+	// when that time was set, what had left the stream then, and the first time that it was set for the response;
+	// and what its client had confirmed of the connection then, if it is known
+	double send_since;
+	u64 send_left;
+	double send_first;
+	u64 send_acked;
+	bool send_known;
+
 	// the WebSocket of the stream, that its loop has: what its client sent and it did not read, a write that waits
 	// for a place in the queue, and an abort of the WebSocket that resets the stream
 	Http2Bytes tunnel_input;
@@ -544,6 +552,12 @@ struct Http2Connection {
 	// only of the loop: when the output has to be written, and the end of the linger
 	double output_deadline;
 	double linger_deadline;
+
+	// only of the loop: when the count of that deadline started, 0 if what its client confirmed is not known; what
+	// its client had confirmed of the connection then; and the last time that data of a response went to the output
+	double output_since;
+	u64 output_acked;
+	double output_data;
 
 	// it is in the list of its loop of the ones that wait for their client to receive the end, with the links of idle
 	bool lingers;
