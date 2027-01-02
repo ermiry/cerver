@@ -411,6 +411,8 @@ static Cerver *served_create (const TestCertificates *certificates, const u16 po
 	if (options->settings) test_check_unsigned_eq (cerver_http_set_http3_settings (http_cerver, options->settings), 0, NULL);
 	if (options->send_timeout) cerver_http_set_send_timeout_milliseconds (http_cerver, options->send_timeout);
 	if (options->headers_timeout) cerver_http_set_headers_timeout_milliseconds (http_cerver, options->headers_timeout);
+	// without its setter: nobody chose it
+	if (options->default_send_timeout) cerver->send_timeout = options->default_send_timeout;
 	cerver_http_set_not_found_handler (http_cerver);
 	served_routes (http_cerver);
 	if (options->routes) options->routes (http_cerver);
@@ -489,7 +491,7 @@ static bool served_listener_second (const Http3Server *server) {
 
 void served_start (ServedTest *test, const ServedOptions *options) {
 
-	static const ServedOptions none = { false, false, false, 0, 0, 0, false, 0, 0, NULL, NULL, NULL, NULL };
+	static const ServedOptions none = { false, false, false, 0, 0, 0, false, 0, 0, NULL, NULL, NULL, NULL, 0 };
 
 	__atomic_store_n (&served_open, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&served_deferred, NULL, __ATOMIC_SEQ_CST);
@@ -2184,6 +2186,106 @@ static void test_served_pressure_drip_enough (void) { served_pressure_drip (0); 
 
 static void test_served_pressure_drip_one (void) { served_pressure_drip (1); }
 
+// the window of a client that takes more than the least that is asked, its bytes in each send timeout, the ms between two
+// of its reads, and the send timeouts that it is watched for
+#define SERVED_RENEW_WINDOW			65536
+#define SERVED_RENEW_SPEED			(1 << 18)
+#define SERVED_RENEW_PACE			20
+#define SERVED_RENEW_TIMES			4.5
+
+// a thread sends a stream to a client that reads it slowly: it goes on for several send timeouts with the relief, and
+// without it does not
+static void served_renew (const bool relief) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.default_send_timeout = (u32) test_time_scale ();
+
+	ServedTest test;
+	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, relief);
+
+	H3Client *client = h3_client_create_window (test.port, SERVED_RENEW_WINDOW);
+	client->paced = true;
+	(void) served_get (client, "/pool/endless");
+	h3_client_send_only (client);
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == 1, "the stream has no thread");
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t given = 0;
+	bool works = true;
+	while (works && ((test_wait_now () - start) < (SERVED_RENEW_TIMES * scale))) {
+		(void) usleep (SERVED_RENEW_PACE * 1000);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * SERVED_RENEW_SPEED) - given;
+		client->budget += due;
+		given += due;
+		h3_client_step (client);
+
+		works = thpool_get_num_threads_working (test.cerver->thpool) > 0;
+	}
+
+	test_check_bool_eq (works, relief, "the response went on");
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
+static void test_served_renew (void) { served_renew (true); }
+
+static void test_served_renew_off (void) { served_renew (false); }
+
+// the window of a client that takes a little over the least that is asked, and less than what gives more time to a stream
+// without the relief, and its bytes in each send timeout
+#define SERVED_RENEW_LITTLE_WINDOW	4096
+#define SERVED_RENEW_LITTLE			12000
+
+// a response whose handler ended has its time again with the relief for what its client takes, and without it does not
+static void served_renew_whole (const bool relief) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.default_send_timeout = (u32) test_time_scale ();
+
+	ServedTest test;
+	served_start (&test, &options);
+	cerver_http_set_send_pressure_relief (test.http_cerver, relief);
+	// the least speed is of real seconds, and the client takes less in each one when the tests have more time
+	cerver_http_set_send_pressure_min_rate (
+		test.http_cerver, cerver_http_get_send_pressure_min_rate (test.http_cerver) / (u64) test_time_scale ()
+	);
+
+	H3Client *client = h3_client_create_window (test.port, SERVED_RENEW_LITTLE_WINDOW);
+	client->paced = true;
+	const H3Exchange *exchange = served_get (client, "/h3/whole");
+
+	const double scale = (double) test_time_scale ();
+	const double start = test_wait_now ();
+
+	size_t given = 0;
+	while (!exchange->ended && ((test_wait_now () - start) < (SERVED_RENEW_TIMES * scale))) {
+		(void) usleep (SERVED_RENEW_PACE * 1000);
+
+		const size_t due = (size_t) (((test_wait_now () - start) / scale) * SERVED_RENEW_LITTLE) - given;
+		client->budget += due;
+		given += due;
+		h3_client_step (client);
+	}
+
+	test_check_bool_eq (exchange->ended, !relief, "the response ended");
+
+	h3_client_delete (client);
+	served_stop (&test);
+
+}
+
+static void test_served_renew_whole (void) { served_renew_whole (true); }
+
+static void test_served_renew_whole_off (void) { served_renew_whole (false); }
+
 // the window of a client that opens it in large steps, half of it at a time, the bytes per second that it reads, that leave
 // more than three secs between two of them, and the secs that the request waits
 #define SERVED_STEPS_WINDOW			(1 << 20)
@@ -2967,6 +3069,10 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_pressure_drip);
 	test_run (test_served_pressure_drip_enough);
 	test_run (test_served_pressure_drip_one);
+	test_run (test_served_renew);
+	test_run (test_served_renew_off);
+	test_run (test_served_renew_whole);
+	test_run (test_served_renew_whole_off);
 	test_run (test_served_pressure_steps);
 	test_run (test_served_pressure_steps_stopped);
 	test_run (test_served_pressure_late);

@@ -1560,6 +1560,9 @@ typedef struct QuicStream {
 	bool released;
 	/** @internal @brief Since when the peer does not confirm enough of it, what it had confirmed then, of all of them too. */
 	u64 late_since;
+	/** @internal @brief Since when it waits for its peer, whatever it confirmed meanwhile, and the time that it has now. */
+	u64 late_first;
+	u64 late_time;
 	u64 late_base;
 	u64 late_confirmed;
 	/** @internal @brief The times in a row that it goes on because the others had the turns. */
@@ -1751,6 +1754,13 @@ typedef struct QuicStreamsPatience {
 	/** @internal @brief The bytes of a stream that are enough in that time, and the most times that others count for it. */
 	u64 progress;
 	unsigned int yields;
+	/**
+	 * @internal
+	 * @brief The bytes of all the streams that are enough in that time too, or the ones of a stream that the peer does not
+	 * let send more, 0 for none; and the most time that a stream goes on for them, the last one is shorter.
+	 */
+	u64 least;
+	u64 most;
 	/** @internal @brief The one of the RESET_STREAM. */
 	u64 error;
 
@@ -1763,6 +1773,9 @@ typedef struct QuicStreamsPatience {
  * @return how many were cut
  */
 CERVER_PRIVATE size_t quic_streams_late_cut (QuicStreams *streams, const QuicStreamsPatience *patience, const u64 now);
+
+/** @internal @brief Its peer was already waited for since a time, 0 for none: it counts for #QuicStreamsPatience::most. */
+CERVER_PRIVATE void quic_stream_late_from (QuicStream *stream, const u64 since);
 
 /** @internal @brief Whether the peer opened a stream of both ways that did not end. */
 CERVER_HIDDEN bool quic_streams_has_requests (const QuicStreams *streams);

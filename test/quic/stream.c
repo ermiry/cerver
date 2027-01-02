@@ -376,6 +376,153 @@ static void test_stream_renew (void) {
 
 }
 
+#define STREAM_LATE_TIME				1000
+#define STREAM_LATE_LEAST				100
+#define STREAM_LATE_MOST				2500
+
+static const QuicStreamsPatience stream_late_patience = {
+	.timeout = STREAM_LATE_TIME, .progress = STREAM_TEST_DATA, .yields = 0,
+	.least = STREAM_LATE_LEAST, .most = STREAM_LATE_MOST, .error = 1
+};
+
+// a stream that its owner finished, with more bytes than its window
+static QuicStream *stream_late_open (QuicStreams *streams, const size_t length) {
+
+	QuicStream *stream = quic_streams_open (streams, true);
+	test_check_ptr (stream);
+	(void) quic_stream_write (stream, stream_bytes, length, true);
+	quic_stream_release (stream);
+
+	return stream;
+
+}
+
+// the peer confirms some bytes more of the connection, and of the stream or not
+static void stream_late_confirm (QuicStreams *streams, QuicStream *stream, const u64 bytes) {
+
+	streams->confirmed += bytes;
+	if (stream) stream->output.base += bytes;
+
+}
+
+// a stream that is finished goes on while its peer takes the least, and its last time ends with the most one
+static void test_stream_late_most (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	QuicStream *stream = stream_late_open (&streams, STREAM_TEST_WINDOW / 2);
+
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1), 0, NULL);
+	for (u64 time = 1; time < 3; time++) {
+		stream_late_confirm (&streams, NULL, STREAM_LATE_LEAST);
+		test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1 + (time * STREAM_LATE_TIME)), 0, NULL);
+	}
+
+	stream_late_confirm (&streams, NULL, STREAM_LATE_LEAST);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, STREAM_LATE_MOST), 0, NULL);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1 + STREAM_LATE_MOST), 1, "it went on after the most time");
+	test_check_true (stream->reset);
+
+	quic_streams_end (&streams);
+
+}
+
+// what it waited before its owner finished it is of the most time too
+static void test_stream_late_from (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	QuicStream *stream = stream_late_open (&streams, STREAM_TEST_WINDOW / 2);
+	quic_stream_late_from (stream, 1);
+
+	const u64 start = 1 + STREAM_LATE_MOST;
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, start), 0, NULL);
+	stream_late_confirm (&streams, NULL, STREAM_LATE_LEAST);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, start + STREAM_LATE_TIME), 1, NULL);
+
+	quic_streams_end (&streams);
+
+}
+
+static void test_stream_late_least (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	(void) stream_late_open (&streams, STREAM_TEST_WINDOW / 2);
+
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1), 0, NULL);
+	stream_late_confirm (&streams, NULL, STREAM_LATE_LEAST - 1);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, STREAM_LATE_TIME), 0, NULL);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1 + STREAM_LATE_TIME), 1, "less than the least was enough");
+
+	quic_streams_end (&streams);
+
+}
+
+// the last time is shorter and asks for its part of the least, also when that one is less than a byte for each of its ms
+static void stream_late_part (const u64 takes, const size_t cut) {
+
+	const QuicStreamsPatience patience = {
+		.timeout = STREAM_LATE_TIME, .progress = STREAM_TEST_DATA, .yields = 0,
+		.least = STREAM_LATE_TIME / 2, .most = STREAM_LATE_MOST, .error = 1
+	};
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	QuicStream *stream = stream_late_open (&streams, STREAM_TEST_WINDOW / 2);
+	// half of a time is left after the first one
+	const u64 start = 1 + STREAM_LATE_MOST - STREAM_LATE_TIME - (STREAM_LATE_TIME / 2);
+	quic_stream_late_from (stream, 1);
+
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &patience, start), 0, NULL);
+	stream_late_confirm (&streams, NULL, patience.least);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &patience, start + STREAM_LATE_TIME), 0, NULL);
+	test_check_unsigned_eq (stream->late_time, STREAM_LATE_TIME / 2, NULL);
+
+	stream_late_confirm (&streams, NULL, takes);
+	quic_stream_late_from (stream, start);
+	test_check_unsigned_eq (
+		quic_streams_late_cut (&streams, &patience, start + STREAM_LATE_TIME + (STREAM_LATE_TIME / 2)), cut,
+		"the least of a part of the time"
+	);
+
+	quic_streams_end (&streams);
+
+}
+
+static void test_stream_late_part (void) {
+
+	// 500 for the whole time, 250 for the half
+	stream_late_part (STREAM_LATE_TIME / 4, 0);
+	stream_late_part ((STREAM_LATE_TIME / 4) - 1, 1);
+
+}
+
+// with its own window closed, what the peer takes of the other ones is not of this one
+static void test_stream_late_own (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	QuicStream *stream = stream_late_open (&streams, STREAM_TEST_WINDOW + 500);
+
+	QuicFrame frame;
+	QuicSentPacket packet;
+	while (stream->output.sent < stream->send_limit) {
+		test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
+	}
+
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1), 0, NULL);
+	stream_late_confirm (&streams, stream, STREAM_LATE_LEAST);
+	test_check_unsigned_eq (quic_streams_late_cut (&streams, &stream_late_patience, 1 + STREAM_LATE_TIME), 0, NULL);
+	stream_late_confirm (&streams, NULL, STREAM_LATE_LEAST * 2);
+	test_check_unsigned_eq (
+		quic_streams_late_cut (&streams, &stream_late_patience, 1 + (2 * STREAM_LATE_TIME)), 1, "it went on for the other streams"
+	);
+
+	quic_streams_end (&streams);
+
+}
+
 // the bytes that never left count only once their stream was released, and as blocked while a window is used
 static void test_stream_released_send (void) {
 
@@ -812,6 +959,11 @@ void quic_tests_stream (void) {
 	test_run (test_stream_renew);
 	test_run (test_stream_blocked);
 	test_run (test_stream_released_send);
+	test_run (test_stream_late_most);
+	test_run (test_stream_late_from);
+	test_run (test_stream_late_least);
+	test_run (test_stream_late_own);
+	test_run (test_stream_late_part);
 	test_run (test_stream_room);
 	test_run (test_stream_reset);
 	test_run (test_stream_end_lost);

@@ -39,6 +39,8 @@ typedef struct ServedOptions {
 	void (*routes) (CerverHttp *http_cerver);
 	const char *chain;
 	const char *key;
+	// the secs of the send timeout that nobody chose
+	u32 default_send_timeout;
 
 } ServedOptions;
 

@@ -15,6 +15,8 @@
 #include "cerver/events/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/core/limits.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/types.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/http3/internal.h"
@@ -87,6 +89,9 @@ static void http3_request_proceed (HttpConnection *connection, const HttpConnect
 		if (http3_response_end (&request->response, request->stream)) http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
 
 		else {
+			// what it waited with its handler is of its most time too
+			quic_stream_late_from (request->stream->quic, http_connection_renew_started (connection));
+
 			http3_stream_finish (request->stream);
 			request->stream = NULL;
 		}
@@ -665,10 +670,16 @@ void http3_session_expired (Http3Session *session) {
 
 		size_t count = head ? http3_connection_heads_cut (session->http3, now, head) : 0;
 
+		const HttpCerver *http_cerver = session->carrier->receive.http_cerver;
+		const u64 timeout = http_connection_carrier_send_timeout (session->carrier);
+		const u64 least = http_connection_carrier_renews (session->carrier) ? (http_pressure_least (http_cerver, timeout) | 1) : 0;
+
 		const QuicStreamsPatience patience = {
-			.timeout = http_connection_carrier_send_timeout (session->carrier),
+			.timeout = timeout,
 			.progress = HTTP2_OUTPUT_PROGRESS_BYTES,
 			.yields = HTTP2_OUTPUT_YIELDED_LIMIT,
+			.least = least,
+			.most = cerver_http_get_send_max_milliseconds (http_cerver),
 			.error = HTTP3_ERROR_INTERNAL_ERROR
 		};
 		if (patience.timeout) count += quic_streams_late_cut (&session->quic->streams, &patience, now);

@@ -6555,9 +6555,21 @@ HttpConnection *http_connection_carrier_create (
 
 }
 
+u64 http_connection_renew_started (const HttpConnection *connection) {
+
+	return connection->output_renew.started;
+
+}
+
 u64 http_connection_carrier_send_timeout (const HttpConnection *carrier) {
 
 	return http_connection_send_timeout (carrier);
+
+}
+
+bool http_connection_carrier_renews (const HttpConnection *carrier) {
+
+	return http_connection_renews (carrier) && !http_connection_loop_is_stopping (carrier);
 
 }
 

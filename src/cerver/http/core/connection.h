@@ -2166,6 +2166,12 @@ CERVER_HIDDEN void http_connection_stream_deadline (HttpConnection *stream, cons
 /** @internal @brief The milliseconds that the client of a carrier has to take what it is sent. */
 CERVER_HIDDEN u64 http_connection_carrier_send_timeout (const HttpConnection *carrier);
 
+/** @internal @brief The milliseconds of the loop when a response waited for its client for the first time, 0 when it did not. */
+CERVER_HIDDEN u64 http_connection_renew_started (const HttpConnection *connection);
+
+/** @internal @brief Whether the responses of a connection get their send timeout again while its client takes them. */
+CERVER_HIDDEN bool http_connection_carrier_renews (const HttpConnection *carrier);
+
 /** @internal @brief Sets the deadline of its output, when it has none. */
 CERVER_HIDDEN void http_connection_stream_output_deadline (HttpConnection *stream);
 

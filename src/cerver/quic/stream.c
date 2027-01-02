@@ -978,9 +978,32 @@ bool quic_streams_released_send (const QuicStreams *streams, const bool blocked)
 
 }
 
-static void quic_stream_late_start (QuicStream *stream, const u64 now) {
+void quic_stream_late_from (QuicStream *stream, const u64 since) {
+
+	stream->late_first = since;
+
+}
+
+// a time that is shorter asks for its part of the least, that is never 0
+static u64 quic_stream_late_least (const QuicStream *stream, const QuicStreamsPatience *patience) {
+
+	u64 least = patience->least;
+
+	if (least && (stream->late_time < patience->timeout)) {
+		least = (!stream->late_time || (least <= (UINT64_MAX / stream->late_time))) ?
+			((least * stream->late_time) / patience->timeout) : ((least / patience->timeout) * stream->late_time);
+
+		if (!least) least = 1;
+	}
+
+	return least;
+
+}
+
+static void quic_stream_late_start (QuicStream *stream, const u64 now, const u64 time) {
 
 	stream->late_since = now;
+	stream->late_time = time;
 	stream->late_base = stream->output.base;
 	stream->late_confirmed = stream->streams->confirmed;
 
@@ -991,16 +1014,31 @@ static bool quic_stream_is_late (QuicStream *stream, const QuicStreamsPatience *
 
 	bool late = false;
 
-	if (!stream->late_since) quic_stream_late_start (stream, now);
+	if (!stream->late_since) {
+		if (!stream->late_first) stream->late_first = now;
+		quic_stream_late_start (stream, now, patience->timeout);
+	}
 
-	else if ((now - stream->late_since) >= patience->timeout) {
+	else if ((now - stream->late_since) >= stream->late_time) {
 		const bool moves = (stream->output.base - stream->late_base) >= patience->progress;
-		const bool yields = !moves && (stream->late_yielded < patience->yields)
-			&& ((stream->streams->confirmed - stream->late_confirmed) >= patience->progress);
+		const u64 all = stream->streams->confirmed - stream->late_confirmed;
+
+		const u64 took = (stream->output.sent >= stream->send_limit) ? (stream->output.base - stream->late_base) : all;
+		const u64 least = quic_stream_late_least (stream, patience);
+
+		const u64 total = now - stream->late_first;
+		const u64 left = (total < patience->most) ? (patience->most - total) : 0;
+		const bool renews = patience->least && (took >= least) && left;
+
+		const bool yields = !moves && !renews && (stream->late_yielded < patience->yields)
+			&& (all >= patience->progress);
 
 		stream->late_yielded = yields ? (stream->late_yielded + 1) : 0;
-		late = !moves && !yields;
-		if (!late) quic_stream_late_start (stream, now);
+		late = !moves && !renews && !yields;
+
+		// what gives it the whole time without the least does it after the most one too
+		const bool whole = moves || yields || (left >= patience->timeout);
+		if (!late) quic_stream_late_start (stream, now, whole ? patience->timeout : left);
 	}
 
 	return late;
