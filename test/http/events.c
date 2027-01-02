@@ -413,7 +413,10 @@ static void events_late (const HttpReceive *receive, const HttpRequest *request)
 
 	// until the socket is full, so something waits
 	bool pending = false;
+	const double limit = test_wait_limit ();
 	while (!pending) {
+		test_wait_check (limit, "a full socket");
+
 		test_check_unsigned_eq (http_event_stream_send (stream, &event), HTTP_EVENT_SEND_TAKEN, NULL);
 		test_counter_add (&events_saved);
 
@@ -476,7 +479,10 @@ static void events_busy (const HttpReceive *receive, const HttpRequest *request)
 	test_counter_add (&events_opened);
 
 	HttpEventPublish result = HTTP_EVENT_PUBLISH_TAKEN;
+	const double limit = test_wait_limit ();
 	while (result == HTTP_EVENT_PUBLISH_TAKEN) {
+		test_wait_check (limit, "the stop of the cerver");
+
 		result = http_cerver_events_publish (receive->http_cerver, events_channel, &event, NULL);
 		(void) usleep (EVENTS_PUBLISH_PAUSE);
 	}
