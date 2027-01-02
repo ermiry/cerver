@@ -704,12 +704,12 @@ bool http3_session_lingers (const Http3Session *session) {
 
 }
 
-// the window of its client, or the one of its connection, does not let its stream send all that it has
+// its client did not open the window of its stream, or the one of its connection, that are used whole
 static bool http3_request_is_blocked (const Http3Request *request) {
 
 	const QuicStream *quic = request->stream->quic;
 
-	return (quic->output.end > quic->send_limit) || (quic->streams->sent >= quic->streams->send_limit);
+	return (quic->output.sent >= quic->send_limit) || (quic->streams->sent >= quic->streams->send_limit);
 
 }
 
