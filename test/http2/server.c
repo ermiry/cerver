@@ -14115,6 +14115,10 @@ static void test_server_renew_relief (void) {
 #define SERVER_TEST_RENEW_DOWNLOAD_WINDOW		(1 << 30)
 #define SERVER_TEST_RENEW_DOWNLOAD_ASKS			0.25
 
+// the one of a client whose steps have to be shorter than a send timeout: what it reads is confirmed in steps, and with a
+// larger buffer some systems take almost that time between two of them
+#define SERVER_TEST_RENEW_STEPS_BUFFER			32768
+
 #define SERVER_TEST_RENEW_DOWNLOADS_MOST		8
 
 // what a client that takes its socket by itself knows of each of its streams: when its head arrived and the first
@@ -15104,6 +15108,7 @@ static void test_server_renew_pieces_behind (void) {
 	take.sizes[0] = SERVER_TEST_FOUR_SIZE;
 	take.paths[1] = "/parted-few";
 	take.sizes[1] = server_test_parted_few.count * server_test_parted_few.size;
+	take.buffer = SERVER_TEST_RENEW_STEPS_BUFFER;
 	server_test_parted_take (server->port, &take);
 
 	test_check (take.whole > 3.0, "the pieces behind a slow response of their connection did not arrive whole");
@@ -15421,7 +15426,7 @@ static void server_test_control_check (const ServerTestControl *control) {
 	Http2TestClient client;
 	http2_client_open (&client, server->port);
 
-	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	const int size = SERVER_TEST_RENEW_STEPS_BUFFER;
 	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
 	http2_client_start (&client, NULL, NULL, 0);
 
