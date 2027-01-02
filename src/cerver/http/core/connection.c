@@ -1342,10 +1342,12 @@ static Thpool *http_connection_output_pool (const HttpConnection *connection) {
 
 }
 
+// a thread of the application, or of another pool, that sends a response that was deferred is not one that the pool of
+// its connection gets back: its wait is not counted with the ones of that pool, and it is never ended
 static bool http_connection_output_is_watched (const HttpConnection *connection) {
 
 	return cerver_http_get_send_pressure_relief (connection->receive.http_cerver)
-		&& (http_connection_output_pool (connection) != NULL);
+		&& thpool_is_of_thread (http_connection_output_pool (connection));
 
 }
 

@@ -144,6 +144,8 @@
 
 // the secs without requests that wait, longer than the time before a response can be judged
 #define POOLS_PRESSURE_QUIET				2
+// the ones in which a response that is counted would end: it is watched for two after half of one, and there are more looks
+#define POOLS_PRESSURE_HELD					5
 
 // the least bytes per second of a client, and the secs that one that reads fast stops for
 #define POOLS_PRESSURE_MIN_RATE				8192
@@ -282,6 +284,10 @@ static const char *pools_slow_private_request = {
 
 static const char *pools_large_request = {
 	"GET /pools/slow/large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+static const char *pools_held_request = {
+	"GET /pools/slow/held HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
 
 static const char *pools_large_file_request = {
@@ -519,6 +525,21 @@ static void pools_block_handler (CerverHttpContext *context) {
 
 }
 
+// the requests whose responses were deferred, for the threads of the test that send them; the ones that were deferred, and
+// the responses that failed
+static CerverHttpContext *pools_held_contexts[POOLS_SLOW_THREADS] = { NULL };
+static unsigned int pools_held_started = 0;
+static unsigned int pools_held_failed = 0;
+
+static void pools_held_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_defer (context), 0, NULL);
+
+	const unsigned int idx = __atomic_fetch_add (&pools_held_started, 1, __ATOMIC_SEQ_CST);
+	if (idx < POOLS_SLOW_THREADS) __atomic_store_n (&pools_held_contexts[idx], context, __ATOMIC_SEQ_CST);
+
+}
+
 static char *pools_large_create (void) {
 
 	char *large = (char *) malloc (POOLS_LARGE_SIZE);
@@ -631,6 +652,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "ok", pools_ok_handler));
 	test_check_ptr (cerver_http_group_get (slow, "block", pools_block_handler));
 	test_check_ptr (cerver_http_group_get (slow, "thread", pools_thread_handler));
+	test_check_ptr (cerver_http_group_get (slow, "held", pools_held_handler));
 	test_check_ptr (cerver_http_group_get (slow, "large", pools_large_handler));
 	test_check_ptr (cerver_http_group_get (slow, "small", pools_small_handler));
 	test_check_ptr (cerver_http_group_get (slow, "file", pools_large_file_handler));
@@ -2804,6 +2826,80 @@ static void test_pools_pressure_late (void) {
 
 }
 
+// a thread of the application, that is not one of any pool: it sends a large response and completes its request
+static void *pools_held_thread (void *context_ptr) {
+
+	CerverHttpContext *context = (CerverHttpContext *) context_ptr;
+
+	char *large = pools_large_create ();
+	if (cerver_http_response_send_text (context, large, POOLS_LARGE_SIZE)) {
+		(void) __atomic_add_fetch (&pools_held_failed, 1, __ATOMIC_SEQ_CST);
+	}
+	free (large);
+
+	(void) cerver_http_context_complete (context);
+
+	return NULL;
+
+}
+
+// threads of the application send deferred responses to clients that do not read. The ones of the pool are busy in their
+// handlers, that wait for no client, and a request waits: to end one of those responses would free none of them, so
+// their waits are not counted with the ones of the pool
+static void test_pools_pressure_held (void) {
+
+	pools_gate_reset ();
+	__atomic_store_n (&pools_held_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pools_held_failed, 0, __ATOMIC_SEQ_CST);
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	options.max_output_memory = 1;
+	PoolsServer *server = pools_server_start (&options);
+
+	// a whole response only keeps its thread over the limit, that this one takes
+	const int first = pools_large_ask (server, pools_large_request);
+	pools_server_wait (server, pools_slow_completed, 1);
+
+	int fds[POOLS_SLOW_THREADS];
+	pthread_t threads[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		__atomic_store_n (&pools_held_contexts[idx], NULL, __ATOMIC_SEQ_CST);
+		fds[idx] = pools_large_ask (server, pools_held_request);
+		test_check_unsigned_eq (test_wait_counter (&pools_held_started, idx + 1, TEST_WAIT_SECONDS), idx + 1, NULL);
+
+		CerverHttpContext *context = NULL;
+		while (!context) context = __atomic_load_n (&pools_held_contexts[idx], __ATOMIC_SEQ_CST);
+		test_check_int_eq (pthread_create (&threads[idx], NULL, pools_held_thread, context), 0, NULL);
+	}
+
+	int busy[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) busy[idx] = pools_send (server, pools_slow_block_request);
+	pools_gate_wait_for (POOLS_SLOW_THREADS);
+
+	const int waiting = pools_send (server, pools_slow_ok_request);
+	pools_server_wait (server, pools_slow_queued, 1);
+
+	const struct timespec looked = { POOLS_PRESSURE_HELD, 0 };
+	(void) nanosleep (&looked, NULL);
+	test_check_unsigned_eq (pools_cuts (server), 0, "a response that a thread of the application sends ended");
+	test_check_unsigned_eq (__atomic_load_n (&pools_held_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	pools_gate_open ();
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_expect_answer (busy[idx], pools_status_ok);
+	pools_expect_answer (waiting, pools_status_ok);
+
+	// their clients leave, and the threads of the application complete their requests
+	(void) close (first);
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) (void) close (fds[idx]);
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) {
+		test_check_int_eq (pthread_join (threads[idx], NULL), 0, NULL);
+	}
+
+	pools_server_stop (server);
+
+}
+
 // the response that ends is the one of the client that does not read, never the one of who reads slowly
 static void test_pools_pressure_reader (void) {
 
@@ -2972,6 +3068,7 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure);
 	test_run (test_pools_pressure_reset);
 	test_run (test_pools_pressure_reset_length);
+	test_run (test_pools_pressure_held);
 	test_run (test_pools_pressure_off);
 	test_run (test_pools_pressure_min_rate);
 	test_run (test_pools_pressure_late);

@@ -311,6 +311,11 @@ CERVER_EXPORT void cerver_http_set_max_output_memory (
  * behind the other ones of a client that reads them keeps its thread. A stream whose own window was closed by its
  * client is counted by itself: the other streams of its connection do not speak for it.
  *
+ * A response that was deferred (cerver_http_context_defer ()) and that another thread sends is not one of them: a thread
+ * of the application, or of another pool, is not one that the pool of its connection gets back, so its wait is not
+ * counted and its response is never ended by the relief. A client that does not read it has the whole send timeout, and
+ * keeps that thread for it.
+ *
  * The relief bounds what these clients cost, it does not remove it: one that never reads keeps a thread for around
  * two and a half seconds, half of one to settle and two more watched. A request waits that long for each group of
  * them, as many as the pool has threads, that is before it in the queue: with 4 threads and 64 of them, around 40
