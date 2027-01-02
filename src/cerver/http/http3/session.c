@@ -308,6 +308,7 @@ static void http3_request_output_run (Http3Request *request) {
 
 	else if (result == HTTP3_RESPONSE_RESULT_SENT) {
 		request->ready = false;
+		http_connection_stream_output_window (request->connection, false, false);
 		http_connection_stream_flushed (request->connection);
 	}
 
