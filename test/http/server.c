@@ -6252,6 +6252,99 @@ static void test_server_renew_defaults (void) {
 
 }
 
+// with the values of the default, that take their real time: they only run with PROGRESS_ONLY
+// 16 MiB at 300 KiB per second take 55 seconds, more than the 32 of the send timeout
+#define SERVER_TEST_PROGRESS_PIECE				((size_t) 15360)
+#define SERVER_TEST_PROGRESS_LARGE_BUFFER		(1 << 22)
+// what the kernel says of a buffer with which a client that does not read confirms the 256 KiB of the least rate:
+// it tells twice what it gives, and the 212992 bytes of the usual net.core.rmem_max are enough, as measured
+#define SERVER_TEST_PROGRESS_ENOUGH_BUFFER		400000
+#define SERVER_TEST_PROGRESS_ALARM				200
+
+static ServerTest *server_test_progress_start (void) {
+
+	// the send timeout of the cerver is the default one, but server_test_cerver_create () set it
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_PRESSURE_THREADS;
+	options.queue_size = SERVER_TEST_PRESSURE_QUEUE;
+	options.send_timeout_unchosen = true;
+
+	return server_test_renew_start (&options);
+
+}
+
+static void test_server_progress_whole (void) {
+
+	ServerTest *server = server_test_progress_start ();
+
+	const double start = test_wait_now ();
+
+	const int client = server_test_pressure_connect (
+		server->port, "127.0.0.2", big_request, SERVER_TEST_PRESSURE_FAST_BUFFER
+	);
+
+	double failed = 0;
+	const size_t taken = server_test_renew_take (client, SERVER_TEST_PROGRESS_PIECE, &failed);
+
+	test_check (taken >= SERVER_TEST_BIG_RESPONSE_SIZE, "a client that took its response was not sent all of it");
+	test_check ((test_wait_now () - start) > 40.0, "the response did not take more than the send timeout");
+	test_check_unsigned_eq (__atomic_load_n (&big_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
+// a client that does not read ends after the send timeout, and one whose kernel had room for much of the response
+// after two of them: what its kernel confirmed counts as taken the first time
+static void server_test_progress_no_reader (const int buffer, const double least, const double most) {
+
+	ServerTest *server = server_test_progress_start ();
+
+	const int client = server_test_pressure_connect (server->port, "127.0.0.2", big_request, buffer);
+
+	// the kernel gives a buffer of net.core.rmem_max at the most: in one where the large one does not fit, the client
+	// does not confirm enough to be given the send timeout again, and its response ends after the first one
+	int given = 0;
+	socklen_t size = sizeof (int);
+	(void) getsockopt (client, SOL_SOCKET, SO_RCVBUF, &given, &size);
+	if ((buffer > SERVER_TEST_RENEW_BUFFER) && (given < SERVER_TEST_PROGRESS_ENOUGH_BUFFER)) {
+		(void) printf (
+			"\t\tSkipped: the kernel gave a receive buffer of %d bytes, and the test needs %d (net.core.rmem_max)\n",
+			given, SERVER_TEST_PROGRESS_ENOUGH_BUFFER
+		);
+
+		(void) close (client);
+		server_test_pressure_stop (server);
+
+		return;
+	}
+
+	double failed = 0;
+	(void) server_test_renew_take (client, 0, &failed);
+
+	test_check (failed >= least, "the response of a client that does not read ended too soon");
+	test_check (failed < most, "the response of a client that does not read was kept for too long");
+
+	(void) close (client);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_progress_no_reader (void) {
+
+	server_test_progress_no_reader (SERVER_TEST_RENEW_BUFFER, 30.0, 40.0);
+
+}
+
+static void test_server_progress_large_buffer (void) {
+
+	server_test_progress_no_reader (SERVER_TEST_PROGRESS_LARGE_BUFFER, 60.0, 72.0);
+
+}
+
 #pragma endregion
 
 #pragma region responses
@@ -9227,6 +9320,39 @@ void http_tests_pressure (void) {
 
 		test_run (test_server_renew_relief);
 
+		(void) alarm (0);
+	}
+
+	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+	(void) printf (
+		"Skipped the tests of the send deadline with the 32 seconds of the default, "
+		"that PROGRESS_ONLY runs: test_server_progress_whole, _no_reader and _large_buffer\n"
+	);
+
+	(void) printf ("Done!\n");
+
+}
+
+// the send deadline that is renewed, with the 32 seconds of the default: about three minutes for each handler
+void http_tests_progress (void) {
+
+	(void) printf ("Testing the HTTP send deadline with its defaults...\n");
+
+	static const CerverHandlerType types[] = { CERVER_HANDLER_TYPE_THREADS, CERVER_HANDLER_TYPE_EVENTS };
+
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		server_test_handler_type = types[idx];
+
+		(void) printf ("%s\n", cerver_handler_type_to_string (types[idx]));
+
+		(void) alarm (SERVER_TEST_PROGRESS_ALARM);
+		test_run (test_server_progress_whole);
+		(void) alarm (0);
+
+		(void) alarm (SERVER_TEST_PROGRESS_ALARM);
+		test_run (test_server_progress_no_reader);
+		test_run (test_server_progress_large_buffer);
 		(void) alarm (0);
 	}
 
