@@ -1217,6 +1217,17 @@ bool http_pressure_was_cut (const HttpReceive *http_receive) {
 
 }
 
+// the thread of another pool, or of the application, is not one that the pool of the request gets back
+bool http_pressure_needs_thread (const HttpReceive *http_receive) {
+
+	Thpool *thpool = http_receive ? http_pressure_pool (http_receive) : NULL;
+
+	return thpool && thpool_is_of_thread (thpool) && thpool_get_queued_waiting (
+		thpool, HTTP_PRESSURE_RETURNED, HTTP_PRESSURE_RETURNED_EACH, HTTP_PRESSURE_RETURNED_MOST
+	);
+
+}
+
 void http_pressure_blocked (const HttpReceive *http_receive, const bool blocked) {
 
 	HttpPressureWatch *watch = &http_pressure_blocked_of_thread;

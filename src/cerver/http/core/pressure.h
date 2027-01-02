@@ -165,6 +165,19 @@ CERVER_HIDDEN bool http_pressure_was_cut (const HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Whether the thread that calls is one of the pool of a request, and another request waits for a thread of
+ * that pool: ending the response that this thread sends gives it one.
+ *
+ * The pool is the one that the relief counts for the request, that can be the one of its endpoint, and the requests
+ * that wait are counted as the relief does. It takes the mutex of the pool, and never the one of the relief.
+ *
+ * @param[in] http_receive the request
+ * @return false in a thread that is not of that pool, and when no request waits there
+ */
+CERVER_HIDDEN bool http_pressure_needs_thread (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Forgets what is kept of an HTTP cerver that is deleted.
  *
  * @param[in] http_cerver the HTTP cerver
