@@ -57,7 +57,7 @@ extern void faults_disarm (const FaultsFunction function);
 extern unsigned int faults_triggered (const FaultsFunction function);
 
 // the most allocations that a watch keeps, the next ones are not watched
-#define FAULTS_WATCH_CAPACITY			(1 << 12)
+#define FAULTS_WATCH_CAPACITY			(1 << 13)
 
 // the allocations of size bytes (FAULTS_ANY_SIZE for any) that this thread makes are watched
 // until faults_watch_stop (), and their free () is seen in any thread, so a test finds what a failure path leaks

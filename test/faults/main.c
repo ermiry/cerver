@@ -17,6 +17,7 @@
 #include "json.h"
 #include "jwt.h"
 #include "multiplex.h"
+#include "quic.h"
 #include "requests.h"
 #include "sweep.h"
 #include "tls.h"
@@ -46,6 +47,7 @@ int main (void) {
 	faults_tests_jwt ();
 	faults_tests_compression ();
 	faults_tests_tls ();
+	faults_tests_quic ();
 	faults_tests_websockets ();
 	faults_tests_http2 ();
 
