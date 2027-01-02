@@ -230,6 +230,9 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->idle_timeout = HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 		http_cerver->send_timeout = 0;
+		http_cerver->send_timeout_set = false;
+		http_cerver->send_progress = true;
+		http_cerver->send_max = HTTP_CERVER_DEFAULT_SEND_MAX_MILLISECONDS;
 
 		http_cerver->web_sockets = NULL;
 		http_cerver->events = NULL;

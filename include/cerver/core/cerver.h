@@ -698,6 +698,13 @@ struct _Cerver {
 	 */
 	u32 poll_send_timeout;
 
+	/**
+	 * @brief cerver_set_send_timeout () was called with seconds: #send_timeout is what its user asked for, also when it
+	 * is the same as the default. A 0 does not count.
+	 * @since 2.5
+	 */
+	bool send_timeout_set;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */

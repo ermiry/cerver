@@ -266,6 +266,9 @@ CERVER_PUBLIC void socket_deadline_create_milliseconds (
 /**
  * @brief Returns the milliseconds that are left until the deadline.
  *
+ * The deadline of the sends of an HTTP response whose client keeps taking it is written again when it passes (since
+ * 2.5, see http_cerver_set_send_progress ()): for that one, what is returned is what it has left after that.
+ *
  * @param[in] deadline the deadline
  * @return the milliseconds, 0 if it has expired
  */

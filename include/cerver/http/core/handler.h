@@ -594,6 +594,33 @@ struct _HttpReceive {
 	 */
 	struct HttpCacheRequest *cache;
 
+	/**
+	 * @brief How #send_deadline is renewed while the client takes the response, see http_cerver_set_send_progress ().
+	 * It is kept with the response and not with a thread, because another one can write a deferred response.
+	 *
+	 * @since 2.5
+	 */
+	struct {
+		/** @brief The deadline of this response is renewed. */
+		bool armed;
+		/** @brief It is not renewed anymore: its client did not take enough, its time ended or its thread was freed. */
+		bool ended;
+		/** @brief #base was taken, by the first wait of its sends. */
+		bool based;
+		/** @brief The bytes that the client had confirmed when the wait, or the time that was given last, started. */
+		u64 base;
+		/** @brief When #base was taken, in monotonic milliseconds. */
+		u64 base_time;
+		/** @brief When the sends started, in monotonic milliseconds. */
+		u64 started;
+		/** @brief The bytes per second that the client has to take. */
+		u64 min_rate;
+		/** @brief The milliseconds that it is given each time, the send timeout. */
+		u32 timeout;
+		/** @brief The most milliseconds that all its sends take. */
+		u32 max;
+	} send_progress;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */

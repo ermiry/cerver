@@ -841,6 +841,11 @@ static void http_connection_proceed (
 
 // after the loop answered or parsed: what is left of a short response is written first,
 // then the connection reads again, starts its next request, lingers or closes
+// its one send timeout is not renewed while its client takes it, as the one of a response that a thread sends: the
+// loop only answers by itself what http_receive_dispatch_is_inline () says, the short responses of cerver (an OPTIONS,
+// a redirect, the health and ready checks, and the 404 and 405 that an application did not replace), and the ones of a
+// request that was rejected; an endpoint, with what its cache has, a file and any handler of an application are sent
+// by a thread of a pool. In clear, what is kept here is HTTP_CONNECTION_OUTPUT_MAX_SIZE at the most
 static void http_connection_settle (
 	HttpConnection *connection, const HttpConnectionNext next
 ) {

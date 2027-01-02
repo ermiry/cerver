@@ -251,7 +251,38 @@ void http_cerver_set_send_timeout_milliseconds (
 	HttpCerver *http_cerver, const unsigned int send_timeout
 ) {
 
-	if (http_cerver) http_cerver->send_timeout = send_timeout;
+	if (http_cerver) {
+		http_cerver->send_timeout = send_timeout;
+		http_cerver->send_timeout_set = (send_timeout > 0);
+	}
+
+}
+
+void http_cerver_set_send_progress (HttpCerver *http_cerver, const bool progress) {
+
+	if (http_cerver) http_cerver->send_progress = progress;
+
+}
+
+bool http_cerver_get_send_progress (const HttpCerver *http_cerver) {
+
+	return http_cerver ? http_cerver->send_progress : false;
+
+}
+
+void http_cerver_set_send_max_milliseconds (
+	HttpCerver *http_cerver, const unsigned int send_max
+) {
+
+	if (http_cerver) {
+		http_cerver->send_max = send_max ? send_max : HTTP_CERVER_DEFAULT_SEND_MAX_MILLISECONDS;
+	}
+
+}
+
+unsigned int http_cerver_get_send_max_milliseconds (const HttpCerver *http_cerver) {
+
+	return http_cerver ? http_cerver->send_max : 0;
 
 }
 

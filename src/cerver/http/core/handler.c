@@ -291,6 +291,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->send_deadline.tv_sec = 0;
 	http_receive->send_deadline.tv_nsec = 0;
 	http_receive->send_deadline_set = false;
+	(void) memset (&http_receive->send_progress, 0, sizeof (http_receive->send_progress));
 
 	http_receive->web_socket = NULL;
 

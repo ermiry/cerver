@@ -252,6 +252,74 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets whether the send deadline of a response is renewed while its client takes it. It is by default.
+ *
+ * The deadline of the sends of a response is their send timeout, 32 seconds by default, and it used to be all the time
+ * that they had together: a healthy client that needed longer for a large response got a part of it and a clean close.
+ * Now, each time that the deadline passes, what the kernel of the client confirmed since the sends started to wait, or
+ * since the last time, is compared with the least that a client has to take, the 8 KiB per second of
+ * http_cerver_set_send_pressure_min_rate (): one that took it has the send timeout again, and one that did not ends as
+ * before. So a client that does not read, or that takes less than that, still ends after the send timeout, and a
+ * response never takes more than http_cerver_set_send_max_milliseconds () in total.
+ *
+ * It only applies to an HTTP cerver whose user did not choose a send timeout, with
+ * http_cerver_set_send_timeout_milliseconds () or cerver_set_send_timeout (), also when it is the same as the default:
+ * that one is still all the time that the sends of a response have together. A 0 is the default again: the deadline is
+ * renewed when the two of them have a 0 or were never called. It does not apply either when
+ * http_cerver_set_send_pressure_relief () is off, that is the one that protects the threads of a pool from the clients
+ * that take long, nor to the pieces of a stream, that already have a deadline each one. A response of HTTP/2 is not
+ * renewed yet.
+ *
+ * So a client that stops reading ends after 32 seconds, or after 64 if its system had room to keep much of the
+ * response: what is measured is what the kernel of the peer confirmed, that is not what its client read, and it counts
+ * as taken in the first send timeout. A client that never reads, but whose kernel confirms 256 KiB after the sends
+ * started to wait (8 KiB per second for the 32 seconds of the default), is given the send timeout once more, and ends
+ * after two of them, because the second time it confirmed nothing. And the peer is the one of the socket: behind a
+ * proxy it is the proxy that is measured, and not its client. A socket whose kernel does not tell what was confirmed,
+ * like one of a UNIX domain, is never renewed.
+ *
+ * The time that a handler takes between two sends of its response counts as the one of its client, as it always did.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] progress false for the send timeout to be all the time of the sends of a response, as before 2.5
+ * @since 2.5
+ */
+CERVER_EXPORT void http_cerver_set_send_progress (HttpCerver *http_cerver, const bool progress);
+
+/**
+ * @brief Returns whether the send deadline of a response is renewed while its client takes it.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return what http_cerver_set_send_progress () set, true by default; false for a NULL HttpCerver
+ * @since 2.5
+ */
+CERVER_EXPORT bool http_cerver_get_send_progress (const HttpCerver *http_cerver);
+
+/**
+ * @brief Sets the most milliseconds that the sends of a response take together when its deadline is renewed, see
+ * http_cerver_set_send_progress ().
+ *
+ * With the ten minutes of the default, a response of 1 GiB needs a client that takes about 1.8 MB per second, and one
+ * of 100 MiB about 175 KiB per second.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] send_max the milliseconds, 0 sets the default, #HTTP_CERVER_DEFAULT_SEND_MAX_MILLISECONDS
+ * @since 2.5
+ */
+CERVER_EXPORT void http_cerver_set_send_max_milliseconds (
+	HttpCerver *http_cerver, const unsigned int send_max
+);
+
+/**
+ * @brief Returns the most milliseconds that the sends of a response take together when its deadline is renewed.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return the milliseconds; 0 for a NULL HttpCerver
+ * @since 2.5
+ */
+CERVER_EXPORT unsigned int http_cerver_get_send_max_milliseconds (const HttpCerver *http_cerver);
+
+/**
  * @brief Sets whether the responses whose clients do not read end before their send timeout when their pool has no
  * threads left for other requests.
  *

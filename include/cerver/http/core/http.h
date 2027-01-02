@@ -117,6 +117,9 @@
 #define HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS	\
 	(HTTP_CERVER_DEFAULT_IDLE_TIMEOUT * HTTP_MILLISECONDS_PER_SECOND)
 
+/** @brief The most milliseconds that the sends of a response take together while its client takes it: ten minutes. */
+#define HTTP_CERVER_DEFAULT_SEND_MAX_MILLISECONDS		600000
+
 /**
  * @brief The default seconds that a connection that is kept waits for its next request, more than the time that
  * a proxy keeps its idle connections: the proxy closes them first.
@@ -939,6 +942,27 @@ struct _HttpCerver {
 	 * @since 2.1.2
 	 */
 	struct _HttpRejected *rejected;
+
+	/**
+	 * @brief http_cerver_set_send_timeout_milliseconds () was called with milliseconds: #send_timeout is what its user
+	 * asked for. A 0, that uses the send timeout of the cerver, does not count.
+	 * @since 2.5
+	 */
+	bool send_timeout_set;
+
+	/**
+	 * @brief The send deadline of a response is renewed while its client takes it, see
+	 * http_cerver_set_send_progress ().
+	 * @since 2.5
+	 */
+	bool send_progress;
+
+	/**
+	 * @brief The most milliseconds that the sends of a response whose deadline is renewed take together, see
+	 * http_cerver_set_send_max_milliseconds ().
+	 * @since 2.5
+	 */
+	unsigned int send_max;
 
 };
 

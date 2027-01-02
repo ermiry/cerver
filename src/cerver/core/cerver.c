@@ -95,6 +95,7 @@ Cerver *cerver_new (void) {
 		cerver->drain_expired = false;
 
 		cerver->send_timeout = CERVER_DEFAULT_SEND_TIMEOUT;
+		cerver->send_timeout_set = false;
 
 		cerver_stop_pipe_create (cerver);
 
@@ -631,7 +632,10 @@ void cerver_set_send_timeout (
 	Cerver *cerver, u32 send_timeout
 ) {
 
-	if (cerver) cerver->send_timeout = send_timeout;
+	if (cerver) {
+		cerver->send_timeout = send_timeout;
+		cerver->send_timeout_set = (send_timeout > 0);
+	}
 
 }
 
