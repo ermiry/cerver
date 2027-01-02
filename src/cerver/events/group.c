@@ -29,6 +29,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/http3/session.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -446,6 +447,8 @@ void event_loop_group_delete (struct _Cerver *cerver) {
 
 		__atomic_store_n (&cerver->event_loops, NULL, __ATOMIC_SEQ_CST);
 
+		http3_server_end (cerver);
+
 		event_loop_group_free (group);
 	}
 
@@ -738,6 +741,8 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 
 	if (!event_loop_group_threads_start (group)) {
 		event_loop_group_log_ready (group);
+
+		http3_server_start (cerver, group->loops, group->n_loops);
 
 		event_loop_group_wait (cerver);
 

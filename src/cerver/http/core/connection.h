@@ -178,7 +178,10 @@ typedef enum HttpConnectionProtocol {
 	/** @internal @brief HTTP/1.1: its bytes are the text of its requests. */
 	HTTP_CONNECTION_PROTOCOL_HTTP1			= 1,
 	/** @internal @brief HTTP/2: its bytes are frames. */
-	HTTP_CONNECTION_PROTOCOL_HTTP2			= 2
+	HTTP_CONNECTION_PROTOCOL_HTTP2			= 2,
+
+	/** @internal @brief A request of HTTP/3, that has no socket. */
+	HTTP_CONNECTION_PROTOCOL_HTTP3			= 3
 
 } HttpConnectionProtocol;
 
@@ -796,6 +799,14 @@ struct HttpConnection {
 	 */
 	struct HttpConnection *carrier;
 	struct Http2Stream *stream;
+
+	/**
+	 * @internal
+	 * @brief Of a connection that carries the requests of HTTP/3, without a socket: its session. Of one of its
+	 * requests: what it is in it, with #carrier and without #stream. NULL in any other.
+	 */
+	struct Http3Session *http3;
+	struct Http3Request *http3_request;
 
 	/**
 	 * @internal
@@ -1992,6 +2003,75 @@ CERVER_HIDDEN EventDispatcher *http_connection_pool_dispatcher (
  * @return its name
  */
 CERVER_PRIVATE const char *http_connection_state_string (const HttpConnectionState state);
+
+#pragma region http3
+
+/**
+ * @internal
+ * @brief Prepares a connection without a socket for a request of a carrier, as http_connection_stream_start () does.
+ *
+ * @return 0 on success, 1 on error: the connection went back to its loop
+ */
+CERVER_HIDDEN unsigned int http_connection_stream_begin (
+	HttpConnection *stream, HttpConnection *carrier, const HttpConnectionTransport *transport,
+	const HttpConnectionProtocol protocol
+);
+
+/** @internal @brief Gives bytes of the body to a request that its loop reads. @param[in] ended nothing follows them */
+CERVER_HIDDEN void http_connection_stream_body (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+);
+
+/** @internal @brief Its client can not send its body because of its cerver: only the time of its whole request runs. */
+CERVER_HIDDEN void http_connection_stream_held (HttpConnection *stream);
+
+/** @internal @brief Keeps bytes of its client for its WebSocket. @return 0 on success, 1 without memory */
+CERVER_HIDDEN u8 http_connection_stream_incoming_add (HttpConnection *stream, const char *bytes, const size_t length);
+
+/** @internal @brief The response of its handshake was sent: its WebSocket starts from the queue of the loop. */
+CERVER_HIDDEN void http_connection_stream_tunnel (HttpConnection *stream);
+
+/** @internal @brief Whether the bytes of its body that still arrive are of nobody. */
+CERVER_HIDDEN bool http_connection_stream_drops (const HttpConnection *stream);
+
+/** @internal @brief What HttpConnectionTransport execute does for a request without a socket. */
+CERVER_HIDDEN unsigned int http_connection_stream_execute (
+	HttpConnection *connection, const char *bytes, const size_t length, size_t *parsed
+);
+
+/** @internal @brief What HttpConnectionTransport client_state does for a request without a socket. */
+CERVER_HIDDEN CerverHttpClientState http_connection_stream_client_state (HttpConnection *connection);
+
+/** @internal @brief A transport with nothing to do. */
+CERVER_HIDDEN void http_connection_transport_nothing (HttpConnection *connection);
+
+/** @internal @brief Sets the deadline of a request. */
+CERVER_HIDDEN void http_connection_stream_deadline (HttpConnection *stream, const u64 deadline);
+
+/** @internal @brief Sets the deadline of its output, when it has none. */
+CERVER_HIDDEN void http_connection_stream_output_deadline (HttpConnection *stream);
+
+/** @internal @brief Its request ends: it is logged, and its transport leaves its loop. */
+CERVER_HIDDEN void http_connection_stream_end (HttpConnection *stream);
+
+/** @internal @brief It left its loop, and waits for its memory to go back. */
+CERVER_HIDDEN void http_connection_stream_ending (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief Creates the connection without a socket that carries the requests of a session; it is one of its loop.
+ *
+ * @return the carrier, that releases the session with it; NULL on error, and the session is not released
+ */
+CERVER_HIDDEN HttpConnection *http_connection_carrier_create (
+	struct EventLoop *loop, const struct sockaddr_storage *address, const HttpConnectionTransport *transport,
+	struct Http3Session *session
+);
+
+/** @internal @brief A carrier without a socket leaves its loop; it is released with the last of its requests. */
+CERVER_HIDDEN void http_connection_carrier_leave (HttpConnection *carrier);
+
+#pragma endregion
 
 #ifdef __cplusplus
 }

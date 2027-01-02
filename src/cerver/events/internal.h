@@ -431,6 +431,9 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
  */
 #define EVENT_LOOP_READY_TIME				EVENT_WHEEL_TICK
 
+/** @internal @brief The milliseconds that the clients of HTTP/3 have to confirm their last bytes when a loop finishes. */
+#define EVENT_LOOP_LINGER_TIME				1000
+
 /** @internal @brief The least of those looks: the second one is margin for what the first one only took. */
 #define EVENT_LOOP_READY_LOOKS_LEAST		2
 
@@ -784,6 +787,13 @@ typedef struct EventLoop {
 	bool cutting;
 	/** @internal @brief When the ones whose socket is not full are ended too, 0 before it cuts; only its thread. */
 	u64 cut_all_at;
+	/**
+	 * @internal
+	 * @brief A loop that finishes waits for the clients of HTTP/3 that did not confirm their last bytes, and until when
+	 * in the time of #now, 0 before it finishes. Only its thread uses them.
+	 */
+	bool lingers;
+	u64 linger_end;
 	/** @internal @brief The thread of the loop ended; atomic. */
 	bool ended;
 
@@ -1392,6 +1402,13 @@ CERVER_PRIVATE unsigned int event_loop_pending (const EventLoop *loop);
  * @threadsafety Safe from any thread.
  */
 CERVER_PRIVATE unsigned int event_loop_connections (const EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Whether the cerver has a place for one more connection of a loop; at its limit, the oldest one of the loop
+ * that waits idle is closed to give its own. Only in the thread of the loop.
+ */
+CERVER_HIDDEN bool event_loop_has_place (EventLoop *loop);
 
 /**
  * @internal

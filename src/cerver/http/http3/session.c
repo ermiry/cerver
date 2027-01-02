@@ -1,0 +1,744 @@
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "cerver/types/types.h"
+
+#include "cerver/connection/connection.h"
+
+#include "cerver/core/cerver.h"
+#include "cerver/core/data.h"
+
+#include "cerver/events/internal.h"
+
+#include "cerver/http/core/connection.h"
+#include "cerver/http/core/types.h"
+#include "cerver/http/http2/internal.h"
+#include "cerver/http/http3/internal.h"
+#include "cerver/http/http3/session.h"
+
+#include "cerver/quic/internal.h"
+
+#include "cerver/tls/internal.h"
+
+// the bytes of a file that are read each time
+#define HTTP3_SESSION_FILE_CHUNK				16384
+
+// the milliseconds of a second
+#define HTTP3_SESSION_SECOND					1000
+
+#pragma region requests
+
+void http3_request_ask (const Http3Request *request) {
+
+	event_loop_settle_add (request->connection->loop, request->session->carrier);
+
+}
+
+void http3_request_cancel (Http3Request *request, const Http3Error error) {
+
+	if (request->stream) {
+		http3_stream_reset (request->stream, error);
+		request->stream = NULL;
+	}
+
+}
+
+static unsigned int http3_request_read_ask (HttpConnection *connection, const u64 deadline) {
+
+	if (connection->http3_request->held) http_connection_stream_held (connection);
+	else http_connection_stream_deadline (connection, deadline);
+
+	// what waits in its stream of QUIC is given when its session is settled, never from here
+	http3_request_ask (connection->http3_request);
+
+	return 0;
+
+}
+
+static bool http3_request_output_send (HttpConnection *connection) {
+
+	http_connection_stream_output_deadline (connection);
+
+	connection->http3_request->ready = true;
+	http3_request_ask (connection->http3_request);
+
+	return true;
+
+}
+
+static void http3_request_proceed (HttpConnection *connection, const HttpConnectionNext next) {
+
+	(void) next;
+
+	Http3Request *request = connection->http3_request;
+
+	// its handshake was answered: the WebSocket starts
+	if (connection->receive.upgraded) {
+		http_connection_stream_tunnel (connection);
+		return;
+	}
+
+	if (request->stream) {
+		if (http3_response_end (&request->response, request->stream)) http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
+
+		else {
+			http3_stream_finish (request->stream);
+			request->stream = NULL;
+		}
+	}
+
+	http_connection_stream_end (connection);
+
+}
+
+static void http3_request_abandon (HttpConnection *connection, const CerverHttpStatus status, const bool claimed) {
+
+	Http3Request *request = connection->http3_request;
+
+	if (request->stream && claimed) {
+		char head[HTTP_CONNECTION_HEAD_SIZE];
+		const u32 word = (u32) status;
+		(void) memcpy (head, &word, sizeof (u32));
+		head[sizeof (u32)] = HTTP_CONNECTION_HEAD_FLAG_END;
+
+		if (http3_response_head_send (&request->response, request->stream, head, sizeof (head)) == HTTP3_RESPONSE_RESULT_SENT) {
+			http3_stream_finish (request->stream);
+			request->stream = NULL;
+		}
+	}
+
+	http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
+
+	http_connection_stream_output_fail (connection, ETIMEDOUT);
+
+	http3_request_ask (request);
+
+}
+
+static void http3_request_leave (HttpConnection *connection) {
+
+	Http3Request *request = connection->http3_request;
+
+	http_connection_stream_ending (connection);
+
+	// the thread that writes a response can stop its wait before its loop does
+	if (__atomic_load_n (&connection->output_error, __ATOMIC_SEQ_CST) == EAGAIN) http3_request_timed_out (request);
+
+	else http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
+
+	request->left = true;
+	http3_request_ask (request);
+
+}
+
+// what a request of HTTP/3 does with the session that carries it
+static const HttpConnectionTransport http3_request_transport = {
+	http3_request_read_ask,
+	http_connection_stream_execute,
+	http3_request_output_send,
+	http3_request_proceed,
+	http3_request_abandon,
+	http3_request_leave,
+	http_connection_stream_client_state,
+	NULL,
+	NULL,
+	NULL,
+	http_connection_transport_nothing
+};
+
+EventTurn *http3_request_turn (Http3Request *request, const unsigned int lane) {
+
+	const unsigned int share = request->session->server->settings.pool_share;
+
+	EventTurn *turn = (share == HTTP3_MAX_POOL_SHARE) ? NULL : &request->session->turns[lane];
+	if (turn && !turn->limit) {
+		turn->lane = lane;
+		turn->limit = event_turn_limit (request->connection->loop->lanes[lane].dispatcher->n_threads, share);
+	}
+
+	return turn;
+
+}
+
+void http3_request_deadline_armed (Http3Request *request) {
+
+	request->sent_armed = request->sent;
+	request->session_armed = request->session->sent;
+
+}
+
+bool http3_request_deadline_rearms (Http3Request *request, const bool thread) {
+
+	const u64 own = request->sent - request->sent_armed;
+	const u64 others = (request->session->sent - request->session_armed) - own;
+
+	const bool moves = !thread && (own >= HTTP2_OUTPUT_PROGRESS_BYTES);
+	const bool yields = !moves && request->ready && (others >= HTTP2_OUTPUT_PROGRESS_BYTES)
+		&& (request->yielded < (thread ? HTTP2_OUTPUT_YIELDED_THREAD_LIMIT : HTTP2_OUTPUT_YIELDED_LIMIT));
+
+	if (moves) request->yielded = 0;
+	else if (yields) request->yielded += 1;
+
+	return request->stream && (moves || yields);
+
+}
+
+void http3_request_timed_out (Http3Request *request) {
+
+	if (request->stream) CERVER_STATS_ADD (request->session->server->stats.n_timeout_streams, 1);
+
+	http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
+
+}
+
+bool http3_request_response_is_whole (const Http3Request *request) {
+
+	// one whose client left is not counted as a failure of its response
+	return !request->stream || request->response.end_sent
+		|| (request->response.head_sent && !request->response.length.left);
+
+}
+
+#pragma endregion
+
+#pragma region output
+
+// the next bytes of a file. Returns the result of the response
+static Http3ResponseResult http3_request_file_send (Http3Request *request, const HttpConnectionOutput *output, size_t *sent) {
+
+	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_WAITS;
+
+	const size_t room = http3_stream_room (request->stream->quic);
+	size_t length = (output->file_length < HTTP3_SESSION_FILE_CHUNK) ? output->file_length : HTTP3_SESSION_FILE_CHUNK;
+
+	// only what fits is read
+	if (room > HTTP3_FRAME_HEADER_MAX) {
+		if (length > (room - HTTP3_FRAME_HEADER_MAX)) length = room - HTTP3_FRAME_HEADER_MAX;
+
+		u8 bytes[HTTP3_SESSION_FILE_CHUNK];
+		ssize_t count = 0;
+		do count = pread (output->file, bytes, length, output->file_offset);
+		while ((count < 0) && (errno == EINTR));
+
+		// a file that ends before its length can not complete its response
+		if (count > 0) result = http3_response_body_send (&request->response, request->stream, bytes, (size_t) count, sent);
+		else result = HTTP3_RESPONSE_RESULT_FAILED;
+	}
+
+	return result;
+
+}
+
+// gives the first part of the output to the stream. Returns the result of the response
+static Http3ResponseResult http3_request_part_send (Http3Request *request, HttpConnectionOutput *output) {
+
+	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_SENT;
+
+	size_t taken = 0;
+	const char *bytes = http_connection_stream_output_bytes (output) + output->offset;
+	const size_t left = output->length - output->offset;
+
+	if (output->kind == HTTP_CONNECTION_OUTPUT_KIND_HEAD) {
+		result = http3_response_head_send (&request->response, request->stream, bytes, left);
+		if (result == HTTP3_RESPONSE_RESULT_SENT) taken = left;
+	}
+
+	else if (left) result = http3_response_body_send (&request->response, request->stream, (const u8 *) bytes, left, &taken);
+
+	else if (output->file_length) result = http3_request_file_send (request, output, &taken);
+
+	// also a part without bytes is taken
+	if (taken || (result == HTTP3_RESPONSE_RESULT_SENT)) {
+		request->sent += taken;
+		request->session->sent += taken;
+		http_connection_stream_output_taken (request->connection, taken);
+	}
+
+	return result;
+
+}
+
+static void http3_request_output_run (Http3Request *request) {
+
+	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_SENT;
+
+	HttpConnectionOutput *output = NULL;
+	while (
+		request->stream && (result == HTTP3_RESPONSE_RESULT_SENT)
+		&& ((output = http_connection_stream_output (request->connection)) != NULL)
+	) result = http3_request_part_send (request, output);
+
+	if (result == HTTP3_RESPONSE_RESULT_FAILED) {
+		http3_request_cancel (request, HTTP3_ERROR_INTERNAL_ERROR);
+		http_connection_stream_output_fail (request->connection, EPROTO);
+	}
+
+	// one that waits goes on when its client takes what its stream has
+	else if (result == HTTP3_RESPONSE_RESULT_SENT) {
+		request->ready = false;
+		http_connection_stream_flushed (request->connection);
+	}
+
+}
+
+#pragma endregion
+
+#pragma region owner
+
+static Http3Request *http3_request_create (Http3Session *session, Http3Stream *stream) {
+
+	Http3Request *request = (Http3Request *) calloc (1, sizeof (Http3Request));
+	if (request) {
+		request->session = session;
+		request->stream = stream;
+		request->connection = event_loop_stream_take (session->carrier->loop);
+
+		if (request->connection) {
+			request->connection->http3_request = request;
+
+			if (http_connection_stream_begin (
+				request->connection, session->carrier, &http3_request_transport, HTTP_CONNECTION_PROTOCOL_HTTP3
+			)) request->connection = NULL;
+		}
+
+		if (request->connection) {
+			request->next = session->requests;
+			session->requests = request;
+			stream->data = request;
+		}
+
+		else {
+			free (request);
+			request = NULL;
+		}
+	}
+
+	return request;
+
+}
+
+static CerverHttpParserError http3_request_rejection (const Http2RequestError error) {
+
+	switch (error) {
+		case HTTP2_REQUEST_ERROR_METHOD: return CERVER_HTTP_PARSER_ERROR_METHOD_UNKNOWN;
+		case HTTP2_REQUEST_ERROR_TARGET_SIZE: return CERVER_HTTP_PARSER_ERROR_TARGET_SIZE;
+		default: return CERVER_HTTP_PARSER_ERROR_HEADERS_SIZE;
+	}
+
+}
+
+// one more than the limit is answered with 503
+static void http3_session_tunnel_count (Http3Session *session, Http3Request *request) {
+
+	const unsigned int limit = session->server->settings.max_web_sockets;
+
+	request->tunnel_counted = !limit || (session->n_tunnels < limit);
+	if (request->tunnel_counted) session->n_tunnels += 1;
+
+	request->connection->receive.tunnel = true;
+	request->connection->receive.tunnel_exceeds = !request->tunnel_counted;
+
+}
+
+static u8 http3_session_request (
+	void *owner, Http3Stream *stream, const CerverHttpHead *head, const Http2RequestError error, const bool ended
+) {
+
+	Http3Session *session = (Http3Session *) owner;
+
+	Http3Request *request = session->draining ? NULL : http3_request_create (session, stream);
+	if (request) {
+		CERVER_STATS_ADD (session->server->stats.n_streams, 1);
+
+		if (head) {
+			request->connection->receive.parser.head = *head;
+			request->tunnels = stream->tunnel;
+			if (request->tunnels) http3_session_tunnel_count (session, request);
+
+			// the request of a tunnel is complete with its head
+			http_connection_stream_head (request->connection, ended || request->tunnels);
+		}
+
+		else http_connection_stream_reject (request->connection, http3_request_rejection (error));
+	}
+
+	else CERVER_STATS_ADD (session->server->stats.n_refused_streams, 1);
+
+	return request ? 0 : 1;
+
+}
+
+// over the limit of memory only the oldest request that reads its body goes on: with all of them stopped none would end
+static bool http3_session_body_has_place (const Http3Session *session, const Http3Request *request) {
+
+	const size_t limit = session->server->settings.max_buffered_size;
+
+	size_t buffered = 0;
+	const Http3Request *oldest = NULL;
+	for (Http3Request *other = session->requests; limit && other; other = other->next) {
+		if (!other->left) {
+			other->buffered = http_connection_stream_buffered (other->connection, other->buffered);
+			buffered += other->buffered;
+		}
+		if (other->stream && (other->connection->state == HTTP_CONNECTION_STATE_READ)) oldest = other;
+	}
+
+	return (buffered < limit) || !limit || (request == oldest);
+
+}
+
+// only a request that its loop reads takes its body: until then it stays in its stream, that holds its client back
+static size_t http3_session_body (void *owner, Http3Stream *stream, const u8 *bytes, const size_t length) {
+
+	(void) owner;
+
+	Http3Request *request = (Http3Request *) stream->data;
+
+	size_t taken = 0;
+	if (request->tunnels) taken = http3_tunnel_body (request, bytes, length);
+
+	else if (http_connection_stream_drops (request->connection)) taken = length;
+
+	else if (request->connection->state == HTTP_CONNECTION_STATE_READ) {
+		const bool holds = !http3_session_body_has_place (request->session, request);
+		const bool starts = holds && !request->held;
+
+		// its client is late again from the next bytes on
+		request->held = holds;
+
+		if (starts) http_connection_stream_held (request->connection);
+
+		else if (!holds) {
+			http_connection_stream_body (request->connection, (const char *) bytes, length, false);
+			taken = length;
+		}
+	}
+
+	return taken;
+
+}
+
+static void http3_request_end_give (Http3Request *request) {
+
+	request->end_waits = (request->connection->state != HTTP_CONNECTION_STATE_READ)
+		&& !http_connection_stream_drops (request->connection);
+
+	if (request->connection->state == HTTP_CONNECTION_STATE_READ) http_connection_stream_body (request->connection, "", 0, true);
+
+}
+
+static void http3_session_body_ended (void *owner, Http3Stream *stream) {
+
+	(void) owner;
+
+	Http3Request *request = (Http3Request *) stream->data;
+
+	if (request->tunnels) {
+		request->connection->incoming_ended = true;
+		http3_tunnel_ended (request);
+	}
+
+	else http3_request_end_give (request);
+
+}
+
+// a client that opens requests only to leave them costs more than it pays (CVE-2023-44487)
+static void http3_session_reset_count (Http3Session *session) {
+
+	const Http3Settings *settings = &session->server->settings;
+	const u64 now = session->carrier->loop->now;
+
+	if ((now - session->resets_start) >= ((u64) settings->abuse_window * HTTP3_SESSION_SECOND)) {
+		session->resets_start = now;
+		session->n_resets = 0;
+	}
+
+	session->n_resets += 1;
+	if (settings->max_resets && (session->n_resets > settings->max_resets) && !session->abuses) {
+		session->abuses = true;
+		CERVER_STATS_ADD (session->server->stats.n_abuse_connections, 1);
+	}
+
+}
+
+static void http3_session_request_left (void *owner, Http3Stream *stream) {
+
+	Http3Session *session = (Http3Session *) owner;
+	Http3Request *request = (Http3Request *) stream->data;
+
+	CERVER_STATS_ADD (session->server->stats.n_reset_streams, 1);
+	if (session->quic) http3_session_reset_count (session);
+
+	request->stream = NULL;
+	request->end_waits = false;
+	http_connection_stream_reset (request->connection);
+
+}
+
+#pragma endregion
+
+#pragma region session
+
+// the requests that left their loop give their memory back
+static void http3_session_clean (Http3Session *session) {
+
+	Http3Request **place = &session->requests;
+	while (*place) {
+		Http3Request *request = *place;
+
+		if (request->left) {
+			*place = request->next;
+
+			// a request can end its connection: the others end by themselves
+			if (request->connection->receive.ends_connection) http3_session_shutdown (session);
+
+			request->connection->http3_request = NULL;
+			http_connection_stream_recycle (request->connection);
+			if (request->tunnel_counted) session->n_tunnels -= 1;
+			free (request);
+		}
+
+		else place = &request->next;
+	}
+
+}
+
+static void http3_session_run (Http3Session *session) {
+
+	for (Http3Request *request = session->requests; request; request = request->next) {
+		if (request->end_waits && !request->left) http3_request_end_give (request);
+	}
+
+	for (Http3Request *request = session->requests; request; request = request->next) {
+		if (request->ready && !request->left) {
+			if (request->tunnel.web_socket) http3_tunnel_output_run (request);
+			else http3_request_output_run (request);
+		}
+	}
+
+}
+
+void http3_session_settle (Http3Session *session) {
+
+	// what is done here can ask for it again: the next step of the loop does it
+	if (!session->settling) {
+		session->settling = true;
+
+		if (session->http3) {
+			const Http3Error error = http3_connection_receive (session->http3);
+			http3_session_run (session);
+
+			// the streams that were finished now give their memory back
+			if (error == HTTP3_ERROR_NONE) (void) http3_connection_receive (session->http3);
+		}
+
+		http3_session_clean (session);
+
+		if (session->quic) {
+			const Http3Error error = session->abuses ? HTTP3_ERROR_EXCESSIVE_LOAD : session->http3->error;
+			if (error != HTTP3_ERROR_NONE) {
+				CERVER_STATS_ADD (session->server->stats.n_connection_errors, 1);
+				quic_connection_close (session->quic, error);
+			}
+
+			// a close drops what its client did not confirm: the last responses would be lost
+			else if (session->draining && !session->requests && quic_streams_are_received (&session->quic->streams)) {
+				quic_connection_close (session->quic, HTTP3_ERROR_NO_ERROR);
+			}
+
+			// without it the connection is being opened by its own server, that looks at it after this
+			QuicServer *quic = __atomic_load_n (&session->place->listener->quic, __ATOMIC_ACQUIRE);
+			if (quic) quic_server_wake (quic, session->place->id, session->quic);
+		}
+
+		session->settling = false;
+	}
+
+}
+
+bool http3_session_has_requests (const Http3Session *session) {
+
+	return session->requests != NULL;
+
+}
+
+bool http3_session_lingers (const Http3Session *session) {
+
+	return session->quic && quic_connection_is_open (session->quic)
+		&& (!session->requests || !quic_streams_are_received (&session->quic->streams));
+
+}
+
+void http3_session_each (Http3Session *session, void (*method) (HttpConnection *stream)) {
+
+	Http3Request *request = session->requests;
+	while (request) {
+		Http3Request *next = request->next;
+		if (!request->left) method (request->connection);
+		request = next;
+	}
+
+}
+
+void http3_session_shutdown (Http3Session *session) {
+
+	if (!session->draining) {
+		session->draining = true;
+		if (session->http3) (void) http3_connection_goaway (session->http3, true);
+	}
+
+}
+
+void http3_session_delete (Http3Session *session) {
+
+	if (session) {
+		CERVER_STATS_SUBTRACT (session->server->stats.n_active_connections, 1);
+		tls_certificate_delete (session->certificate);
+		free (session);
+	}
+
+}
+
+// the carrier has no socket: its place is free, and it stays only while one of its requests does
+static void http3_session_leave (HttpConnection *carrier) {
+
+	http_connection_carrier_leave (carrier);
+
+}
+
+static unsigned int http3_session_read_ask (HttpConnection *carrier, const u64 deadline) {
+
+	(void) carrier;
+	(void) deadline;
+
+	return 0;
+
+}
+
+static const HttpConnectionTransport http3_session_transport = {
+	http3_session_read_ask,
+	NULL,
+	NULL,
+	NULL,
+	NULL,
+	http3_session_leave,
+	NULL,
+	NULL,
+	NULL,
+	NULL,
+	http_connection_transport_nothing
+};
+
+static u8 http3_session_start (Http3Session *session) {
+
+	HttpConnection *carrier = session->carrier;
+	const HttpCerver *http_cerver = carrier->receive.http_cerver;
+
+	// the requests look at the TLS of their carrier; it is of the connection of QUIC
+	carrier->tls = session->quic->tls;
+	const char *server_name = tls_connection_server_name (carrier->tls);
+	if (server_name) carrier->secure.server_name = strdup (server_name);
+
+	Http3Options options;
+	(void) memset (&options, 0, sizeof (Http3Options));
+	options.limits.target_size = http_cerver->max_url_size;
+	options.limits.fields_size = http_cerver->max_header_size;
+	options.limits.fields = http_cerver->max_headers;
+	options.max_field_section_size = session->server->settings.max_field_section_size;
+	options.websockets = (http_cerver->web_sockets != NULL);
+	options.owner.request = http3_session_request;
+	options.owner.body = http3_session_body;
+	options.owner.ended = http3_session_body_ended;
+	options.owner.left = http3_session_request_left;
+	options.owner_data = session;
+
+	if (!server_name || carrier->secure.server_name) session->http3 = http3_connection_create (&session->quic->streams, &options);
+
+	return session->http3 ? 0 : 1;
+
+}
+
+void *http3_session_opened (void *owner, QuicConnection *quic) {
+
+	const Http3ServerLoop *place = (const Http3ServerLoop *) owner;
+
+	TlsCounters *counters = cerver_tls_counters (place->listener->tls);
+	tls_counter_add (&counters->stats.handshakes, 1);
+	if (cerver_crypto_provider_tls_session_resumed (quic->tls->session)) tls_counter_add (&counters->stats.resumed, 1);
+
+	// a cerver at its limit, or that stops, takes no more
+	const bool takes = !__atomic_load_n (&place->loop->stopping, __ATOMIC_ACQUIRE) && event_loop_has_place (place->loop);
+
+	Http3Session *session = takes ? (Http3Session *) calloc (1, sizeof (Http3Session)) : NULL;
+	if (session) {
+		session->server = place->listener->server;
+		session->place = place;
+		session->quic = quic;
+
+		CERVER_STATS_ADD (session->server->stats.n_connections, 1);
+		CERVER_STATS_ADD (session->server->stats.n_active_connections, 1);
+
+		session->carrier = http_connection_carrier_create (place->loop, &quic->path->peer, &http3_session_transport, session);
+		if (!session->carrier) {
+			http3_session_delete (session);
+			session = NULL;
+		}
+
+		else session->carrier->peer->listener = place->listener->id;
+
+		// the carrier releases it
+		if (session && http3_session_start (session)) {
+			session->quic = NULL;
+			session->carrier->tls = NULL;
+			http_connection_stream_end (session->carrier);
+			session = NULL;
+		}
+	}
+
+	return session;
+
+}
+
+void http3_session_readable (void *owner, QuicConnection *quic) {
+
+	(void) quic;
+
+	http3_session_settle ((Http3Session *) owner);
+
+}
+
+void http3_session_writable (void *owner, QuicConnection *quic) {
+
+	(void) quic;
+
+	http3_session_settle ((Http3Session *) owner);
+
+}
+
+void http3_session_closed (void *owner, const u64 error, const bool application) {
+
+	(void) error;
+	(void) application;
+
+	Http3Session *session = (Http3Session *) owner;
+
+	session->certificate = session->quic->tls->peer;
+	session->quic->tls->peer = NULL;
+	session->carrier->tls = NULL;
+	session->quic = NULL;
+
+	// each request is told that its client left
+	http3_connection_delete (session->http3);
+	session->http3 = NULL;
+
+	http3_session_clean (session);
+
+	http_connection_stream_end (session->carrier);
+
+}
+
+#pragma endregion

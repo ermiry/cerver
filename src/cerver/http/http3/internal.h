@@ -19,6 +19,9 @@
 extern "C" {
 #endif
 
+/** @internal @brief Its protocol in ALPN and in Alt-Svc (RFC 9114 section 3.1). */
+#define HTTP3_ALPN								"h3"
+
 #pragma region errors
 
 /** @internal @brief The errors of HTTP/3 (RFC 9114 section 8.1) and of QPACK (RFC 9204 section 6). */

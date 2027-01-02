@@ -29,6 +29,7 @@
 
 #include "cerver/http/core/connection.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http3/session.h"
 
 #include "cerver/tls/internal.h"
 
@@ -1178,6 +1179,14 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 
 }
 
+bool event_loop_has_place (EventLoop *loop) {
+
+	if (event_loop_is_at_limit (loop)) event_loop_idle_evict (loop);
+
+	return !event_loop_is_at_limit (loop);
+
+}
+
 // at the limit of connections of the cerver, a new connection can only take the place of a connection
 // of the loop that waits idle for its next request, or of one that ends and only waits for a slow client: they never
 // keep new clients out
@@ -1743,6 +1752,25 @@ static void event_loop_cut_connections (EventLoop *loop) {
 
 }
 
+// a socket of TCP goes on alone with what was written in it, but nobody would send the bytes of QUIC again once its
+// source ends: the clients that did not confirm the last ones have a while to do it
+static bool event_loop_lingers (EventLoop *loop) {
+
+	if (!loop->linger_end) loop->linger_end = loop->now + EVENT_LOOP_LINGER_TIME;
+
+	loop->lingers = false;
+
+	const HttpConnection *connection = (loop->now < loop->linger_end) ? loop->active : NULL;
+	while (connection && !loop->lingers) {
+		loop->lingers = connection->http3 && http3_session_lingers (connection->http3);
+
+		connection = connection->active_next;
+	}
+
+	return loop->lingers;
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1755,7 +1783,7 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
-		event_loop_sources_stop (loop);
+		if (!event_loop_lingers (loop)) event_loop_sources_stop (loop);
 
 		// the clocks are of the sources: without them nobody waits for one
 		if (!__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST)) event_loop_precise_stop (loop);
@@ -1930,6 +1958,10 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 	if (!event_queue_has_nodes (&loop->queue) && !event_loop_parked_has_place (loop) && !loop->settling) {
 		wait = event_loop_wait_shortest (timeout, event_wheel_next (&loop->wheel, loop->now));
 		wait = event_loop_wait_shortest (wait, event_loop_accept_wait (loop));
+
+		if (loop->lingers) {
+			wait = event_loop_wait_shortest (wait, (loop->linger_end > loop->now) ? (int) (loop->linger_end - loop->now) : 0);
+		}
 	}
 
 	// a loop that only looks does not sleep: nobody has to wake it up

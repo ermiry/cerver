@@ -255,6 +255,9 @@ struct _HttpCerver {
 	/** @brief The settings and the stats of HTTP/2, NULL in a cerver that does not serve it. */
 	struct Http2Server *http2;
 
+	/** @internal @brief HTTP/3 of the cerver, NULL when it does not serve it. */
+	struct Http3Server *http3;
+
 	/**
 	 * @brief The event loops of the cerver exist: its HTTP clients (cerver/http/clients/client.h) can give them
 	 * their requests; atomic.

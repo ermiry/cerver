@@ -628,6 +628,9 @@ static bool http3_stream_frame_payload (Http3Stream *stream, const u8 *bytes, co
 		stream->left -= taken;
 		quic_stream_read (stream->quic, taken);
 
+		// one that waits never holds back the others
+		if (taken < part) quic_stream_set_aside (stream->quic);
+
 		if (!stream->left) stream->framed = false;
 		more = taken || !stream->left;
 	}
