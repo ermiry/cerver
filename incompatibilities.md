@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.5 (from 2.4.1)
+
+- **A cerver that stops answers the next request of an idle connection of HTTP/1.x when it is already complete in its
+  socket,** and its response says `Connection: close`. Before, its connection was closed without an answer. One that is
+  not complete is closed as before, and it is not waited for, unless the cerver was already reading it when it stopped:
+  that one is in progress, and it has its usual timeouts, as before.
+- **Some of them are still closed without an answer:** the ones of a connection with TLS, the ones that do not fit in
+  one read of the cerver, the ones that ask for an upgrade, and the ones that arrived before the handler of the last
+  request of their connection ended. With event loops, also the ones that have no place in their pool: they do not get
+  a 503. With `CERVER_DRAIN_POLICY_REJECT`, also all the ones of the event loops, and with threads the ones whose
+  connection waits in the queue of the pool.
+
 ## 2.4.1 (from 2.4)
 
 - **Nothing:** no type, function nor default value changed, and an application of the 2.4 does not have to be built
