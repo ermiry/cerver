@@ -30,8 +30,6 @@
 #define FAULTS_STOP_OTHER_PORT		7488
 #define FAULTS_STOP_QUEUE			10
 
-// the microseconds between two looks at something that another thread does
-#define FAULTS_STOP_INTERVAL		(1 << 10)
 // the microseconds that a thread takes in cerver_shutdown (), more than a teardown without connections
 #define FAULTS_STOP_PAUSE			(1 << 19)
 // the seconds of a teardown that waits for nobody, and of the one that stops waiting for a call
@@ -81,7 +79,7 @@ static Cerver *faults_stop_cerver (pthread_t *starter) {
 
 	test_check_int_eq (pthread_create (starter, NULL, faults_stop_start, cerver), 0, NULL);
 
-	while (!faults_stop_connects ()) (void) usleep (FAULTS_STOP_INTERVAL);
+	test_wait_until (faults_stop_connects ());
 
 	return cerver;
 
@@ -163,7 +161,7 @@ static void faults_stop_hold (void *data) {
 
 	__atomic_store_n (&faults_stop_held, true, __ATOMIC_SEQ_CST);
 
-	while (!__atomic_load_n (&faults_stop_leaves, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_STOP_INTERVAL);
+	test_wait_until (__atomic_load_n (&faults_stop_leaves, __ATOMIC_SEQ_CST));
 
 }
 
@@ -188,7 +186,7 @@ static void faults_stop_others (void) {
 
 	pthread_t stopper;
 	test_check_int_eq (pthread_create (&stopper, NULL, faults_stop_held_call, held), 0, NULL);
-	while (!__atomic_load_n (&faults_stop_held, __ATOMIC_SEQ_CST)) (void) usleep (FAULTS_STOP_INTERVAL);
+	test_wait_until (__atomic_load_n (&faults_stop_held, __ATOMIC_SEQ_CST));
 	test_check_int_eq (pthread_join (starter, NULL), 0, NULL);
 
 	// another one of the process
@@ -383,7 +381,7 @@ static void faults_stop_handshake (const CerverHandlerType type, const bool list
 
 	pthread_t starter;
 	test_check_int_eq (pthread_create (&starter, NULL, faults_stop_start, cerver), 0, NULL);
-	while (!faults_stop_connects ()) (void) usleep (FAULTS_STOP_INTERVAL);
+	test_wait_until (faults_stop_connects ());
 	(void) usleep (FAULTS_STOP_PAUSE);
 
 	faults_set_listener_filter (faults_stop_connect_half);
@@ -413,7 +411,7 @@ static void faults_stop_arrives (const CerverHandlerType type, const bool listen
 
 	pthread_t starter;
 	test_check_int_eq (pthread_create (&starter, NULL, faults_stop_start, cerver), 0, NULL);
-	while (!faults_stop_connects ()) (void) usleep (FAULTS_STOP_INTERVAL);
+	test_wait_until (faults_stop_connects ());
 
 	// the thread that accepts waits again
 	(void) usleep (FAULTS_STOP_PAUSE);
