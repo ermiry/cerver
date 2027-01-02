@@ -14807,6 +14807,10 @@ typedef struct ServerTestParted {
 	// after its pieces it sends small ones, until the kernel has the buffer to send of the connection full
 	bool fills;
 
+	// where its handler leaves the seconds of the piece that took the longest, NULL for nowhere: some streams at once
+	// can have the same pieces
+	double *slowest;
+
 } ServerTestParted;
 
 // GET /parted and GET /parted-few
@@ -14923,7 +14927,11 @@ static void server_test_parted_send (const HttpReceive *http_receive, const Serv
 	for (unsigned int index = 0; !result && (index < pieces->count); index++) {
 		if (index == 1) server_test_parted_pause (pieces->pause);
 
+		const double start = test_wait_now ();
 		result = http_response_stream_write (http_receive, server_test_huge, pieces->size);
+
+		const double took = test_wait_now () - start;
+		if (pieces->slowest && (took > *pieces->slowest)) *pieces->slowest = took;
 	}
 
 	if (!result && pieces->fills) result = server_test_parted_fill (http_receive);
@@ -14995,8 +15003,8 @@ static void server_test_parted_few_handler (const HttpReceive *http_receive, con
 // thread, and the default pool then has the usual ones
 static ServerTest *server_test_parted_create (const bool renewed, const unsigned int max, const unsigned int threads) {
 
-	const ServerTestParted pieces = { SERVER_TEST_PARTED_SIZE, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false };
-	const ServerTestParted few = { (size_t) 1 << 17, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false };
+	const ServerTestParted pieces = { SERVER_TEST_PARTED_SIZE, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false, NULL };
+	const ServerTestParted few = { (size_t) 1 << 17, SERVER_TEST_PARTED_COUNT, 0, 0, false, false, false, 0, false, NULL };
 	server_test_parted_large = pieces;
 	server_test_parted_few = few;
 	server_test_parted_buffer = SERVER_TEST_PARTED_BUFFER;
@@ -15364,6 +15372,112 @@ static void test_server_renew_pieces_behind (void) {
 	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
 
 	server_test_stop (server);
+
+}
+
+// a response that ends in its own send timeout and leaves the buffer to send of its connection full, with the pieces of
+// the stream that comes after it, and what their client takes each time: 160 KiB per second, many times the least
+#define SERVER_TEST_PARTED_SHORT				((size_t) 3 << 17)
+#define SERVER_TEST_PARTED_SHORT_BUFFER			(1 << 17)
+#define SERVER_TEST_PARTED_SHORT_PIECE			((size_t) 1 << 19)
+#define SERVER_TEST_PARTED_SHORT_TAKES			8192
+
+// the seconds that the handler of that response took, and the ones of the slowest of the pieces; and the bytes that
+// waited in the socket, with the ones that it keeps, when the pieces began
+static double server_test_parted_short_took = 0;
+static double server_test_parted_short_slowest = 0;
+static int server_test_parted_short_waits = 0;
+static int server_test_parted_short_keeps = 0;
+
+// GET /parted-short
+static void server_test_parted_short_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const int size = SERVER_TEST_PARTED_SHORT_BUFFER;
+	(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+
+	const double start = test_wait_now ();
+
+	if (http_response_render_text (
+		http_receive, HTTP_STATUS_OK, (const char *) server_test_huge, SERVER_TEST_PARTED_SHORT
+	)) {
+		test_counter_add (&server_large_failed);
+	}
+
+	server_test_parted_short_took = test_wait_now () - start;
+
+	test_counter_add (&server_large_ended);
+
+}
+
+// GET /parted-after-short: its pieces begin when the handler of the response before them ended
+static void server_test_parted_after_short_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const int sock_fd = http_receive_get_sock_fd (http_receive);
+	socklen_t size = sizeof (int);
+	test_check_int_eq (ioctl (sock_fd, TIOCOUTQ, &server_test_parted_short_waits), 0, NULL);
+	test_check_int_eq (
+		getsockopt (sock_fd, SOL_SOCKET, SO_SNDBUF, &server_test_parted_short_keeps, &size), 0, NULL
+	);
+
+	server_test_parted_send (http_receive, &server_test_parted_few);
+
+}
+
+// some pieces behind a response whose handler ended in its own send timeout: nobody gives time to what it left in the
+// socket, that is still full when the first piece starts to wait for it. The two arrive whole
+static void test_server_renew_pieces_behind_short (void) {
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_few.wide = true;
+	server_test_parted_few.size = SERVER_TEST_PARTED_SHORT_PIECE;
+	server_test_parted_few.slowest = &server_test_parted_short_slowest;
+	server_test_parted_short_slowest = 0;
+	http_cerver_route_register (
+		server->http_cerver, http_route_create (REQUEST_METHOD_GET, "parted-short", server_test_parted_short_handler)
+	);
+	http_cerver_route_register (
+		server->http_cerver,
+		http_route_create (REQUEST_METHOD_GET, "parted-after-short", server_test_parted_after_short_handler)
+	);
+	server_test_run (server);
+
+	ServerTestPartedTake take = server_test_parted_take_one ("/parted-short");
+	take.count = 2;
+	take.piece = SERVER_TEST_PARTED_SHORT_TAKES;
+	take.sizes[0] = SERVER_TEST_PARTED_SHORT;
+	take.paths[1] = "/parted-after-short";
+	take.sizes[1] = server_test_parted_few.count * server_test_parted_few.size;
+	server_test_parted_take (server->port, &take);
+
+	// what the handlers left is read when their threads ended
+	server_test_stop (server);
+
+	const double took = server_test_parted_short_took / server_test_renew_timeout ();
+	const double slowest = server_test_parted_short_slowest / server_test_renew_timeout ();
+	(void) printf (
+		"   the response before them took %.2f send timeouts, and the slowest piece %.2f; %d bytes of %d waited in the "
+		"socket when they began\n",
+		took, slowest, server_test_parted_short_waits, server_test_parted_short_keeps
+	);
+
+	// with a thread for each connection the handlers write to the socket; an event loop has its own queue
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
+		test_check (took < 1.0, "the response before the pieces did not end in its own send timeout");
+		test_check (
+			server_test_parted_short_waits > (server_test_parted_short_keeps / 2),
+			"the socket was not full when the pieces began"
+		);
+	}
+
+	test_check (take.whole > 3.0, "the pieces behind a response that ended in its time did not arrive whole");
+	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), 0, NULL);
+	test_check (slowest > 1.0, "no piece took more than a send timeout: they did not need a renewal");
 
 }
 
@@ -16581,6 +16695,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_pieces_under);
 	server_test_renew_run (test_server_renew_pieces_quit);
 	server_test_renew_run (test_server_renew_pieces_behind);
+	server_test_renew_run (test_server_renew_pieces_behind_short);
 	server_test_renew_run (test_server_renew_pieces_socket);
 	server_test_renew_run (test_server_renew_pieces_end);
 	server_test_renew_run (test_server_renew_pieces_trailers);
