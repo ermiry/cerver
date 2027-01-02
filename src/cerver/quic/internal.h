@@ -1441,6 +1441,289 @@ CERVER_PRIVATE void quic_crypto_end (QuicCrypto *crypto);
 
 #pragma endregion
 
+#pragma region streams
+
+/** @internal @brief The most bytes of a stream that wait to be sent or acknowledged: 2^18. */
+#define QUIC_STREAM_OUTPUT_MAX					262144
+
+/** @internal @brief The kinds of streams: the ones of both ways and the ones of one way. */
+#define QUIC_STREAM_KINDS						2
+
+/** @internal @brief The bit of an id of the streams that a server opens. */
+#define QUIC_STREAM_SERVER_BIT					0x01
+/** @internal @brief The bit of an id of the streams of one way. */
+#define QUIC_STREAM_UNI_BIT						0x02
+/** @internal @brief The bits before the index of a stream in its kind. */
+#define QUIC_STREAM_INDEX_SHIFT					2
+
+/** @internal @brief Where a direction of a stream is. */
+typedef enum QuicStreamState {
+
+	/** @internal @brief It goes on. */
+	QUIC_STREAM_STATE_OPEN				= 0,
+	/** @internal @brief All its bytes were read, or acknowledged. */
+	QUIC_STREAM_STATE_ENDED				= 1,
+	/** @internal @brief It was cancelled. */
+	QUIC_STREAM_STATE_RESET				= 2,
+	/** @internal @brief The stream does not have this direction. */
+	QUIC_STREAM_STATE_NONE				= 3
+
+} QuicStreamState;
+
+struct QuicStream;
+
+/** @internal @brief Some streams that wait for the same. */
+typedef struct QuicStreamList {
+
+	/** @internal @brief The first one. */
+	struct QuicStream *first;
+	/** @internal @brief The last one. */
+	struct QuicStream *last;
+
+} QuicStreamList;
+
+struct QuicStreams;
+
+/** @internal @brief A stream. */
+typedef struct QuicStream {
+
+	/** @internal @brief The streams of its connection. */
+	struct QuicStreams *streams;
+	/** @internal @brief Its id. */
+	u64 id;
+
+	/** @internal @brief This side sends in it. */
+	bool sends;
+	/** @internal @brief The bytes to send. */
+	QuicOutput output;
+	/** @internal @brief The offset that the peer lets. */
+	u64 send_limit;
+	/** @internal @brief The application gave all the bytes. */
+	bool end;
+	/** @internal @brief The end must be sent, also again. */
+	bool end_due;
+	/** @internal @brief The end was acknowledged. */
+	bool end_acknowledged;
+	/** @internal @brief This side cancelled it. */
+	bool reset;
+	/** @internal @brief Its RESET_STREAM must be sent. */
+	bool reset_due;
+	/** @internal @brief Its RESET_STREAM was acknowledged. */
+	bool reset_acknowledged;
+	/** @internal @brief The error of the RESET_STREAM of this side. */
+	u64 reset_error;
+	/** @internal @brief A STREAM_DATA_BLOCKED must be sent. */
+	bool blocked_due;
+	/** @internal @brief The last limit that was said to be short, plus 1. */
+	u64 blocked_limit;
+
+	/** @internal @brief This side receives in it. */
+	bool receives;
+	/** @internal @brief The bytes that came. */
+	QuicInput input;
+	/** @internal @brief The offset after the last byte that came. */
+	u64 highest;
+	/** @internal @brief The ones that gave their credit back to the connection. */
+	u64 consumed;
+	/** @internal @brief The offset that this side lets. */
+	u64 receive_limit;
+	/** @internal @brief How much it lets each time. */
+	u64 window;
+	/** @internal @brief A MAX_STREAM_DATA must be sent. */
+	bool limit_due;
+	/** @internal @brief #highest is the size of the stream. */
+	bool sized;
+	/** @internal @brief The peer cancelled it. */
+	bool cancelled;
+	/** @internal @brief The error of the RESET_STREAM of the peer. */
+	u64 cancel_error;
+	/** @internal @brief This side does not want more bytes. */
+	bool stopped;
+	/** @internal @brief Its STOP_SENDING must be sent. */
+	bool stop_due;
+	/** @internal @brief The error of the STOP_SENDING. */
+	u64 stop_error;
+
+	/** @internal @brief The application does not use it anymore. */
+	bool released;
+
+	/** @internal @brief The next one of its place in the table. */
+	struct QuicStream *next;
+	/** @internal @brief The list where it waits to send, NULL without one. */
+	QuicStreamList *list;
+	/** @internal @brief The one before it in #list. */
+	struct QuicStream *list_previous;
+	/** @internal @brief The one after it in #list. */
+	struct QuicStream *list_next;
+	/** @internal @brief The next one that the application did not accept yet. */
+	struct QuicStream *accept_next;
+
+} QuicStream;
+
+/** @internal @brief The streams of a kind that this side opens. */
+typedef struct QuicStreamsOwn {
+
+	/** @internal @brief How many were opened. */
+	u64 opened;
+	/** @internal @brief How many the peer lets. */
+	u64 limit;
+	/** @internal @brief A STREAMS_BLOCKED must be sent. */
+	bool blocked_due;
+	/** @internal @brief The last limit that was said to be short, plus 1. */
+	u64 blocked_limit;
+
+} QuicStreamsOwn;
+
+/** @internal @brief The streams of a kind that the peer opens. */
+typedef struct QuicStreamsPeer {
+
+	/** @internal @brief How many were opened: the one with this index was not. */
+	u64 opened;
+	/** @internal @brief The ones that were opened by a later one, and have nothing yet. */
+	QuicSpans missing;
+	/** @internal @brief How many this side lets. */
+	u64 limit;
+	/** @internal @brief How many at the same time. */
+	u64 window;
+	/** @internal @brief The ones that ended and were released. */
+	u64 ended;
+	/** @internal @brief A MAX_STREAMS must be sent. */
+	bool limit_due;
+
+} QuicStreamsPeer;
+
+/** @internal @brief The streams of a connection. */
+typedef struct QuicStreams {
+
+	/** @internal @brief This side is the server. */
+	bool server;
+	/** @internal @brief The parameters of the peer are known. */
+	bool started;
+
+	/** @internal @brief The streams by their id, NULL without them. */
+	QuicStream **table;
+	/** @internal @brief The places of #table, a power of two. */
+	size_t size;
+	/** @internal @brief How many. */
+	size_t count;
+
+	/** @internal @brief The ones of this side: of both ways and of one way. */
+	QuicStreamsOwn own[QUIC_STREAM_KINDS];
+	/** @internal @brief The ones of the peer: of both ways and of one way. */
+	QuicStreamsPeer peer[QUIC_STREAM_KINDS];
+
+	/** @internal @brief What this side lets in a stream of both ways of its own, of the peer, and in one of one way. */
+	u64 windows[3];
+	/** @internal @brief What the peer lets, in the same order but from this side. */
+	u64 send_limits[3];
+
+	/** @internal @brief The new bytes that were sent in all the streams. */
+	u64 sent;
+	/** @internal @brief The ones that the peer lets. */
+	u64 send_limit;
+	/** @internal @brief A DATA_BLOCKED must be sent. */
+	bool blocked_due;
+	/** @internal @brief The last limit that was said to be short, plus 1. */
+	u64 blocked_limit;
+
+	/** @internal @brief The sum of the highest offsets of the peer. */
+	u64 received;
+	/** @internal @brief The ones that were read, or that nobody will read. */
+	u64 consumed;
+	/** @internal @brief The ones that this side lets. */
+	u64 receive_limit;
+	/** @internal @brief How many it lets each time. */
+	u64 window;
+	/** @internal @brief A MAX_DATA must be sent. */
+	bool limit_due;
+
+	/** @internal @brief The ones that have something to send. */
+	QuicStreamList waiting;
+	/** @internal @brief The ones that wait for #send_limit. */
+	QuicStreamList blocked;
+
+	/** @internal @brief The first one that the application did not accept yet. */
+	QuicStream *accept_first;
+	/** @internal @brief The last one. */
+	QuicStream *accept_last;
+
+} QuicStreams;
+
+/** @internal @brief Starts the streams with what this side lets. */
+CERVER_PRIVATE void quic_streams_init (QuicStreams *streams, const bool server, const QuicParameters *own);
+
+/** @internal @brief The parameters of the peer are known: streams can be opened. */
+CERVER_PRIVATE void quic_streams_start (QuicStreams *streams, const QuicParameters *peer);
+
+/** @internal @brief Releases all the streams. */
+CERVER_PRIVATE void quic_streams_end (QuicStreams *streams);
+
+/**
+ * @internal
+ * @brief Takes a frame of a stream or of a limit.
+ *
+ * @param[out] refused true when the packet of the frame must not be acknowledged, so it comes again
+ * @return #QUIC_ERROR_NONE, or the error that ends the connection
+ */
+CERVER_PRIVATE QuicError quic_streams_receive (QuicStreams *streams, const QuicFrame *frame, bool *refused);
+
+/** @internal @brief Whether there is something to send. */
+CERVER_PRIVATE bool quic_streams_wait (const QuicStreams *streams);
+
+/** @internal @brief Writes the frames that fit in a packet, and remembers them in it. */
+CERVER_PRIVATE void quic_streams_write (QuicStreams *streams, QuicWriter *writer, QuicSentPacket *packet);
+
+/**
+ * @internal
+ * @brief A frame that quic_streams_write () wrote was acknowledged or lost.
+ *
+ * @return 0 on success, 1 without memory: the connection can not go on
+ */
+CERVER_PRIVATE u8 quic_streams_done (QuicStreams *streams, const QuicSentFrame *frame, const bool lost);
+
+/** @internal @brief Opens a stream. @return the stream, NULL when the peer does not let more or without memory */
+CERVER_PRIVATE QuicStream *quic_streams_open (QuicStreams *streams, const bool both_ways);
+
+/** @internal @brief The next stream that the peer opened. @return the stream, NULL without one */
+CERVER_PRIVATE QuicStream *quic_streams_accept (QuicStreams *streams);
+
+/**
+ * @internal
+ * @brief Gives a stream bytes to send, they are copied.
+ *
+ * @param[in] end they are the last ones; it only counts when all of them fit
+ * @return the ones that fit
+ */
+CERVER_PRIVATE size_t quic_stream_write (QuicStream *stream, const u8 *data, const size_t length, const bool end);
+
+/** @internal @brief The next bytes of a stream, without a copy, until it is read or changes. @return how many */
+CERVER_PRIVATE size_t quic_stream_peek (const QuicStream *stream, const u8 **data);
+
+/** @internal @brief Some of the bytes of quic_stream_peek () were used: the peer can send others. */
+CERVER_PRIVATE void quic_stream_read (QuicStream *stream, const size_t length);
+
+/** @internal @brief Where what the peer sends is. @param[out] error the one of the peer, only when it was cancelled */
+CERVER_PRIVATE QuicStreamState quic_stream_state (const QuicStream *stream, u64 *error);
+
+/** @internal @brief Where what this side sends is. @param[out] error the one that was sent, only when it was cancelled */
+CERVER_PRIVATE QuicStreamState quic_stream_send_state (const QuicStream *stream, u64 *error);
+
+/** @internal @brief Cancels what this side sends. */
+CERVER_PRIVATE void quic_stream_reset (QuicStream *stream, const u64 error);
+
+/** @internal @brief Asks the peer to not send more: what it already sent is dropped. */
+CERVER_PRIVATE void quic_stream_stop (QuicStream *stream, const u64 error);
+
+/**
+ * @internal
+ * @brief The application does not use a stream anymore; it can not be used after this.
+ *
+ * What was given to it is still sent. A direction that did not end is cancelled with an error of 0.
+ */
+CERVER_PRIVATE void quic_stream_release (QuicStream *stream);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
