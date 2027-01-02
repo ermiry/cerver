@@ -93,6 +93,8 @@ void http2_stream_output_schedule (Http2Connection *connection, Http2Stream *str
 	if (!stream->schedule.queued || stream->files_waits) {
 		http2_stream_output_remove (connection, stream);
 
+		if (stream->connection) http_connection_stream_output_window (stream->connection, false, false);
+
 		http2_scheduler_add (&connection->ready, &stream->schedule);
 	}
 
@@ -829,6 +831,10 @@ void http2_output_run (Http2Connection *connection) {
 			case HTTP2_OUTPUT_TURN_BLOCKED:
 				http2_stream_output_remove (connection, stream);
 				http2_stream_list_add (&connection->blocked, stream);
+
+				http_connection_stream_output_window (
+					stream->connection, stream->send_window <= 0, connection->send_window <= 0
+				);
 				break;
 
 			default:

@@ -63,6 +63,18 @@ typedef struct HttpPressure {
 
 } HttpPressure;
 
+/** @internal @brief What a stream waits for, that its loop tells to its thread. */
+typedef enum HttpPressureWindow {
+
+	/** @internal @brief Its client has room, or it is not known yet. */
+	HTTP_PRESSURE_WINDOW_OPEN				= 0,
+	/** @internal @brief The window of its whole connection. */
+	HTTP_PRESSURE_WINDOW_CONNECTION			= 1,
+	/** @internal @brief Its own window: the other streams of its connection do not speak for it. */
+	HTTP_PRESSURE_WINDOW_STREAM				= 2
+
+} HttpPressureWindow;
+
 /** @internal @brief Whose response a thread of a pool waits for: it does not change while the response is sent. */
 typedef struct HttpPressureResponse {
 

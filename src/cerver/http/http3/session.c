@@ -276,6 +276,21 @@ static Http3ResponseResult http3_request_part_send (Http3Request *request, HttpC
 
 }
 
+// its client did not open the window of its stream, that is used whole
+static bool http3_request_is_closed (const Http3Request *request) {
+
+	const QuicStream *quic = request->stream->quic;
+
+	return quic->output.sent >= quic->send_limit;
+
+}
+
+static bool http3_session_is_closed (const Http3Session *session) {
+
+	return session->quic->streams.sent >= session->quic->streams.send_limit;
+
+}
+
 static void http3_request_output_run (Http3Request *request) {
 
 	Http3ResponseResult result = HTTP3_RESPONSE_RESULT_SENT;
@@ -291,10 +306,16 @@ static void http3_request_output_run (Http3Request *request) {
 		http_connection_stream_output_fail (request->connection, EPROTO);
 	}
 
-	// one that waits goes on when its client takes what its stream has
 	else if (result == HTTP3_RESPONSE_RESULT_SENT) {
 		request->ready = false;
 		http_connection_stream_flushed (request->connection);
+	}
+
+	// one that waits goes on when its client takes what its stream has
+	else if (request->stream) {
+		http_connection_stream_output_window (
+			request->connection, http3_request_is_closed (request), http3_session_is_closed (request->session)
+		);
 	}
 
 }
@@ -707,15 +728,6 @@ bool http3_session_lingers (const Http3Session *session) {
 
 }
 
-// its client did not open the window of its stream, or the one of its connection, that are used whole
-static bool http3_request_is_blocked (const Http3Request *request) {
-
-	const QuicStream *quic = request->stream->quic;
-
-	return (quic->output.sent >= quic->send_limit) || (quic->streams->sent >= quic->streams->send_limit);
-
-}
-
 // a response of it is still being sent, or only one that its client keeps waiting
 static bool http3_session_sends (const Http3Session *session, const bool blocked) {
 
@@ -723,7 +735,9 @@ static bool http3_session_sends (const Http3Session *session, const bool blocked
 
 	bool sends = open && quic_streams_released_send (&session->quic->streams, blocked);
 	for (const Http3Request *request = session->requests; session->quic && !sends && request; request = request->next) {
-		sends = request->ready && request->stream && !request->left && (!blocked || http3_request_is_blocked (request));
+		sends = request->ready && request->stream && !request->left && (
+			!blocked || http3_request_is_closed (request) || http3_session_is_closed (session)
+		);
 	}
 
 	return sends;

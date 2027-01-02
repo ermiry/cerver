@@ -949,6 +949,12 @@ struct HttpConnection {
 	u64 output_began;
 	/**
 	 * @internal
+	 * @brief Of a stream: the window that its output waits for, a value of HttpPressureWindow. Atomic: its loop writes it,
+	 * the thread that waits for its client reads it.
+	 */
+	unsigned int output_window;
+	/**
+	 * @internal
 	 * @brief What its client had taken, or let its cerver send, when it was seen to move last, and the milliseconds of
 	 * the loop of that look: 0 while nothing waits for it. Only for a loop that cuts its connections.
 	 */
@@ -1892,6 +1898,16 @@ CERVER_HIDDEN const char *http_connection_stream_output_bytes (HttpConnectionOut
  * @since 3.0b-22
  */
 CERVER_HIDDEN void http_connection_stream_output_taken (HttpConnection *stream, const size_t bytes);
+
+/**
+ * @internal
+ * @brief Tells the thread of a stream which window its output waits for, if it waits for one.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] own the window of the stream is closed
+ * @param[in] shared the window of its connection is closed
+ */
+CERVER_HIDDEN void http_connection_stream_output_window (HttpConnection *stream, const bool own, const bool shared);
 
 /**
  * @internal

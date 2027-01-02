@@ -425,6 +425,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	__atomic_store_n (&connection->output_thread, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_began, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_window, HTTP_PRESSURE_WINDOW_OPEN, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
 }
@@ -6024,6 +6025,16 @@ void http_connection_stream_output_taken (HttpConnection *stream, const size_t b
 	http_connection_output_count (stream, bytes);
 
 	if ((output->offset >= output->length) && !output->file_length) http_connection_output_pop (stream);
+
+}
+
+void http_connection_stream_output_window (HttpConnection *stream, const bool own, const bool shared) {
+
+	unsigned int window = HTTP_PRESSURE_WINDOW_OPEN;
+	if (own) window = HTTP_PRESSURE_WINDOW_STREAM;
+	else if (shared) window = HTTP_PRESSURE_WINDOW_CONNECTION;
+
+	__atomic_store_n (&stream->output_window, window, __ATOMIC_SEQ_CST);
 
 }
 
