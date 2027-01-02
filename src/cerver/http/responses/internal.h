@@ -258,12 +258,24 @@ CERVER_HIDDEN double http_response_renew_elapsed (const struct _HttpReceive *htt
 /**
  * @internal
  * @brief Starts the counts of the renewal of the send deadline of a response of HTTP/2, if they had not started:
- * before it waits for the socket that another response of its connection writes.
+ * when it waits for the socket that another response of its connection writes, more than the moment that
+ * http_response_renew_can_wait () lets it wait without them.
  *
  * @param[in] http_receive the receive of the stream
  * @since 2.5
  */
 CERVER_HIDDEN void http_response_renew_blocked (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Whether the counts of the renewal of the send deadline of a response did not start and can start a moment
+ * later: more than half of its send timeout is left. They ask its kernel for what its client confirmed.
+ *
+ * @param[in] http_receive the receive of the stream
+ * @return false also when its deadline is not renewed
+ * @since 2.5
+ */
+CERVER_HIDDEN bool http_response_renew_can_wait (const struct _HttpReceive *http_receive);
 
 /**
  * @internal

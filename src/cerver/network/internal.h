@@ -8,6 +8,8 @@
 #ifndef _CERVER_NETWORK_INTERNAL_H_
 #define _CERVER_NETWORK_INTERNAL_H_
 
+#include <pthread.h>
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
@@ -142,6 +144,18 @@ typedef struct SocketDeadlineRenew {
  * @param[in] renew it must outlive the waits of the thread; it is never released here
  */
 CERVER_HIDDEN void socket_deadline_renew_set (SocketDeadlineRenew *renew);
+
+/**
+ * @internal
+ * @brief Waits for the write mutex of a socket a moment, and takes it as soon as another thread leaves it. A system
+ * that can not wait like that does not wait.
+ *
+ * @param[in] mutex the write mutex
+ * @param[in] milliseconds the most time that it waits
+ * @return true with the mutex locked
+ * @since 2.5
+ */
+CERVER_HIDDEN bool socket_send_lock_moment (pthread_mutex_t *mutex, const unsigned int milliseconds);
 
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {

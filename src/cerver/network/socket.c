@@ -638,6 +638,23 @@ static bool socket_send_lock_until (pthread_mutex_t *mutex, const struct timespe
 
 }
 
+// without the clock of the mutex a wait only looks at it from time to time, and takes it late: there is no moment
+bool socket_send_lock_moment (pthread_mutex_t *mutex, const unsigned int milliseconds) {
+
+	#ifdef SOCKET_SEND_CLOCK_LOCK
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create_milliseconds (&deadline, milliseconds);
+
+	return socket_send_lock_until (mutex, &deadline);
+	#else
+	(void) mutex;
+	(void) milliseconds;
+
+	return false;
+	#endif
+
+}
+
 // waits for the mutex until the deadline (NULL for none), or until the stop of the cerver ends the send
 static bool socket_send_lock_wait (pthread_mutex_t *mutex, const struct timespec *deadline) {
 

@@ -94,6 +94,10 @@
 // the bytes that a thread sends before it gives its turn to the next stream of its urgency
 #define HTTP2_TURN_SIZE							(1 << 15)
 
+// how long a response waits for the socket that another one of its connection writes before it counts what its client
+// takes: the ones of a client that reads leave it much sooner
+#define HTTP2_OUTPUT_TURN_MILLISECONDS			(1 << 2)
+
 // the bytes of a file that are read at once to be sent as data
 #define HTTP2_FILE_BUFFER_SIZE					(1 << 16)
 
@@ -278,10 +282,16 @@ static void http2_stream_output_lock (const Http2Stream *stream) {
 		if (pthread_mutex_trylock (write_mutex)) {
 			http_pressure_blocked (stream->receive, true);
 
-			// what its client takes of the response that has the socket counts for its send deadline
-			http_response_renew_blocked (stream->receive);
+			// what its client takes of the response that has the socket counts for its send deadline, but not what it
+			// takes in the first moment: to count it the kernel is asked, and most of these waits end before
+			const bool locked = http_response_renew_can_wait (stream->receive)
+				&& socket_send_lock_moment (write_mutex, HTTP2_OUTPUT_TURN_MILLISECONDS);
 
-			(void) pthread_mutex_lock (write_mutex);
+			if (!locked) {
+				http_response_renew_blocked (stream->receive);
+
+				(void) pthread_mutex_lock (write_mutex);
+			}
 
 			http_pressure_blocked (stream->receive, false);
 		}

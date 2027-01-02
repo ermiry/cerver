@@ -1450,7 +1450,7 @@ static bool http_response_renew (SocketDeadlineRenew *base, const bool passed) {
 		http_response_renew_base (receive, acked, now);
 
 		// a deadline that passed before its first wait had no client to measure. A response of HTTP/2 that waited
-		// for the socket that another one of its connection wrote already has its counts
+		// more than a moment for the socket that another one of its connection wrote already has its counts
 		// (http_response_renew_blocked ()), and is measured with what its client took of that one
 		if (passed) receive->send_progress.ended = true;
 	}
@@ -1528,6 +1528,30 @@ void http_response_renew_blocked (const HttpReceive *http_receive) {
 			http_response_renew_base (receive, acked, http_response_renew_now ());
 		}
 	}
+
+}
+
+// a response whose counts did not start when its deadline passes is not renewed, and one whose counts start late is
+// measured with little of its client: with half of its send timeout gone, the counts do not wait. A file needs it: it
+// leaves the socket between its pieces, and can wait for it hundreds of times, each one less than a moment. Before
+// that, each wait of its client for its window or in the socket starts them too, so only the time of its handler
+// between two of its sends can pass its deadline without them, and that time is not given again
+// the deadline is read here: asking what is left of it would start the counts (http_response_renew ())
+bool http_response_renew_can_wait (const HttpReceive *http_receive) {
+
+	const bool pending = http_receive && http_receive->send_progress.armed && !http_receive->send_progress.ended
+		&& !http_receive->send_progress.based;
+
+	bool waits = false;
+	if (pending) {
+		const struct timespec *deadline = &http_receive->send_deadline;
+		const u64 ends = ((u64) deadline->tv_sec * SOCKET_MILLISECONDS_PER_SECOND)
+			+ ((u64) deadline->tv_nsec / SOCKET_NANOSECONDS_PER_MILLISECOND);
+
+		waits = ends > (http_response_renew_now () + (http_receive->send_progress.timeout / 2));
+	}
+
+	return waits;
 
 }
 
