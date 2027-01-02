@@ -137,6 +137,87 @@ CERVER_PRIVATE Http3Error http3_qpack_decoder_stream (Http3QpackStream *stream, 
 
 #pragma endregion
 
+#pragma region frames
+
+/** @internal @brief The most bytes of the type and the length of a frame. */
+#define HTTP3_FRAME_HEADER_MAX					16
+
+/** @internal @brief The types of the frames (RFC 9114 section 7.2 and RFC 9218 section 7.2). */
+typedef enum Http3FrameType {
+
+	HTTP3_FRAME_TYPE_DATA					= 0x00,
+	HTTP3_FRAME_TYPE_HEADERS				= 0x01,
+	HTTP3_FRAME_TYPE_CANCEL_PUSH			= 0x03,
+	HTTP3_FRAME_TYPE_SETTINGS				= 0x04,
+	HTTP3_FRAME_TYPE_PUSH_PROMISE			= 0x05,
+	HTTP3_FRAME_TYPE_GOAWAY					= 0x07,
+	HTTP3_FRAME_TYPE_MAX_PUSH_ID			= 0x0d,
+	HTTP3_FRAME_TYPE_PRIORITY_UPDATE		= 0xf0700,
+	HTTP3_FRAME_TYPE_PRIORITY_UPDATE_PUSH	= 0xf0701
+
+} Http3FrameType;
+
+/** @internal @brief The types of the streams of one way (RFC 9114 section 6.2 and RFC 9204 section 4.2). */
+typedef enum Http3StreamType {
+
+	HTTP3_STREAM_TYPE_CONTROL				= 0x00,
+	HTTP3_STREAM_TYPE_PUSH					= 0x01,
+	HTTP3_STREAM_TYPE_QPACK_ENCODER			= 0x02,
+	HTTP3_STREAM_TYPE_QPACK_DECODER			= 0x03
+
+} Http3StreamType;
+
+/** @internal @brief The settings that cerver knows (RFC 9114 section 7.2.4.1, RFC 9204 section 5 and RFC 9220). */
+typedef enum Http3SettingId {
+
+	HTTP3_SETTING_ID_QPACK_MAX_TABLE_CAPACITY	= 0x01,
+	HTTP3_SETTING_ID_MAX_FIELD_SECTION_SIZE		= 0x06,
+	HTTP3_SETTING_ID_QPACK_BLOCKED_STREAMS		= 0x07,
+	HTTP3_SETTING_ID_ENABLE_CONNECT_PROTOCOL	= 0x08
+
+} Http3SettingId;
+
+/** @internal @brief Reads integers that arrive in pieces: the type of a stream, and the header of a frame. */
+typedef struct Http3Header {
+
+	/** @internal @brief The bytes that arrived. */
+	u8 bytes[HTTP3_FRAME_HEADER_MAX];
+	/** @internal @brief How many. */
+	size_t length;
+
+} Http3Header;
+
+/**
+ * @internal
+ * @brief Takes the bytes of the next integers, and no more than them.
+ *
+ * @param[in] count how many integers, 2 at most @param[out] values them, only when all of them arrived
+ * @param[out] taken the bytes that were used
+ * @return true when all of them arrived: the header is empty again
+ */
+CERVER_PRIVATE bool http3_header_read (
+	Http3Header *header, const u8 *data, const size_t length, const unsigned int count, u64 *values, size_t *taken
+);
+
+/** @internal @brief Writes the type and the length of a frame. @return 1 when they do not fit */
+CERVER_PRIVATE u8 http3_frame_header_write (QuicWriter *writer, const u64 type, const u64 length);
+
+/** @internal @brief Whether a type is one of HTTP/2 that HTTP/3 forbids (RFC 9114 section 7.2.8). */
+CERVER_PRIVATE bool http3_frame_type_is_reserved (const u64 type);
+
+/** @internal @brief What a client said in its SETTINGS. */
+typedef struct Http3PeerSettings {
+
+	/** @internal @brief The most that the fields of a response take, QUIC_VARINT_MAX without a limit. */
+	u64 max_field_section_size;
+
+} Http3PeerSettings;
+
+/** @internal @brief Reads the whole payload of a SETTINGS. */
+CERVER_PRIVATE Http3Error http3_settings_read (Http3PeerSettings *settings, const u8 *payload, const size_t length);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
