@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <linux/sockios.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -1291,6 +1292,43 @@ static unsigned int pause_failed = 0;
 #define SERVER_TEST_PAUSE_FITS					((size_t) 12288)
 static bool pause_fits = false;
 
+// a start that its client takes as it is written: each part is written once the kernel of the client confirmed the one
+// before, so no thread waits for its client in it
+#define SERVER_TEST_PAUSE_START_PARTS			64
+#define SERVER_TEST_PAUSE_START_PART			((size_t) 1 << 16)
+#define SERVER_TEST_PAUSE_START_POLLS			5000
+#define SERVER_TEST_PAUSE_START_POLL			1000000L
+#define SERVER_TEST_PAUSE_START_REST			10000000L
+static bool pause_starts = false;
+
+// the bytes before that start, whose thread waits for its client
+static size_t pause_waits = 0;
+#define SERVER_TEST_PAUSE_LARGE				(1 << 20)
+
+static u8 server_test_pause_start (const HttpReceive *http_receive) {
+
+	const int fd = http_receive_get_sock_fd (http_receive);
+
+	u8 result = 0;
+	for (unsigned int part = 0; !result && (part < SERVER_TEST_PAUSE_START_PARTS); part++) {
+		result = http_response_stream_write (http_receive, big_response, SERVER_TEST_PAUSE_START_PART);
+
+		int queued = 1;
+		for (unsigned int idx = 0; (queued > 0) && (idx < SERVER_TEST_PAUSE_START_POLLS); idx++) {
+			test_check_int_eq (ioctl (fd, SIOCOUTQ, &queued), 0, NULL);
+			if (queued > 0) server_test_sleep (SERVER_TEST_PAUSE_START_POLL);
+		}
+
+		test_check_int_eq (queued, 0, "a client did not take the start of its response");
+
+		// all of it takes longer than the time that is not of the client between two waits
+		server_test_sleep (SERVER_TEST_PAUSE_START_REST);
+	}
+
+	return result;
+
+}
+
 // GET /pause, a stream: a first piece, nothing until the test lets it go on, as a handler that works on what comes
 // next, and a big piece
 static void server_test_pause_handler (
@@ -1307,13 +1345,31 @@ static void server_test_pause_handler (
 
 	const bool fits = __atomic_load_n (&pause_fits, __ATOMIC_SEQ_CST);
 
+	const bool start = __atomic_load_n (&pause_starts, __ATOMIC_SEQ_CST);
+
 	// its thread waits for its client in its first piece, with few bytes: the time of the pause is what is tested
-	if (!fits) {
+	if (!fits && !start) {
 		const int size = SERVER_TEST_PAUSE_BUFFER;
 		(void) setsockopt (http_receive_get_sock_fd (http_receive), SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
 	}
 
-	if (!result) {
+	// with a small buffer its thread waits for its client in them, and with a large one it does not in what follows
+	const size_t waits = __atomic_load_n (&pause_waits, __ATOMIC_SEQ_CST);
+	if (!result && start && waits) {
+		const int fd = http_receive_get_sock_fd (http_receive);
+
+		int size = SERVER_TEST_PAUSE_BUFFER;
+		(void) setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+
+		result = http_response_stream_write (http_receive, big_response, waits);
+
+		size = SERVER_TEST_PAUSE_LARGE;
+		(void) setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (int));
+	}
+
+	if (!result && start) result = server_test_pause_start (http_receive);
+
+	else if (!result) {
 		result = http_response_stream_write (
 			http_receive, big_response, fits ? SERVER_TEST_PAUSE_FITS : SERVER_TEST_PAUSE_FIRST
 		);
@@ -5533,6 +5589,132 @@ static void test_server_pressure_started_fast (void) {
 
 	(void) close (reader.fd);
 	for (unsigned int idx = 0; idx < (SERVER_TEST_PRESSURE_THREADS - 1); idx++) (void) close (clients[idx]);
+
+	server_test_pressure_stop (server);
+
+}
+
+// the bytes that a client takes before it stops, that pay for a minute, and the tenths of a second that it stops for
+#define SERVER_TEST_PRESSURE_PAID_SIZE			((size_t) 1 << 22)
+#define SERVER_TEST_PRESSURE_PAID_PARTS			70
+
+// the bytes that the threads wait for before a start that is taken without a wait: they pay for two seconds, less than
+// the client stops for
+#define SERVER_TEST_PRESSURE_PAID_WAITS			((size_t) 1 << 17)
+#define SERVER_TEST_PRESSURE_PAID_LOOKED		60
+
+// every thread of a pool waits for a client that took a large part of its response and then stops for some seconds,
+// as one that uses what it took, while more requests wait than the pool has threads: what each one took pays for its
+// silence, none of their responses ends, and each one has the whole of it
+static void server_test_pressure_paid (const bool before, const size_t waits) {
+
+	ServerTest *server = server_test_pressure_start (SERVER_TEST_PRESSURE_THREADS, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+
+	static const char *addresses[SERVER_TEST_PRESSURE_THREADS] = { "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5" };
+
+	// the start that is taken before any wait
+	__atomic_store_n (&pause_starts, before, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_waits, waits, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_go, before, __ATOMIC_SEQ_CST);
+
+	ServerTestPressureReader readers[SERVER_TEST_PRESSURE_THREADS];
+	(void) memset (readers, 0, sizeof (readers));
+
+	pthread_t threads[SERVER_TEST_PRESSURE_THREADS];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		readers[idx].fd = before ?
+			server_test_pressure_connect (
+				server->port, addresses[idx], pause_request,
+				waits ? SERVER_TEST_PRESSURE_BUFFER : SERVER_TEST_PRESSURE_FAST_BUFFER
+			) :
+			server_test_pressure_client (server->port, addresses[idx]);
+		readers[idx].stops_at = waits + SERVER_TEST_PRESSURE_PAID_SIZE;
+		readers[idx].stop_parts = SERVER_TEST_PRESSURE_PAID_PARTS;
+		readers[idx].eager = true;
+
+		test_check_int_eq (pthread_create (&threads[idx], NULL, server_test_pressure_reader, &readers[idx]), 0, NULL);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		const double start = test_wait_now ();
+		while (!__atomic_load_n (&readers[idx].stopped, __ATOMIC_SEQ_CST) && ((test_wait_now () - start) < TEST_WAIT_SECONDS)) {
+			server_test_sleep (SERVER_TEST_PRESSURE_EAGER_PAUSE);
+		}
+
+		test_check (__atomic_load_n (&readers[idx].stopped, __ATOMIC_SEQ_CST), "a client did not take its part");
+	}
+
+	int waiting[SERVER_TEST_PRESSURE_FULL_WAITING];
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) {
+		waiting[idx] = server_test_pressure_connect (server->port, "127.0.0.6", ok_request, 0);
+	}
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_PAID_LOOKED; idx++) {
+		server_test_sleep (SERVER_TEST_PRESSURE_READ_PAUSE);
+	}
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, "a client was ended in the time that it paid for");
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_THREADS; idx++) {
+		server_test_pressure_reader_finish (&readers[idx], threads[idx]);
+		(void) close (readers[idx].fd);
+	}
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 0, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_PRESSURE_FULL_WAITING; idx++) (void) close (waiting[idx]);
+
+	__atomic_store_n (&pause_starts, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_waits, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&pause_go, false, __ATOMIC_SEQ_CST);
+
+	server_test_pressure_stop (server);
+
+}
+
+static void test_server_pressure_paid (void) {
+
+	server_test_pressure_paid (false, 0);
+
+}
+
+// all that they took, they did before their threads waited for them the first time
+static void test_server_pressure_paid_before (void) {
+
+	server_test_pressure_paid (true, 0);
+
+}
+
+// their threads waited for them at the start, in a part that pays for less than they stop for, and then sent without a
+// wait for longer than a part of one: that time is not of the client, and what it took in it pays all the same
+static void test_server_pressure_paid_between (void) {
+
+	server_test_pressure_paid (true, SERVER_TEST_PRESSURE_PAID_WAITS);
+
+}
+
+// a least speed that makes the silence dear
+#define SERVER_TEST_PRESSURE_DEAR_RATE			((u64) 1 << 20)
+
+// what a client takes pays for less when the least speed that is asked is a high one: one that took as much as the
+// ones of before, and stopped, ends for the request that waits
+static void test_server_pressure_paid_dear (void) {
+
+	ServerTest *server = server_test_pressure_start (1, SERVER_TEST_PRESSURE_SEND_TIMEOUT);
+	http_cerver_set_send_pressure_min_rate ((HttpCerver *) server->cerver->cerver_data, SERVER_TEST_PRESSURE_DEAR_RATE);
+
+	const int client = server_test_pressure_client (server->port, "127.0.0.2");
+	(void) sock_set_timeout (client, SERVER_TEST_RECEIVE_TIMEOUT);
+	server_test_pressure_take (client, SERVER_TEST_PRESSURE_PAID_SIZE);
+
+	test_check (
+		server_test_pressure_request (server) < SERVER_TEST_PRESSURE_SOON,
+		"a request waited for a client that did not pay what its cerver asks for"
+	);
+
+	test_check_unsigned_eq (server_test_pressure_cuts (server), 1, NULL);
+
+	(void) close (client);
 
 	server_test_pressure_stop (server);
 
@@ -10675,6 +10857,10 @@ void http_tests_pressure (void) {
 			test_run (test_server_pressure_stream_first_wait);
 			test_run (test_server_pressure_turns);
 			test_run (test_server_pressure_started_fast);
+			test_run (test_server_pressure_paid);
+			test_run (test_server_pressure_paid_before);
+			test_run (test_server_pressure_paid_between);
+			test_run (test_server_pressure_paid_dear);
 			test_run (test_server_pressure_large_buffer);
 			test_run (test_server_pressure_buffered);
 			test_run (test_server_pressure_buffered_reader);
