@@ -1871,6 +1871,149 @@ CERVER_PRIVATE void quic_ids_done (QuicIds *ids, const QuicSentFrame *frame, con
 
 #pragma endregion
 
+#pragma region paths
+
+/** @internal @brief What is known of the address of a peer. */
+typedef enum QuicPathState {
+
+	/** @internal @brief The peer did not prove that it is there: what is sent to it has a limit. */
+	QUIC_PATH_STATE_UNKNOWN					= 0,
+	/** @internal @brief It did. */
+	QUIC_PATH_STATE_VALID					= 1
+
+} QuicPathState;
+
+/** @internal @brief The addresses of a connection: the one in use, the last one that was proved and one more. */
+#define QUIC_PATHS_MAX							3
+/** @internal @brief The challenges of a path that are remembered, and the ones of the peer that wait for their answer. */
+#define QUIC_PATH_CHALLENGES_MAX				3
+/** @internal @brief The datagrams that find whether a path keeps the marks of ECN (RFC 9000 appendix A.4). */
+#define QUIC_PATH_ECN_TESTS						10
+
+/** @internal @brief Whether a path keeps the marks of ECN. */
+typedef enum QuicPathEcn {
+
+	/** @internal @brief Nothing was acknowledged yet. */
+	QUIC_PATH_ECN_TESTING					= 0,
+	/** @internal @brief It does. */
+	QUIC_PATH_ECN_CAPABLE					= 1,
+	/** @internal @brief It does not, or the peer does not count them. */
+	QUIC_PATH_ECN_FAILED					= 2
+
+} QuicPathEcn;
+
+/** @internal @brief A PATH_CHALLENGE that was sent. */
+typedef struct QuicPathChallenge {
+
+	/** @internal @brief Its bytes. */
+	u8 data[QUIC_PATH_DATA_SIZE];
+	/** @internal @brief Its datagram was not filled. */
+	bool small;
+
+} QuicPathChallenge;
+
+/** @internal @brief Two addresses that a connection uses, and what went between them. */
+typedef struct QuicPath {
+
+	/** @internal @brief The place has a path. */
+	bool used;
+	/** @internal @brief Whether the peer proved its address. */
+	QuicPathState state;
+	/** @internal @brief The address of the peer. */
+	struct sockaddr_storage peer;
+	/** @internal @brief The one of this side. */
+	struct sockaddr_storage local;
+	/** @internal @brief The bytes of all the datagrams that came, also of the ones that did not open. */
+	u64 received;
+	/** @internal @brief The bytes that were sent. */
+	u64 sent;
+
+	/** @internal @brief There is an id of the peer for it: without one nothing can be sent. */
+	bool has_id;
+	/** @internal @brief The id of the peer; the one of the path in use is in the connection. */
+	QuicConnectionId id;
+	/** @internal @brief Its number. */
+	u64 id_sequence;
+	/** @internal @brief The number of the id of this side that the peer uses in it. */
+	u64 own_sequence;
+	/** @internal @brief The peer moved to another one. */
+	bool left;
+	/** @internal @brief When the peer moved to it, by the count of moves; 0 for the first one, and for one that it only asked about. */
+	u64 use;
+
+	/** @internal @brief This side waits for the answer of the peer. */
+	bool validating;
+	/** @internal @brief A PATH_CHALLENGE must be sent. */
+	bool challenge_due;
+	/** @internal @brief The ones that were sent. */
+	unsigned int challenge_count;
+	/** @internal @brief The last ones. */
+	QuicPathChallenge challenges[QUIC_PATH_CHALLENGES_MAX];
+	/** @internal @brief When the next one is sent. */
+	u64 challenge_time;
+	/** @internal @brief When the path is given up. */
+	u64 challenge_end;
+	/** @internal @brief The answer was to a small datagram. */
+	bool small;
+
+	/** @internal @brief The answers that must be sent. */
+	u8 answers[QUIC_PATH_CHALLENGES_MAX][QUIC_PATH_DATA_SIZE];
+	/** @internal @brief How many. */
+	size_t n_answers;
+
+	/** @internal @brief Whether it keeps the marks. */
+	QuicPathEcn ecn;
+	/** @internal @brief The datagrams that were sent with a mark. */
+	u64 marked;
+
+} QuicPath;
+
+/** @internal @brief Whether two addresses are the same one, with their ports. */
+CERVER_PRIVATE bool quic_address_equal (const struct sockaddr_storage *first, const struct sockaddr_storage *second);
+
+/** @internal @brief Whether an address is of the same machine, or of its link. */
+CERVER_PRIVATE bool quic_address_is_inner (const struct sockaddr_storage *address);
+
+/** @internal @brief Starts a path. @param[in] valid the peer already proved its address, or this side is a client */
+CERVER_PRIVATE void quic_path_init (
+	QuicPath *path, const struct sockaddr_storage *peer, const struct sockaddr_storage *local, const bool valid
+);
+
+/** @internal @brief The bytes that can be sent to the peer, up to size: three times what came until it proves its address. */
+CERVER_PRIVATE size_t quic_path_room (const QuicPath *path, const size_t size);
+
+/** @internal @brief Whether a datagram of some bytes can be sent. */
+CERVER_PRIVATE bool quic_path_has_room (const QuicPath *path, const size_t size);
+
+/** @internal @brief Whether the peer has the same address as another one, with any port. */
+CERVER_PRIVATE bool quic_path_same_network (const QuicPath *path, const struct sockaddr_storage *peer);
+
+/** @internal @brief Whether two addresses are of the same client: in version 6 it has all the ones of its first 64 bits. */
+CERVER_PRIVATE bool quic_address_same_site (const struct sockaddr_storage *first, const struct sockaddr_storage *second);
+
+/** @internal @brief Asks the peer to prove its address. @param[in] timeout the probe timeout: it has three of them */
+CERVER_PRIVATE void quic_path_challenge (QuicPath *path, const u64 now, const u64 timeout);
+
+/** @internal @brief A PATH_RESPONSE came. @return whether it is of a challenge of this path: it is valid now */
+CERVER_PRIVATE bool quic_path_answered (QuicPath *path, const u8 *data);
+
+/** @internal @brief A PATH_CHALLENGE came. */
+CERVER_PRIVATE void quic_path_asked (QuicPath *path, const u8 *data);
+
+/** @internal @brief Whether the path has a frame of its own to send. */
+CERVER_PRIVATE bool quic_path_waits (const QuicPath *path);
+
+/** @internal @brief Writes the frames of the path. @param[in] small the datagram can not be filled @return 0 on success, 1 on error */
+CERVER_PRIVATE u8 quic_path_write (QuicPath *path, QuicWriter *writer, const bool small, const u64 now, const u64 timeout);
+
+/** @internal @brief When the path has something to do. */
+CERVER_PRIVATE u64 quic_path_deadline (const QuicPath *path);
+
+/** @internal @brief Whether the next datagram has a mark of ECN. */
+CERVER_PRIVATE bool quic_path_marks (const QuicPath *path);
+
+#pragma endregion
+
 #ifdef __cplusplus
 }
 #endif
