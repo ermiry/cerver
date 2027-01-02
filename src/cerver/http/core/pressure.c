@@ -305,8 +305,9 @@ static bool http_pressure_settles (
 	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= HTTP_PRESSURE_SETTLE)) {
 		watch->settled = true;
 
-		// one that was given nothing is counted as it was
-		settles = closed && confirmed;
+		// all of it can be from before the first wait, by its kernel or with the window of its stream: nothing was counted
+		// then. Only a stream that was given nothing is counted as it was, as its window started closed
+		settles = closed && (confirmed || !watch->own || watch->left);
 	}
 
 	if (settles) {
