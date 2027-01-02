@@ -306,6 +306,11 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  * proxy it is the proxy that is measured, and not its client. A socket whose kernel does not tell what was confirmed,
  * like one of a UNIX domain, is never renewed.
  *
+ * What a client reads is not confirmed as it reads it, but in steps, that can be of tens of KiB, their size is the one
+ * that its system chooses. So a client that takes barely more than the least can be ended when its deadline passes,
+ * although it advances, if its last step had not come yet: one that has to be served needs some margin over the least,
+ * that http_cerver_set_send_pressure_min_rate () can lower for slower ones.
+ *
  * The time that a handler takes between two sends of a response that is not a stream counts as the one of its client,
  * as it always did.
  *
