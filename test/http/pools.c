@@ -125,6 +125,13 @@
 #define POOLS_LARGE_PIECE					(1 << 16)
 #define POOLS_LARGE_RECEIVE_BUFFER			(1 << 16)
 
+// what a handler writes before it stops, less than what a connection keeps, and the ns that it stops; the requests that
+// wait, more than twice the threads, and the ms after its first wait in which its response does not end
+#define POOLS_LATE_SIZE						(POOLS_LARGE_PIECE * 14)
+#define POOLS_LATE_PAUSE					600000000L
+#define POOLS_LATE_WAITING					((2 * POOLS_SLOW_THREADS) + 1)
+#define POOLS_LATE_WATCHED					1500
+
 // the clients that do not read, more than the threads of the slow pool
 #define POOLS_READERS						6
 
@@ -284,6 +291,13 @@ static const char *pools_large_file_request = {
 static const char *pools_large_video_request = {
 	"GET /pools/slow/video HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
+
+static const char *pools_late_request = {
+	"GET /pools/slow/late HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+// the handlers of the late route that went on
+static unsigned int pools_late_resumed = 0;
 
 static const char *pools_large_stream_request = {
 	"GET /pools/slow/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -563,6 +577,29 @@ static void pools_large_stream_handler (CerverHttpContext *context) {
 
 }
 
+// writes less than what a connection keeps, stops for a moment, and writes the rest: its first wait is after that
+static void pools_late_handler (CerverHttpContext *context) {
+
+	char *large = pools_large_create ();
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (size_t sent = 0; !failed && (sent < POOLS_LARGE_SIZE); sent += POOLS_LARGE_PIECE) {
+		if (sent == POOLS_LATE_SIZE) {
+			const struct timespec pause = { 0, POOLS_LATE_PAUSE };
+			(void) nanosleep (&pause, NULL);
+
+			test_counter_add (&pools_late_resumed);
+		}
+
+		failed = cerver_http_response_stream_write (context, large + sent, POOLS_LARGE_PIECE);
+	}
+
+	(void) cerver_http_response_stream_end (context);
+
+	free (large);
+
+}
+
 // only with the valid authorization, and tells which thread checked it
 static unsigned int pools_authentication_handler (CerverHttpContext *context) {
 
@@ -599,6 +636,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "file", pools_large_file_handler));
 	test_check_ptr (cerver_http_group_get (slow, "video", pools_large_video_handler));
 	test_check_ptr (cerver_http_group_get (slow, "stream", pools_large_stream_handler));
+	test_check_ptr (cerver_http_group_get (slow, "late", pools_late_handler));
 	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
 	CerverHttpEndpoint *fast_endpoint = cerver_http_group_get (slow, "fast", pools_ok_handler);
@@ -2735,6 +2773,37 @@ static void test_pools_pressure_reset (void) { pools_pressure_reset (pools_large
 
 static void test_pools_pressure_reset_length (void) { pools_pressure_reset (pools_large_request, false); }
 
+// the first wait of each thread comes when its client had no room for a while, as its handler took a moment to write
+// more: the clients are watched for two seconds all the same, however many requests wait, and one of the responses ends
+// after them
+static void test_pools_pressure_late (void) {
+
+	PoolsOptions options = pools_options_default ();
+	options.send_timeout = POOLS_READERS_NO_TIMEOUT;
+	options.slow_queue_size = POOLS_LATE_WAITING;
+	PoolsServer *server = pools_server_start (&options);
+	__atomic_store_n (&pools_late_resumed, 0, __ATOMIC_SEQ_CST);
+
+	int fds[POOLS_SLOW_THREADS];
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) fds[idx] = pools_large_ask (server, pools_late_request);
+	pools_server_wait (server, pools_slow_working, POOLS_SLOW_THREADS);
+
+	int waiting[POOLS_LATE_WAITING];
+	for (unsigned int idx = 0; idx < POOLS_LATE_WAITING; idx++) waiting[idx] = pools_send (server, pools_slow_ok_request);
+	pools_server_wait (server, pools_slow_queued, POOLS_LATE_WAITING);
+
+	test_check (test_wait_counter (&pools_late_resumed, 1, TEST_WAIT_SECONDS) >= 1, NULL);
+	const struct timespec watched = { POOLS_LATE_WATCHED / 1000, (POOLS_LATE_WATCHED % 1000) * 1000000L };
+	(void) nanosleep (&watched, NULL);
+	test_check_unsigned_eq (pools_cuts (server), 0, "a response ended before its client was watched");
+
+	for (unsigned int idx = 0; idx < POOLS_LATE_WAITING; idx++) pools_expect_answer (waiting[idx], pools_status_ok);
+	test_check (pools_cuts (server) >= 1, NULL);
+
+	pools_pressure_stop (server, fds);
+
+}
+
 // the response that ends is the one of the client that does not read, never the one of who reads slowly
 static void test_pools_pressure_reader (void) {
 
@@ -2905,6 +2974,7 @@ static void pools_tests_readers (void) {
 	test_run (test_pools_pressure_reset_length);
 	test_run (test_pools_pressure_off);
 	test_run (test_pools_pressure_min_rate);
+	test_run (test_pools_pressure_late);
 	test_run (test_pools_pressure_reader);
 	test_run (test_pools_pressure_healthy);
 	test_run (test_pools_pressure_drip);

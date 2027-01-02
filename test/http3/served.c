@@ -68,6 +68,9 @@
 // a stream that has far more than what is read in a test, and the time that a client reads it slowly
 #define SERVED_ENDLESS_PIECES		(1 << 16)
 #define SERVED_ENDLESS_SECONDS		6
+// the pieces that a handler writes before it stops, less than what a connection keeps, and the microseconds that it does
+#define SERVED_LATE_PIECES			180
+#define SERVED_LATE_PAUSE			600000
 #define SERVED_ENDLESS_PAUSE		50000
 #define SERVED_LOOPS				4
 #define SERVED_BIG_SIZE				3000017
@@ -152,11 +155,30 @@ static void served_stream_handler (CerverHttpContext *context) {
 
 }
 
+// the handlers of the late route that went on
+static unsigned int served_late_resumed = 0;
+
 // more than what any client of the tests reads: it ends when its client leaves
 static void served_endless_handler (CerverHttpContext *context) {
 
 	u8 failed = cerver_http_response_stream_begin (context);
 	for (unsigned int i = 0; !failed && (i < SERVED_ENDLESS_PIECES); i++) {
+		failed = cerver_http_response_stream_write (context, served_big, SERVED_STREAM_PIECE_SIZE);
+	}
+	if (!failed) (void) cerver_http_response_stream_end (context);
+
+}
+
+// writes less than what a connection keeps, stops for a moment, and goes on: its first wait is after that
+static void served_late_handler (CerverHttpContext *context) {
+
+	u8 failed = cerver_http_response_stream_begin (context);
+	for (unsigned int i = 0; !failed && (i < SERVED_ENDLESS_PIECES); i++) {
+		if (i == SERVED_LATE_PIECES) {
+			(void) usleep (SERVED_LATE_PAUSE);
+			(void) __atomic_add_fetch (&served_late_resumed, 1, __ATOMIC_SEQ_CST);
+		}
+
 		failed = cerver_http_response_stream_write (context, served_big, SERVED_STREAM_PIECE_SIZE);
 	}
 	if (!failed) (void) cerver_http_response_stream_end (context);
@@ -312,6 +334,7 @@ static void served_routes (CerverHttp *http_cerver) {
 	served_route (pool, "slow", served_slow_handler);
 	served_route (pool, "gate", served_gate_handler);
 	served_route (pool, "endless", served_endless_handler);
+	served_route (pool, "late", served_late_handler);
 	CerverHttpEndpoint *urgent = cerver_http_group_get (pool, "urgent", served_endless_handler);
 	test_check_ptr (urgent);
 	cerver_http_endpoint_set_priority (urgent, 1, false);
@@ -1774,6 +1797,71 @@ static void test_served_pressure_drip_enough (void) { served_pressure_drip (0); 
 
 static void test_served_pressure_drip_one (void) { served_pressure_drip (1); }
 
+// the requests that wait, more than twice the threads, and the ms after its first wait in which no response ends
+#define SERVED_LATE_WAITING			((2 * SERVED_THREADS) + 1)
+#define SERVED_LATE_WATCHED			1500
+
+// the clients confirm what comes, and never read it: they give no more window
+static void served_late_steps (H3Client **clients, const unsigned int milliseconds) {
+
+	const double end = test_wait_now () + ((double) milliseconds / 1000);
+	while (test_wait_now () < end) {
+		for (unsigned int i = 0; i < SERVED_THREADS; i++) h3_client_step (clients[i]);
+		(void) usleep (1000);
+	}
+
+}
+
+// the first wait of each thread comes when its client had no room for a while, as its handler took a moment to write
+// more: the clients are watched for two seconds all the same, however many requests wait, and one of the responses ends
+// after them
+static void test_served_pressure_late (void) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+	__atomic_store_n (&served_late_resumed, 0, __ATOMIC_SEQ_CST);
+
+	// a connection has only a part of a pool for its streams, so each request that waits has its own
+	H3Client *waiting[SERVED_LATE_WAITING];
+	for (unsigned int i = 0; i < SERVED_LATE_WAITING; i++) waiting[i] = h3_client_create (test.port);
+
+	H3Client *clients[SERVED_THREADS];
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+		clients[i] = h3_client_create (test.port);
+		(void) served_get (clients[i], "/pool/late");
+		h3_client_send_only (clients[i]);
+		clients[i]->stopped = true;
+	}
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	for (unsigned int i = 0; i < SERVED_LATE_WAITING; i++) {
+		(void) served_get (waiting[i], "/pool/text");
+		h3_client_send_only (waiting[i]);
+	}
+	served_until (thpool_get_queued (test.cerver->thpool) >= (2 * SERVED_THREADS), "the requests do not wait for a thread");
+
+	while (!__atomic_load_n (&served_late_resumed, __ATOMIC_SEQ_CST)) served_late_steps (clients, 1);
+	served_late_steps (clients, SERVED_LATE_WATCHED);
+	test_check_unsigned_eq (
+		cerver_http_get_send_pressure_cuts (test.http_cerver), 0, "a response ended before its client was watched"
+	);
+
+	const double end = test_wait_now () + (SERVED_DRIP_SECONDS * test_time_scale ());
+	while (!cerver_http_get_send_pressure_cuts (test.http_cerver)) {
+		test_check (test_wait_now () < end, "no response ended for the requests that wait");
+		served_late_steps (clients, SERVED_DRIP_PACE);
+	}
+
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) h3_client_delete (clients[i]);
+	for (unsigned int i = 0; i < SERVED_LATE_WAITING; i++) h3_client_delete (waiting[i]);
+	served_stop (&test);
+
+}
+
 // the responses that their streams took complete are cut too when nobody takes them: the requests ended before
 static void test_served_late_whole (void) {
 
@@ -2393,6 +2481,7 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_pressure_drip);
 	test_run (test_served_pressure_drip_enough);
 	test_run (test_served_pressure_drip_one);
+	test_run (test_served_pressure_late);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
 	test_run (test_served_gateway);
