@@ -1706,6 +1706,14 @@ static void test_served_files_closed (void) {
 	served_check (whole, 200, served_big, SERVED_BIG_SIZE);
 	served_check (pool, 200, served_big, SERVED_BIG_SIZE);
 
+	h3_client_delete (client);
+
+	// its thread can end after its client has all of it, and it would be taken for the one of the next request
+	served_until (served_completed (&test) == 1, "the thread of the first file did not end");
+
+	// a new connection has a small window: the one that sent the other ones would read all of the file at once
+	client = h3_client_create (test.port);
+
 	const H3Exchange *replaced = served_unread (&test, client, "/pool/file");
 	test_check_unsigned_eq (__atomic_load_n (&test.http_cerver->output.files, __ATOMIC_SEQ_CST), 0, NULL);
 
