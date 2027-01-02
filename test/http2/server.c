@@ -4685,6 +4685,9 @@ static void test_server_order_threads (void) {
 
 	ServerTest *server = server_test_start (NULL);
 
+	// the relief of the pool ends one of them before that
+	cerver_http_set_send_pressure_relief (server->http_cerver, false);
+
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 window = HTTP2_WINDOW_MAX_SIZE;
 	const int buffer = SERVER_TEST_FILES_SOCKET_BUFFER;

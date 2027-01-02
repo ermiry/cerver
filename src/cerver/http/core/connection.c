@@ -39,6 +39,8 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiters.h"
+#include "cerver/http/core/limits.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/secure.h"
 #include "cerver/http/http2/frame.h"
@@ -1315,6 +1317,63 @@ static bool http_connection_output_can_wait (const HttpConnection *connection) {
 
 }
 
+static bool http_connection_output_wait_part (HttpConnection *connection, const u64 timeout) {
+
+	return event_loop_output_wait (
+		connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME, &connection->output_failed, timeout
+	);
+
+}
+
+// the pool whose thread sends the responses of a request, NULL when it is one of the threads of the application
+static Thpool *http_connection_output_pool (const HttpConnection *connection) {
+
+	const struct HttpPool *pool = connection->pool;
+
+	return (pool && (pool->external || pool->thpool)) ? pool->thpool : connection->loop->cerver->thpool;
+
+}
+
+static bool http_connection_output_is_watched (const HttpConnection *connection) {
+
+	return cerver_http_get_send_pressure_relief (connection->receive.http_cerver)
+		&& (http_connection_output_pool (connection) != NULL);
+
+}
+
+// a wait that ends before its timeout when the pool of its thread has no other one for the requests that wait, and its
+// client is the one that does not read. A stream is judged by all that its client takes of its connection: one that
+// waits for the turn of the other ones is not of a client that does not read
+static bool http_connection_output_wait_watched (HttpConnection *connection, const u64 timeout) {
+
+	const HttpConnection *carrier = connection->stream ? connection->carrier : NULL;
+
+	HttpPressureWait wait;
+	http_pressure_enter (
+		&wait, connection->receive.http_cerver, http_connection_output_pool (connection),
+		connection->peer ? connection->peer->ip : NULL, carrier ? &carrier->output_sent : &connection->output_sent
+	);
+
+	bool taken = false;
+	bool ends = false;
+	u64 left = timeout;
+	while (!taken && !ends && left && !http_connection_output_is_failed (connection)) {
+		const u64 part = (left < HTTP_PRESSURE_INTERVAL) ? left : HTTP_PRESSURE_INTERVAL;
+
+		taken = http_connection_output_wait_part (connection, part);
+		left -= part;
+
+		if (!taken) ends = http_pressure_ends (&wait);
+	}
+
+	http_pressure_leave (&wait);
+
+	if (ends) http_connection_output_refuse (connection, EAGAIN);
+
+	return taken;
+
+}
+
 // a thread waits for the client of its response to read. The loop decides when the one of a stream did not in time,
 // and wakes the thread up; the time of the thread itself is longer, and after it nothing else is written
 static void http_connection_output_wait (HttpConnection *connection) {
@@ -1324,12 +1383,11 @@ static void http_connection_output_wait (HttpConnection *connection) {
 
 	__atomic_store_n (&connection->output_thread, true, __ATOMIC_SEQ_CST);
 
-	if (
-		!event_loop_output_wait (
-			connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
-			&connection->output_failed, timeout
-		) && http_connection_is_stream (connection) && !http_connection_output_is_failed (connection)
-	) {
+	const bool taken = http_connection_output_is_watched (connection) ?
+		http_connection_output_wait_watched (connection, timeout)
+		: http_connection_output_wait_part (connection, timeout);
+
+	if (!taken && http_connection_is_stream (connection) && !http_connection_output_is_failed (connection)) {
 		http_connection_output_refuse (connection, EAGAIN);
 	}
 

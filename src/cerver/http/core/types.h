@@ -22,6 +22,7 @@
 
 #include "cerver/http/core/context.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/pressure.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/routes/internal.h"
 #include "cerver/http/routes/route.h"
@@ -248,6 +249,9 @@ struct _HttpCerver {
 
 	/** @brief What the responses that their clients did not read yet keep: only its limit is set before the cerver starts. */
 	HttpOutputHeld output;
+
+	/** @brief The responses that end before their send timeout when their pool has no threads left. */
+	HttpPressure pressure;
 
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct CerverHttpWebSocketRegistry *web_sockets;

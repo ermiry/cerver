@@ -248,6 +248,9 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->output.max_files = http_cerver_output_max_files ();
 		http_cerver->output.max_carrier_files = HTTP_CONNECTION_OUTPUT_CARRIER_FILES;
 
+		(void) memset (&http_cerver->pressure, 0, sizeof (HttpPressure));
+		http_cerver->pressure.relief = HTTP_PRESSURE_DEFAULT_RELIEF;
+
 		http_cerver->web_sockets = NULL;
 
 		http_cerver->http2 = NULL;
