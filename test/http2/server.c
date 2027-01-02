@@ -16900,9 +16900,11 @@ static void server_test_parted_check_waiting (ServerTest *server, const char *pa
 
 	test_check (take.failed > 0, "a stream that passed its time kept the thread that another request waited for");
 	test_check (take.failed >= (max - 0.1), "a stream ended before the most time of a response");
-	test_check (take.failed < (max + 1.7), "a stream that passed its time was given the send timeout again");
+	// a piece that starts just before the deadline of the one before has a whole send timeout, and that deadline can be
+	// the one that was given just before the most time: when each piece starts is of the system
+	test_check (take.failed < (max + 2.1), "a stream that passed its time was given the send timeout again");
 	test_check (take.answered > 0, "the request that waited for the thread was not answered");
-	test_check (take.answered < (max + 1.8), "the request that waited for the thread was answered late");
+	test_check (take.answered < (max + 2.2), "the request that waited for the thread was answered late");
 	test_check (take.whole <= 0, "the stream that ended arrived whole");
 
 	http2_client_close (&other);
@@ -17928,6 +17930,11 @@ static u64 server_test_parted_end_errors (const bool cancels, u64 *n_failed) {
 	server_test_parted_few.count = 1;
 	server_test_parted_few.pause_end = 0.5;
 	server_test_parted_large.count = 1;
+
+	// with an event loop what is left of it waits for its window: without it, the end can have a place in the queue of
+	// the connection, that depends on what the system took of the last write, and it counts as sent
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) server_test_parted_few.size += HTTP2_WINDOW_DEFAULT_SIZE;
+
 	server_test_run (server);
 
 	const unsigned int patience = TEST_WAIT_SECONDS * test_time_scale ();
@@ -18068,9 +18075,10 @@ static void test_server_renew_pieces_foreign (void) {
 }
 
 // two streams of a connection, past the most time of a response, have two threads of a pool whose other ones are
-// taken, and a request waits: one of the streams is ended. With a thread for each connection its frame was cut, so
-// its connection ends too, and the other stream with it: that one fails, it does not wait forever, and its client
-// does not take a part of it as all of it. With an event loop the other stream goes on, and arrives whole
+// taken, and a request waits: one of the streams is ended. With a thread for each connection its frame can be cut, and
+// then its connection ends too, and the other stream with it: that one fails, it does not wait forever, and its client
+// does not take a part of it as all of it. When it ended between two frames, as always with an event loop, the other
+// stream goes on, and arrives whole
 static void test_server_renew_pieces_two (void) {
 
 	ServerTest *server = server_test_parted_create (true, SERVER_TEST_PARTED_MAX, 2 + SERVER_TEST_PARTED_BLOCKED);
@@ -18120,8 +18128,10 @@ static void test_server_renew_pieces_two (void) {
 	}
 
 	const bool events = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
-	test_check_unsigned_eq (whole, events ? 1 : 0, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST), events ? 1 : 2, NULL);
+	const unsigned int failed = __atomic_load_n (&server_large_failed, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (whole + failed, take.count, "a stream neither arrived whole nor failed");
+	test_check (failed > 0, "none of the streams was ended for the request that waited");
+	if (events) test_check_unsigned_eq (whole, 1, NULL);
 
 	server_gate_release ();
 
