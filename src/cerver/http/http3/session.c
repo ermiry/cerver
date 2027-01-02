@@ -384,22 +384,28 @@ static u8 http3_session_request (
 
 }
 
+void http3_request_buffered_refresh (Http3Request *request) {
+
+	const size_t buffered = http_connection_stream_buffered (request->connection, request->buffered);
+
+	request->session->buffered += buffered;
+	request->session->buffered -= request->buffered;
+	request->buffered = buffered;
+
+}
+
 // over the limit of memory only the oldest request that reads its body goes on: with all of them stopped none would end
 static bool http3_session_body_has_place (const Http3Session *session, const Http3Request *request) {
 
 	const size_t limit = session->server->settings.max_buffered_size;
+	const bool exceeds = limit && (session->buffered >= limit);
 
-	size_t buffered = 0;
 	const Http3Request *oldest = NULL;
-	for (Http3Request *other = session->requests; limit && other; other = other->next) {
-		if (!other->left) {
-			other->buffered = http_connection_stream_buffered (other->connection, other->buffered);
-			buffered += other->buffered;
-		}
+	for (const Http3Request *other = session->requests; exceeds && other; other = other->next) {
 		if (other->stream && (other->connection->state == HTTP_CONNECTION_STATE_READ)) oldest = other;
 	}
 
-	return (buffered < limit) || !limit || (request == oldest);
+	return !exceeds || (request == oldest);
 
 }
 
@@ -430,6 +436,8 @@ static size_t http3_session_body (void *owner, Http3Stream *stream, const u8 *by
 		}
 	}
 
+	if (taken) http3_request_buffered_refresh (request);
+
 	return taken;
 
 }
@@ -458,22 +466,40 @@ static void http3_session_body_ended (void *owner, Http3Stream *stream) {
 
 }
 
-// a client that opens requests only to leave them costs more than it pays (CVE-2023-44487)
-static void http3_session_reset_count (Http3Session *session) {
+static void http3_session_window (Http3Session *session) {
 
-	const Http3Settings *settings = &session->server->settings;
 	const u64 now = session->carrier->loop->now;
 
-	if ((now - session->resets_start) >= ((u64) settings->abuse_window * HTTP3_SESSION_SECOND)) {
-		session->resets_start = now;
+	if ((now - session->window_start) >= ((u64) session->server->settings.abuse_window * HTTP3_SESSION_SECOND)) {
+		session->window_start = now;
 		session->n_resets = 0;
+		if (session->http3) session->control_start = session->http3->control_frames;
 	}
 
-	session->n_resets += 1;
-	if (settings->max_resets && (session->n_resets > settings->max_resets) && !session->abuses) {
+}
+
+static void http3_session_abuse_check (Http3Session *session) {
+
+	const Http3Settings *settings = &session->server->settings;
+
+	const u64 frames = session->http3 ? (session->http3->control_frames - session->control_start) : 0;
+	const bool abuses = (settings->max_resets && (session->n_resets > settings->max_resets))
+		|| (settings->max_control_frames && (frames > settings->max_control_frames));
+
+	if (abuses && !session->abuses) {
 		session->abuses = true;
 		CERVER_STATS_ADD (session->server->stats.n_abuse_connections, 1);
 	}
+
+}
+
+// a client that opens requests only to leave them costs more than it pays (CVE-2023-44487)
+static void http3_session_reset_count (Http3Session *session) {
+
+	http3_session_window (session);
+
+	session->n_resets += 1;
+	http3_session_abuse_check (session);
 
 }
 
@@ -511,6 +537,7 @@ static void http3_session_clean (Http3Session *session) {
 			request->connection->http3_request = NULL;
 			http_connection_stream_recycle (request->connection);
 			if (request->tunnel_counted) session->n_tunnels -= 1;
+			session->buffered -= request->buffered;
 			free (request);
 		}
 
@@ -534,6 +561,51 @@ static void http3_session_run (Http3Session *session) {
 
 }
 
+// half of the shortest time that a client has for a head or for a response, in milliseconds; 0 without them
+static u64 http3_session_watch_time (const Http3Session *session) {
+
+	const HttpCerver *http_cerver = session->carrier->receive.http_cerver;
+	const u64 head = http_cerver->headers_timeout;
+	const u64 send = http_connection_carrier_send_timeout (session->carrier);
+
+	const u64 shortest = (!head || (send && (send < head))) ? send : head;
+
+	return shortest ? ((shortest / 2) + 1) : 0;
+
+}
+
+// a head that never ends and a response that nobody takes have no deadline of a request: their session looks at them
+static void http3_session_watch (const Http3Session *session) {
+
+	const u64 time = http3_session_watch_time (session);
+
+	if (time && !session->carrier->deadline && quic_streams_has_requests (&session->quic->streams)) {
+		http_connection_stream_deadline (session->carrier, session->carrier->loop->now + time);
+	}
+
+}
+
+void http3_session_expired (Http3Session *session) {
+
+	if (session->quic) {
+		const u64 now = session->carrier->loop->now;
+		const u64 head = session->carrier->receive.http_cerver->headers_timeout;
+
+		size_t count = head ? http3_connection_heads_cut (session->http3, now, head) : 0;
+
+		const QuicStreamsPatience patience = {
+			.timeout = http_connection_carrier_send_timeout (session->carrier),
+			.progress = HTTP2_OUTPUT_PROGRESS_BYTES,
+			.yields = HTTP2_OUTPUT_YIELDED_LIMIT,
+			.error = HTTP3_ERROR_INTERNAL_ERROR
+		};
+		if (patience.timeout) count += quic_streams_late_cut (&session->quic->streams, &patience, now);
+
+		CERVER_STATS_ADD (session->server->stats.n_timeout_streams, count);
+	}
+
+}
+
 void http3_session_settle (Http3Session *session) {
 
 	// what is done here can ask for it again: the next step of the loop does it
@@ -541,7 +613,9 @@ void http3_session_settle (Http3Session *session) {
 		session->settling = true;
 
 		if (session->http3) {
+			http3_session_window (session);
 			const Http3Error error = http3_connection_receive (session->http3);
+			http3_session_abuse_check (session);
 			http3_session_run (session);
 
 			// the streams that were finished now give their memory back
@@ -562,6 +636,8 @@ void http3_session_settle (Http3Session *session) {
 				quic_connection_close (session->quic, HTTP3_ERROR_NO_ERROR);
 			}
 
+			http3_session_watch (session);
+
 			// without it the connection is being opened by its own server, that looks at it after this
 			QuicServer *quic = __atomic_load_n (&session->place->listener->quic, __ATOMIC_ACQUIRE);
 			if (quic) quic_server_wake (quic, session->place->id, session->quic);
@@ -578,10 +654,23 @@ bool http3_session_has_requests (const Http3Session *session) {
 
 }
 
+bool http3_session_is_draining (const Http3Session *session) {
+
+	return session->draining;
+
+}
+
 bool http3_session_lingers (const Http3Session *session) {
 
-	return session->quic && quic_connection_is_open (session->quic)
-		&& (!session->requests || !quic_streams_are_received (&session->quic->streams));
+	const bool open = session->quic && quic_connection_is_open (session->quic);
+
+	// a WebSocket was already asked to end, and its client could never do it
+	bool answers = false;
+	for (const Http3Request *request = session->requests; open && !answers && request; request = request->next) {
+		answers = request->stream && !request->tunnels;
+	}
+
+	return open && (!session->requests || answers || !quic_streams_are_received (&session->quic->streams));
 
 }
 

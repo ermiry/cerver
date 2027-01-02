@@ -247,6 +247,7 @@ static void http3_tunnel_turn (CerverHttpWebSocket *web_socket) {
 		const size_t length = http_connection_tunnel_take (web_socket->tunnel, &bytes);
 
 		// what waits in the stream has a place now
+		http3_request_buffered_refresh (request);
 		http3_request_ask (request);
 
 		http3_tunnel_complete (web_socket, EVENT_OPERATION_RECEIVE, (int) length, bytes);

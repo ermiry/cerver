@@ -543,6 +543,24 @@ static Http3Error http3_control_payload (Http3Stream *stream, const u8 *payload,
 
 #pragma region receive
 
+size_t http3_connection_heads_cut (Http3Connection *connection, const u64 now, const u64 timeout) {
+
+	size_t count = 0;
+	for (Http3Stream *stream = connection->streams; stream; stream = stream->next) {
+		const bool waits = !stream->done && (stream->kind == HTTP3_STREAM_KIND_REQUEST) && (stream->part == HTTP3_REQUEST_PART_HEAD);
+
+		if (waits && !stream->head_since) stream->head_since = now;
+
+		else if (waits && ((now - stream->head_since) >= timeout)) {
+			http3_stream_fail (stream, HTTP3_ERROR_REQUEST_CANCELLED);
+			count += 1;
+		}
+	}
+
+	return count;
+
+}
+
 // takes the next bytes of a payload that is needed whole
 static u8 http3_stream_payload_add (Http3Stream *stream, const u8 *bytes, const size_t length) {
 
@@ -597,6 +615,8 @@ static void http3_stream_frame_start (Http3Stream *stream, const u64 type, const
 	stream->type = type;
 	stream->left = length;
 	stream->skipped = false;
+
+	if (stream->kind == HTTP3_STREAM_KIND_CONTROL) stream->connection->control_frames += 1;
 
 	Http3Error error = HTTP3_ERROR_FRAME_UNEXPECTED;
 	if (!http3_frame_type_is_reserved (type)) {

@@ -1783,16 +1783,17 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
-		if (!event_loop_lingers (loop)) event_loop_sources_stop (loop);
-
-		// the clocks are of the sources: without them nobody waits for one
-		if (!__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST)) event_loop_precise_stop (loop);
-
 		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
 
 		event_loop_cancel_bodies (loop);
 
 		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
+
+		// after them: what they answer in HTTP/3 leaves through a source
+		if (!event_loop_lingers (loop)) event_loop_sources_stop (loop);
+
+		// the clocks are of the sources: without them nobody waits for one
+		if (!__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST)) event_loop_precise_stop (loop);
 	}
 
 }

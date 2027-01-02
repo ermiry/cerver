@@ -71,6 +71,9 @@ extern "C" {
 /** @brief The requests that a client can leave in that time, by default. */
 #define HTTP3_DEFAULT_MAX_RESETS					(1 << 9)
 
+/** @brief The control frames that a client can send in that time, by default. */
+#define HTTP3_DEFAULT_MAX_CONTROL_FRAMES			(1 << 11)
+
 /** @brief The part of the threads of a pool of a connection, by default. */
 #define HTTP3_DEFAULT_POOL_SHARE					50
 
@@ -111,11 +114,14 @@ typedef struct Http3Settings {
 	 */
 	size_t max_buffered_size;
 
-	/** @brief The seconds in which #max_resets are counted, at least 1. */
+	/** @brief The seconds in which #max_resets and #max_control_frames are counted, at least 1. */
 	unsigned int abuse_window;
 
 	/** @brief The requests that a client can leave in #abuse_window before its connection ends, 0 without a limit. */
 	unsigned int max_resets;
+
+	/** @brief The frames of its control stream, like PRIORITY_UPDATE, that a client can send in #abuse_window; 0 without a limit. */
+	unsigned int max_control_frames;
 
 	/**
 	 * @brief The part of the threads of a pool that a connection has while others wait for it, in percentage, from 1 to

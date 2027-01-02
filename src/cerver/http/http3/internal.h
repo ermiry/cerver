@@ -291,8 +291,9 @@ typedef struct Http3Stream {
 	/** @internal @brief What was read of an instruction of QPACK. */
 	Http3QpackStream qpack;
 
-	/** @internal @brief Of a request: the part that comes next. */
+	/** @internal @brief Of a request: the part that comes next, and since when its head is waited for. */
 	Http3RequestPart part;
+	u64 head_since;
 	/** @internal @brief Its fields are more than the limit. */
 	bool oversized;
 	/** @internal @brief It is a tunnel: only DATA follows its head. */
@@ -404,6 +405,9 @@ typedef struct Http3Connection {
 	/** @internal @brief The requests from this id are not taken: the last GOAWAY that was sent, QUIC_VARINT_MAX without one. */
 	u64 goaway;
 
+	/** @internal @brief The frames of its stream of control. */
+	u64 control_frames;
+
 	/** @internal @brief The client said a priority: without it the responses take turns. */
 	bool prioritized;
 	/** @internal @brief The priorities of requests that did not arrive yet, the last ones. */
@@ -463,6 +467,13 @@ CERVER_PRIVATE u8 http3_stream_fields_send (
  * @return the ones that fit
  */
 CERVER_PRIVATE size_t http3_stream_data_send (Http3Stream *stream, const u8 *bytes, const size_t length, const bool end);
+
+/**
+ * @internal
+ * @brief Ends the requests whose head is not whole after a timeout, in the units of the times that are given.
+ * @return how many
+ */
+CERVER_PRIVATE size_t http3_connection_heads_cut (Http3Connection *connection, const u64 now, const u64 timeout);
 
 /** @internal @brief The bytes that a stream of QUIC still takes. */
 CERVER_HIDDEN size_t http3_stream_room (const QuicStream *quic);

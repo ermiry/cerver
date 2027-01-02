@@ -51,6 +51,7 @@ void cerver_http_http3_settings_init (Http3Settings *settings) {
 		settings->max_buffered_size = HTTP3_DEFAULT_MAX_BUFFERED_SIZE;
 		settings->abuse_window = HTTP3_DEFAULT_ABUSE_WINDOW;
 		settings->max_resets = HTTP3_DEFAULT_MAX_RESETS;
+		settings->max_control_frames = HTTP3_DEFAULT_MAX_CONTROL_FRAMES;
 		settings->pool_share = HTTP3_DEFAULT_POOL_SHARE;
 		settings->max_web_sockets = HTTP3_DEFAULT_MAX_WEB_SOCKETS;
 		settings->alt_svc = true;

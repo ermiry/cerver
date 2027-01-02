@@ -156,11 +156,14 @@ typedef struct Http3Session {
 	bool settling;
 	/** @internal @brief The bytes that its requests sent. */
 	u64 sent;
+	/** @internal @brief The memory of the bodies of its requests. */
+	size_t buffered;
 	/** @internal @brief Its place between the ones that wait for a pool. */
 	EventTurn turns[EVENT_LOOP_LANES_SIZE];
-	/** @internal @brief The requests that its client left since the time when its window started. */
-	u64 resets_start;
+	/** @internal @brief The requests that its client left, and its frames of control, since the time when its window started. */
+	u64 window_start;
 	unsigned int n_resets;
+	u64 control_start;
 	bool abuses;
 	/** @internal @brief The one of its client, once its connection of QUIC ended: a request can still use it. */
 	struct TlsCertificate *certificate;
@@ -200,6 +203,9 @@ CERVER_HIDDEN void http3_session_settle (Http3Session *session);
 /** @internal @brief Whether a request still uses the carrier. */
 CERVER_HIDDEN bool http3_session_has_requests (const Http3Session *session);
 
+/** @internal @brief Whether it already takes no more requests. */
+CERVER_HIDDEN bool http3_session_is_draining (const Http3Session *session);
+
 /** @internal @brief Whether its client did not confirm all that it was sent, or its close is still to be sent. */
 CERVER_HIDDEN bool http3_session_lingers (const Http3Session *session);
 
@@ -208,6 +214,12 @@ CERVER_HIDDEN void http3_session_each (Http3Session *session, void (*method) (st
 
 /** @internal @brief It takes no more requests, and ends with the last one; http3_session_settle () has to follow. */
 CERVER_HIDDEN void http3_session_shutdown (Http3Session *session);
+
+/** @internal @brief The timer of its carrier expired: its client loses what it does not end, or does not take. */
+CERVER_HIDDEN void http3_session_expired (Http3Session *session);
+
+/** @internal @brief The memory of the body of a request changed. */
+CERVER_HIDDEN void http3_request_buffered_refresh (Http3Request *request);
 
 /** @internal @brief Releases a session whose carrier is being released. */
 CERVER_HIDDEN void http3_session_delete (Http3Session *session);

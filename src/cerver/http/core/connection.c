@@ -5052,7 +5052,12 @@ static void http_connection_expired (HttpConnection *connection) {
 		// its client did not acknowledge the settings of the cerver, or opened no stream, in time
 		// or it does not take what waits in the output of the connection: its streams find their outputs failed
 		case HTTP_CONNECTION_STATE_MULTIPLEXED:
-			if (http2_connection_output_expired (connection->http2, connection->loop->now)) {
+			if (connection->http3) {
+				http3_session_expired (connection->http3);
+				event_loop_settle_add (connection->loop, connection);
+			}
+
+			else if (http2_connection_output_expired (connection->http2, connection->loop->now)) {
 				http_connection_output_fail (connection, EAGAIN);
 			}
 
@@ -5956,12 +5961,16 @@ static void http_connection_carrier_abort (HttpConnection *carrier) {
 
 	const bool rejecting = __atomic_load_n (&carrier->loop->rejecting, __ATOMIC_ACQUIRE);
 
+	// a loop that stops comes here in each step: one of HTTP/3 that already knows it has nothing to settle, and doing it
+	// would ask its loop for another step
+	const bool knows = carrier->http3 && http3_session_is_draining (carrier->http3);
+
 	if (carrier->http3) http3_session_shutdown (carrier->http3);
 	else http2_connection_shutdown (carrier->http2, rejecting);
 
 	if (rejecting) http_connection_carrier_each (carrier, http_connection_stream_abort_waiting);
 
-	event_loop_settle_add (carrier->loop, carrier);
+	if (!knows) event_loop_settle_add (carrier->loop, carrier);
 
 }
 
@@ -6104,6 +6113,12 @@ HttpConnection *http_connection_carrier_create (
 	}
 
 	return carrier;
+
+}
+
+u64 http_connection_carrier_send_timeout (const HttpConnection *carrier) {
+
+	return http_connection_send_timeout (carrier);
 
 }
 

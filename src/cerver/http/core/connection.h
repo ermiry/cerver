@@ -2048,6 +2048,9 @@ CERVER_HIDDEN void http_connection_transport_nothing (HttpConnection *connection
 /** @internal @brief Sets the deadline of a request. */
 CERVER_HIDDEN void http_connection_stream_deadline (HttpConnection *stream, const u64 deadline);
 
+/** @internal @brief The milliseconds that the client of a carrier has to take what it is sent. */
+CERVER_HIDDEN u64 http_connection_carrier_send_timeout (const HttpConnection *carrier);
+
 /** @internal @brief Sets the deadline of its output, when it has none. */
 CERVER_HIDDEN void http_connection_stream_output_deadline (HttpConnection *stream);
 
