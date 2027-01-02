@@ -15612,6 +15612,97 @@ static void test_server_renew_control_unread_drain (void) {
 
 }
 
+// what a stream leaves in the queue of its connection, more than what the buffers of its socket have a place for and less
+// than what its handler waits for; and the seconds of the drain of its cerver
+#define SERVER_TEST_CONTROL_QUEUED				((size_t) 1 << 19)
+#define SERVER_TEST_CONTROL_DRAIN				3
+
+// the milliseconds without a new byte for its client that say that nothing else has a place
+#define SERVER_TEST_CONTROL_STILL				300
+
+// most time of that stop after its drain, in seconds: the loop ends the connection, and nothing waits for the grace
+#define SERVER_TEST_CONTROL_AFTER				2
+
+// with an event loop, a client that does not read fills its socket and a PING waits in the queue behind that. A cerver
+// that stops does not wait for it for longer than its drain, whatever its send timeout is, and nothing is left open
+static void test_server_renew_control_loop_stop (void) {
+
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) return;
+
+	ServerTest *server = server_test_parted_create (true, 0, 0);
+	server_test_parted_large.size = SERVER_TEST_CONTROL_QUEUED;
+	server_test_parted_large.count = 1;
+	server->http_cerver->send_timeout = SERVER_TEST_CONTROL_LONG * test_milliseconds (SERVER_TEST_RENEW_TIMEOUT);
+
+	// its handler leaves all of it in the queue, and ends
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_stream_output = 2 * SERVER_TEST_CONTROL_QUEUED;
+	test_check_unsigned_eq (http_cerver_set_http2_settings (server->http_cerver, &settings), 0, NULL);
+
+	const u32 drain = SERVER_TEST_CONTROL_DRAIN * (u32) test_time_scale ();
+	cerver_set_drain_timeout (server->cerver, drain);
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+
+	const int size = SERVER_TEST_RENEW_DOWNLOAD_BUFFER;
+	(void) setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+	http2_client_start (&client, NULL, NULL, 0);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+	http2_client_request (&client, 1, "GET", "/parted", NULL, 0, true);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TEST_RENEW_DOWNLOAD_WINDOW);
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, "the handler did not end");
+
+	// what the client has stops growing once the two buffers are full: a frame that comes before that goes first, and it
+	// would still have a place
+	int arrived = 0;
+	int last = -1;
+	while ((arrived != last) || !arrived) {
+		last = arrived;
+		(void) usleep (test_milliseconds (SERVER_TEST_CONTROL_STILL) * SERVER_TEST_MICROSECONDS);
+		test_check_int_eq (ioctl (client.fd, FIONREAD, &arrived), 0, NULL);
+	}
+
+	// the loop has the frame in its queue before the stop
+	server_test_control_ask_ping (&client);
+	(void) usleep (test_milliseconds (SERVER_TEST_CONTROL_DEFERRED) * SERVER_TEST_MICROSECONDS);
+
+	const double start = test_wait_now ();
+	server_test_end (server);
+	const double took = test_wait_now () - start;
+
+	// what had a place in the socket is still there for the client
+	(void) memset (&server_test_renew_scanned, 0, sizeof (ServerTestRenewScan));
+	static char bytes[SERVER_TEST_PARTED_SLOW];
+	size_t total = 0;
+	ssize_t got = 0;
+	while ((got = recv (client.fd, bytes, sizeof (bytes), 0)) > 0) {
+		server_test_renew_scan (&server_test_renew_scanned, (const u8 *) bytes, (size_t) got, 0);
+		total += (size_t) got;
+	}
+
+	(void) printf (
+		"control of an event loop that stops: %.2f seconds with a drain of %u; %zu bytes left, %u PING\n",
+		took, drain, total, server_test_renew_scanned.pings
+	);
+
+	test_check (
+		took < (double) (drain + (SERVER_TEST_CONTROL_AFTER * test_time_scale ())),
+		"a cerver that stops waited for a client that does not read"
+	);
+	// without what the socket had, the rest would say nothing of what waited behind it
+	test_check (total > 0, "the client did not get what was in the socket");
+	test_check (total < SERVER_TEST_CONTROL_QUEUED, "the socket was not full for what waited in the queue");
+	test_check_unsigned_eq (server_test_renew_scanned.pings, 0, "the PING did not wait in the queue");
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
 static void test_server_renew_pieces_socket (void) {
 
 	server_test_parted_check_socket (2, 0.7, 0, false, 0);
@@ -16249,6 +16340,7 @@ static void server_tests_renew (void) {
 	server_test_renew_run (test_server_renew_control_unread_tunnel);
 	server_test_renew_run (test_server_renew_control_unread_stop);
 	server_test_renew_run (test_server_renew_control_unread_drain);
+	server_test_renew_run (test_server_renew_control_loop_stop);
 
 	// the guard of their group starts again for the tests that follow them
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
