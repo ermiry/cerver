@@ -189,7 +189,7 @@ static void connection_options (ConnectionTest *test, Http3Options *options) {
 }
 
 // without the stream of control of the client
-static ConnectionTest *connection_test_create (void) {
+static ConnectionTest *connection_test_create_with (const bool websockets) {
 
 	ConnectionTest *test = (ConnectionTest *) calloc (1, sizeof (ConnectionTest));
 	test_check_ptr (test);
@@ -203,10 +203,17 @@ static ConnectionTest *connection_test_create (void) {
 
 	Http3Options options;
 	connection_options (test, &options);
+	options.websockets = websockets;
 	test->http3 = http3_connection_create (&test->server, &options);
 	test_check_ptr (test->http3);
 
 	return test;
+
+}
+
+static ConnectionTest *connection_test_create (void) {
+
+	return connection_test_create_with (true);
 
 }
 
@@ -1186,6 +1193,41 @@ static void test_connection_headless_reset (void) {
 
 }
 
+// a request of HTTP/3 says its host, and not an empty one (RFC 9114 section 4.3.1)
+static void test_connection_authority (void) {
+
+	ConnectionBytes bytes;
+
+	connection_begin (&bytes);
+	connection_fields (&bytes, ":method", "GET", ":scheme", "https", ":path", "/", NULL);
+	connection_check_reset (&bytes, true, HTTP3_ERROR_MESSAGE_ERROR, "");
+
+	connection_begin (&bytes);
+	connection_fields (&bytes, ":method", "GET", ":scheme", "https", ":authority", "", ":path", "/", NULL);
+	connection_check_reset (&bytes, true, HTTP3_ERROR_MESSAGE_ERROR, "");
+
+}
+
+// a server that did not offer the extended CONNECT takes none (RFC 9220 section 3)
+static void test_connection_tunnel_not_offered (void) {
+
+	ConnectionTest *test = connection_test_create_with (false);
+
+	ConnectionBytes bytes;
+	connection_tunnel (&bytes);
+	QuicStream *stream = connection_send (test, &bytes, false);
+	test_check_int_eq (connection_turn (test), HTTP3_ERROR_NONE, NULL);
+	connection_said (test, "");
+
+	u64 error = 0;
+	test_check_int_eq (quic_stream_state (stream, &error), QUIC_STREAM_STATE_RESET, NULL);
+	test_check_unsigned_eq (error, HTTP3_ERROR_MESSAGE_ERROR, NULL);
+	test_check_unsigned_eq (test->http3->requests, 0, NULL);
+
+	connection_test_delete (test);
+
+}
+
 void http3_tests_connection (void) {
 
 	(void) printf ("Testing HTTP/3 connection...\n");
@@ -1206,5 +1248,7 @@ void http3_tests_connection (void) {
 	test_run (test_connection_control_stopped);
 	test_run (test_connection_drain_reset);
 	test_run (test_connection_headless_reset);
+	test_run (test_connection_authority);
+	test_run (test_connection_tunnel_not_offered);
 
 }

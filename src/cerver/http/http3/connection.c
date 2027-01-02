@@ -868,6 +868,8 @@ Http3Connection *http3_connection_create (QuicStreams *quic, const Http3Options 
 		connection->peer_goaway = QUIC_VARINT_MAX;
 		connection->goaway = QUIC_VARINT_MAX;
 		http2_request_head_init (&connection->head, &options->limits);
+		connection->head.needs_host = true;
+		connection->head.no_tunnels = !options->websockets;
 
 		connection->control = quic_streams_open (quic, false);
 		if (!connection->control || http3_connection_settings_send (connection)) {
