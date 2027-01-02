@@ -892,6 +892,26 @@ void quic_stream_read (QuicStream *stream, const size_t length) {
 
 }
 
+bool quic_streams_are_received (const QuicStreams *streams) {
+
+	bool received = true;
+	for (size_t i = 0; received && (i < streams->size); i++) {
+		for (const QuicStream *stream = streams->table[i]; received && stream; stream = stream->next) {
+			received = quic_stream_send_is_done (stream)
+				|| (!stream->end && !stream->reset && (stream->output.base == stream->output.end));
+		}
+	}
+
+	return received;
+
+}
+
+void quic_stream_set_aside (QuicStream *stream) {
+
+	if (stream->highest > stream->consumed) quic_stream_consume (stream, stream->highest);
+
+}
+
 QuicStreamState quic_stream_state (const QuicStream *stream, u64 *error) {
 
 	QuicStreamState state = QUIC_STREAM_STATE_OPEN;
