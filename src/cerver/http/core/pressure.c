@@ -131,6 +131,9 @@ typedef struct HttpPressureWatch {
 	u64 paid_looked;
 	u64 taken_last;
 
+	// the responses of its connection that waited then, that share what the silence costs
+	u64 shares;
+
 	// of HTTP/2: its connection, that keeps what its client took of all its responses and until when it paid; what was
 	// delivered of all of them, what waited in this machine, and the places of the bytes of this one between the
 	// others, as it was looked at, only of its thread; and until when they paid when that time is also the one of this
@@ -751,6 +754,23 @@ static void http_pressure_pays_connection (HttpPressureWatch *watch, const u64 n
 
 }
 
+// with the mutex: the responses of a connection of HTTP/2 that wait, with this one. A client that takes several of them
+// at once takes each one that much slower, and all of them pay together what one would. The price of each one is
+// never under the least speed of its cerver
+static u64 http_pressure_shares (const HttpPressureWatch *watch) {
+
+	u64 shares = 1;
+	for (
+		const HttpPressureWatch *other = http_pressure_waiting;
+		other && watch->http2 && (shares < HTTP_PRESSURE_PAID_TIMES); other = other->next
+	) {
+		if ((other != watch) && (other->http2 == watch->http2)) shares += 1;
+	}
+
+	return shares;
+
+}
+
 // with the mutex: what a client took pays for its silence once, after what it paid before
 // a client that uses what it takes at an even speed can say it in few and large steps, as one of HTTP/2 that gives
 // back half of a large window each time: between two of them it looks as one that stopped, for as long as it takes to
@@ -758,8 +778,17 @@ static void http_pressure_pays_connection (HttpPressureWatch *watch, const u64 n
 // always behind, and is judged as soon as one that takes nothing
 static void http_pressure_pays (HttpPressureWatch *watch, const u64 now) {
 
+	// what is left of its time is worth more or less when the ones that share its cost change, never more than the most
+	const u64 shares = http_pressure_shares (watch);
+	if (watch->paid > now) {
+		const u64 left = ((watch->paid - now) * shares) / watch->shares;
+		watch->paid = now + ((left < HTTP_PRESSURE_PAID_MOST) ? left : HTTP_PRESSURE_PAID_MOST);
+	}
+
+	watch->shares = shares;
+
 	watch->paid = http_pressure_paid_until (
-		watch->http_cerver, watch->unpaid, watch->paid, watch->paid_looked ? watch->paid_looked : now, now
+		watch->http_cerver, watch->unpaid * shares, watch->paid, watch->paid_looked ? watch->paid_looked : now, now
 	);
 
 	watch->unpaid = 0;
@@ -1289,6 +1318,7 @@ static bool http_pressure_set (HttpPressureWatch *watch, const HttpReceive *http
 	watch->unpaid = 0;
 	watch->paid_looked = 0;
 	watch->taken_last = 0;
+	watch->shares = 1;
 
 	watch->http2 = http_receive->http2 ? http_receive->http2->connection : NULL;
 	watch->delivered_all = 0;
