@@ -70,6 +70,8 @@ run ./test/bin/events
 
 run ./test/bin/tls
 
+run ./test/bin/quic
+
 if [ -z "$RUNNER" ] && [ -x ./test/bin/faults ]; then
 	run_backends ./test/bin/faults
 fi
