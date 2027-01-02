@@ -372,7 +372,7 @@ static void server_held_handler (const HttpReceive *receive, const HttpRequest *
 
 	__atomic_store_n (&server_held_socket, receive->cr->connection->socket, __ATOMIC_SEQ_CST);
 
-	while (!__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST)) (void) usleep (1 << 10);
+	test_wait_until (__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST));
 
 	__atomic_store_n (&server_held_socket, NULL, __ATOMIC_SEQ_CST);
 
@@ -2822,7 +2822,7 @@ static void test_server_flush_mark (const TestCertificates *certificates) {
 	test_check_int_eq (SSL_write_ex (raw->ssl, server_tracked_request, strlen (server_tracked_request), &written), 1, NULL);
 
 	TlsConnection *tls = NULL;
-	while (!(tls = __atomic_load_n (&server_tracked_tls, __ATOMIC_SEQ_CST))) (void) usleep (1 << 10);
+	test_wait_until ((tls = __atomic_load_n (&server_tracked_tls, __ATOMIC_SEQ_CST)));
 
 	size_t most = 0;
 	for (unsigned int sample = 0; sample < SERVER_MARK_SAMPLES; sample++) {
