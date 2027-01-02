@@ -3664,9 +3664,13 @@ u8 http2_stream_send_file (
 
 }
 
-// the handler of the request is done: a response without a length ends here, and one that did not end
-// (its handler sent nothing, or a part of it) resets its stream
-static void http2_stream_finish (Http2Stream *stream) {
+// the end of a response whose head said no length, when its handler is done: its body is all that its handler sent,
+// when all of it left, and one that was cut is not ended as if it were whole
+// a thread waits here for the socket that another response of its connection writes, for as long as its client takes
+// it: the deadline of the end starts when it has the socket, and not before that wait. For a stream by pieces it is
+// the one of its last piece, given again while its client takes it
+// returns true when the response is complete; one that its client reset is not one that failed
+static bool http2_stream_send_end (Http2Stream *stream) {
 
 	Http2Connection *connection = stream->connection;
 
@@ -3674,20 +3678,29 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 	bool complete = stream->ended;
 
-	// the body of a response whose head said no length is all that its handler sent, when all of it left: one
-	// that was cut is not ended as if it were whole
 	if (!complete && stream->head_sent && !stream->response_has_length && !stream->failed) {
+		HttpReceive *receive = stream->receive;
+		const bool renewed = http_response_end_is_renewed (receive);
+
+		// the output keeps where its deadline is, that is written after the socket is taken
 		struct timespec deadline = { 0, 0 };
-		http2_connection_deadline (connection, &deadline);
+		transport->begin (stream, renewed ? &receive->send_deadline : &deadline);
 
-		transport->begin (stream, &deadline);
-		(void) transport->send_data (stream, NULL, 0, true);
-		(void) transport->end (stream);
+		// the frames of an event loop wait in its queue, without an output
+		if (stream->output) http2_stream_output_lock (stream);
 
-		complete = true;
+		if (renewed) http_response_end_begin (receive);
+		else http2_connection_deadline (connection, &deadline);
+
+		const int failed = transport->send_data (stream, NULL, 0, true);
+		const int ended = transport->end (stream);
+
+		if (renewed) http_response_end_done ();
+
+		complete = (!failed && !ended) || http2_stream_is_cancelled (stream);
 	}
 
-	transport->finished (stream, complete);
+	return complete;
 
 }
 
@@ -4282,23 +4295,25 @@ static void http2_stream_handled (Http2Stream *stream, const bool opened, const 
 	// what is left of a stream by pieces has no such time; live events have a clock of their own
 	stream->send_pieces = !stream->events && (http_receive->stream.state != HTTP_STREAM_STATE_NONE);
 
+	// the handler of the request is done: a response without a length ends here, and one that did not end (its handler
+	// sent nothing, or a part of it) resets its stream. The stream of a WebSocket goes on after its request
+	const bool ends = !tunneled && !opened && (!abandoned || stream->ended);
+	const bool complete = ends && http2_stream_send_end (stream);
+
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection
 	stream->receive = NULL;
 
-	// they run after the end of the stream, that is not sent yet
+	// they run after the end of the stream
 	HttpAfterJob *after = http_receive_after_take (http_receive);
 
 	http_receive_delete (http_receive);
 
 	http2_stream_memory_release (stream);
 
-	// the stream of a WebSocket goes on after its request
-	if (!tunneled) {
-		if (opened) http2_stream_tunnel_failed (stream);
+	if (opened && !tunneled) http2_stream_tunnel_failed (stream);
 
-		else if (!abandoned || stream->ended) http2_stream_finish (stream);
-	}
+	else if (ends) stream->connection->transport->finished (stream, complete);
 
 	http_after_submit (after);
 

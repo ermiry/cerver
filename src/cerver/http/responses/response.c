@@ -1636,6 +1636,25 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 
 }
 
+bool http_response_end_is_renewed (const HttpReceive *http_receive) {
+
+	return http_receive->send_progress.armed && !http_receive->send_progress.ended
+		&& http_response_renew_by_pieces (http_receive);
+
+}
+
+void http_response_end_begin (const HttpReceive *http_receive) {
+
+	(void) http_response_send_deadline (http_receive);
+
+}
+
+void http_response_end_done (void) {
+
+	http_response_renew_leave ();
+
+}
+
 // the flag that a cerver sets when its teardown can not wait for its responses anymore
 static const bool *http_response_send_cancelled (const HttpReceive *http_receive) {
 

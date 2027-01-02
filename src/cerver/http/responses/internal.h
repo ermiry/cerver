@@ -267,6 +267,30 @@ CERVER_HIDDEN void http_response_renew_blocked (const struct _HttpReceive *http_
 
 /**
  * @internal
+ * @brief Whether the end of a response of HTTP/2, that is sent when its handler is done, is the last piece of a stream
+ * whose pieces are given their send timeout again.
+ *
+ * @param[in] http_receive the request
+ * @return false when its end has a send timeout of its own
+ */
+CERVER_HIDDEN bool http_response_end_is_renewed (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Starts the deadline of that end, the send_deadline of its request, in the thread that has the socket.
+ *
+ * @param[in] http_receive the request
+ */
+CERVER_HIDDEN void http_response_end_begin (const struct _HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The end was sent, or it failed: the thread keeps nothing of its deadline.
+ */
+CERVER_HIDDEN void http_response_end_done (void);
+
+/**
+ * @internal
  * @brief Tells the renewal of the send deadline of a response that a stream of HTTP/2 does not wait with its window
  * closed anymore: after each of its waits.
  *
