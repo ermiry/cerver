@@ -760,6 +760,26 @@ static void quic_hello_add (QuicEndpoint *endpoint, const Datagram *datagram, co
 
 }
 
+// a hello can take many datagrams: whether another one of the same client waits. It is only looked for between a few
+static bool quic_hello_waits (const QuicEndpoint *endpoint, const Datagram *datagram, const QuicPacket *packet) {
+
+	bool waits = false;
+
+	const QuicHello *hello = (endpoint->hellos_count <= QUIC_ENDPOINT_HELLOS_LOOK) ? endpoint->hellos.first : NULL;
+	while (hello && !waits) {
+		QuicPacket other;
+		waits = quic_address_equal (&hello->datagram.peer, &datagram->peer)
+			&& !quic_packet_parse (&other, hello->bytes, hello->datagram.length, 0, QUIC_ENDPOINT_ID_SIZE)
+			&& (other.destination.length == packet->destination.length)
+			&& !memcmp (other.destination.bytes, packet->destination.bytes, packet->destination.length);
+
+		hello = hello->next;
+	}
+
+	return waits;
+
+}
+
 static void quic_hellos_end (QuicEndpoint *endpoint) {
 
 	QuicHello *hello = NULL;
@@ -833,7 +853,10 @@ static u8 quic_entry_start (
 
 		QuicConnectionOptions options;
 		(void) memset (&options, 0, sizeof (QuicConnectionOptions));
-		options.context = endpoint->settings.context;
+		CryptoTlsContext *current = endpoint->settings.context_get ?
+			endpoint->settings.context_get (endpoint->settings.context_owner) : NULL;
+		options.context = current ? current : endpoint->settings.context;
+		options.protocol = endpoint->settings.protocol;
 		options.server = true;
 		options.own_id = own;
 		options.original_id = original ? *original : packet->destination;
@@ -847,8 +870,11 @@ static u8 quic_entry_start (
 		options.reset_token = token;
 		options.parameters = &endpoint->parameters;
 
-		entry->connection = quic_connection_create (&options);
+		entry->connection = options.context ? quic_connection_create (&options) : NULL;
 		retval = entry->connection ? 0 : 1;
+
+		// the session has its own reference
+		if (current) cerver_crypto_provider_tls_context_release (current);
 	}
 
 	return retval;
@@ -917,7 +943,12 @@ static void quic_endpoint_initial (QuicEndpoint *endpoint, Datagram *datagram, c
 				break;
 
 			default:
-				if (quic_endpoint_is_pressed (endpoint)) quic_endpoint_retry (endpoint, datagram, packet);
+				// the rest of a hello is not one more client, neither when it arrives nor when its turn comes: one
+				// that waited was measured with the others when it arrived
+				if (later && quic_hello_waits (endpoint, datagram, packet)) quic_hello_add (endpoint, datagram, false);
+				else if ((later || !endpoint->settings.greets) && quic_endpoint_is_pressed (endpoint)) {
+					quic_endpoint_retry (endpoint, datagram, packet);
+				}
 				else if (later) quic_hello_add (endpoint, datagram, false);
 				else quic_endpoint_accept (endpoint, datagram, packet, NULL);
 				break;

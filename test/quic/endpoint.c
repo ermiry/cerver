@@ -983,6 +983,46 @@ static void test_endpoint_hellos (void) {
 
 }
 
+// the datagrams of a hello are of one client: with one place it is not asked to prove its address, nor refused
+static void test_endpoint_hello_parts (void) {
+
+	EndpointTest test;
+	endpoint_create (&test, 2);
+	test.endpoint->settings.greets = true;
+
+	EndpointClient clients[2];
+	u8 bytes[QUIC_DATAGRAM_SIZE_MIN];
+	for (u8 i = 0; i < 2; i++) endpoint_client (&clients[i], ENDPOINT_TEST_HOST, (u16) (4000 + i));
+
+	const size_t length = endpoint_first (&test, &clients[0], bytes);
+	for (size_t i = 1; i <= 3; i++) {
+		(void) endpoint_give (&test, &clients[0].address, bytes, length);
+		test_check_unsigned_eq (test.endpoint->hellos_count, i, NULL);
+	}
+	test_check_false (endpoint_take (&test));
+
+	// another client is another one, also with the same id
+	(void) endpoint_give (&test, &clients[1].address, bytes, length);
+	test_check_unsigned_eq (test.endpoint->hellos_count, 3, NULL);
+	test_check_true (endpoint_take (&test));
+
+	// nothing was sent for it yet but the Retry of the other one
+	while (endpoint_take (&test));
+	test_check_true (quic_endpoint_greet (test.endpoint, test.now));
+	test_check_unsigned_eq (test.endpoint->half.count, 1, "its own rest made it prove its address");
+	while (quic_endpoint_greet (test.endpoint, test.now));
+	test_check_unsigned_eq (test.endpoint->half.count, 1, NULL);
+
+	test.endpoint->settings.greets = false;
+	endpoint_run (&test, clients, 1, test.answer);
+	test_check_unsigned_eq (test.opened, 1, NULL);
+	test_check_false (clients[0].connection->retried);
+
+	for (u8 i = 0; i < 2; i++) endpoint_client_delete (&clients[i]);
+	endpoint_delete (&test);
+
+}
+
 static void endpoint_check_address (const bool six) {
 
 	endpoint_six = six;
@@ -1187,6 +1227,7 @@ void quic_tests_endpoint (const TestCertificates *certificates) {
 		test_run (test_endpoint_blind);
 		test_run (test_endpoint_retry);
 		test_run (test_endpoint_hellos);
+	test_run (test_endpoint_hello_parts);
 		test_run (test_endpoint_address);
 		test_run (test_endpoint_places);
 		test_run (test_endpoint_closed);
