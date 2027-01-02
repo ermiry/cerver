@@ -1828,9 +1828,7 @@ static void test_keepalive_drain_late (void) {
 static unsigned int keepalive_paused = 0;
 static bool keepalive_pause_ended = false;
 
-static void keepalive_pause_handler (int signal_number) {
-
-	(void) signal_number;
+static void keepalive_pause (void) {
 
 	const int error = errno;
 
@@ -1845,6 +1843,22 @@ static void keepalive_pause_handler (int signal_number) {
 
 }
 
+static void keepalive_pause_handler (int signal_number) {
+
+	(void) signal_number;
+
+	keepalive_pause ();
+
+}
+
+static void keepalive_loops_wait_paused (const EventLoopGroup *group) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&keepalive_paused, group->n_loops, TEST_WAIT_SECONDS), group->n_loops, NULL
+	);
+
+}
+
 static void keepalive_loops_pause (const KeepAliveServer *server) {
 
 	const EventLoopGroup *group = server->cerver->event_loops;
@@ -1856,15 +1870,59 @@ static void keepalive_loops_pause (const KeepAliveServer *server) {
 		test_check_int_eq (pthread_kill (group->loops[idx]->thread, SIGUSR1), 0, NULL);
 	}
 
-	test_check_unsigned_eq (
-		test_wait_counter (&keepalive_paused, group->n_loops, TEST_WAIT_SECONDS), group->n_loops, NULL
-	);
+	keepalive_loops_wait_paused (group);
+
+}
+
+static __thread EventLoop *keepalive_paused_loop = NULL;
+
+// the first time that a loop asks its clock after its tasks is before its next wait
+static u64 keepalive_pause_clock (void) {
+
+	keepalive_paused_loop->clock = event_clock_milliseconds;
+
+	keepalive_pause ();
+
+	return event_clock_milliseconds ();
+
+}
+
+static void keepalive_pause_run (EventTask *task) {
+
+	keepalive_paused_loop = (EventLoop *) task->owner;
+	keepalive_paused_loop->clock = keepalive_pause_clock;
+
+}
+
+// keeps the event loops of a cerver between the check of their stop and their next wait: they find what arrives
+// meanwhile before they look at their stop again
+// returns their tasks, that are released when the cerver ended
+static EventTask *keepalive_loops_pause_late (const KeepAliveServer *server) {
+
+	const EventLoopGroup *group = server->cerver->event_loops;
+
+	__atomic_store_n (&keepalive_paused, 0, __ATOMIC_RELEASE);
+	__atomic_store_n (&keepalive_pause_ended, false, __ATOMIC_RELEASE);
+
+	EventTask *tasks = (EventTask *) calloc (group->n_loops, sizeof (EventTask));
+	test_check_ptr (tasks);
+
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		tasks[idx].owner = group->loops[idx];
+		tasks[idx].run = keepalive_pause_run;
+
+		event_loop_task_push (group->loops[idx], &tasks[idx]);
+	}
+
+	keepalive_loops_wait_paused (group);
+
+	return tasks;
 
 }
 
 // the requests that are complete when their loops stop and that have no place in the thpool are not answered with 503:
 // their connections are closed without an answer, as if they had not been read
-static void test_keepalive_events_stop_full (void) {
+static void keepalive_events_stop_full (const bool late) {
 
 	static const char *requests[KEEPALIVE_ARRIVED_REQUESTS] = {
 		"GET /keepalive/ok HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1902,7 +1960,10 @@ static void test_keepalive_events_stop_full (void) {
 	keepalive_server_wait_idle (server, KEEPALIVE_ARRIVED);
 
 	// the loops find the requests and the stop at once
-	keepalive_loops_pause (server);
+	EventTask *tasks = NULL;
+	if (late) tasks = keepalive_loops_pause_late (server);
+	else keepalive_loops_pause (server);
+
 	struct pollfd descriptors[KEEPALIVE_ARRIVED];
 	for (unsigned int idx = 0; idx < KEEPALIVE_ARRIVED; idx++) {
 		keepalive_client_send (&clients[idx], requests[idx % KEEPALIVE_ARRIVED_REQUESTS]);
@@ -1949,9 +2010,16 @@ static void test_keepalive_events_stop_full (void) {
 
 	keepalive_server_end (server);
 
+	free (tasks);
+
 	test_check_int_eq (sigaction (SIGUSR1, &previous, NULL), 0, NULL);
 
 }
+
+static void test_keepalive_events_stop_full (void) { keepalive_events_stop_full (false); }
+
+// the loops find the requests before they look at their stop, in the same step
+static void test_keepalive_events_stop_full_late (void) { keepalive_events_stop_full (true); }
 
 // a cerver with threads only keeps its connections when it is asked to:
 // without it, each connection is closed after its response
@@ -2607,6 +2675,7 @@ void http_tests_keepalive (void) {
 	test_run (test_keepalive_threads_needed);
 	test_run (test_keepalive_threads_stop_partial);
 	test_run (test_keepalive_events_stop_full);
+	test_run (test_keepalive_events_stop_full_late);
 	test_run (test_keepalive_events_default);
 	test_run (test_keepalive_events_pool_read);
 	test_run (test_keepalive_events_pool_busy);
