@@ -25,7 +25,7 @@
 #define QUIC_OPENSSL_ENCRYPT				1
 #define QUIC_OPENSSL_DECRYPT				0
 // the direction that a context already has
-#define QUIC_OPENSSL_KEEP					-1
+#define QUIC_OPENSSL_KEEP					(-1)
 
 #pragma region aead
 
