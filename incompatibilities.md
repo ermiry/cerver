@@ -50,6 +50,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
   timeout after `http_cerver_set_send_max_milliseconds ()`,** because it is looked at each time that its send timeout
   passes. With the defaults it is 32 seconds after the 10 minutes; a cerver with a short most time notices it more. It
   is not ended then if it only waits for its turn behind the other responses of its connection, as before.
+- **With the relief on and a thread for each connection, a response of HTTP/2 asks its kernel more often what its client
+  took in a system without `pthread_mutex_clocklock ()`,** like the ones with musl, or with a glibc before the 2.30:
+  there a send that finds the socket of its connection in use does not wait a moment for it before it asks.
 - **With threads, a send timeout of HTTP/2 that ends in the middle of a frame closes the connection, with its other
   streams,** as before: now it can happen later, after the deadline was renewed, to a client that stopped taking a
   response at that moment.
