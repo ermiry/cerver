@@ -471,6 +471,20 @@ static void network_send (Network *network, const unsigned int from, NetworkFlig
 
 }
 
+// the bytes that the streams of a connection keep
+static u64 network_held (const QuicStreams *streams) {
+
+	u64 held = 0;
+	for (size_t i = 0; i < streams->size; i++) {
+		for (const QuicStream *stream = streams->table[i]; stream; stream = stream->next) {
+			if (!stream->reset) held += stream->output.end - stream->output.base;
+		}
+	}
+
+	return held;
+
+}
+
 static void network_check_side (NetworkSide *side) {
 
 	const QuicConnection *connection = side->connection;
@@ -489,6 +503,7 @@ static void network_check_side (NetworkSide *side) {
 	test_check_true (connection->error == 0);
 	test_check_true (connection->state < QUIC_CONNECTION_STATE_CLOSING);
 	test_check_true (network_in_flight (connection, false) == connection->recovery.congestion.in_flight);
+	test_check_true (network_held (&connection->streams) == connection->streams.held);
 
 }
 
@@ -966,6 +981,7 @@ static void test_network_queue (void) {
 	Network network;
 	network_run (&network, &options);
 	test_check_true (network.queue_lost < (network.datagrams / 20));
+	for (unsigned int i = 0; i < 2; i++) test_check_true (network.sides[i].connection->streams.held_max > 0);
 	network_end (&network);
 
 }

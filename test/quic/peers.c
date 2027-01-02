@@ -30,8 +30,8 @@
 
 #define PEERS_TEST_ROOM					2048
 #define PEERS_TEST_PORT					4433
-// the bytes of the datagrams that wait in each way
-#define PEERS_TEST_QUEUE				(1 << 20)
+// the bytes of the datagrams that wait in each way: more than the ones that a connection has on its way
+#define PEERS_TEST_QUEUE				(1 << 23)
 
 // the bytes of a stream in each way, how long they can take, and the pieces that they are written in
 #define PEERS_TEST_STREAM_SIZE			(10 * 1024 * 1024)

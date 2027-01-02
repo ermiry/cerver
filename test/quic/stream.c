@@ -19,6 +19,7 @@
 #define STREAM_TEST_COUNT				12
 #define STREAM_TEST_SEEDS				20
 #define STREAM_TEST_TURNS				200000
+#define STREAM_TEST_ROOM				(1 << 21)
 
 static u8 stream_bytes[STREAM_TEST_DATA * 2];
 
@@ -431,6 +432,66 @@ static void test_stream_released_send (void) {
 
 }
 
+// each stream keeps up to its own limit, and all of them share what the window of their network lets
+static void test_stream_room (void) {
+
+	QuicStreams streams;
+	stream_start (&streams, false);
+	streams.send_limit = STREAM_TEST_ROOM * 4;
+
+	QuicStream *stream = quic_streams_open (&streams, true);
+	QuicStream *other = quic_streams_open (&streams, true);
+	test_check_ptr (stream);
+	test_check_ptr (other);
+	stream->send_limit = STREAM_TEST_ROOM * 4;
+
+	// a small window takes nothing from them
+	quic_streams_set_window (&streams, QUIC_DATAGRAM_SIZE_MIN);
+	test_check_unsigned_eq (quic_stream_room (stream), QUIC_STREAM_OUTPUT_MAX, NULL);
+
+	u8 *bytes = (u8 *) calloc (1, STREAM_TEST_ROOM);
+	test_check_ptr (bytes);
+	test_check_unsigned_eq (quic_stream_write (stream, bytes, STREAM_TEST_ROOM, false), QUIC_STREAM_OUTPUT_MAX, NULL);
+	test_check_unsigned_eq (quic_stream_room (stream), 0, NULL);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAM_OUTPUT_MAX, NULL);
+
+	// a larger one is for all of them
+	quic_streams_set_window (&streams, QUIC_STREAM_OUTPUT_MAX);
+	test_check_unsigned_eq (quic_stream_room (stream), QUIC_STREAM_OUTPUT_MAX, NULL);
+	quic_streams_set_window (&streams, QUIC_STREAM_OUTPUT_MAX * 2);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAM_OUTPUT_MAX * 3, NULL);
+	test_check_unsigned_eq (quic_stream_write (stream, bytes, STREAM_TEST_ROOM, false), QUIC_STREAM_OUTPUT_MAX * 3, NULL);
+	test_check_unsigned_eq (quic_stream_room (stream), 0, NULL);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAM_OUTPUT_MAX, NULL);
+
+	// what the peer confirms leaves its room
+	QuicFrame frame;
+	QuicSentPacket packet;
+	test_check_true (stream_find (&streams, QUIC_FRAME_TYPE_STREAM, &frame, &packet));
+	test_check_unsigned_eq (quic_stream_room (stream), 0, NULL);
+	for (size_t i = 0; i < packet.n_frames; i++) test_check_unsigned_eq (quic_streams_done (&streams, &packet.frames[i], false), 0, NULL);
+	test_check_true (frame.as.data.length > 0);
+	test_check_unsigned_eq (quic_stream_room (stream), frame.as.data.length, NULL);
+
+	// a smaller window takes back only what is shared
+	quic_streams_set_window (&streams, QUIC_DATAGRAM_SIZE_MIN);
+	test_check_unsigned_eq (quic_stream_room (stream), 0, NULL);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAM_OUTPUT_MAX, NULL);
+
+	// one that is cancelled leaves it too
+	quic_streams_set_window (&streams, QUIC_STREAM_OUTPUT_MAX * 2);
+	quic_stream_reset (stream, 0);
+	test_check_true (streams.held == 0);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAM_OUTPUT_MAX * 4, NULL);
+
+	quic_streams_set_window (&streams, QUIC_WINDOW_MAX);
+	test_check_unsigned_eq (quic_stream_room (other), QUIC_STREAMS_OUTPUT_MAX, NULL);
+
+	free (bytes);
+	quic_streams_end (&streams);
+
+}
+
 // what this side sends stops at the limits of the peer, that hears once about each one
 static void test_stream_blocked (void) {
 
@@ -751,6 +812,7 @@ void quic_tests_stream (void) {
 	test_run (test_stream_renew);
 	test_run (test_stream_blocked);
 	test_run (test_stream_released_send);
+	test_run (test_stream_room);
 	test_run (test_stream_reset);
 	test_run (test_stream_end_lost);
 	test_run (test_stream_transfer);
