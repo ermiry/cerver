@@ -291,7 +291,6 @@ static unsigned int polls_threads_failed = 0;
 static Client *polls_rejoin_client = NULL;
 
 static pthread_mutex_t polls_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t polls_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool polls_gate_is_open = false;
 static unsigned int polls_gate_entered = 0;
 // the packets that go through the closed gate
@@ -368,7 +367,7 @@ static void polls_gate_wait (void) {
 	test_counter_add (&polls_gate_entered);
 
 	(void) pthread_mutex_lock (&polls_gate_mutex);
-	while (!polls_gate_is_open && !polls_gate_passes) (void) pthread_cond_wait (&polls_gate_cond, &polls_gate_mutex);
+	test_wait_until_with (polls_gate_is_open || polls_gate_passes, test_wait_pause_unlocked (&polls_gate_mutex));
 	if (!polls_gate_is_open) polls_gate_passes--;
 	(void) pthread_mutex_unlock (&polls_gate_mutex);
 
@@ -378,7 +377,6 @@ static void polls_gate_open (void) {
 
 	(void) pthread_mutex_lock (&polls_gate_mutex);
 	polls_gate_is_open = true;
-	(void) pthread_cond_broadcast (&polls_gate_cond);
 	(void) pthread_mutex_unlock (&polls_gate_mutex);
 
 }
@@ -387,7 +385,6 @@ static void polls_gate_pass_one (void) {
 
 	(void) pthread_mutex_lock (&polls_gate_mutex);
 	polls_gate_passes++;
-	(void) pthread_cond_broadcast (&polls_gate_cond);
 	(void) pthread_mutex_unlock (&polls_gate_mutex);
 
 }
@@ -621,11 +618,10 @@ static void polls_lobby_handler (void *packet_ptr) {
 static void polls_custom_handler (void *cerver_lobby_ptr) {
 
 	const Lobby *lobby = ((const CerverLobby *) cerver_lobby_ptr)->lobby;
-	const struct timespec interval = { 0, POLLS_INTERVAL_NANOSECONDS };
 
 	test_counter_add (&polls_custom_handlers);
 
-	while (lobby_is_running (lobby)) (void) nanosleep (&interval, NULL);
+	test_wait_until (!lobby_is_running (lobby));
 
 }
 
@@ -663,11 +659,10 @@ static void polls_broadcast_send (Lobby *lobby) {
 static void polls_game_update (void *cerver_lobby_ptr) {
 
 	Lobby *lobby = ((const CerverLobby *) cerver_lobby_ptr)->lobby;
-	const struct timespec interval = { 0, POLLS_INTERVAL_NANOSECONDS };
 
 	test_counter_add (&polls_updates);
 
-	while (lobby_is_running (lobby)) (void) nanosleep (&interval, NULL);
+	test_wait_until (!lobby_is_running (lobby));
 
 	polls_broadcast_send (lobby);
 
@@ -2454,7 +2449,10 @@ static void polls_flood_wait (void) {
 	unsigned int last = 0;
 	unsigned int count = test_wait_counter (&polls_floods, 1, TEST_WAIT_SECONDS);
 	test_check (count > 0, "the thread did not send");
+	const double limit = test_wait_limit ();
 	do {
+		test_wait_check (limit, "the end of the sends of the thread");
+
 		last = count;
 		(void) test_wait_counter (&polls_floods, last + 1, POLLS_FLOOD_SECONDS);
 		count = polls_read (&polls_floods);
