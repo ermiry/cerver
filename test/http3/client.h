@@ -63,6 +63,9 @@ typedef struct H3Client {
 	size_t settings_length;
 	// it reads nothing of the responses
 	bool stopped;
+	// it reads only the bytes that it has in this budget
+	bool paced;
+	size_t budget;
 	bool goaway;
 	// the fields more that its requests have, and the bytes of the value of each one
 	size_t extra;
@@ -83,6 +86,9 @@ extern void h3_client_context_delete (void);
 
 // connects, and waits until its handshake ends
 extern H3Client *h3_client_create (const u16 port);
+
+// the same with a window for each response, that opens again when half of it was read
+extern H3Client *h3_client_create_window (const u16 port, const u64 window);
 
 // one that only sends its first bytes
 extern H3Client *h3_client_begin (const u16 port);

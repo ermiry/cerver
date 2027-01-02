@@ -84,12 +84,12 @@ static u8 h3_client_id (void *owner, QuicConnectionId *id, u8 *token) {
 
 }
 
-static void h3_client_parameters (QuicParameters *parameters) {
+static void h3_client_parameters (QuicParameters *parameters, const u64 window) {
 
 	quic_parameters_init (parameters);
 	parameters->idle_timeout = H3_CLIENT_IDLE;
 	parameters->data = H3_CLIENT_WINDOW * 4;
-	parameters->stream_data_bidi_local = H3_CLIENT_WINDOW;
+	parameters->stream_data_bidi_local = window;
 	parameters->stream_data_uni = H3_CLIENT_WINDOW;
 	parameters->streams_uni = H3_CLIENT_STREAMS;
 	quic_parameters_mark (parameters, QUIC_PARAMETER_IDLE_TIMEOUT);
@@ -115,7 +115,7 @@ static void h3_client_send (H3Client *client) {
 
 }
 
-H3Client *h3_client_begin (const u16 port) {
+static H3Client *h3_client_begin_window (const u16 port, const u64 window) {
 
 	static u32 counter = 0;
 	counter += 1;
@@ -139,7 +139,7 @@ H3Client *h3_client_begin (const u16 port) {
 	test_check_int_eq (getsockname (client->fd, (struct sockaddr *) &client->address, &size), 0, NULL);
 
 	QuicParameters parameters;
-	h3_client_parameters (&parameters);
+	h3_client_parameters (&parameters, window);
 
 	u8 own[H3_CLIENT_ID_LENGTH] = { 5 };
 	(void) memcpy (own + 4, &counter, sizeof (counter));
@@ -165,9 +165,13 @@ H3Client *h3_client_begin (const u16 port) {
 
 }
 
-H3Client *h3_client_create (const u16 port) {
+H3Client *h3_client_begin (const u16 port) { return h3_client_begin_window (port, H3_CLIENT_WINDOW); }
 
-	H3Client *client = h3_client_begin (port);
+H3Client *h3_client_create (const u16 port) { return h3_client_create_window (port, H3_CLIENT_WINDOW); }
+
+H3Client *h3_client_create_window (const u16 port, const u64 window) {
+
+	H3Client *client = h3_client_begin_window (port, window);
 
 	const u64 end = h3_client_time () + (H3_CLIENT_TIME * test_time_scale ());
 	while (client->connection->state < QUIC_CONNECTION_STATE_CONFIRMED) {
@@ -422,11 +426,18 @@ static size_t h3_client_frames (H3Exchange *exchange, const u8 *bytes, const siz
 
 }
 
-static void h3_client_exchange_step (H3Exchange *exchange) {
+static void h3_client_exchange_step (H3Client *client, H3Exchange *exchange) {
 
 	const u8 *data = NULL;
 	size_t ready = 0;
-	while ((ready = quic_stream_peek (exchange->stream, &data)) > 0) quic_stream_read (exchange->stream, h3_client_frames (exchange, data, ready));
+	while ((!client->paced || client->budget) && ((ready = quic_stream_peek (exchange->stream, &data)) > 0)) {
+		if (client->paced && (ready > client->budget)) ready = client->budget;
+
+		const size_t taken = h3_client_frames (exchange, data, ready);
+		if (client->paced) client->budget -= taken;
+
+		quic_stream_read (exchange->stream, taken);
+	}
 
 	size_t sent = 1;
 	while (exchange->body_left && sent) {
@@ -523,7 +534,7 @@ void h3_client_step (H3Client *client) {
 	if (quic_connection_is_open (client->connection)) {
 		h3_client_control (client);
 		for (size_t i = 0; !client->stopped && (i < client->count); i++) {
-			if (!client->exchanges[i].ended) h3_client_exchange_step (&client->exchanges[i]);
+			if (!client->exchanges[i].ended) h3_client_exchange_step (client, &client->exchanges[i]);
 		}
 	}
 

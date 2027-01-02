@@ -1689,6 +1689,91 @@ static void test_served_pressure_silent (void) { served_pressure_check (false); 
 
 static void test_served_pressure_healthy (void) { served_pressure_check (true); }
 
+// the window of a client that reads a little at a time, the bytes per second of one that takes less than the least and of
+// one that takes more, and the secs in which a response ends, in which none does, and before the request
+#define SERVED_DRIP_WINDOW			4096
+#define SERVED_DRIP_SLOW			3072
+#define SERVED_DRIP_ENOUGH			32768
+#define SERVED_DRIP_SECONDS			10
+#define SERVED_DRIP_HEALTHY			6
+#define SERVED_DRIP_BEFORE			1
+#define SERVED_DRIP_PACE			25
+
+// each thread waits for a client that reads its response a little at a time, so its window opens again and again: the first
+// ones take less than the least that is asked, and one of them ends for the request that waits, never one of the others
+static void served_pressure_drip (const unsigned int n_slow) {
+
+	ServedOptions options;
+	(void) memset (&options, 0, sizeof (ServedOptions));
+	options.send_timeout = SERVED_READERS_TIMEOUT;
+
+	ServedTest test;
+	served_start (&test, &options);
+
+	H3Client *other = h3_client_create (test.port);
+	const H3Exchange *text = NULL;
+
+	H3Client *clients[SERVED_THREADS];
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+		clients[i] = h3_client_create_window (test.port, SERVED_DRIP_WINDOW);
+		clients[i]->paced = true;
+
+		(void) served_get (clients[i], "/pool/endless");
+		h3_client_send_only (clients[i]);
+	}
+	served_until (thpool_get_num_threads_working (test.cerver->thpool) == SERVED_THREADS, "the streams have no threads");
+
+	const double asks = test_wait_now () + SERVED_DRIP_BEFORE;
+	const double end = asks + (n_slow ? (SERVED_DRIP_SECONDS * test_time_scale ()) : SERVED_DRIP_HEALTHY);
+
+	double last = test_wait_now ();
+	while (!(text && text->ended) && (test_wait_now () < end)) {
+		(void) usleep (SERVED_DRIP_PACE * 1000);
+
+		const double now = test_wait_now ();
+		for (unsigned int i = 0; i < SERVED_THREADS; i++) {
+			clients[i]->budget += (size_t) ((now - last) * ((i < n_slow) ? SERVED_DRIP_SLOW : SERVED_DRIP_ENOUGH));
+			h3_client_step (clients[i]);
+		}
+		last = now;
+
+		if (!text && (now >= asks)) {
+			test_check_unsigned_eq (
+				cerver_http_get_send_pressure_cuts (test.http_cerver), 0, "a response ended without a request that waits"
+			);
+
+			text = served_get (other, "/pool/text");
+		}
+
+		h3_client_step (other);
+	}
+
+	const u64 cuts = cerver_http_get_send_pressure_cuts (test.http_cerver);
+	if (n_slow) {
+		test_check (text && text->ended, "a request waited for the clients that read a little at a time");
+		served_check_text (text, "hello from cerver");
+		test_check_unsigned_eq (cuts, 1, NULL);
+	}
+
+	else {
+		test_check_false (text && text->ended);
+		test_check_unsigned_eq (cuts, 0, "a client that takes more than the least lost its response");
+	}
+
+	for (unsigned int i = n_slow; i < SERVED_THREADS; i++) test_check_false (clients[i]->exchanges[0].ended);
+
+	for (unsigned int i = 0; i < SERVED_THREADS; i++) h3_client_delete (clients[i]);
+	h3_client_delete (other);
+	served_stop (&test);
+
+}
+
+static void test_served_pressure_drip (void) { served_pressure_drip (SERVED_THREADS); }
+
+static void test_served_pressure_drip_enough (void) { served_pressure_drip (0); }
+
+static void test_served_pressure_drip_one (void) { served_pressure_drip (1); }
+
 // the responses that their streams took complete are cut too when nobody takes them: the requests ended before
 static void test_served_late_whole (void) {
 
@@ -2305,6 +2390,9 @@ void http3_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_pressure_priority);
 	test_run (test_served_pressure_silent);
 	test_run (test_served_pressure_healthy);
+	test_run (test_served_pressure_drip);
+	test_run (test_served_pressure_drip_enough);
+	test_run (test_served_pressure_drip_one);
 	test_run (test_served_late_whole);
 	test_run (test_served_late_head);
 	test_run (test_served_gateway);
