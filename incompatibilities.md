@@ -28,6 +28,11 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 - **A client that does not read can take two send timeouts to be ended,** 64 seconds by default, and not one: what is
   measured is what the kernel of the peer confirmed, and a system with room for 256 KiB or more of the response
   confirms them in the first one. In HTTP/2, what fits in the window that a client starts with counts the same way.
+- **A slow client that reads all the time can still be ended,** even one that reads at twice the 8 KiB per second: its
+  kernel confirms in steps, and with a large buffer to receive it can confirm too little, or nothing, in a whole send
+  timeout. It is not rare for a client with a large buffer that reads at around that speed. Before, that client was
+  ended after its first send timeout. A cerver with large responses for clients that slow can choose a longer send
+  timeout, that is then all the time of the sends of a response.
 - **With event loops, what a response of HTTP/2 left in the queue of its stream can end up to one send timeout after
   `http_cerver_set_send_max_milliseconds ()`,** because it is looked at each time that its send timeout passes. With
   the defaults it is 32 seconds after the 10 minutes; a cerver with a short most time notices it more. It is not ended
