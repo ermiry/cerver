@@ -251,6 +251,21 @@ static void http2_output_lock (Http2Output *output) {
 
 }
 
+// starts the output of frames that are not the ones of a response: PING, SETTINGS, the windows, an error or a WebSocket.
+// Another thread can have the socket for as long as the client of its response takes it: the deadline starts when this
+// one has it, and not before that wait, and it is the only one of all the frames of the output
+// A cerver that stops can wait for it, after the response that had the socket, but not for longer than its drain and its
+// grace, that end the wait for a client; only one whose drain has no limit (cerver_set_drain_timeout ()) waits for all
+// of it
+static void http2_output_begin (Http2Output *output, Http2Connection *connection, struct timespec *deadline) {
+
+	http2_output_init (output, connection, deadline);
+	http2_output_lock (output);
+
+	http2_connection_deadline (connection, deadline);
+
+}
+
 // the same for the frames of a stream, whose thread is one of a pool: while it waits for the socket that another
 // thread writes, it is counted with the ones of its pool that wait for their clients
 static void http2_stream_output_lock (const Http2Stream *stream) {
@@ -390,10 +405,8 @@ static u8 http2_threads_frame (
 ) {
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
+	http2_output_begin (&output, connection, &deadline);
 
 	u8 retval = http2_output_frame (&output, frame, payload);
 	if (!retval) retval = http2_output_flush (&output);
@@ -487,11 +500,8 @@ u8 http2_connection_send_settings (Http2Connection *connection) {
 static void http2_threads_windows (Http2Connection *connection) {
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
-	http2_output_lock (&output);
+	http2_output_begin (&output, connection, &deadline);
 
 	u8 failed = 0;
 	u32 increment = 0;
@@ -523,11 +533,8 @@ static u8 http2_threads_status (
 ) {
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
-	http2_output_lock (&output);
+	http2_output_begin (&output, connection, &deadline);
 
 	http2_hpack_encoder_begin (connection->encoder);
 	u8 retval = http2_response_head_encode (connection->encoder, status, NULL, 0);
@@ -1388,11 +1395,8 @@ static void http2_threads_dispatch (Http2Connection *connection, Http2Stream *st
 static u8 http2_threads_acknowledge (Http2Connection *connection, const Http2Actions *actions) {
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
-	http2_output_lock (&output);
+	http2_output_begin (&output, connection, &deadline);
 
 	if (actions->peer_table_size_set) {
 		http2_hpack_encoder_set_peer_table_size (connection->encoder, actions->peer_table_size);
@@ -3818,14 +3822,11 @@ static ssize_t http2_tunnel_write (HttpWebSocket *web_socket, const struct iovec
 	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (stream->connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, stream->connection, &deadline);
 
 	// the socket is taken before the stream is looked at: the reset of a stream that is cancelled after that
 	// waits for the socket, and leaves after its data, never before it
-	http2_output_lock (&output);
+	http2_output_begin (&output, stream->connection, &deadline);
 
 	size_t written = 0;
 	int error = 0;
@@ -3860,13 +3861,10 @@ static void http2_tunnel_end_writes (HttpWebSocket *web_socket) {
 	Http2Connection *connection = stream->connection;
 
 	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
-
 	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
 
 	// the socket is taken before the stream is looked at, like for its data
-	http2_output_lock (&output);
+	http2_output_begin (&output, connection, &deadline);
 
 	if (http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_DATA_END)) {
 		(void) pthread_mutex_lock (&connection->mutex);
@@ -4230,12 +4228,18 @@ static u8 http2_stream_abandoned_answer (Http2Stream *stream) {
 
 	const Http2ResponseHead head = { HTTP2_STATUS_UNAVAILABLE, NULL };
 
+	const Http2Transport *transport = stream->connection->transport;
+
+	// the output keeps where its deadline is, that starts when it has the socket: another response can have it for as
+	// long as its client takes it. The frames of an event loop wait in its queue, without an output
 	struct timespec deadline = { 0, 0 };
+	transport->begin (stream, &deadline);
+
+	if (stream->output) http2_stream_output_lock (stream);
+
 	http2_connection_deadline (stream->connection, &deadline);
 
-	int error = 0;
-
-	return http2_stream_send_head (stream, &head, NULL, 0, true, &deadline, NULL, &error);
+	return http2_stream_sent (stream, transport->send_head (stream, &head, true), NULL);
 
 }
 
