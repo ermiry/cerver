@@ -1344,8 +1344,8 @@ static bool http_connection_output_is_watched (const HttpConnection *connection)
 }
 
 // a wait that ends before its timeout when the pool of its thread has no other one for the requests that wait, and its
-// client is the one that does not read. A stream is judged by all that its client takes of its connection: one that
-// waits for the turn of the other ones is not of a client that does not read
+// client is the one that does not read. A stream is judged by all that its client takes of its connection, as one that
+// waits for the turn of the other ones is not of a client that does not read, or by itself when its own window is closed
 static bool http_connection_output_wait_watched (HttpConnection *connection, const u64 timeout) {
 
 	const HttpConnection *carrier = connection->carrier ? connection->carrier : connection;
@@ -1357,11 +1357,11 @@ static bool http_connection_output_wait_watched (HttpConnection *connection, con
 	response.thpool = http_connection_output_pool (connection);
 	response.sock_fd = carrier->http3 ? -1 : http_connection_fd (carrier);
 	response.taken = &carrier->output_sent;
-
-	http_pressure_enter (&response);
+	response.stream_taken = connection->carrier ? &connection->output_sent : NULL;
+	response.stream_window = connection->carrier ? &connection->output_window : NULL;
 
 	bool taken = false;
-	bool ends = false;
+	bool ends = http_pressure_enter (&response);
 	u64 left = timeout;
 	while (!taken && !ends && left && !http_connection_output_is_failed (connection)) {
 		const u64 part = (left < HTTP_PRESSURE_PART) ? left : HTTP_PRESSURE_PART;
@@ -1467,7 +1467,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 
 	const bool keeps = http_connection_output_keeps_thread (connection, output);
 
-	(void) __atomic_add_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
+	const size_t queued = __atomic_add_fetch (&connection->output_queued, bytes, __ATOMIC_SEQ_CST);
 
 	http_connection_output_hold (output);
 
@@ -1477,6 +1477,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 
 	else {
 		if (keeps) http_connection_output_begin (connection);
+		if (keeps && (queued == bytes)) http_pressure_drained ();
 
 		event_loop_give (connection->loop, &output->node);
 

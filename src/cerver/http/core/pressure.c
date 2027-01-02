@@ -7,6 +7,7 @@
 
 #include <netinet/in.h>
 #include <linux/tcp.h>
+#include <linux/version.h>
 #include <sys/socket.h>
 
 #include "cerver/types/types.h"
@@ -62,8 +63,9 @@ u64 cerver_http_get_send_pressure_cuts (const HttpCerver *http_cerver) {
 
 #pragma region types
 
-// what a thread of a pool keeps of the response that it sends, to be compared with the ones of the other threads while it
-// waits for its client. The others read it only while it is in the list, with the mutex: nothing of a connection is kept
+// what a thread of a pool keeps of the response that it sends, to be compared with the ones of the other threads while
+// it waits for its client. The others read it only while it is in the list, with the mutex: nothing of a connection is
+// kept
 typedef struct HttpPressureWatch {
 
 	// the next one of the ones that wait, of every pool
@@ -75,17 +77,36 @@ typedef struct HttpPressureWatch {
 	// what its client took is known, so it can be the one that ends
 	bool judged;
 
-	// when its first wait started, in milliseconds, 0 before it
+	// when its first wait started, in milliseconds
 	u64 started;
+
+	// the last time that it was looked at: a client that reads a little wakes up its thread again and again
+	u64 looked;
 
 	// a response that went on for a while before its first wait had a client that took it: that long, and no more than two
 	// windows, is added to the time before it can end
 	u64 patience;
 
-	// requests waited for a thread after the part before this one of its wait
+	// requests waited for a thread in its last look
 	bool busy;
 
-	// what its client had taken when its first wait started, and what it took since then
+	// it was with the ones that wait when its last wait ended: its next one goes back with them as it starts
+	bool returns;
+
+	// another thread of its pool found it the worst one: its own thread looks at it again, with what its client took until
+	// then, and ends it if it still has to. Written with the mutex and read without it, atomic
+	bool ends;
+
+	// its client closed the window of its stream, so what it takes is counted for the stream and not for its connection
+	bool own;
+
+	// what its client had taken when what is counted last changed, that is added to what it takes since then, all that it
+	// took so far, and what had left the stream then
+	u64 counted;
+	u64 total;
+	u64 left;
+
+	// what its client had taken when it is counted from, and what it took since then
 	bool measured;
 	u64 first;
 	u64 confirmed;
@@ -98,25 +119,47 @@ typedef struct HttpPressureWatch {
 	u64 previous_time;
 	bool has_previous;
 
+	// what the buffers of its client took by themselves when the response started is not what it reads: one that has
+	// no room a moment after the first wait is counted from there, once. What it had taken then, and when its speed is
+	// counted from
+	bool settled;
+	u64 discount;
+	u64 rated;
+
 } HttpPressureWatch;
 
-// a response that ended, to count the ones that a pool ended a moment ago
-typedef struct HttpPressureCut {
+// a response that ended, or that was told to look at itself, to count the ones of a pool a moment ago: whose it is only
+// tells one from another, it is never used
+typedef struct HttpPressureMark {
 
 	const Thpool *thpool;
 	u64 when;
+	const void *who;
 
-} HttpPressureCut;
+} HttpPressureMark;
+
+typedef struct HttpPressureMarks {
+
+	HttpPressureMark marks[HTTP_PRESSURE_RECENT];
+	unsigned int next;
+
+} HttpPressureMarks;
 
 static pthread_mutex_t http_pressure_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // the threads that wait for their clients now, of every pool of the process
 static HttpPressureWatch *http_pressure_waiting = NULL;
 
-static HttpPressureCut http_pressure_recent[HTTP_PRESSURE_RECENT];
-static unsigned int http_pressure_recent_next = 0;
+static HttpPressureMarks http_pressure_ended;
+static HttpPressureMarks http_pressure_told;
 
 static __thread HttpPressureWatch http_pressure_of_thread;
+
+// when the last wait of the thread ended, 0 before the first one
+static __thread u64 http_pressure_waited_until = 0;
+
+// the client of the response of the thread took all of it after that wait, and the handler wrote more later
+static __thread bool http_pressure_is_drained = false;
 
 u64 http_pressure_now (void) {
 
@@ -128,38 +171,169 @@ u64 http_pressure_now (void) {
 
 }
 
+// with the mutex
+static void http_pressure_mark (HttpPressureMarks *marks, const HttpPressureWatch *watch, const u64 now) {
+
+	HttpPressureMark *mark = &marks->marks[marks->next];
+	mark->thpool = watch->response.thpool;
+	mark->when = now;
+	mark->who = watch;
+
+	marks->next = (marks->next + 1) % HTTP_PRESSURE_RECENT;
+
+}
+
+static unsigned int http_pressure_marks_count (
+	const HttpPressureMarks *marks, const Thpool *thpool, const u64 now, const u64 time
+) {
+
+	unsigned int count = 0;
+	for (unsigned int idx = 0; idx < HTTP_PRESSURE_RECENT; idx++) {
+		const HttpPressureMark *mark = &marks->marks[idx];
+
+		if ((mark->thpool == thpool) && mark->when && (now >= mark->when) && ((now - mark->when) < time)) count += 1;
+	}
+
+	return count;
+
+}
+
 #pragma endregion
 
 #pragma region rate
 
-// the bytes that a client took of its connection so far: the ones that its kernel confirmed. The ones that the socket took
-// are not the same, as it takes the next ones only when it has much room, long after its client read them
-static bool http_pressure_taken (const HttpPressureResponse *response, u64 *taken) {
+// the bytes that the peer of a socket confirmed so far, and whether it says now that it has no room for a segment
+// more. The ones that the socket took are not the same, as it takes the next ones only when it has much room, long
+// after its client read them. A kernel that does not tell the window is as one whose client always has room
+static bool http_pressure_acked (const int sock_fd, u64 *acked, bool *full) {
 
-	bool known = false;
+	struct tcp_info info;
+	(void) memset (&info, 0, sizeof (struct tcp_info));
+	socklen_t size = sizeof (struct tcp_info);
 
-	if (response->sock_fd < 0) {
-		*taken = (u64) __atomic_load_n (response->taken, __ATOMIC_SEQ_CST);
-		known = true;
+	const bool known = !getsockopt (sock_fd, IPPROTO_TCP, TCP_INFO, &info, &size)
+		&& (size >= (offsetof (struct tcp_info, tcpi_bytes_acked) + sizeof (info.tcpi_bytes_acked)));
+
+	if (known) *acked = (u64) info.tcpi_bytes_acked;
+
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+	if (known && (size >= (offsetof (struct tcp_info, tcpi_snd_wnd) + sizeof (info.tcpi_snd_wnd)))) {
+		*full = (info.tcpi_snd_wnd < info.tcpi_snd_mss);
 	}
-
-	else {
-		struct tcp_info info;
-		(void) memset (&info, 0, sizeof (struct tcp_info));
-		socklen_t size = sizeof (struct tcp_info);
-
-		known = !getsockopt (response->sock_fd, IPPROTO_TCP, TCP_INFO, &info, &size)
-			&& (size >= (offsetof (struct tcp_info, tcpi_bytes_acked) + sizeof (info.tcpi_bytes_acked)));
-
-		if (known) *taken = (u64) info.tcpi_bytes_acked;
-	}
+	#endif
 
 	return known;
 
 }
 
-// with the mutex: what the client of a response took since its first wait
-static void http_pressure_count (HttpPressureWatch *watch, const u64 now, const u64 confirmed) {
+// the bytes that a client took of its whole connection so far
+static bool http_pressure_taken (const HttpPressureResponse *response, u64 *taken, bool *full) {
+
+	bool known = true;
+
+	if (response->sock_fd < 0) *taken = (u64) __atomic_load_n (response->taken, __ATOMIC_SEQ_CST);
+	else known = http_pressure_acked (response->sock_fd, taken, full);
+
+	return known;
+
+}
+
+// what is counted changes: what its client took so far stays, with its times, and the rest is counted from here. The
+// count of before ends with its own measure; of its whole connection, it is what left the stream at least
+static void http_pressure_own_change (HttpPressureWatch *watch, const bool known, const u64 taken, const u64 left) {
+
+	const u64 before = watch->own ? left : taken;
+
+	if (watch->measured && (watch->own || known) && (before >= watch->first)) {
+		u64 since = before - watch->first;
+		if (!watch->own && (left >= watch->left) && ((left - watch->left) > since)) since = left - watch->left;
+
+		watch->total = watch->counted + since;
+	}
+
+	watch->own = !watch->own;
+
+	watch->counted = watch->total;
+	watch->measured = watch->own || known;
+	watch->first = watch->own ? left : taken;
+	watch->left = left;
+
+}
+
+// what the client of a response took since its first wait, and whether it has no room for more
+// returns false when it is not known
+static bool http_pressure_measure (HttpPressureWatch *watch, u64 *confirmed, bool *closed) {
+
+	const HttpPressureResponse *response = &watch->response;
+
+	const unsigned int window = response->stream_window ?
+		__atomic_load_n (response->stream_window, __ATOMIC_SEQ_CST) : (unsigned int) HTTP_PRESSURE_WINDOW_OPEN;
+	const bool own = (window == HTTP_PRESSURE_WINDOW_STREAM);
+
+	const u64 left = response->stream_taken ? (u64) __atomic_load_n (response->stream_taken, __ATOMIC_SEQ_CST) : 0;
+
+	u64 taken = 0;
+	bool full = false;
+	bool known = (!own || !watch->own) && http_pressure_taken (response, &taken, &full);
+
+	if (watch->own != own) http_pressure_own_change (watch, known, taken, left);
+
+	if (own) {
+		taken = left;
+		known = true;
+	}
+
+	const bool measured = watch->measured && known && (taken >= watch->first);
+	if (measured) watch->total = watch->counted + (taken - watch->first);
+
+	*confirmed = watch->total;
+	*closed = full || (window != HTTP_PRESSURE_WINDOW_OPEN);
+
+	return measured;
+
+}
+
+// with the mutex: a client without room a moment after its first wait was given what was counted so far without
+// reading it, by its kernel or by the window that its stream started with: what it takes is counted from here
+// returns true when it is
+static bool http_pressure_settles (
+	HttpPressureWatch *watch, const u64 now, const u64 confirmed, const bool closed
+) {
+
+	bool settles = false;
+
+	if (!watch->settled && (now >= watch->started) && ((now - watch->started) >= HTTP_PRESSURE_SETTLE)) {
+		watch->settled = true;
+
+		// one that was given nothing is counted as it was
+		settles = closed && confirmed;
+	}
+
+	if (settles) {
+		watch->discount = confirmed;
+		watch->rated = now;
+
+		watch->confirmed = 0;
+
+		watch->window_started = now;
+		watch->window_first = 0;
+		watch->previous_confirmed = 0;
+		watch->previous_time = 0;
+		watch->has_previous = false;
+	}
+
+	return settles;
+
+}
+
+// with the mutex: what the client of a response took so far
+static void http_pressure_count (
+	HttpPressureWatch *watch, const u64 now, const u64 confirmed, const bool closed
+) {
+
+	if (http_pressure_settles (watch, now, confirmed, closed)) return;
+
+	const u64 taken = (confirmed > watch->discount) ? (confirmed - watch->discount) : 0;
 
 	// a window that ended is the one before the next
 	if ((now - watch->window_started) >= HTTP_PRESSURE_WINDOW) {
@@ -171,16 +345,16 @@ static void http_pressure_count (HttpPressureWatch *watch, const u64 now, const 
 		watch->window_started = now;
 	}
 
-	if (confirmed > watch->confirmed) watch->confirmed = confirmed;
+	if (taken > watch->confirmed) watch->confirmed = taken;
 
 }
 
-// with the mutex: the bytes per second that the client of a response takes, the least of what it did since its first wait
-// and of what it did lately. The first one is not moved by a client that takes a few bytes once in a while to look alive,
-// the second one by a client that was fast and stopped
+// with the mutex: the bytes per second that the client of a response takes, the least of what it did since it is
+// counted and of what it did lately. The first one is not moved by a client that takes a few bytes once in a while to
+// look alive, the second one by a client that was fast and stopped
 static u64 http_pressure_rate (const HttpPressureWatch *watch, const u64 now) {
 
-	const u64 age = (now > watch->started) ? (now - watch->started) : 1;
+	const u64 age = (now > watch->rated) ? (now - watch->rated) : 1;
 	const u64 whole = (watch->confirmed * HTTP_PRESSURE_MILLISECONDS_PER_SECOND) / age;
 
 	if (!watch->has_previous) return whole;
@@ -236,23 +410,33 @@ static unsigned int http_pressure_waiting_count (const Thpool *thpool) {
 
 }
 
-// with the mutex: a response that can be the one that ends
+// with the mutex: a response that can be the one that ends. One that is counted again from after its first wait is
+// watched for as long as a window: a client that reads less than its buffer holds in that time shows nothing until it
+// has room again
 static bool http_pressure_is_judged (const HttpPressureWatch *watch, const u64 now, const u64 grace) {
 
-	return watch->judged && (now >= watch->started) && ((now - watch->started) >= (grace + watch->patience));
+	const bool observed = (watch->rated == watch->started)
+		|| ((now >= watch->rated) && ((now - watch->rated) >= HTTP_PRESSURE_OBSERVED));
+
+	return watch->judged && observed && (now >= watch->started) && ((now - watch->started) >= (grace + watch->patience));
 
 }
 
-// with the mutex: the only response of a pool that can end now, the one whose client takes the least, when that is less
-// than the minimum of its cerver, and the one that waited the longest among the ones that are as slow. A client that takes
-// more than that keeps its thread, however many requests wait: a pool with more of them than threads serves them in turns
-static const HttpPressureWatch *http_pressure_worst (const HttpPressureWatch *watch, const u64 now, const u64 grace) {
+// with the mutex: the only response of a pool that can end now, the one whose client takes the least, when that is
+// less than the minimum of its cerver, and the one that waited the longest among the ones that are as slow. A client
+// that takes more than that keeps its thread, however many requests wait: a pool with more of them than threads serves
+// them in turns
+static HttpPressureWatch *http_pressure_worst (const HttpPressureWatch *watch, const u64 now, const u64 grace) {
 
-	const HttpPressureWatch *slowest = NULL;
+	HttpPressureWatch *slowest = NULL;
 	u64 slowest_rate = 0;
 
-	for (const HttpPressureWatch *other = http_pressure_waiting; other; other = other->next) {
-		if ((other->response.thpool == watch->response.thpool) && http_pressure_is_judged (other, now, grace)) {
+	for (HttpPressureWatch *other = http_pressure_waiting; other; other = other->next) {
+		// one that was already told is not the next one
+		if (
+			(other->response.thpool == watch->response.thpool) && !__atomic_load_n (&other->ends, __ATOMIC_RELAXED)
+			&& http_pressure_is_judged (other, now, grace)
+		) {
 			const u64 rate = http_pressure_rate (other, now);
 
 			if (!slowest || (rate < slowest_rate) || ((rate == slowest_rate) && (other->started < slowest->started))) {
@@ -268,38 +452,60 @@ static const HttpPressureWatch *http_pressure_worst (const HttpPressureWatch *wa
 
 }
 
-// with the mutex: the responses that a pool ended a moment ago, whose threads may not have taken a request yet
-static unsigned int http_pressure_recent_count (const Thpool *thpool, const u64 now) {
+// with the mutex: a response answers what it was told
+static void http_pressure_untold (HttpPressureWatch *watch) {
 
-	unsigned int count = 0;
-	for (unsigned int idx = 0; idx < HTTP_PRESSURE_RECENT; idx++) {
-		const HttpPressureCut *cut = &http_pressure_recent[idx];
-
-		if ((cut->thpool == thpool) && cut->when && (now >= cut->when) && ((now - cut->when) < HTTP_PRESSURE_PART)) {
-			count += 1;
+	if (__atomic_load_n (&watch->ends, __ATOMIC_RELAXED)) {
+		for (unsigned int idx = 0; idx < HTTP_PRESSURE_RECENT; idx++) {
+			if (http_pressure_told.marks[idx].who == watch) http_pressure_told.marks[idx].when = 0;
 		}
-	}
 
-	return count;
+		__atomic_store_n (&watch->ends, false, __ATOMIC_RELAXED);
+	}
 
 }
 
 // with the mutex: a response that ends is counted
 static void http_pressure_cut (HttpPressureWatch *watch, const u64 now) {
 
-	const Thpool *thpool = watch->response.thpool;
 	HttpPressure *pressure = &watch->response.http_cerver->pressure;
 
 	http_pressure_list_remove (watch);
 
-	http_pressure_recent[http_pressure_recent_next].thpool = thpool;
-	http_pressure_recent[http_pressure_recent_next].when = now;
-	http_pressure_recent_next = (http_pressure_recent_next + 1) % HTTP_PRESSURE_RECENT;
+	http_pressure_mark (&http_pressure_ended, watch, now);
 
 	(void) __atomic_add_fetch (&pressure->cuts, 1, __ATOMIC_RELAXED);
 	(void) __atomic_add_fetch (&pressure->unlogged, 1, __ATOMIC_RELAXED);
 
-	(void) memcpy (pressure->pool, thpool->name, THPOOL_NAME_SIZE);
+	(void) memcpy (pressure->pool, watch->response.thpool->name, THPOOL_NAME_SIZE);
+
+}
+
+// with the mutex: all the threads of a pool but one wait, and more requests wait than responses ended a moment ago or
+// can be about to: one more ends, the worst one, and the rest are looked at again without it. The one that looks is
+// seldom the worst, as a thread looks when its wait starts, right after its client took something: the worst one is
+// told
+// returns true when it is the one that looks
+static bool http_pressure_choose (
+	HttpPressureWatch *watch, const u64 now, const u64 grace, const unsigned int waiting_jobs
+) {
+
+	const Thpool *thpool = watch->response.thpool;
+	const unsigned int most = (thpool->n_threads > 1) ? (thpool->n_threads - 1) : 1;
+
+	const unsigned int ending = http_pressure_marks_count (&http_pressure_ended, thpool, now, HTTP_PRESSURE_PART)
+		+ http_pressure_marks_count (&http_pressure_told, thpool, now, HTTP_PRESSURE_FOLLOWS);
+
+	HttpPressureWatch *worst = ((http_pressure_waiting_count (thpool) >= most) && (waiting_jobs > ending)) ?
+		http_pressure_worst (watch, now, grace) : NULL;
+
+	if (worst && (worst != watch)) {
+		http_pressure_mark (&http_pressure_told, worst, now);
+
+		__atomic_store_n (&worst->ends, true, __ATOMIC_RELAXED);
+	}
+
+	return worst == watch;
 
 }
 
@@ -307,41 +513,37 @@ static void http_pressure_cut (HttpPressureWatch *watch, const u64 now) {
 
 #pragma region wait
 
-void http_pressure_enter (const HttpPressureResponse *response) {
+// with the mutex: what another thread saw was what this response had when it was looked at last. It ends only if a
+// request still waits and its client still takes less than the least: it does not have to be the worst one any more
+static bool http_pressure_review (
+	HttpPressureWatch *watch, const u64 now, const u64 grace, const unsigned int waiting_jobs
+) {
 
-	HttpPressureWatch *watch = &http_pressure_of_thread;
+	http_pressure_untold (watch);
 
-	// a watch is never in the list between two waits
-	if ((watch->response.owner != response->owner) || (watch->response.began != response->began)) {
-		(void) memset (watch, 0, sizeof (HttpPressureWatch));
-		watch->response = *response;
-
-		watch->measured = http_pressure_taken (response, &watch->first);
-
-		watch->started = http_pressure_now ();
-		watch->window_started = watch->started;
-
-		const u64 before = (watch->started > response->began) ? (watch->started - response->began) : 0;
-		watch->patience = (before < (HTTP_PRESSURE_WINDOW * 2)) ? before : (HTTP_PRESSURE_WINDOW * 2);
-	}
-
-	watch->busy = false;
+	return waiting_jobs && http_pressure_is_judged (watch, now, grace)
+		&& (http_pressure_rate (watch, now) < cerver_http_get_send_pressure_min_rate (watch->response.http_cerver));
 
 }
 
-bool http_pressure_ends (void) {
+// looks at the response of the thread that calls: it waits with the others of its pool from here
+// returns true when it has to end
+static bool http_pressure_look (HttpPressureWatch *watch, const bool told) {
 
-	HttpPressureWatch *watch = &http_pressure_of_thread;
 	const HttpPressureResponse *response = &watch->response;
 
-	u64 taken = 0;
-	const bool measured = watch->measured && http_pressure_taken (response, &taken) && (taken >= watch->first);
+	u64 confirmed = 0;
+	bool closed = false;
+	const bool measured = http_pressure_measure (watch, &confirmed, &closed);
 
-	// the mutex of the pool is never taken with the one of the pressure
-	const unsigned int threads = response->thpool->n_threads;
+	// the mutex of the pool is never taken with the one of the pressure. The event loops only give requests to the pools:
+	// an idle connection is not one that waits
 	const unsigned int waiting_jobs = thpool_get_queued (response->thpool);
 
-	bool ends = false;
+	// a pool with more jobs waiting than it can take soon judges its clients sooner
+	const u64 grace = (waiting_jobs >= (response->thpool->n_threads * 2)) ? HTTP_PRESSURE_GRACE_HEAVY : HTTP_PRESSURE_GRACE;
+
+	const bool relieves = cerver_http_get_send_pressure_relief (response->http_cerver);
 
 	(void) pthread_mutex_lock (&http_pressure_mutex);
 
@@ -349,32 +551,114 @@ bool http_pressure_ends (void) {
 	const u64 now = http_pressure_now ();
 
 	watch->judged = measured;
-	if (measured) http_pressure_count (watch, now, taken - watch->first);
+	if (measured) http_pressure_count (watch, now, confirmed, closed);
 
-	http_pressure_list_add (watch);
+	bool ends = false;
 
-	// a request that waits after one part of a wait and is gone after the next one found a thread by itself
-	const bool was_busy = watch->busy;
-	watch->busy = (waiting_jobs > 0);
+	if (told) ends = http_pressure_review (watch, now, grace, waiting_jobs) && relieves;
 
-	if (watch->judged && was_busy && waiting_jobs && cerver_http_get_send_pressure_relief (response->http_cerver)) {
-		// a pool with more jobs waiting than it can take soon judges its clients sooner
-		const u64 grace = (waiting_jobs >= (threads * 2)) ? HTTP_PRESSURE_GRACE_HEAVY : HTTP_PRESSURE_GRACE;
+	else {
+		http_pressure_list_add (watch);
 
-		const unsigned int most = (threads > 1) ? (threads - 1) : 1;
+		// a request that waits in one look and is gone in the next one found a thread by itself, and a look that is too old
+		// says nothing of what happened since then
+		const bool was_busy = watch->busy && ((now - watch->looked) <= HTTP_PRESSURE_FOLLOWS);
+		watch->busy = (waiting_jobs > 0);
+		watch->looked = now;
 
-		// all the threads but one wait, and more requests wait than responses ended a moment ago: one more ends, the worst
-		// one, and the rest are looked at again without it
-		ends = (http_pressure_waiting_count (response->thpool) >= most)
-			&& (waiting_jobs > http_pressure_recent_count (response->thpool, now))
-			&& (http_pressure_worst (watch, now, grace) == watch);
-
-		if (ends) http_pressure_cut (watch, now);
+		ends = measured && was_busy && waiting_jobs && relieves && http_pressure_choose (watch, now, grace, waiting_jobs);
 	}
+
+	if (ends) http_pressure_cut (watch, now);
 
 	(void) pthread_mutex_unlock (&http_pressure_mutex);
 
 	return ends;
+
+}
+
+// the first wait of a response: what its client takes is counted from here
+static void http_pressure_starts (HttpPressureWatch *watch, const HttpPressureResponse *response, const u64 now) {
+
+	(void) memset (watch, 0, sizeof (HttpPressureWatch));
+	watch->response = *response;
+
+	watch->started = now;
+	watch->window_started = now;
+	watch->rated = now;
+	watch->looked = now;
+
+	const u64 before = (now > response->began) ? (now - response->began) : 0;
+	watch->patience = (before < (HTTP_PRESSURE_WINDOW * 2)) ? before : (HTTP_PRESSURE_WINDOW * 2);
+
+	watch->own = response->stream_window
+		&& (__atomic_load_n (response->stream_window, __ATOMIC_SEQ_CST) == HTTP_PRESSURE_WINDOW_STREAM);
+	watch->left = response->stream_taken ? (u64) __atomic_load_n (response->stream_taken, __ATOMIC_SEQ_CST) : 0;
+
+	bool full = false;
+	watch->measured = watch->own || http_pressure_taken (response, &watch->first, &full);
+	if (watch->own) watch->first = watch->left;
+
+}
+
+// the time between two waits of a response, when it is more than a part, is not of its client if it took all that
+// there was in it: its handler took the rest. The response started that much later. A client that had more to take
+// meanwhile and did not is as slow as in a wait
+static void http_pressure_pause_ends (HttpPressureWatch *watch, const u64 now) {
+
+	const u64 until = http_pressure_waited_until;
+
+	if (http_pressure_is_drained && until && (now > until) && ((now - until) > HTTP_PRESSURE_PART)) {
+		const u64 pause = now - until;
+
+		// a watch is never in the list between two waits: nobody else reads it now
+		watch->started += pause;
+		watch->rated += pause;
+		watch->window_started += pause;
+	}
+
+}
+
+void http_pressure_drained (void) { http_pressure_is_drained = true; }
+
+bool http_pressure_enter (const HttpPressureResponse *response) {
+
+	HttpPressureWatch *watch = &http_pressure_of_thread;
+
+	const u64 now = http_pressure_now ();
+
+	if ((watch->response.owner != response->owner) || (watch->response.began != response->began)) {
+		http_pressure_starts (watch, response, now);
+
+		return false;
+	}
+
+	http_pressure_pause_ends (watch, now);
+
+	// the waits of a client that wakes up its thread many times in a second are one for the others, that count the threads
+	// that wait. A response that was never looked at does not take the mutex
+	if (watch->returns && ((now - watch->looked) <= HTTP_PRESSURE_FOLLOWS)) {
+		(void) pthread_mutex_lock (&http_pressure_mutex);
+		http_pressure_list_add (watch);
+		(void) pthread_mutex_unlock (&http_pressure_mutex);
+	}
+
+	watch->returns = false;
+
+	return http_pressure_ends ();
+
+}
+
+bool http_pressure_ends (void) {
+
+	HttpPressureWatch *watch = &http_pressure_of_thread;
+
+	const bool told = __atomic_load_n (&watch->ends, __ATOMIC_RELAXED);
+
+	// two looks are never closer than a part, or a request that waited for an instant would seem one that keeps waiting
+	const bool looks = told || ((http_pressure_now () - watch->looked) >= HTTP_PRESSURE_PART);
+
+	return looks && http_pressure_look (watch, told);
 
 }
 
@@ -383,13 +667,16 @@ void http_pressure_leave (void) {
 	HttpPressureWatch *watch = &http_pressure_of_thread;
 
 	// only its thread adds it and removes it
+	watch->returns = watch->listed;
+
 	if (watch->listed) {
 		(void) pthread_mutex_lock (&http_pressure_mutex);
 		http_pressure_list_remove (watch);
 		(void) pthread_mutex_unlock (&http_pressure_mutex);
 	}
 
-	watch->busy = false;
+	http_pressure_waited_until = http_pressure_now ();
+	http_pressure_is_drained = false;
 
 }
 

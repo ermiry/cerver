@@ -40,7 +40,22 @@ struct _HttpCerver;
 /** @internal @brief The milliseconds of a part of a wait: a response is looked at once after each one. */
 #define HTTP_PRESSURE_PART							250
 
-/** @internal @brief The responses that ended a moment ago that are remembered, of all the pools. */
+/**
+ * @internal
+ * @brief The most milliseconds between two looks at a response for the second one to follow the first.
+ *
+ * It is looked at when a wait of it starts and after each part of one, once a part passed since its last look: two
+ * looks in a row are less than two parts apart, and one part more is for the threads that are late.
+ */
+#define HTTP_PRESSURE_FOLLOWS						(HTTP_PRESSURE_PART * 3)
+
+/** @internal @brief The milliseconds after its first wait in which the buffers of a client take a response by themselves. */
+#define HTTP_PRESSURE_SETTLE						500
+
+/** @internal @brief The milliseconds that a client that is counted again from there is watched before it is judged. */
+#define HTTP_PRESSURE_OBSERVED						HTTP_PRESSURE_WINDOW
+
+/** @internal @brief The responses that ended, or that were told to look at themselves, a moment ago that are remembered. */
 #define HTTP_PRESSURE_RECENT						64
 
 /** @internal @brief The milliseconds between two lines of the log about the relief of a cerver. */
@@ -92,6 +107,10 @@ typedef struct HttpPressureResponse {
 	/** @internal @brief What its client took of its connection, for the ones without a socket; atomic, its loop adds to it. */
 	const size_t *taken;
 
+	/** @internal @brief Of a stream: the bytes of it that left, and its #HttpPressureWindow; both atomic. NULL without one. */
+	const size_t *stream_taken;
+	const unsigned int *stream_window;
+
 } HttpPressureResponse;
 
 /** @internal @brief The milliseconds of the clock of the pressure. */
@@ -101,22 +120,33 @@ CERVER_PRIVATE u64 http_pressure_now (void);
  * @internal
  * @brief Starts a wait of the thread that calls for the client of its response.
  *
- * The waits of the same response are one for its client: what it took since the first one counts, also while the thread
- * wrote. What it takes is what its kernel confirmed of its whole connection, with all its streams; in HTTP/3, what all
- * of them gave to theirs, that has room again when the client confirms.
+ * The waits of the same response are one for its client: what it took since the first one counts, also while the
+ * thread wrote, but not the time that the handler took between two of them when its client had nothing left to take.
+ * What it takes is what its kernel confirmed of its whole connection, with all its streams; in HTTP/3, what all of
+ * them gave to theirs, that has room again when the client confirms. A stream whose own window was closed by its
+ * client is counted by itself.
  *
  * @param[in] response the response
+ * @return true when it ends already, as in http_pressure_ends ()
  */
-CERVER_PRIVATE void http_pressure_enter (const HttpPressureResponse *response);
+CERVER_PRIVATE bool http_pressure_enter (const HttpPressureResponse *response);
+
+/**
+ * @internal
+ * @brief The thread that calls wrote more of its response when its client had taken all that there was: the time since
+ * its last wait is of its handler, and not of its client.
+ */
+CERVER_PRIVATE void http_pressure_drained (void);
 
 /**
  * @internal
  * @brief Tells whether the response of the thread that calls has to end now, so its pool has a thread. It is called after
  * each #HTTP_PRESSURE_PART of its wait.
  *
- * While all the threads of a pool but one wait for their clients and a request keeps waiting for a thread, one response
- * at a time ends: the one whose client takes the least, when that is less than the minimum of its cerver. A client that
- * takes more keeps its thread.
+ * While all the threads of a pool but one wait for their clients and a request keeps waiting for a thread, one
+ * response at a time ends: the one whose client takes the least, when that is less than the minimum of its cerver. A
+ * client that takes more keeps its thread. A thread that finds another response worse than its own tells it, and it
+ * looks at itself.
  *
  * @return true when it ends, and then it was counted
  */
